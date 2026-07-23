@@ -1,0 +1,20 @@
+/temp
+
+# PlatformIO / ESP32 构建产物
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# 编译输出
+*.elf
+*.bin
+*.map
+
+# 编辑器/系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Windows 残留
+nul
