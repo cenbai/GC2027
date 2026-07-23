@@ -30,11 +30,6 @@ static float current_vx = 0;
 static float current_vy = 0;
 static float current_vtheta = 0;
 
-// 浮点位移累积余量，避免 < 1mm 的位移被 int 截断吞掉。
-static float accum_dx = 0;
-static float accum_dy = 0;
-static float accum_dtheta = 0;
-
 static bool stopped_for_safety = false;
 static bool was_connected = false;
 
@@ -78,9 +73,6 @@ static void stop_immediately(void) {
     current_vx = 0;
     current_vy = 0;
     current_vtheta = 0;
-    accum_dx = 0;
-    accum_dy = 0;
-    accum_dtheta = 0;
     last_command_ms = 0;
     if (!stopped_for_safety) {
         mecanum_stop();
@@ -163,21 +155,23 @@ void xbox_controller_update(void) {
     current_vtheta = ramp_axis(current_vtheta, target_vtheta,
                                TURN_ACCEL, TURN_DECEL, dt);
 
-    // 速度累积为相对位移，保留浮点余量避免小位移被截断吞掉。
-    accum_dx += current_vx * dt;
-    accum_dy += current_vy * dt;
-    accum_dtheta += current_vtheta * dt;
+    // 速度模式：斜坡后的车体速度直接整数化下发电机（ZDT 0xF6 速度命令）。
+    // 电机持续匀速旋转，无位置模式"走完一小段就停"的顿挫，旋转/平移都连续。
+    const int32_t vx_i = (int32_t)lroundf(current_vx);
+    const int32_t vy_i = (int32_t)lroundf(current_vy);
+    const int32_t vtheta_i = (int32_t)lroundf(current_vtheta);
 
-    const int32_t dx = (int32_t)accum_dx; accum_dx -= dx;
-    const int32_t dy = (int32_t)accum_dy; accum_dy -= dy;
-    const int32_t dtheta = (int32_t)accum_dtheta; accum_dtheta -= dtheta;
-
-    const bool has_motion = dx != 0 || dy != 0 || dtheta != 0;
-    const bool settling = fabsf(current_vx) < 0.1f && fabsf(current_vy) < 0.1f &&
-                          fabsf(current_vtheta) < 0.1f;
-    if (!has_motion) {
-        if (settling && !stopped_for_safety) {
-            if (mecanum_stop()) {
+    // 停止判定用"摇杆目标"而非斜坡后的速度：只要用户还在推（目标非0），
+    // 即使斜坡速度暂时很小也持续下发速度命令，让电机连续转。
+    // 只有摇杆目标真正归零（松手）才进入停止。避免 HID 抖动让速度瞬时
+    // 跳零触发急停→重新加速的"周期性顿挫"。
+    const bool stick_active = target_vx != 0.0f || target_vy != 0.0f ||
+                              target_vtheta != 0.0f;
+    const bool has_motion = vx_i != 0 || vy_i != 0 || vtheta_i != 0;
+    if (!stick_active && !has_motion) {
+        // 摇杆松开且斜坡已减速到 0：下发电机停止。
+        if (!stopped_for_safety) {
+            if (mecanum_drive_velocity(0, 0, 0)) {
                 stopped_for_safety = true;
                 Serial.println("[X] Stick centered: STOP");
             }
@@ -186,7 +180,7 @@ void xbox_controller_update(void) {
     }
 
     stopped_for_safety = false;
-    if (!mecanum_move_combined(dx, dy, dtheta, integration_ms)) {
+    if (!mecanum_drive_velocity(vx_i, vy_i, vtheta_i)) {
         Serial.println("[X] Chassis command failed: STOP");
         stop_immediately();
     }

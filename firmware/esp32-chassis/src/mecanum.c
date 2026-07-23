@@ -169,3 +169,58 @@ bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
     const float max_speed_mm_s = max_mm * 1000.0f / (float)duration_ms;
     return submit_wheel_distance(wheel_mm, max_speed_mm_s);
 }
+
+// ── 速度模式（摇杆连续控制）──────────────────────────────────
+// 与位置模式共用同一套麦轮逆解，只是把"位移"换成"速度"。
+// 速度模式没有"走完一段就停"的固有顿挫，电机持续匀速旋转，适合摇杆连续控制。
+bool mecanum_drive_velocity(int32_t vx_mm_s, int32_t vy_mm_s,
+                            int32_t omega_deg_s) {
+    // 全归零：平滑停止。用 sync=false 逐轮停，避免残留缓存。
+    if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0) {
+        bool ok = true;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+            ok = zdt_stop(motor_addrs[i], false) && ok;
+        }
+        return ok;
+    }
+
+    const float turn_radius = (MECANUM_TRACK_WIDTH_MM + MECANUM_WHEELBASE_MM) / 2.0f;
+    // omega 换算成轮缘线速度 mm/s：omega(deg/s) → 弧度/s × 转向半径
+    const float rot_mm_s = (float)omega_deg_s / 360.0f * 2.0f * (float)M_PI *
+                           turn_radius;
+    // 四轮线速度，顺序 LF, RF, LR, RR（与位置模式公式一致）。
+    const float wheel_mm_s[MECANUM_WHEEL_COUNT] = {
+        (float)vx_mm_s + (float)vy_mm_s - rot_mm_s,  // LF
+        (float)vx_mm_s - (float)vy_mm_s + rot_mm_s,  // RF
+        (float)vx_mm_s - (float)vy_mm_s - rot_mm_s,  // LR
+        (float)vx_mm_s + (float)vy_mm_s + rot_mm_s,  // RR
+    };
+
+    // 全部先缓存（sync=true），最后统一触发，保证四轮同步起转。
+    bool any_motion = false;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        const float signed_rpm = wheel_mm_s[i] / ((float)M_PI * MECANUM_WHEEL_DIAMETER_MM) *
+                                 60.0f * (float)motor_polarity[i];
+        const float abs_rpm = fabsf(signed_rpm);
+        // 速度模式下，单轮低速不再下发电机停止（停止会造成四轮不同步抖动）。
+        // 改为以最低可用转速(1RPM)维持方向，让四轮始终在转。
+        const uint16_t rpm = abs_rpm < 1.0f
+                             ? 1
+                             : (abs_rpm > MECANUM_MAX_RPM
+                                ? (uint16_t)MECANUM_MAX_RPM
+                                : (uint16_t)lroundf(abs_rpm));
+        // 速度为 0 时方向无意义，按正方向处理（rpm 已为 1，实际近似不动）。
+        const zdt_direction_t dir = signed_rpm >= 0.0f ? ZDT_CW : ZDT_CCW;
+        any_motion = true;
+        if (!zdt_set_speed(motor_addrs[i], dir, rpm, MECANUM_ACCELERATION, true)) {
+            stop_all_motors();
+            return false;
+        }
+    }
+
+    if (any_motion && !zdt_sync_trigger()) {
+        stop_all_motors();
+        return false;
+    }
+    return true;
+}
