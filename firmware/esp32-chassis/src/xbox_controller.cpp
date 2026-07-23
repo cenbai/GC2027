@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <math.h>
 #include <XboxSeriesXControllerESP32_asukiaaa.hpp>
 
 #include "mecanum.h"
@@ -8,9 +9,8 @@
 // ── 可调配置 ─────────────────────────────────────────────────
 static const char XBOX_CONTROLLER_MAC[] = "3c:fa:06:22:4a:00";
 static const uint16_t STICK_DEADZONE = 4096;
-static const uint16_t MAX_TRANSLATION_MM_S = 300;  // 最高平移速度 mm/s
-static const uint16_t MAX_TURN_DEG_S = 60;          // 最高旋转速度 deg/s
-static const uint16_t MAX_SPEED_MM_S = 300;
+static const uint16_t MAX_VELOCITY_MM_S = 500;       // RT 速度模式平移上限 mm/s
+static const uint16_t MAX_TURN_DEG_S = 60;           // RT 速度模式旋转上限 deg/s
 static const uint32_t COMMAND_PERIOD_MS = 50;
 static const uint32_t MAX_INTEGRATION_MS = 100;
 
@@ -19,6 +19,14 @@ static const uint16_t TRANSLATION_ACCEL = 600;
 static const uint16_t TRANSLATION_DECEL = 1000;
 static const uint16_t TURN_ACCEL = 500;
 static const uint16_t TURN_DECEL = 800;
+
+// ── 扳机键 / LT 位置模式 ────────────────────────────────────
+static const uint16_t TRIG_MAX = 1023;               // 扳机键满量程
+static const uint16_t TRIG_THRESHOLD = 100;          // 扳机按下阈值(静止也有微小读数)
+static const uint32_t LT_CHARGE_RATE_MM_S = 250;     // LT 平移充能速率 mm/s(上限1000mm，4秒充满)
+static const uint32_t LT_CHARGE_MAX_MM = 1000;       // LT 平移充能上限 mm
+static const uint16_t MAX_LT_TURN_DEG = 180;         // LT 旋转最大角度(右摇杆推满)
+static const uint16_t LT_MOVE_SPEED_MM_S = 300;      // LT 触发的位置移动速度上限
 
 // 固定绑定目标手柄，库负责扫描、重连与订阅 HID 通知。
 static XboxSeriesXControllerESP32_asukiaaa::Core xboxController(XBOX_CONTROLLER_MAC);
@@ -32,6 +40,17 @@ static float current_vtheta = 0;
 
 static bool stopped_for_safety = false;
 static bool was_connected = false;
+
+// ── 双模式状态机 ────────────────────────────────────────────
+// IDLE：两扳机都不按 → 停止电机
+// VELOCITY：RT 按下 → 速度模式，力度决定速度大小
+// POSITION：LT 按下 → 位置模式，按住充能位移，松开触发一次 move/turn
+enum ControlMode { MODE_IDLE, MODE_VELOCITY, MODE_POSITION };
+static ControlMode current_mode = MODE_IDLE;
+
+// LT 位置模式充能状态
+static uint32_t lt_press_start_ms = 0;   // LT 开始按下的时刻
+static int32_t  lt_translation_mm = 0;   // 当前充能的平移位移(0~1000)
 
 // ── 工具函数 ─────────────────────────────────────────────────
 // 死区处理：输出归一化到 [-1000, 1000]。
@@ -139,14 +158,79 @@ void xbox_controller_update(void) {
 
     const XboxControllerNotificationParser &input = xboxController.xboxNotif;
 
-    // 左摇杆：平移。实机装配下上推对应后退，故不再取反，使上推 = 前进。
-    const float target_vx =
-        (float)scale_axis(apply_deadzone(input.joyLVert), MAX_TRANSLATION_MM_S);
-    const float target_vy =
-        -(float)scale_axis(apply_deadzone(input.joyLHori), MAX_TRANSLATION_MM_S);
-    // 右摇杆水平：旋转。
-    const float target_vtheta =
-        (float)scale_axis(apply_deadzone(input.joyRHori), MAX_TURN_DEG_S);
+    // 扳机键按下判定（带死区，静止微小读数不算按下）。
+    const bool lt_pressed = input.trigLT >= TRIG_THRESHOLD;
+    const bool rt_pressed = input.trigRT >= TRIG_THRESHOLD;
+
+    // 决定本周期目标模式。RT 优先于 LT（同时按以 RT 为准）。
+    const ControlMode desired_mode = rt_pressed ? MODE_VELOCITY
+                                      : (lt_pressed ? MODE_POSITION : MODE_IDLE);
+
+    // 模式切换：先停止电机并清零斜坡速度与 LT 充能，保证切换干净。
+    if (desired_mode != current_mode) {
+        // 从 POSITION 切出 = LT 松开：优先执行松开触发（发 move/turn），
+        // 而不是直接 stop。否则松开触发逻辑永远到不了。
+        if (current_mode == MODE_POSITION) {
+            const int joy_x = apply_deadzone(input.joyLHori);
+            const int joy_y = apply_deadzone(input.joyLVert);
+            const float mag = sqrtf((float)joy_x * joy_x + (float)joy_y * joy_y);
+            if (lt_translation_mm > 0 && mag > 0.5f) {
+                const float dir_x = -(float)joy_x / mag;
+                const float dir_y = (float)joy_y / mag;
+                const int32_t mx = (int32_t)lroundf(dir_y * lt_translation_mm);
+                const int32_t my = (int32_t)lroundf(dir_x * lt_translation_mm);
+                Serial.printf("[X] LT move dx=%d dy=%d (%dmm)\n",
+                              mx, my, lt_translation_mm);
+                mecanum_move(mx, my, LT_MOVE_SPEED_MM_S);
+            }
+            const int turn_stick = apply_deadzone(input.joyRHori);
+            if (turn_stick != 0) {
+                const int32_t turn_deg = (int32_t)((int64_t)turn_stick *
+                                                   MAX_LT_TURN_DEG / 1000);
+                Serial.printf("[X] LT turn %d deg\n", turn_deg);
+                mecanum_turn(turn_deg);
+            }
+            lt_translation_mm = 0;
+        } else if (current_mode == MODE_VELOCITY) {
+            mecanum_drive_velocity(0, 0, 0);  // 速度模式归零停止
+        }
+        current_vx = current_vy = current_vtheta = 0;
+        stopped_for_safety = true;
+        Serial.printf("[X] Mode %d -> %d\n", current_mode, desired_mode);
+        current_mode = desired_mode;
+        if (desired_mode == MODE_POSITION) lt_press_start_ms = now;
+        return;
+    }
+
+    // ── 各模式处理 ────────────────────────────────────────────
+    if (current_mode == MODE_POSITION) {
+        // LT 位置模式：按住期间只充能，不下发电机命令（电机保持停止）。
+        // 松开触发在上方模式切换分支处理（LT 松开 = POSITION→IDLE 切换）。
+        const uint32_t held_ms = now - lt_press_start_ms;
+        lt_translation_mm = (int32_t)(held_ms * LT_CHARGE_RATE_MM_S / 1000UL);
+        if (lt_translation_mm > (int32_t)LT_CHARGE_MAX_MM)
+            lt_translation_mm = (int32_t)LT_CHARGE_MAX_MM;
+        return;
+    }
+
+    // RT 速度模式 与 IDLE 共用速度斜坡路径。
+    // RT 力度决定速度大小（0~500mm/s），摇杆给方向（归一化向量）。
+    float target_vx = 0, target_vy = 0, target_vtheta = 0;
+    if (current_mode == MODE_VELOCITY) {
+        const float rt_scale = (float)input.trigRT / (float)TRIG_MAX;
+        const float speed = rt_scale * (float)MAX_VELOCITY_MM_S;
+        const int joy_x = apply_deadzone(input.joyLHori);
+        const int joy_y = apply_deadzone(input.joyLVert);
+        const float mag = sqrtf((float)joy_x * joy_x + (float)joy_y * joy_y);
+        if (mag > 0.5f) {
+            const float dir_x = -(float)joy_x / mag;
+            const float dir_y = (float)joy_y / mag;
+            target_vx = dir_y * speed;
+            target_vy = dir_x * speed;
+        }
+        const float turn_scale = (float)apply_deadzone(input.joyRHori) / 1000.0f;
+        target_vtheta = turn_scale * rt_scale * (float)MAX_TURN_DEG_S;
+    }
 
     current_vx = ramp_axis(current_vx, target_vx,
                            TRANSLATION_ACCEL, TRANSLATION_DECEL, dt);
@@ -155,21 +239,15 @@ void xbox_controller_update(void) {
     current_vtheta = ramp_axis(current_vtheta, target_vtheta,
                                TURN_ACCEL, TURN_DECEL, dt);
 
-    // 速度模式：斜坡后的车体速度直接整数化下发电机（ZDT 0xF6 速度命令）。
-    // 电机持续匀速旋转，无位置模式"走完一小段就停"的顿挫，旋转/平移都连续。
     const int32_t vx_i = (int32_t)lroundf(current_vx);
     const int32_t vy_i = (int32_t)lroundf(current_vy);
     const int32_t vtheta_i = (int32_t)lroundf(current_vtheta);
 
-    // 停止判定用"摇杆目标"而非斜坡后的速度：只要用户还在推（目标非0），
-    // 即使斜坡速度暂时很小也持续下发速度命令，让电机连续转。
-    // 只有摇杆目标真正归零（松手）才进入停止。避免 HID 抖动让速度瞬时
-    // 跳零触发急停→重新加速的"周期性顿挫"。
+    // 停止判定：摇杆目标与斜坡速度都为 0 时下发电机停止。
     const bool stick_active = target_vx != 0.0f || target_vy != 0.0f ||
                               target_vtheta != 0.0f;
     const bool has_motion = vx_i != 0 || vy_i != 0 || vtheta_i != 0;
     if (!stick_active && !has_motion) {
-        // 摇杆松开且斜坡已减速到 0：下发电机停止。
         if (!stopped_for_safety) {
             if (mecanum_drive_velocity(0, 0, 0)) {
                 stopped_for_safety = true;
