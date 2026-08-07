@@ -100,6 +100,20 @@ def _first_band(prof, core):
     return None
 
 
+def _screen_cluster(gray, cx, cy, rmax=35):
+    """快速预筛：小半径剖面检查白心 + 第一暗带，滤掉虚检簇。
+
+    完整径向剖面（rmax=70）~34ms/簇，虚检簇也全额计算。先在小 ROI
+    （rmax=35，~5ms）判有没有环，通过才做完整剖面定界。
+    真环内圆（160 图）一般 <35，此范围足够覆盖。
+    """
+    prof = _radial_profile(gray, cx, cy, rmax=rmax)
+    core = np.nanmedian(prof[2:8])
+    if _first_band(prof, core) is None:
+        return False
+    return True
+
+
 def detect_ring_group_dev(img_rgb, out_scale=2.0):
     """检测一个或多个黑环组。返回 (rings, 耗时ms)。
 
@@ -124,6 +138,8 @@ def detect_ring_group_dev(img_rgb, out_scale=2.0):
     for (cx, cy, votes) in centers:
         if not (0 < cx < gray.shape[1] and 0 < cy < gray.shape[0]):
             continue
+        if not _screen_cluster(gray, cx, cy):
+            continue  # 虚检簇：小剖面无白心/暗带，跳过完整计算
         prof = _radial_profile(gray, cx, cy)
         core = np.nanmedian(prof[2:8])
         band = _first_band(prof, core)
