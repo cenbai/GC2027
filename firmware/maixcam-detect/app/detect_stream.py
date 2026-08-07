@@ -1,0 +1,73 @@
+"""设备端纯检测：相机读帧 -> 黑环检测 -> 画框 -> 屏幕显示（无推流）。
+
+maix.image.to_bytes() 直接返回 RGB888 原始像素（零拷贝转 numpy），
+检测在 160x160 降采样空间跑（设备端 A53 全尺寸 numpy 太慢），
+结果放大回相机分辨率后用 image.draw_circle 画框。
+"""
+import time
+
+import numpy as np
+
+from fw import Component
+from . import params
+from .ring_detector import detect_ring_group_dev
+
+
+class DetectOnly(Component):
+    """纯检测组件：不需要 WS 推流，检测结果画框后直接屏幕显示。"""
+
+    def __init__(self, width=320, height=320, show_display=True):
+        self._w = int(width)
+        self._h = int(height)
+        self._show_display = bool(show_display)
+        self._cam = None
+        self._disp = None
+        self._im = None
+        self._detect_ms = 0.0
+        self._detect_n = 0
+        self._last_log = 0.0
+
+    def setup(self, bus):
+        from maix import camera, display, image
+        self._im = image
+        self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
+        if self._show_display:
+            self._disp = display.Display()
+
+    def step(self, bus):
+        if self._cam is None:
+            return
+        img = self._cam.read()
+        if img is None:
+            return
+        t0 = time.monotonic()
+        try:
+            raw = np.frombuffer(img.to_bytes(), np.uint8).reshape(
+                img.height(), img.width(), 3)
+            rings, ms = detect_ring_group_dev(raw)
+            self._detect_ms = ms
+            self._detect_n = len(rings)
+            # draw_circle 的 color 需要 maix.image.Color 对象
+            green = self._im.Color(0, 255, 0)
+            red = self._im.Color(255, 0, 0)
+            for (cx, cy, ro, ri, score) in rings:
+                img.draw_circle(cx, cy, ro, green, 2)   # 外圆
+                img.draw_circle(cx, cy, ri, green, 1)   # 内圆
+                img.draw_circle(cx, cy, 2, red, -1)     # 圆心
+        except Exception as exc:
+            print(f"[detect] 检测失败: {exc!r}", flush=True)
+            self._detect_ms = -1
+        if self._disp is not None:
+            try:
+                self._disp.show(img)
+            except Exception:
+                pass
+        now = time.monotonic()
+        if now - self._last_log >= 2.0:
+            print(f"[detect] 检测={self._detect_ms:.0f}ms 环数={self._detect_n}",
+                  flush=True)
+            self._last_log = now
+
+    def teardown(self, bus):
+        self._cam = None
+        self._disp = None
