@@ -130,8 +130,12 @@ def detect_ring_group_dev(img_rgb, out_scale=2.0):
         if band is None:
             continue
         r_inner, r_outer = band[0], band[1] + 1
+        # 环带厚度占比（环带整体厚度/外圆）：真环 ~0.5（白心合理大小），
+        # 虚检暗块 ~0.7+（如漂移虚检 104/28 占比 0.73）。>0.65 判虚检。
+        band_ratio = (r_outer - r_inner) / r_outer
         if (r_inner < MIN_R_INNER or r_outer < MIN_R_OUTER
-                or r_outer >= RMAX - 5 or r_outer - r_inner > MAX_BAND_THICK):
+                or r_outer >= RMAX - 5 or r_outer - r_inner > MAX_BAND_THICK
+                or band_ratio > 0.65):
             continue
         score = 255 - float(np.nanmin(prof[band[0]:band[1] + 1]))
         results.append((int(round(cx * out_scale)), int(round(cy * out_scale)),

@@ -10,6 +10,7 @@ import numpy as np
 
 from fw import Component
 from . import params
+from .jitter_filter import JitterFilter
 from .ring_detector import detect_ring_group_dev
 
 
@@ -26,6 +27,7 @@ class DetectOnly(Component):
         self._detect_ms = 0.0
         self._detect_n = 0
         self._last_log = 0.0
+        self._jitter = JitterFilter()
 
     def setup(self, bus):
         from maix import camera, display, image
@@ -45,11 +47,13 @@ class DetectOnly(Component):
             raw = np.frombuffer(img.to_bytes(), np.uint8).reshape(
                 img.height(), img.width(), 3)
             rings, ms = detect_ring_group_dev(raw)
+            rings = self._jitter.update(rings)  # 3 帧中值 + 突变剔除
             self._detect_ms = ms
             self._detect_n = len(rings)
-            # draw_circle 的 color 需要 maix.image.Color 对象
-            green = self._im.Color(0, 255, 0)
-            red = self._im.Color(255, 0, 0)
+            # draw_circle 的 color 需要 maix.image.Color + FMT_RGB888
+            # （Color 默认 FMT_GRAYSCALE，只取 ch1，实测 (0,255,0) 画成全黑）
+            green = self._im.Color(0, 255, 0, format=self._im.Format.FMT_RGB888)
+            red = self._im.Color(255, 0, 0, format=self._im.Format.FMT_RGB888)
             for (cx, cy, ro, ri, score) in rings:
                 img.draw_circle(cx, cy, ro, green, 2)   # 外圆
                 img.draw_circle(cx, cy, ri, green, 1)   # 内圆
@@ -64,7 +68,8 @@ class DetectOnly(Component):
                 pass
         now = time.monotonic()
         if now - self._last_log >= 2.0:
-            print(f"[detect] 检测={self._detect_ms:.0f}ms 环数={self._detect_n}",
+            rings_info = [(cx, cy, ro, ri) for (cx, cy, ro, ri, s) in rings]
+            print(f"[detect] {self._detect_ms:.0f}ms 环={rings_info}",
                   flush=True)
             self._last_log = now
 
