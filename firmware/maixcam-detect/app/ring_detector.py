@@ -13,10 +13,52 @@
 
 检测输入为 RGB numpy 数组（maix.image.to_bytes() 直转，零拷贝）。
 """
+import ctypes
+import os
 import time
 
 import cv2
 import numpy as np
+
+# ── C 加速库（ring_profile.so，Zig 交叉编译 riscv64） ──────────
+# numpy 版 _radial_profile/dir_profiles 在 A53 上因多次数组分配极慢
+# （dir_profiles ~150ms），C 版一次遍历 ROI 累加（预估 ~2ms）。
+# .so 缺失或加载失败时自动退回 numpy 版。
+_LIB = None
+try:
+    _so = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       'ring_profile.so')
+    _LIB = ctypes.CDLL(_so)
+    _LIB.radial_profile.restype = None
+    _LIB.radial_profile.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_void_p] * 2
+    _LIB.dir_profiles.restype = None
+    _LIB.dir_profiles.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_void_p] * 2
+except Exception:
+    _LIB = None  # fallback numpy
+
+
+def _radial_profile_c(gray, cx, cy, rmax):
+    h, w = gray.shape
+    prof = np.zeros(rmax, np.float64)
+    counts = np.zeros(rmax, np.int32)
+    _LIB.radial_profile(
+        gray.ctypes.data_as(ctypes.c_void_p), h, w, cx, cy, rmax,
+        prof.ctypes.data_as(ctypes.c_void_p),
+        counts.ctypes.data_as(ctypes.c_void_p))
+    prof[counts == 0] = np.nan
+    return prof
+
+
+def _dir_profiles_c(gray, cx, cy, rmax, nb):
+    h, w = gray.shape
+    prof = np.zeros(nb * rmax, np.float64)
+    counts = np.zeros(nb * rmax, np.int32)
+    _LIB.dir_profiles(
+        gray.ctypes.data_as(ctypes.c_void_p), h, w, cx, cy, rmax, nb,
+        prof.ctypes.data_as(ctypes.c_void_p),
+        counts.ctypes.data_as(ctypes.c_void_p))
+    prof[counts == 0] = np.nan
+    return prof.reshape(nb, rmax)
 
 # 160x160 检测空间参数（320 参数按 0.5 缩放）
 RMAX = 70                # 剖面最大半径（160 图）
@@ -52,6 +94,8 @@ def _cluster_centers(pts, d=CLUSTER_PX):
 
 def _radial_profile(gray, cx, cy, rmax=RMAX):
     """环形平均灰度剖面 prof[r] = 半径 r..r+1 的圆环平均灰度。"""
+    if _LIB is not None:
+        return _radial_profile_c(gray, cx, cy, rmax)
     half = rmax + 10
     x0, y0 = max(0, cx - half), max(0, cy - half)
     x1, y1 = min(gray.shape[1], cx + half + 1), min(gray.shape[0], cy + half + 1)
@@ -103,9 +147,10 @@ def _first_band(prof, core):
 def dir_profiles(gray, cx, cy, rmax=RMAX, nb=20):
     """20 桶方向剖面 prof[θ][r]（桶内像素按半径平均灰度）。
 
-    设备端 160 图单次 ~70ms（A53 上 arctan2/bincount 慢），只在预筛
-    通过的簇上调用（1 次迭代修正）。
+    设备端 160 图单次 numpy ~150ms；C 版（ring_profile.so）~2ms。
     """
+    if _LIB is not None:
+        return _dir_profiles_c(gray, cx, cy, rmax, nb)
     half = rmax + 10
     x0, y0 = max(0, cx - half), max(0, cy - half)
     x1, y1 = min(gray.shape[1], cx + half + 1), min(gray.shape[0], cy + half + 1)
