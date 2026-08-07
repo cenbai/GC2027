@@ -132,6 +132,10 @@ class CamWsStream(Component):
         self._cam = None
         self._disp = None
         self._im = None
+        self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H = 5, 5, 70, 30
+        self._touch_ts = None
+        self._touch_was_pressed = False
+        self._disp_w = self._disp_h = 0
 
         self._loop = None
         self._thread = None
@@ -176,10 +180,21 @@ class CamWsStream(Component):
         self._configure_wifi_power_save()
         self._im = image
 
+        self._im = image
         self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
         if self._show_display:
-            from maix import display
+            from maix import display, touchscreen
             self._disp = display.Display()
+            self._disp_w = self._disp.width()
+            self._disp_h = self._disp.height()
+            try:
+                self._touch_ts = touchscreen.TouchScreen()
+            except Exception:
+                self._touch_ts = None
+        else:
+            self._disp_w = self._disp_h = 0
+            self._touch_ts = None
+        self._touch_was_pressed = False
 
         self._server_ready.clear()
         self._server_stopping.clear()
@@ -489,6 +504,12 @@ class CamWsStream(Component):
         self._frames_read += 1
 
         if self._disp is not None:
+            # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
+            img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
+                          self._im.COLOR_RED, 2)
+            img.draw_string(self.BTN_X + 6, self.BTN_Y + 6, "退出",
+                            self._im.COLOR_RED, scale=1.2)
+            self._check_touch()
             try:
                 self._disp.show(img)
             except Exception:
@@ -540,6 +561,26 @@ class CamWsStream(Component):
             self._compress_n = 0
             self._step_ms = 0.0
             self._step_n = 0
+
+    def _check_touch(self):
+        """检测触控释放，在退出按钮区域内则设退出标志（优雅关闭）。"""
+        if self._touch_ts is None or self._disp_w == 0:
+            return
+        try:
+            x, y, pressed = self._touch_ts.read()
+            if pressed:
+                self._touch_was_pressed = True
+            elif self._touch_was_pressed:
+                self._touch_was_pressed = False
+                ix = int(x * self._w / self._disp_w)
+                iy = int(y * self._h / self._disp_h)
+                if (self.BTN_X <= ix <= self.BTN_X + self.BTN_W
+                        and self.BTN_Y <= iy <= self.BTN_Y + self.BTN_H):
+                    print("[stream] 退出按钮点击", flush=True)
+                    from maix import app as maix_app
+                    maix_app.set_exit_flag(True)
+        except Exception:
+            pass
 
     def _queue_encoded_frame(self, jpeg, capture_monotonic_ms=None):
         """Store current JPEG; publish immediately (no dual-buffer pairing)."""

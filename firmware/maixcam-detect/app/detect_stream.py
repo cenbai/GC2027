@@ -29,13 +29,28 @@ class DetectOnly(Component):
         self._last_log = 0.0
         self._jitter = JitterFilter()
         self._refine_cache = {}  # 圆心修正缓存（静止复用，移动重算）
+        self._touch_ts = None
+        self._touch_was_pressed = False
+        self._disp_w = self._disp_h = 0
+
+    # 退出按钮区域（图像坐标系 320x320，左上角）
+    BTN_X, BTN_Y, BTN_W, BTN_H = 5, 5, 70, 30
 
     def setup(self, bus):
-        from maix import camera, display, image
+        from maix import camera, display, image, touchscreen
         self._im = image
         self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
         if self._show_display:
             self._disp = display.Display()
+            self._disp_w = self._disp.width()
+            self._disp_h = self._disp.height()
+        else:
+            self._disp_w = self._disp_h = 0
+        try:
+            self._touch_ts = touchscreen.TouchScreen()
+        except Exception:
+            self._touch_ts = None
+        self._touch_was_pressed = False
 
     def step(self, bus):
         if self._cam is None:
@@ -62,6 +77,12 @@ class DetectOnly(Component):
         except Exception as exc:
             print(f"[detect] 检测失败: {exc!r}", flush=True)
             self._detect_ms = -1
+        # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
+        img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
+                      self._im.COLOR_RED, 2)
+        img.draw_string(self.BTN_X + 6, self.BTN_Y + 6, "退出",
+                        self._im.COLOR_RED, scale=1.2)
+        self._check_touch()
         if self._disp is not None:
             try:
                 self._disp.show(img)
@@ -73,6 +94,27 @@ class DetectOnly(Component):
             print(f"[detect] {self._detect_ms:.0f}ms 环={rings_info}",
                   flush=True)
             self._last_log = now
+
+    def _check_touch(self):
+        """检测触控释放，在退出按钮区域内则设退出标志（优雅关闭）。"""
+        if self._touch_ts is None or self._disp_w == 0:
+            return
+        try:
+            x, y, pressed = self._touch_ts.read()
+            if pressed:
+                self._touch_was_pressed = True
+            elif self._touch_was_pressed:
+                self._touch_was_pressed = False
+                # 触控坐标（屏幕）-> 图像坐标
+                ix = int(x * self._w / self._disp_w)
+                iy = int(y * self._h / self._disp_h)
+                if (self.BTN_X <= ix <= self.BTN_X + self.BTN_W
+                        and self.BTN_Y <= iy <= self.BTN_Y + self.BTN_H):
+                    print("[detect] 退出按钮点击", flush=True)
+                    from maix import app as maix_app
+                    maix_app.set_exit_flag(True)
+        except Exception:
+            pass
 
     def teardown(self, bus):
         self._cam = None
