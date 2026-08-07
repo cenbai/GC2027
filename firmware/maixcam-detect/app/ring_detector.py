@@ -100,6 +100,99 @@ def _first_band(prof, core):
     return None
 
 
+def dir_profiles(gray, cx, cy, rmax=RMAX, nb=20):
+    """20 桶方向剖面 prof[θ][r]（桶内像素按半径平均灰度）。
+
+    设备端 160 图单次 ~70ms（A53 上 arctan2/bincount 慢），只在预筛
+    通过的簇上调用（1 次迭代修正）。
+    """
+    half = rmax + 10
+    x0, y0 = max(0, cx - half), max(0, cy - half)
+    x1, y1 = min(gray.shape[1], cx + half + 1), min(gray.shape[0], cy + half + 1)
+    sub = gray[y0:y1, x0:x1].astype(np.float64)
+    sh, sw = sub.shape
+    yy, xx = np.mgrid[0:sh, 0:sw]
+    d = np.sqrt((xx - (cx - x0)) ** 2 + (yy - (cy - y0)) ** 2)
+    r_idx = d.astype(np.int32)
+    m = r_idx < rmax
+    ang = (np.arctan2(yy - (cy - y0), xx - (cx - x0)) + np.pi) / (2 * np.pi)
+    th_idx = (ang * nb).astype(np.int32) % nb
+    key = th_idx[m] * rmax + r_idx[m]
+    bsum = np.bincount(key, weights=sub[m], minlength=nb * rmax)
+    bcnt = np.bincount(key, minlength=nb * rmax)
+    prof = np.full((nb, rmax), np.nan)
+    ok = bcnt > 0
+    prof.flat[ok] = bsum[ok] / bcnt[ok]
+    return prof
+
+
+def _band_in_dir(profile, dark_thr, start_r=8):
+    """单方向剖面找暗带段 [(start, end)]。无暗带返回 []。"""
+    bands = []
+    in_band = False
+    start = 0
+    n = len(profile)
+    for r in range(start_r, n):
+        v = profile[r]
+        if np.isnan(v):
+            continue
+        if not in_band:
+            if v < dark_thr:
+                in_band = True
+                start = r
+        else:
+            if v >= dark_thr:
+                if r - start >= 2:
+                    bands.append((start, r - 1))
+                in_band = False
+    if in_band and n - start >= 2:
+        bands.append((start, n - 1))
+    return bands
+
+
+REFINE_RMAX = 50  # 修正剖面半径：只需第一暗带起点（内圆，一般 <40px），
+              # ROI 120x120 vs 全量 160x160，arctan2 像素数 0.56x
+
+
+def _refine_center(gray, cx, cy):
+    """20 桶傅里叶一阶分量修正圆心（1 次迭代 + MAD 剔除）。
+
+    设备端省略修正时圆心偏 3-11px（虚线环 Hough 候选偏差），精度
+    不如桌面版。1 次迭代的全量偏移估计即可修正大部分偏差（第二次
+    迭代只是微调 <0.5px）。MAD 剔除离群方向（虚线断口/模糊）。
+    返回 (cx, cy, 有效方向数)。
+    """
+    prof = dir_profiles(gray, cx, cy, rmax=REFINE_RMAX)
+    core = np.nanmedian(np.nanmedian(prof[:, 2:8], axis=1))
+    if not np.isfinite(core) or core < CORE_MIN:
+        return cx, cy, 0
+    dark_thr = core * ENTER_RATIO
+    r_ins, th_ok = [], []
+    for k in range(20):
+        bands = _band_in_dir(prof[k], dark_thr)
+        if bands:
+            r_ins.append(bands[0][0])
+            th_ok.append(k)
+    nv = len(th_ok)
+    if nv < 14:
+        return cx, cy, nv
+    th = np.array(th_ok) * (2 * np.pi / 20)
+    r_in = np.array(r_ins, dtype=float)
+    med = np.median(r_in)
+    mad = np.median(np.abs(r_in - med))
+    keep = np.abs(r_in - med) <= max(3 * mad, 6)
+    if keep.sum() < 10:
+        return cx, cy, nv
+    th, r_in = th[keep], r_in[keep]
+    dr = r_in - med
+    dx = -2.0 * np.mean(dr * np.cos(th))
+    dy = -2.0 * np.mean(dr * np.sin(th))
+    if np.isfinite(dx) and np.isfinite(dy):
+        cx = int(round(cx + dx))
+        cy = int(round(cy + dy))
+    return cx, cy, nv
+
+
 def _screen_cluster(gray, cx, cy, rmax=35):
     """快速预筛：小半径剖面检查白心 + 第一暗带，滤掉虚检簇。
 
@@ -114,7 +207,10 @@ def _screen_cluster(gray, cx, cy, rmax=35):
     return True
 
 
-def detect_ring_group_dev(img_rgb, out_scale=2.0):
+def detect_ring_group_dev(img_rgb, out_scale=2.0, refine_cache=None):
+    """refine_cache: dict，簇网格位置 -> 修正后圆心。环静止时圆心不变，
+    修正一次可复用多帧（设备端 20 桶修正 ~150ms/次太贵）；画面移动时
+    簇位置变化自动重新修正。"""
     """检测一个或多个黑环组。返回 (rings, 耗时ms)。
 
     img_rgb: 320x320 RGB numpy（maix.image.to_bytes() 直转）。
@@ -140,11 +236,23 @@ def detect_ring_group_dev(img_rgb, out_scale=2.0):
             continue
         if not _screen_cluster(gray, cx, cy):
             continue  # 虚检簇：小剖面无白心/暗带，跳过完整计算
-        prof = _radial_profile(gray, cx, cy)
+        key = (cx // 8, cy // 8)  # 8px 网格缓存键（簇位置微动仍命中）
+        if refine_cache is not None and key in refine_cache:
+            rx, ry = refine_cache[key]
+        else:
+            rx, ry, nv = _refine_center(gray, cx, cy)  # 20 桶傅里叶修正
+            if nv < 14:
+                continue
+            if refine_cache is not None:
+                if len(refine_cache) >= 16:
+                    refine_cache.clear()
+                refine_cache[key] = (rx, ry)
+        prof = _radial_profile(gray, rx, ry)  # 完整剖面定界
         core = np.nanmedian(prof[2:8])
         band = _first_band(prof, core)
         if band is None:
             continue
+        cx, cy = rx, ry  # 输出修正后圆心
         r_inner, r_outer = band[0], band[1] + 1
         # 环带厚度占比（环带整体厚度/外圆）：真环 ~0.5（白心合理大小），
         # 虚检暗块 ~0.7+（如漂移虚检 104/28 占比 0.73）。>0.65 判虚检。

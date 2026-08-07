@@ -28,6 +28,7 @@ class DetectOnly(Component):
         self._detect_n = 0
         self._last_log = 0.0
         self._jitter = JitterFilter()
+        self._refine_cache = {}  # 圆心修正缓存（静止复用，移动重算）
 
     def setup(self, bus):
         from maix import camera, display, image
@@ -46,7 +47,7 @@ class DetectOnly(Component):
         try:
             raw = np.frombuffer(img.to_bytes(), np.uint8).reshape(
                 img.height(), img.width(), 3)
-            rings, ms = detect_ring_group_dev(raw)
+            rings, ms = detect_ring_group_dev(raw, refine_cache=self._refine_cache)
             rings = self._jitter.update(rings)  # 3 帧中值 + 突变剔除
             self._detect_ms = ms
             self._detect_n = len(rings)
