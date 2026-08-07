@@ -7,20 +7,23 @@
   - 端到端延迟 = (PC收帧时刻+offset) - 帧内 capture_monotonic_ms
   - tkinter 窗口实时显示；按 q 或关窗退出
 
-黑环结构：大黑虚线圆环 套 黑实线圆环 套 黑虚线圆环（同心三层），
-中间相当于白色实心圆。需求：画出外圆（最外黑带外缘）和内圆（最内
-黑带内缘）。
+检测场景（用户定义）：白色圆心 + 黑白相间圆环（看作一个整体） +
+白色背景。据此简化为整体环带法：
 
-算法（对齐参考脚本 zongchengxu20250724chusai.py 的方法论）：
-  1. 召回：HoughCircles 粗定位圆心（参数同 run_sehuanyuanxin2：
-     GaussianBlur(3,3,0), dp=1, minDist=30, param1=50, param2=30），
-     同一环候选圆心聚簇取平均
-  2. 定界：径向灰度剖面找暗带（白心基准滞后扫描，自适应光照），
-     外圆 = 最外暗带末端、内圆 = 最内暗带起点
-  3. 确认（参考脚本 position_history/稳定窗口逻辑）：位置抖动
-     <5px 连续 5 帧才确认，确认时锁定 = 15 帧窗口算术平均坐标，
-     之后输出恒为锁定值（零漂移）；位置突变 >12px 解锁重测。
-     未确认不画框——参考脚本就是这样：不稳定的帧不输出
+  1. HoughCircles 粗定位圆心（参数对齐参考脚本
+     zongchengxu20250724chusai.py 的 run_sehuanyuanxin2：
+     GaussianBlur(3,3,0), dp=1, minDist=30, param1=50, param2=30）；
+     虚线环的候选圆心散布大，聚类取平均抵消偏差
+  2. 环形平均径向剖面（一次向量化 bincount，~0.3ms）
+  3. 白心亮度作参照（画面内归一化，适配光照变化），滞后扫描找暗带，
+     内部亮隙（虚线断口等，几 px）合并
+  4. 内圆 = 白心外第一段暗带起点，外圆 = 第一段暗带末端
+     —— 环带是整体，就是白心外的第一段暗；背景（即使画面里有暗区）
+        在环带外侧，是第二段暗带，天然排除
+
+RingTracker 按参考脚本方法论做稳定确认：位置抖动 <5px 连续 5 帧才
+确认，确认时锁定 15 帧窗口平均坐标，之后输出恒为锁定值（零漂移）；
+位置突变则解锁重测（移动中不输出）。
 
 用法:
   python pc_ring_detect.py                    # 窗口显示 + 检测
@@ -60,32 +63,112 @@ def unpack_frame(packet):
     return jpeg, metadata
 
 
-# ── 黑环检测：方向剖面 + 傅里叶圆心修正 + 中位数定界 ──────
-# 环结构（用户确认）：大黑虚线圆环 套 黑实线圆环 套 黑虚线圆环，
-# 中间相当于白色实心圆。需求：画出外圆（最外黑带外缘）和内圆（最内
-# 黑带内缘/白心边缘）。
+# ── 黑环检测：整体环带法 ──────────────────────────────────
+# 场景（用户定义）：白色圆心 + 黑白相间圆环（看作一个整体） + 白色背景。
+# 环带整体 = 白心外第一段暗带：内圆 = 第一段暗带起点，外圆 = 第一段
+# 暗带末端。背景（即使画面里有暗区）在环带外侧，是第二段暗带，天然
+# 排除——"取第一段"就是全部定界逻辑。
 #
-# 演化过程（实机验证驱动）：
-#  v1/v2 HoughCircles 直接出框 -> 虚线环投出分散圆心，框乱飘
-#  v3   环形平均剖面定界 -> 斜视+暗背景下环带与背景灰度重叠，失效
-#  v6   暗桶全周判据 -> 外虚线环带圆周覆盖 ~50% 时判不出
-#  v12  20 方向桶剖面 + 傅里叶迭代修正圆心 + 中位数定界（本版）：
-#   1. HoughCircles 粗定位（参数对齐参考脚本 run_sehuanyuanxin2：
-#      GaussianBlur(3,3,0), dp=1, minDist=30, param1=50, param2=30）
-#   2. 20 方向桶剖面（每方向 18° 扇形按半径平均灰度）
-#   3. 傅里叶一阶分量迭代修正圆心（r_in(θ) 的 cos/sin 分量 = 偏移）
-#   4. 每方向独立检测暗带，内圆 = median(暗带起点)，外圆 =
-#      median(暗带末端)（中位数对虚线断口/暗背景离群鲁棒）
+# 圆心定位：虚线环的 Hough 候选圆心可偏 15-20px，直接做环形平均会
+# 让暗带边界模糊。用 20 桶方向剖面（每桶 18° 扇形平均，信噪比足够）
+# 做傅里叶一阶分量迭代修正——r_in(θ) 的 cos/sin 波动幅度相位 = 偏移。
+# （8 方向 1D 线信噪比不足，实测修正被虚线断口噪声污染，需 20 桶）
 
-NBUCKET = 20            # 方向桶数
-RMAX = 140              # 剖面最大半径（320 画面内环外缘可达 100+，140 保视野）
-CORE_RATIO = 0.95       # 暗带灰度 < core*此比例（core=白心亮度，画面内归一化）
-MIN_DIRS = 14           # 有效方向数下限
-MIN_R_OUTER = 15        # 外圆半径下限
-MAX_BAND_THICK = 80     # 环带厚度上限
-MIN_R_INNER = 10        # 内圆半径下限
+NBUCKET = 20            # 方向桶数（圆心修正用）
+RMAX = 140              # 剖面最大半径（环带外缘可达 100+，140 保视野）
+CORE_MIN = 60           # 白心亮度下限（画面太暗/无白心则非目标场景）
+ENTER_RATIO = 0.82      # 进入暗带：灰 < core*此比例
+EXIT_RATIO = 0.94       # 退出暗带：灰 >= core*此比例
+MERGE_GAP = 10          # 环带内部亮隙合并阈值（背景间隙 30px+，合不进来）
+CLUSTER_PX = 28         # 候选圆心聚类距离（同一环候选可散布 30px+）
+MIN_DIRS = 14           # 圆心修正所需有效方向数
 ITER = 2                # 圆心修正迭代次数
+MIN_R_INNER = 10        # 内圆半径下限
+MIN_R_OUTER = 15        # 外圆半径下限
+MAX_BAND_THICK = 80     # 环带厚度上限（圆心落在整片暗区时为假阳性）
 DEDUP_PX = 20           # 多候选去重距离
+
+
+def _cluster_centers(pts, d=CLUSTER_PX):
+    """贪心聚类：距离 d 内的点归入一簇，返回簇中心 [(x, y, 票数)]。"""
+    clusters = []
+    for (x, y) in pts:
+        best = None
+        for c in clusters:
+            if np.hypot(x - c[0], y - c[1]) < d:
+                if best is None or c[2] > best[2]:
+                    best = c
+        if best is None:
+            clusters.append([x, y, 1])
+        else:
+            n = best[2]
+            best[0] = (best[0] * n + x) / (n + 1)
+            best[1] = (best[1] * n + y) / (n + 1)
+            best[2] = n + 1
+    return [(int(c[0]), int(c[1]), c[2]) for c in clusters]
+
+
+def _radial_profile(gray, cx, cy, rmax=RMAX):
+    """环形平均灰度剖面 prof[r] = 半径 r..r+1 的圆环平均灰度。
+
+    向量化 bincount，~0.3ms/次。ROI 子图内计算（环带附近）。
+    """
+    h, w = gray.shape
+    half = rmax + 10
+    x0, y0 = max(0, cx - half), max(0, cy - half)
+    x1, y1 = min(w, cx + half + 1), min(h, cy + half + 1)
+    sub = gray[y0:y1, x0:x1].astype(np.float64)
+    sh, sw = sub.shape
+    yy, xx = np.mgrid[0:sh, 0:sw]
+    d = np.sqrt((xx - (cx - x0)) ** 2 + (yy - (cy - y0)) ** 2)
+    r_idx = d.astype(np.int32)
+    m = r_idx < rmax
+    s = np.bincount(r_idx[m], weights=sub[m], minlength=rmax)
+    n = np.bincount(r_idx[m], minlength=rmax)
+    prof = np.full(rmax, np.nan)
+    ok = n > 0
+    prof[ok] = s[ok] / n[ok]
+    return prof
+
+
+def _find_band_groups(prof, core):
+    """滞后扫描找暗带段，内部亮隙合并。返回 [(start, end, depth)]。
+
+    进入暗带：灰 < core*ENTER_RATIO；退出：连续 >MERGE_GAP 个像素
+    灰 >= core*EXIT_RATIO。环带内部的亮隙（虚线断口、层间空隙）只有
+    几 px，被合并进同一段；环带与背景的间隙 30px+，自然断开成两段
+    —— 所以"白心外第一段暗带"就是环带整体。
+    """
+    if not np.isfinite(core) or core < CORE_MIN:
+        return []
+    enter = core * ENTER_RATIO
+    exit_ = core * EXIT_RATIO
+    n = len(prof)
+    groups = []
+    i = 15  # 白心（前 15px）之后开始找暗带
+    while i < n:
+        if np.isnan(prof[i]) or prof[i] >= enter:
+            i += 1
+            continue
+        start = i
+        gap = 0
+        j = i
+        while j < n:
+            vj = prof[j]
+            if np.isnan(vj) or vj < enter:
+                gap = 0
+            elif vj >= exit_:
+                gap += 1
+                if gap > MERGE_GAP:
+                    break
+            # enter~exit 之间的过渡值算段内
+            j += 1
+        end = j - gap - 1  # 最后一个段内位置
+        if end < start:
+            end = start
+        groups.append((start, end, float(np.nanmin(prof[start:end + 1]))))
+        i = j
+    return groups
 
 
 def dir_profiles(gray, cx, cy, rmax=RMAX):
@@ -135,33 +218,29 @@ def _band_in_dir(profile, dark_thr, start_r=15):
     return bands
 
 
-def _core_brightness(prof):
-    """白心亮度：20 方向剖面中心区（r=2..14）的中位数。"""
-    return float(np.nanmedian(np.nanmedian(prof[:, 2:15], axis=1)))
-
-
 def _refine_center(gray, cx, cy):
-    """傅里叶一阶分量迭代修正圆心。
+    """20 桶方向剖面傅里叶一阶分量迭代修正圆心。
 
     r_in(θ)（各方向第一暗带起点）若随角度呈 cos/sin 波动，则幅度和
     相位直接给出圆心偏移：dx = -2·mean(Δr·cosθ)。迭代至收敛。
-    返回 (cx, cy, 有效方向数, 最后一次方向剖面)。
+    返回 (cx, cy, 有效方向数)。
     """
-    prof = None
+    nv = 0
     for _ in range(ITER):
         prof = dir_profiles(gray, cx, cy)
-        core = _core_brightness(prof)
-        if not np.isfinite(core) or core < 60:
-            return cx, cy, 0, None
-        dark_thr = core * CORE_RATIO
+        core = np.nanmedian(np.nanmedian(prof[:, 2:15], axis=1))
+        if not np.isfinite(core) or core < CORE_MIN:
+            return cx, cy, 0
+        dark_thr = core * ENTER_RATIO
         r_ins, th_ok = [], []
         for k in range(NBUCKET):
             bands = _band_in_dir(prof[k], dark_thr)
             if bands:
                 r_ins.append(bands[0][0])
                 th_ok.append(k)
-        if len(th_ok) < MIN_DIRS:
-            return cx, cy, len(th_ok), prof
+        nv = len(th_ok)
+        if nv < MIN_DIRS:
+            return cx, cy, nv
         th = np.array(th_ok) * (2 * np.pi / NBUCKET)
         r_in = np.array(r_ins, dtype=float)
         med = np.median(r_in)
@@ -173,14 +252,14 @@ def _refine_center(gray, cx, cy):
             break
         cx = int(round(cx + dx))
         cy = int(round(cy + dy))
-    return cx, cy, NBUCKET, prof
+    return cx, cy, nv
 
 
 def detect_ring_group(img_bgr, min_r=10, max_r=50, param2=30):
     """检测一个或多个黑环组。返回 [(cx, cy, r_outer, r_inner, score)]。
 
-    流程：Hough 粗定位 -> 傅里叶修正圆心 -> 方向剖面暗带 ->
-    内圆 = median(暗带起点)、外圆 = median(暗带末端)。
+    流程：Hough 粗定位 -> 候选聚类 -> 20 桶傅里叶修正圆心 ->
+    环形平均剖面 -> 内圆 = 白心外第一段暗带起点，外圆 = 第一段末端。
     """
     t0 = time.perf_counter()
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
@@ -191,35 +270,30 @@ def detect_ring_group(img_bgr, min_r=10, max_r=50, param2=30):
     if circles is None:
         return [], (time.perf_counter() - t0) * 1e3
 
+    centers = _cluster_centers(
+        [(int(c[0]), int(c[1])) for c in np.round(circles[0])])
+    h, w = gray.shape
     results = []
-    for c in np.round(circles[0]).astype(int):
-        cx, cy = int(c[0]), int(c[1])
-        cx, cy, nv, prof = _refine_center(gray, cx, cy)
-        if prof is None or nv < MIN_DIRS:
+    for (cx, cy, votes) in centers:
+        if not (0 < cx < w and 0 < cy < h):
             continue
-        core = _core_brightness(prof)
-        if not np.isfinite(core) or core < 60:
+        cx, cy, nv = _refine_center(gray, cx, cy)
+        if nv < MIN_DIRS:
             continue
-        dark_thr = core * CORE_RATIO
-        r_ins, r_outs = [], []
-        for k in range(NBUCKET):
-            bands = _band_in_dir(prof[k], dark_thr)
-            if not bands:
-                continue
-            r_ins.append(bands[0][0])
-            r_outs.append(bands[-1][1] + 1)
-        if len(r_ins) < MIN_DIRS or not r_outs:
+        prof = _radial_profile(gray, cx, cy)
+        core = np.nanmedian(prof[2:15])
+        bands = _find_band_groups(prof, core)
+        if not bands:
             continue
-        r_inner = int(np.median(r_ins))
-        r_outer = int(np.median(r_outs))
-        # 外圆顶到剖面边缘（环带延伸到画面外）不可信
+        # 环带整体 = 白心外第一段暗带
+        r_inner = bands[0][0]
+        r_outer = bands[0][1] + 1
         if (r_inner < MIN_R_INNER or r_outer < MIN_R_OUTER
                 or r_outer >= RMAX - 5 or r_outer - r_inner > MAX_BAND_THICK):
             continue
-        score = (r_outer - r_inner) * len(r_ins)
+        score = 255 - bands[0][2]  # 暗带深度
         results.append((cx, cy, r_outer, r_inner, score))
     results.sort(key=lambda t: -t[4])
-    # 多候选去重：同一环的多个候选圆心（已修正）距离 <DEDUP_PX 只留 score 高的
     dedup = []
     for r1 in results:
         if all(np.hypot(r1[0] - r2[0], r1[1] - r2[1]) >= DEDUP_PX for r2 in dedup):
@@ -334,8 +408,8 @@ class TkViewer:
     """tkinter 实时显示（OpenCV 5.0 在 Windows 无 imshow）。
 
     架构：主线程跑 tkinter mainloop + after() 轮询帧队列；
-    asyncio 拉帧线程只往队列塞 (img, rings, latency, fps)。
-    push() 非阻塞，不会卡住拉帧。
+    拉流线程只往队列塞 (img, rings, latency, fps)。
+    push() 非阻塞，不会卡住拉流。
     """
 
     def __init__(self):
@@ -366,7 +440,7 @@ class TkViewer:
             self._root.destroy()
 
     def push(self, img, rings, latency, fps, status=""):
-        """asyncio 线程调用；塞不进就丢旧帧（latest-wins）。
+        """拉流线程调用；塞不进就丢旧帧（latest-wins）。
 
         rings 元素为 (cx, cy, r_outer, r_inner, score)，仅已锁定确认的
         环（画绿色实线外圆+内圆）；未确认不画框，只显示状态文字。
@@ -374,7 +448,7 @@ class TkViewer:
         if not self._enabled:
             return True
         try:
-            # 画框在 asyncio 线程做，主线程只负责显示
+            # 画框在拉流线程做，主线程只负责显示
             vis = img.copy()
             for cx, cy, ro, ri, s in rings:
                 cv2.circle(vis, (cx, cy), ro, (0, 255, 0), 2)
@@ -452,51 +526,6 @@ async def clock_sync(ws, rounds=20):
     return offset, rtt
 
 
-def _detect_loop(args, shared, stop_event):
-    """独立检测线程：取最新帧检测并画框。
-
-    拉流线程只负责收帧（画面 19fps 流畅），检测 90ms/帧不拖累帧率；
-    框更新率由检测速度决定（锁定后框本就不动，不影响观感）。
-    """
-    tracker = RingTracker()
-    detect_ms, n_detected, n_frames = [], 0, 0
-    last_seq = -1
-    t_last = time.monotonic()
-    try:
-        while not stop_event.is_set():
-            with shared["lock"]:
-                seq = shared["seq"]
-                if seq == last_seq or shared["img"] is None:
-                    img = None
-                else:
-                    img = shared["img"].copy()
-                    last_seq = seq
-                    latency = shared["latency"]
-            if img is None:
-                time.sleep(0.005)
-                continue
-
-            all_rings, d_ms = detect_ring_group(img)
-            detect_ms.append(d_ms)
-            n_frames += 1
-            n_detected += bool(all_rings)
-            rings = tracker.update(all_rings)
-            status = f"锁定{len(rings)}环" if rings else (
-                "检测中..." if all_rings else "无环")
-
-            now = time.monotonic()
-            fps = 1.0 / max(now - t_last, 1e-3)
-            t_last = now
-            if not args.no_show and not _tk_viewer.push(
-                    img, rings, latency, fps, status):
-                break
-    finally:
-        stop_event.set()
-        if detect_ms:
-            print(f"PC检测耗时 平均={statistics.mean(detect_ms):.1f}ms "
-                  f"最大={max(detect_ms):.1f}ms  检测到圆帧数={n_detected}/{n_frames}")
-
-
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="192.168.43.35")
@@ -515,19 +544,11 @@ async def main():
         offset, rtt = await clock_sync(ws)
         print(f"[sync] offset={offset:.1f}ms rtt={rtt:.1f}ms")
 
-        # 异步检测：拉流线程与检测线程通过 shared 交换最新帧
-        stop_event = threading.Event()
-        shared = {"lock": threading.Lock(), "seq": -1,
-                  "img": None, "latency": 0.0}
-        if not args.no_detect:
-            threading.Thread(target=_detect_loop,
-                             args=(args, shared, stop_event),
-                             daemon=True).start()
-
         t_end = time.monotonic() + args.seconds if args.seconds else None
-        latencies, fps_window = [], []
-        n_frames = 0
+        latencies, detect_ms, fps_window = [], [], []
+        n_frames, n_detected = 0, 0
         t0 = time.monotonic()
+        tracker = RingTracker()
 
         # pull window=2 pipeline：预发 2 个 NEXT，每收一帧补一个。
         # 实测比 window=1（一问一答）延迟低 ~5ms。
@@ -546,21 +567,22 @@ async def main():
             await ws.send(FRAME_REQUEST)  # 补一个，维持窗口
 
             img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-            with shared["lock"]:
-                shared["seq"] = meta["sequence"]
-                shared["img"] = img
-                shared["latency"] = latency
+            rings, status = [], ""
+            if not args.no_detect:
+                all_rings, d_ms = detect_ring_group(img)
+                detect_ms.append(d_ms)
+                n_detected += bool(all_rings)
+                rings = tracker.update(all_rings)  # 锁定确认环
+                status = f"锁定{len(rings)}环" if rings else (
+                    "检测中..." if all_rings else "无环")
             fps_window.append(recv_started)
 
-            if args.no_detect and not args.no_show:
-                # 无检测模式：直接显示原图
-                if not _tk_viewer.push(
-                        img, [], latency,
-                        len([t for t in fps_window if recv_started - t < 1000]),
-                        "无检测"):
-                    break
+            if not args.no_show and not _tk_viewer.push(
+                    img, rings, latency,
+                    len([t for t in fps_window if recv_started - t < 1000]),
+                    status):
+                break
 
-        stop_event.set()
         elapsed = time.monotonic() - t0
         fps = n_frames / elapsed
         lat = sorted(latencies)
@@ -569,6 +591,9 @@ async def main():
         print(f"端到端延迟(采集→PC收帧) 中位={statistics.median(lat):.0f}ms "
               f"p50={lat[len(lat)//2]:.0f}ms p90={lat[int(len(lat)*0.9)]:.0f}ms "
               f"max={max(lat):.0f}ms")
+        if detect_ms:
+            print(f"PC检测耗时 平均={statistics.mean(detect_ms):.1f}ms "
+                  f"最大={max(detect_ms):.1f}ms  检测到圆帧数={n_detected}/{n_frames}")
 
 
 def _run_asyncio(args):
