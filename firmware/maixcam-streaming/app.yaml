@@ -1,0 +1,6 @@
+id: streaming
+name: 图传
+version: 2.0.0
+author: GC2027
+desc: WebSocket+JPEG 纯推流图传（检测在 PC 端）
+icon: icon.png
