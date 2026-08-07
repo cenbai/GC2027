@@ -21,9 +21,8 @@
      —— 环带是整体，就是白心外的第一段暗；背景（即使画面里有暗区）
         在环带外侧，是第二段暗带，天然排除
 
-RingTracker 按参考脚本方法论做稳定确认：位置抖动 <5px 连续 5 帧才
-确认，确认时锁定 15 帧窗口平均坐标，之后输出恒为锁定值（零漂移）；
-位置突变则解锁重测（移动中不输出）。
+实时输出每帧检测结果（相机升降缩放时半径实时跟随；检测本身是
+确定性计算 + 中位数定界，静止画面下框自然稳定，无需锁定）。
 
 用法:
   python pc_ring_detect.py                    # 窗口显示 + 检测
@@ -83,10 +82,10 @@ MERGE_GAP = 10          # 环带内部亮隙合并阈值（背景间隙 30px+，
 CLUSTER_PX = 28         # 候选圆心聚类距离（同一环候选可散布 30px+）
 MIN_DIRS = 14           # 圆心修正所需有效方向数
 ITER = 2                # 圆心修正迭代次数
-MIN_R_INNER = 10        # 内圆半径下限
-MIN_R_OUTER = 15        # 外圆半径下限
+MIN_R_INNER = 7         # 内圆半径下限（支持相机升降时小环）
+MIN_R_OUTER = 12        # 外圆半径下限（支持相机升降时小环）
 MAX_BAND_THICK = 80     # 环带厚度上限（圆心落在整片暗区时为假阳性）
-DEDUP_PX = 20           # 多候选去重距离
+DEDUP_PX = 30           # 多候选去重距离（半修正候选圆心可偏 20px+）
 
 
 def _cluster_centers(pts, d=CLUSTER_PX):
@@ -228,7 +227,7 @@ def _refine_center(gray, cx, cy):
     nv = 0
     for _ in range(ITER):
         prof = dir_profiles(gray, cx, cy)
-        core = np.nanmedian(np.nanmedian(prof[:, 2:15], axis=1))
+        core = np.nanmedian(np.nanmedian(prof[:, 2:8], axis=1))
         if not np.isfinite(core) or core < CORE_MIN:
             return cx, cy, 0
         dark_thr = core * ENTER_RATIO
@@ -243,7 +242,14 @@ def _refine_center(gray, cx, cy):
             return cx, cy, nv
         th = np.array(th_ok) * (2 * np.pi / NBUCKET)
         r_in = np.array(r_ins, dtype=float)
+        # MAD 剔除离群方向（虚线断口/小环暗带边缘模糊时部分方向第一
+        # 暗带检测会跳到环带外，实测污染修正量 8px+，必须剔除）
         med = np.median(r_in)
+        mad = np.median(np.abs(r_in - med))
+        keep = np.abs(r_in - med) <= max(3 * mad, 6)
+        if keep.sum() < 8:
+            break
+        th, r_in = th[keep], r_in[keep]
         dr = r_in - med
         dx = -2.0 * np.mean(dr * np.cos(th))
         dy = -2.0 * np.mean(dr * np.sin(th))
@@ -281,7 +287,7 @@ def detect_ring_group(img_bgr, min_r=10, max_r=50, param2=30):
         if nv < MIN_DIRS:
             continue
         prof = _radial_profile(gray, cx, cy)
-        core = np.nanmedian(prof[2:15])
+        core = np.nanmedian(prof[2:8])
         bands = _find_band_groups(prof, core)
         if not bands:
             continue
@@ -301,107 +307,100 @@ def detect_ring_group(img_bgr, min_r=10, max_r=50, param2=30):
     return dedup, (time.perf_counter() - t0) * 1e3
 
 
-class RingTracker:
-    """参考脚本式确认器：稳定窗口平均确认，确认后锁定输出。
 
-    对齐 zongchengxu20250724chusai.py 的 run_sehuanyuanxin2 方法论：
-      - 每帧检测允许位置跳（召回优先，不追求单帧稳）
-      - 位置抖动 < MAX_PIXEL_MOVE 连续 STABLE_THRESHOLD 帧才确认
-      - 确认时锁定 = positions 窗口的算术平均（参考脚本
-        confirmed_position），之后输出恒为锁定坐标
-      - 位置突变 > unlock_px 或失配超时 → 解锁不输出（框消失）
-      - 再次稳定 → 重新确认锁定
+class JitterFilter:
+    """突变剔除 + 3 帧中值平滑（不锁定，实时跟随）。
 
-    比赛语义：移动中不输出，停下 ~0.3s 后输出纹丝不动的平均坐标。
-    MAX_PIXEL_MOVE 按分辨率缩放：参考脚本 10px@640x480 → 5px@320x320。
+    大环时检测圆心有 2-4px 噪声抖动（JPEG 块伪影），但真值（众数）
+    多数帧精确。策略：
+      - 与历史 track 匹配（位移/半径容差内）的环：输出最近 3 帧的
+        中位数——偏帧被中值滤掉，静止时框纹丝不动
+      - 缩放/移动（连续变化）：中值跟随，延迟约 1 帧
+      - 突变帧（虚检/检测跳变）：不匹配则保持上一帧输出
+      - 新环连续 2 帧出现才输出；环连续失配 3 帧判定消失
     """
 
-    STABLE_THRESHOLD = 5    # 位置稳定所需连续帧数（参考脚本 3-30 视场景）
-    MAX_PIXEL_MOVE = 5      # 位置抖动阈值（10px@640x480 按 0.5 缩放）
-    WINDOW = 15             # 位置平均窗口（参考脚本 FRAME_WINDOW_SIZE=15）
-    TIMEOUT_FRAMES = 30     # 失配多少帧后丢弃 track
-    UNLOCK_PX = 12          # 锁定后位置突变解锁阈值
-
-    def __init__(self, stable=STABLE_THRESHOLD, max_move=MAX_PIXEL_MOVE,
-                 window=WINDOW, timeout=TIMEOUT_FRAMES, unlock_px=UNLOCK_PX):
-        self.stable = stable
+    def __init__(self, max_move=15, max_r_change=12, history=3,
+                 confirm_frames=3):
+        # 阈值收紧：缩放帧间半径变化 3-4px、平移帧间位移 <15px，
+        # 突变帧更难混入匹配（连续 2 帧污染中值是漏网主因）
         self.max_move = max_move
-        self.window = window
-        self.timeout = timeout
-        self.unlock_px = unlock_px
-        self.tracks = []
+        self.max_r_change = max_r_change
+        self.confirm_frames = confirm_frames  # 新环确认帧数（连续 2 帧虚检也拦不住）
+        self.history = history
+        self.tracks = []   # [cx, cy, ro, ri, age, miss, hist]
+        self.prev = []     # 上帧输出 [(cx, cy, ro, ri)]
+        self.prev_miss = 0
 
     @staticmethod
-    def _new_track(x, y, ro, ri):
-        return {
-            "positions": [(x, y, ro, ri)],
-            "stable": 1,
-            "miss": 0,
-            "locked": False,
-            "lock": None,  # (cx, cy, ro, ri) 锁定坐标
-        }
+    def _median_of(hist, idx):
+        return int(round(np.median([h[idx] for h in hist])))
 
     def update(self, rings):
-        """rings: [(cx,cy,ro,ri,score)] 本帧检出。返回锁定确认环列表。"""
-        confirmed = []
+        """rings: [(cx,cy,ro,ri,score)]。返回过滤后的环列表。"""
+        out = []
         new_tracks = []
-        for (x, y, ro, ri, s) in rings:
+        used = set()
+        # 1. 与历史 track 匹配（连续环）
+        for i, (x, y, ro, ri, s) in enumerate(rings):
             best = None
             for t in self.tracks:
-                if t["locked"]:
-                    lx, ly, _, _ = t["lock"]
-                    d = np.hypot(x - lx, y - ly)
-                    if d < self.unlock_px and (best is None or d < best[0]):
+                if (np.hypot(x - t[0], y - t[1]) <= self.max_move
+                        and abs(ro - t[2]) <= self.max_r_change):
+                    d = np.hypot(x - t[0], y - t[1])
+                    if best is None or d < best[0]:
                         best = (d, t)
-                    continue
-                if not t["positions"]:
-                    continue
-                lx, ly, _, _ = t["positions"][-1]
-                d = np.hypot(x - lx, y - ly)
-                if d <= max(self.max_move * 2, 12) and (best is None or d < best[0]):
-                    best = (d, t)
             if best is not None:
                 t = best[1]
-                t["miss"] = 0
-                if t["locked"]:
-                    # 锁定：输出锁定坐标，不更新
-                    confirmed.append(t["lock"] + (s,))
-                    new_tracks.append(t)
-                    continue
-                lx, ly, lro, lri = t["positions"][-1]
-                d = np.hypot(x - lx, y - ly)
-                if d < self.max_move:
-                    t["stable"] += 1
-                else:
-                    # 位置突变：参考脚本重置 first_center
-                    t["stable"] = 0
-                    t["positions"] = [(x, y, ro, ri)]
-                t["positions"].append((x, y, ro, ri))
-                if len(t["positions"]) > self.window:
-                    t["positions"].pop(0)
-                if t["stable"] >= self.stable:
-                    # 确认：锁定 = 窗口平均（参考脚本 confirmed_position）
-                    ps = np.array(t["positions"])
-                    t["locked"] = True
-                    t["lock"] = (int(round(ps[:, 0].mean())),
-                                 int(round(ps[:, 1].mean())),
-                                 int(round(ps[:, 2].mean())),
-                                 int(round(ps[:, 3].mean())))
+                t[0], t[1], t[2], t[3] = x, y, ro, ri
+                t[4] += 1
+                t[5] = 0
+                t[6].append((x, y, ro, ri))
+                if len(t[6]) > self.history:
+                    t[6].pop(0)
                 new_tracks.append(t)
-                if t["locked"]:
-                    confirmed.append(t["lock"] + (s,))
+                used.add(i)
+                if t[4] >= self.confirm_frames:
+                    # 输出 = 最近 3 帧中位数（滤掉偏帧）
+                    h = t[6]
+                    out.append((self._median_of(h, 0), self._median_of(h, 1),
+                                self._median_of(h, 2), self._median_of(h, 3), s))
             else:
-                new_tracks.append(self._new_track(x, y, ro, ri))
-        # 未匹配的旧 track：失配计时，超时丢弃；锁定态短暂失配仍输出
+                new_tracks.append([x, y, ro, ri, 1, 0, [(x, y, ro, ri)]])
+        # 2. 未匹配旧 track：失配计时，保留 2 帧防挤掉
         for t in self.tracks:
             if t not in new_tracks:
-                t["miss"] += 1
-                if t["miss"] <= self.timeout:
+                t[5] += 1
+                if t[5] <= 2:
                     new_tracks.append(t)
-                    if t["locked"]:
-                        confirmed.append(t["lock"] + (t["lock"][0],))
         self.tracks = new_tracks
-        return confirmed
+        # 2.5 输出冲突检查：与已输出环位置接近但半径差大（同一环的
+        # 突变候选）-> 抑制，避免虚检闪现第二个框
+        final_out = []
+        for (x, y, ro, ri, s) in out:
+            conflict = False
+            for (ox, oy, oro, ori) in self.prev:
+                if (np.hypot(x - ox, y - oy) < 50
+                        and abs(ro - oro) > 15):
+                    conflict = True  # 与现有输出冲突：突变候选，抑制
+                    break
+            if not conflict:
+                final_out.append((x, y, ro, ri, s))
+        out = final_out
+        # 3. 突变/无输出帧：保持上一帧；连续失配 >3 帧清空
+        prev_saved = self.prev
+        if not out and prev_saved:
+            self.prev_miss += 1
+            if self.prev_miss <= 3:
+                out = [(px, py, pro, pri, 0) for (px, py, pro, pri) in prev_saved]
+                self.prev = prev_saved
+            else:
+                self.prev = []
+                self.prev_miss = 0
+        else:
+            self.prev_miss = 0
+            self.prev = [(x, y, ro, ri) for (x, y, ro, ri, s) in out]
+        return out
 
 
 class TkViewer:
@@ -548,7 +547,7 @@ async def main():
         latencies, detect_ms, fps_window = [], [], []
         n_frames, n_detected = 0, 0
         t0 = time.monotonic()
-        tracker = RingTracker()
+        jitter = JitterFilter()
 
         # pull window=2 pipeline：预发 2 个 NEXT，每收一帧补一个。
         # 实测比 window=1（一问一答）延迟低 ~5ms。
@@ -572,9 +571,8 @@ async def main():
                 all_rings, d_ms = detect_ring_group(img)
                 detect_ms.append(d_ms)
                 n_detected += bool(all_rings)
-                rings = tracker.update(all_rings)  # 锁定确认环
-                status = f"锁定{len(rings)}环" if rings else (
-                    "检测中..." if all_rings else "无环")
+                rings = jitter.update(all_rings)  # 突变剔除
+                status = f"检出{len(rings)}环" if rings else "无环"
             fps_window.append(recv_started)
 
             if not args.no_show and not _tk_viewer.push(
