@@ -7,6 +7,7 @@
 #include "mecanum.h"
 #include "xbox_controller.h"
 #include "display_task.h"
+#include "imu.h"
 
 // ── 引脚 ───────────────────────────────────────────────────
 #define UART_RX_PIN  18
@@ -146,6 +147,8 @@ void setup() {
     display_show_task_code("123456789012");  // 开机示例任务码，验证显示
     Serial.println("[D] Display task started");
 
+    imu_init();
+
     Serial.println("Ready.");
 }
 
@@ -185,5 +188,18 @@ void loop() {
         }
     }
     xbox_controller_update();
+
+    imu_update();
+    static uint32_t last_imu_ms = 0;
+    if (millis() - last_imu_ms >= 1000) {
+        last_imu_ms = millis();
+        const imu_data_t *im = imu_get();
+        const float rd = 180.0f / 3.14159265f;
+        Serial.printf("[I] R%+.1f P%+.1f Y%+.1f A%.2f/%.2f/%.2f F%lu B%lu\n",
+                      im->euler[0] * rd, im->euler[1] * rd, im->euler[2] * rd,
+                      im->acc[0], im->acc[1], im->acc[2],
+                      (unsigned long)im->frame_cnt, (unsigned long)im->bad_cnt);
+    }
+
     delay(1);
 }
