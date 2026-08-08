@@ -10,15 +10,15 @@
 static const char XBOX_CONTROLLER_MAC[] = "3c:fa:06:22:4a:00";
 static const uint16_t STICK_DEADZONE = 4096;
 static const uint16_t MAX_VELOCITY_MM_S = 500;       // RT 速度模式平移上限 mm/s
-static const uint16_t MAX_TURN_DEG_S = 60;           // RT 速度模式旋转上限 deg/s
+static const uint16_t MAX_TURN_DEG_S = 6900;         // RT 旋转上限 deg/s(顶满电机3000RPM，纯旋转约0.05秒/圈)
 static const uint32_t COMMAND_PERIOD_MS = 50;
 static const uint32_t MAX_INTEGRATION_MS = 100;
 
 // 速度斜坡；单位 mm/s²、deg/s²。
 static const uint16_t TRANSLATION_ACCEL = 600;
 static const uint16_t TRANSLATION_DECEL = 1000;
-static const uint16_t TURN_ACCEL = 500;
-static const uint16_t TURN_DECEL = 800;
+static const uint16_t TURN_ACCEL = 3000;             // 旋转斜坡匹配720deg/s上限
+static const uint16_t TURN_DECEL = 4000;
 
 // ── 扳机键 / LT 位置模式 ────────────────────────────────────
 static const uint16_t TRIG_MAX = 1023;               // 扳机键满量程
