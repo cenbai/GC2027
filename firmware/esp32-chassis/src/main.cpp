@@ -6,12 +6,16 @@
 #include "zdt_motor.h"
 #include "mecanum.h"
 #include "xbox_controller.h"
+#include "display_task.h"
 
 // ── 引脚 ───────────────────────────────────────────────────
 #define UART_RX_PIN  18
 #define UART_TX_PIN  17
 #define CAN_TX_PIN   15
 #define CAN_RX_PIN   16
+
+// ── 统计（用于屏幕状态页）─────────────────────────────────
+static volatile uint32_t uart_frame_cnt = 0, can_rx_cnt = 0;
 
 // ── UART 帧解析状态机 ─────────────────────────────────────
 // 协议格式：0xAA <len 1B> <payload len B>，payload[0]=0xFE 为命令帧。
@@ -22,6 +26,7 @@ static int fidx = 0;
 static uint32_t last_byte_ms = 0;
 static const uint32_t UART_FRAME_TIMEOUT_MS = 50;
 static SemaphoreHandle_t uart_tx_mutex = NULL;
+static uint32_t last_dspy_ms = 0;
 
 // ── UART 收发 ─────────────────────────────────────────────
 static void uart_tx(const uint8_t *d, uint8_t len) {
@@ -52,6 +57,7 @@ static uint16_t read_u16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]
 
 // ── CAN 接收回调 ──────────────────────────────────────────
 static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ext) {
+    can_rx_cnt++;
     zdt_handle_can_rx(can_id, data, len, ext);
     uart_tx(data, len);
     Serial.printf("[C←] ID=0x%03lX %dB:", can_id, len);
@@ -65,6 +71,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         uart_ack(0);
         return;
     }
+    uart_frame_cnt++;
 
     uint8_t sub = d[1];
     switch (sub) {
@@ -135,11 +142,29 @@ void setup() {
         Serial.println("[X] Xbox controller init FAIL");
     }
 
+    display_init();
+    display_show_task_code("123456789012");  // 开机示例任务码，验证显示
+    Serial.println("[D] Display task started");
+
     Serial.println("Ready.");
 }
 
 // ── Loop ───────────────────────────────────────────────────
 void loop() {
+    // 开机 2.5s 后切到状态页（每秒刷新）
+    static bool boot_done = false;
+    if (!boot_done && millis() > 2500) {
+        boot_done = true;
+    }
+    if (boot_done && millis() - last_dspy_ms >= 1000) {
+        last_dspy_ms = millis();
+        char l1[12], l2[12];
+        snprintf(l1, sizeof l1, "U%lu C%lu", (unsigned long)uart_frame_cnt,
+                 (unsigned long)can_rx_cnt);
+        snprintf(l2, sizeof l2, "RUN %lus", (unsigned long)(millis() / 1000));
+        display_show_status(l1, l2);
+    }
+
     if (st != ST_HDR && millis() - last_byte_ms > UART_FRAME_TIMEOUT_MS) {
         st = ST_HDR;
         fidx = 0;
