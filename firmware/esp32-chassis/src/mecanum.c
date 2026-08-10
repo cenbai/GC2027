@@ -25,8 +25,12 @@
 // 因此右侧（RF/RR）极性取负，把运动学算出的轮位移换算成电机脉冲时补偿。
 // 若整车前后反向，应改输入端（xbox_controller.cpp 的 target_vx 符号），
 // 而不是改这里的极性——否则会同时破坏横移/旋转方向。
+//
+// 3号(LR) 例外：实测其 CW 命令转向与同侧 1 号(LF) 相反（电机端方向参数与
+// 同侧不一致；0x42 配置无差异、0xD4 正方向命令实测无效），故极性取 +1
+// 软件补偿。若更换该电机或修复电机参数后，应把此值改回 -1 并实机验证。
 static const uint8_t motor_addrs[MECANUM_WHEEL_COUNT] = {1, 2, 3, 4};   // LF, RF, LR, RR
-static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, 1, -1, 1}; // 左正 右负
+static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, 1, 1, 1}; // LF, RF, LR(补偿), RR
 
 static int32_t mm_to_pulses(float mm) {
     const float wheel_circumference = (float)M_PI * MECANUM_WHEEL_DIAMETER_MM;
