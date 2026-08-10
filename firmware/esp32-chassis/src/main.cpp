@@ -15,6 +15,16 @@
 #define CAN_TX_PIN   15
 #define CAN_RX_PIN   16
 
+// ── 通信与周期参数 ─────────────────────────────────────────
+#define UART_BAUD_RATE 115200
+#define CAN_BAUD_KBPS 500
+#define STATUS_REFRESH_MS 1000      // 屏幕状态页刷新周期
+#define IMU_LOG_MS 1000             // IMU 状态串口打印周期
+#define BOOT_STATUS_DELAY_MS 2500   // 开机后切到状态页的延时
+#define MOTOR_POLL_MS 5000          // 电机健康巡检周期（重读 3A 状态）
+#define CAN_RECOVER_MS 1000         // CAN 总线 BUS-OFF 快速恢复检查周期
+#define BOOT_TASK_CODE "123456789012"  // 开机示例任务码，仅验证显示用
+
 // ── 统计（用于屏幕状态页）─────────────────────────────────
 static volatile uint32_t uart_frame_cnt = 0, can_rx_cnt = 0;
 
@@ -116,26 +126,69 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     }
 }
 
+// ── ZDT 事件回调（诊断用）────────────────────────────────────
+// 此前固件丢弃全部电机事件（zdt_set_event_callback(NULL)），导致
+// 电机 ACK、堵转保护、使能状态全部不可见。这里把关键事件打到串口。
+static void on_zdt_event(const zdt_event_t *event) {
+    if (event == NULL) return;
+    switch (event->type) {
+    case ZDT_EVENT_ACK:
+        Serial.printf("[Z] A%u ACK func=0x%02X\n", event->addr, event->function);
+        break;
+    case ZDT_EVENT_PARAMETER_ERROR:
+        Serial.printf("[Z] A%u PARAM_ERR func=0x%02X\n", event->addr, event->function);
+        break;
+    case ZDT_EVENT_FORMAT_ERROR:
+        Serial.printf("[Z] A%u FORMAT_ERR func=0x%02X\n", event->addr, event->function);
+        break;
+    case ZDT_EVENT_REACHED:
+        Serial.printf("[Z] A%u REACHED func=0x%02X\n", event->addr, event->function);
+        break;
+    case ZDT_EVENT_PROTOCOL_ERROR:
+        Serial.printf("[Z] A%u PROTOCOL_ERR=%d func=0x%02X\n",
+                      event->addr, (int)event->value.protocol_error, event->function);
+        break;
+    case ZDT_EVENT_MOTOR_STATUS:
+        Serial.printf("[Z] A%u STATUS=0x%02X 使能=%d 到位=%d 堵转=%d 堵转保护=%d 过流/过温=%d\n",
+                      event->addr, event->value.flags,
+                      event->value.flags & 0x01 ? 1 : 0,
+                      event->value.flags & 0x02 ? 1 : 0,
+                      event->value.flags & 0x04 ? 1 : 0,
+                      event->value.flags & 0x08 ? 1 : 0,
+                      event->value.flags & 0x80 ? 1 : 0);
+        break;
+    default:
+        Serial.printf("[Z] A%u EVENT=%d func=0x%02X\n",
+                      event->addr, (int)event->type, event->function);
+        break;
+    }
+}
+
 // ── Setup ──────────────────────────────────────────────────
 void setup() {
-    Serial.begin(115200); delay(1500);
+    Serial.begin(UART_BAUD_RATE); delay(1500);
     Serial.println("\n=== ESP32 Chassis Controller ===");
 
-    Serial1.begin(115200, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
+    Serial1.begin(UART_BAUD_RATE, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     uart_tx_mutex = xSemaphoreCreateMutex();
     last_byte_ms = millis();
     Serial.println(uart_tx_mutex != NULL ? "[U] UART1 OK" : "[U] UART mutex FAIL");
 
-    zdt_set_event_callback(NULL);  // 暂不处理 ZDT 事件
+    zdt_set_event_callback(on_zdt_event);  // ACK/故障/状态打串口
 
     // CAN 初始化
-    if (can_init(CAN_TX_PIN, CAN_RX_PIN, 500)) {
+    if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {
         Serial.println("[C] CAN OK @500K");
         can_set_rx_callback(on_can_rx);
         can_start_rx_task();
     } else {
         Serial.println("[C] CAN init FAIL");
     }
+
+    // 开机初始化：使能四台电机 + 逐台读 3A 状态自检（结果经 [Z] 回调打印）。
+    // 此前固件只在 Luckfox 发 ENABLE 命令时使能，上电后电机可能一直松轴。
+    Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
+                   : "[M] Motors ENABLE FAIL");
 
     if (xbox_controller_init()) {
         Serial.println("[X] Xbox controller ready");
@@ -144,7 +197,7 @@ void setup() {
     }
 
     display_init();
-    display_show_task_code("123456789012");  // 开机示例任务码，验证显示
+    display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
     Serial.println("[D] Display task started");
 
     imu_init();
@@ -156,10 +209,10 @@ void setup() {
 void loop() {
     // 开机 2.5s 后切到状态页（每秒刷新）
     static bool boot_done = false;
-    if (!boot_done && millis() > 2500) {
+    if (!boot_done && millis() > BOOT_STATUS_DELAY_MS) {
         boot_done = true;
     }
-    if (boot_done && millis() - last_dspy_ms >= 1000) {
+    if (boot_done && millis() - last_dspy_ms >= STATUS_REFRESH_MS) {
         last_dspy_ms = millis();
         char l1[12], l2[12];
         snprintf(l1, sizeof l1, "U%lu C%lu", (unsigned long)uart_frame_cnt,
@@ -189,9 +242,31 @@ void loop() {
     }
     xbox_controller_update();
 
+    // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
+    // 实测 FF 广播触发过级联 BUS-OFF，恢复越快越好。
+    static uint32_t last_can_recover_ms = 0;
+    if (millis() - last_can_recover_ms >= CAN_RECOVER_MS) {
+        last_can_recover_ms = millis();
+        if (!can_check_and_recover()) {
+            Serial.println("[Z] CAN bus not operational");
+        }
+    }
+
+    // 周期电机健康巡检：每 5s 重读四台 3A 状态标志，经 [Z] 回调打印。
+    // 让使能/堵转/过流状态在串口随时可见，便于现场诊断。
+    static uint32_t last_zdt_poll_ms = 0;
+    if (millis() - last_zdt_poll_ms >= MOTOR_POLL_MS) {
+        last_zdt_poll_ms = millis();
+        for (zdt_addr_t a = 1; a <= 8; a++) {
+            if (!zdt_read_motor_status(a)) {
+                Serial.printf("[Z] A%u read TX FAIL\n", a);
+            }
+        }
+    }
+
     imu_update();
     static uint32_t last_imu_ms = 0;
-    if (millis() - last_imu_ms >= 1000) {
+    if (millis() - last_imu_ms >= IMU_LOG_MS) {
         last_imu_ms = millis();
         const imu_data_t *im = imu_get();
         const float rd = 180.0f / 3.14159265f;

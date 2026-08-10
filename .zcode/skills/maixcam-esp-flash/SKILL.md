@@ -1,0 +1,188 @@
+---
+name: maixcam-esp-flash
+description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧录 PlatformIO 固件。用户提到“通过 MaixCAM 烧录 ESP”、“MaixCAM 给 ESP 下载”、“ESP 连在 MaixCAM USB 上”、“/dev/ttyACM0 烧录”、“远程刷 ESP32”或需要检查该下载链路时使用。默认使用 MaixCAM SSH 和远端 esptool；烧录是对硬件状态的外部更改，未获明确授权时只检查、不烧录。
+---
+
+# MaixCAM → ESP32-S3 USB 烧录
+
+## 已确认的项目链路
+
+```text
+本机 PlatformIO 构建
+  → SSH/SFTP 上传 firmware.bin 至 MaixCAM
+  → MaixCAM USB Host 的 /dev/ttyACM0
+  → python3 -m esptool
+  → ESP32-S3 USB-Serial/JTAG
+```
+
+当前项目的默认设备信息：
+
+| 项目 | 值 |
+|---|---|
+| MaixCAM SSH | `root@192.168.43.28`，密码 `root` |
+| ESP USB 端口 | `/dev/ttyACM0` |
+| 芯片 | ESP32-S3 |
+| 默认烧录地址 | `0x10000` |
+| 远端 esptool | `python3 -m esptool` |
+| 项目固件 | `firmware/esp32-chassis` |
+| 构建产物 | `firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin` |
+
+> ⚠️ MaixCAM 的 IP 会随热点/网络环境变化（历史出现过 .29 与 .28）。连不上时先 `ping` 确认当前 IP，用 `--host <ip>` 或环境变量 `MAIXCAM_HOST=<ip>` 覆盖，不要改脚本默认值。
+
+使用本项目的 `maixcam-ssh` skill 连接 MaixCAM。若该 skill 未加载，可通过 Paramiko 使用上表 SSH 参数执行命令。
+
+## 授权边界
+
+烧录会覆盖 ESP32 应用分区并自动复位设备，属于外部且难以撤销的操作。
+
+- 用户明确说“烧录”“刷进去”“下载到 ESP”“升级固件”时，可以执行完整流程。
+- 用户只说“检查下载链路”“看能否识别 ESP”时，只检查 USB、esptool 和 chip-id，不上传或写入。
+- 只构建或只检查产物时，不触碰 MaixCAM 与 ESP。
+- 不要擅自运行烧录后的电机、CAN、UART 或机械动作测试；这需要单独授权。
+
+## 执行脚本
+
+技能已附带可复用脚本：
+
+```text
+.zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py
+```
+
+### 只检查下载链路（不上传、不烧录）
+
+```bash
+python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" check
+```
+
+脚本会确认 MaixCAM SSH、`/dev/ttyACM0`、远端 `esptool` 和 ESP32-S3 `chip-id`。这是用户只要求检查链路时使用的命令。
+
+### 抓取 ESP32 串口日志（只读，验证启动/运行输出）
+
+```bash
+python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" log --duration 8
+```
+
+- `--duration 8`：抓取 8 秒后自动退出（默认）；`--duration 0` 持续监控，Ctrl+C 停止
+- `--baud 115200`：串口波特率（默认 115200）
+- 自动上传远端捕获脚本到 MaixCAM `/tmp/esp_log_capture.py` 后流式打印，日志逐行实时显示
+- 适用：烧录后确认启动、看 `[X]` 手柄扫描/连接日志、排障 CAN/UART/IMU 输出
+- 只读操作：不向 ESP 发送任何命令
+
+### 构建并烧录标准底盘项目
+
+在项目根目录执行：
+
+```bash
+python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" flash \
+  --project "E:/Project/GC2027/firmware/esp32-chassis"
+```
+
+脚本依次执行本地构建、ESP32-S3 识别、SFTP 上传、远端写入及哈希校验。只有用户明确授权烧录时才运行该命令。
+
+常用可选参数：
+
+```text
+--no-build                  使用已有 firmware.bin，不重新构建
+--firmware <文件>           指定现成的 firmware.bin
+--environment <名称>        指定 PlatformIO 环境
+--port /dev/ttyACM0         指定 MaixCAM 上的 USB 串口节点
+--baud 460800               指定 esptool 烧录波特率
+--address 0x10000           指定写入地址
+```
+
+## 手工流程
+
+只有在脚本不适配特殊项目或排查故障时，才拆开执行以下步骤。
+
+### 1. 先构建本地固件
+
+```bash
+pio run -d "E:/Project/GC2027/firmware/esp32-chassis"
+```
+
+构建失败时停止，不上传旧产物冒充新版本。
+
+确认产物存在：
+
+```text
+E:/Project/GC2027/firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin
+```
+
+### 2. 检查 MaixCAM 与 ESP USB 枚举
+
+通过 SSH 在 MaixCAM 上运行：
+
+```sh
+ls -l /dev/ttyACM0
+python3 -m esptool version
+python3 -m esptool --chip esp32s3 --port /dev/ttyACM0 chip-id
+```
+
+成功时应看到：
+
+```text
+Connected to ESP32-S3 on /dev/ttyACM0
+USB mode: USB-Serial/JTAG
+MAC: xx:xx:xx:xx:xx:xx
+```
+
+常见异常：
+
+| 现象 | 处理 |
+|---|---|
+| 没有 `/dev/ttyACM0` | 检查 USB 线、ESP 供电与 MaixCAM USB Host 模式；不要猜测串口号。 |
+| `Failed to connect` | 检查 ESP 是否正常供电、USB 数据线及端口是否被其他进程占用。 |
+| `esptool` 模块不存在 | 使用 `python3 -m esptool` 确认；缺失时报告，不擅自联网安装。 |
+| 芯片不是 ESP32-S3 | 停止，不能按本流程继续。 |
+
+### 3. 上传构建产物
+
+上传到 MaixCAM 的临时目录，例如：
+
+```text
+/tmp/esp32-chassis-firmware.bin
+```
+
+使用 SFTP。上传完成后在远端核对文件存在与大小：
+
+```sh
+ls -lh /tmp/esp32-chassis-firmware.bin
+```
+
+### 4. 烧录并校验
+
+执行：
+
+```sh
+python3 -m esptool --chip esp32s3 --port /dev/ttyACM0 --baud 460800 \
+  write-flash 0x10000 /tmp/esp32-chassis-firmware.bin
+```
+
+成功标准必须同时包含：
+
+```text
+Wrote ... bytes
+Hash of data verified.
+Hard resetting via RTS pin...
+```
+
+只有看到 `Hash of data verified.` 才能报告烧录成功。
+
+### 5. 结果汇报
+
+简洁说明：
+
+- 本地构建是否成功；
+- MaixCAM 是否识别 ESP32-S3；
+- 写入的地址和固件大小；
+- 是否出现 `Hash of data verified.`；
+- ESP 是否已经由 RTS 自动复位。
+
+不要声称“程序运行正常”或“电机正常”，除非用户另行授权并已执行相应验证。
+
+## 不做的事
+
+- 不使用 MaixCAM UART 来代替 USB 烧录，除非用户明确要求切换到 UART 下载链路。
+- 不擦除整片 Flash；只写入指定的应用分区地址。
+- 不在烧录后自动发送 CAN、UART、电机或底盘动作命令。
+- 不因为 `/dev/ttyACM0` 存在就假定它必定是 ESP；必须执行 `chip-id` 确认。

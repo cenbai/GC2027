@@ -4,29 +4,11 @@
 
 #include "mecanum.h"
 #include "mecanum_internal.h"
+#include "chassis_config.h"
 #include "xbox_controller.h"
 
 // ── 可调配置 ─────────────────────────────────────────────────
-static const char XBOX_CONTROLLER_MAC[] = "3c:fa:06:22:4a:00";
-static const uint16_t STICK_DEADZONE = 4096;
-static const uint16_t MAX_VELOCITY_MM_S = 500;       // RT 速度模式平移上限 mm/s
-static const uint16_t MAX_TURN_DEG_S = 6900;         // RT 旋转上限 deg/s(顶满电机3000RPM，纯旋转约0.05秒/圈)
-static const uint32_t COMMAND_PERIOD_MS = 50;
-static const uint32_t MAX_INTEGRATION_MS = 100;
-
-// 速度斜坡；单位 mm/s²、deg/s²。
-static const uint16_t TRANSLATION_ACCEL = 600;
-static const uint16_t TRANSLATION_DECEL = 1000;
-static const uint16_t TURN_ACCEL = 3000;             // 旋转斜坡匹配720deg/s上限
-static const uint16_t TURN_DECEL = 4000;
-
-// ── 扳机键 / LT 位置模式 ────────────────────────────────────
-static const uint16_t TRIG_MAX = 1023;               // 扳机键满量程
-static const uint16_t TRIG_THRESHOLD = 100;          // 扳机按下阈值(静止也有微小读数)
-static const uint32_t LT_CHARGE_RATE_MM_S = 250;     // LT 平移充能速率 mm/s(上限1000mm，4秒充满)
-static const uint32_t LT_CHARGE_MAX_MM = 1000;       // LT 平移充能上限 mm
-static const uint16_t MAX_LT_TURN_DEG = 180;         // LT 旋转最大角度(右摇杆推满)
-static const uint16_t LT_MOVE_SPEED_MM_S = 300;      // LT 触发的位置移动速度上限
+// 全部参数在 chassis_config.h，可经 platformio.ini build_flags 用 -D 覆盖。
 
 // 固定绑定目标手柄，库负责扫描、重连与订阅 HID 通知。
 static XboxSeriesXControllerESP32_asukiaaa::Core xboxController(XBOX_CONTROLLER_MAC);
@@ -93,6 +75,11 @@ static void stop_immediately(void) {
     current_vy = 0;
     current_vtheta = 0;
     last_command_ms = 0;
+    // 断连/故障时把双模式状态一并复位：否则重连后带着旧模式与旧充能
+    // （LT 一直按着时 held_ms 从断开前算起，一松手就满充能窜出 1 米）。
+    current_mode = MODE_IDLE;
+    lt_translation_mm = 0;
+    lt_press_start_ms = 0;
     if (!stopped_for_safety) {
         mecanum_stop();
         stopped_for_safety = true;
@@ -122,7 +109,7 @@ void xbox_controller_update(void) {
         Serial.println(connected ? "[X] Connected" : "[X] Disconnected");
         was_connected = connected;
     }
-    if (!connected && now - last_status_ms >= 2000) {
+    if (!connected && now - last_status_ms >= XBOX_SCAN_STATUS_MS) {
         Serial.printf("[X] Scanning, failed connections: %u\n",
                       xboxController.getCountFailedConnection());
         last_status_ms = now;
@@ -131,7 +118,8 @@ void xbox_controller_update(void) {
     // 连接失败看门狗：该 BLE 库在连接失败后会 deleteBond，导致后续每次都是无绑定
     // 重连而陷入失败循环（见库 README Known issue）。累积失败超过阈值时整机重启，
     // 让 BLE 栈与绑定从干净状态重建。这是库官方 example 推荐的恢复方式。
-    if (!connected && xboxController.getCountFailedConnection() > 3) {
+    if (!connected && xboxController.getCountFailedConnection() >
+                          XBOX_FAIL_RESTART_THRESHOLD) {
         Serial.println("[X] Too many failed connections, restarting...");
         Serial.flush();
         delay(50);
@@ -174,21 +162,35 @@ void xbox_controller_update(void) {
             const int joy_x = apply_deadzone(input.joyLHori);
             const int joy_y = apply_deadzone(input.joyLVert);
             const float mag = sqrtf((float)joy_x * joy_x + (float)joy_y * joy_y);
+            // 移动距离按摇杆幅度缩放（推 30% 走 30%），推满仍是全量充能距离。
+            int32_t mx = 0, my = 0;
             if (lt_translation_mm > 0 && mag > 0.5f) {
+                float stick_scale = mag / 1000.0f;
+                if (stick_scale > 1.0f) stick_scale = 1.0f;  // 对角推满时幅度>1
                 const float dir_x = -(float)joy_x / mag;
                 const float dir_y = (float)joy_y / mag;
-                const int32_t mx = (int32_t)lroundf(dir_y * lt_translation_mm);
-                const int32_t my = (int32_t)lroundf(dir_x * lt_translation_mm);
-                Serial.printf("[X] LT move dx=%d dy=%d (%dmm)\n",
-                              mx, my, lt_translation_mm);
-                mecanum_move(mx, my, LT_MOVE_SPEED_MM_S);
+                mx = (int32_t)lroundf(dir_y * lt_translation_mm * stick_scale);
+                my = (int32_t)lroundf(dir_x * lt_translation_mm * stick_scale);
             }
             const int turn_stick = apply_deadzone(input.joyRHori);
-            if (turn_stick != 0) {
-                const int32_t turn_deg = (int32_t)((int64_t)turn_stick *
-                                                   MAX_LT_TURN_DEG / 1000);
-                Serial.printf("[X] LT turn %d deg\n", turn_deg);
-                mecanum_turn(turn_deg);
+            const int32_t turn_deg = (int32_t)((int64_t)turn_stick *
+                                               MAX_LT_TURN_DEG / 1000);
+
+            if (mx != 0 || my != 0 || turn_deg != 0) {
+                // 平移与旋转合成一条相对命令，避免两条命令互相覆盖
+                // （先发的 move 还没走完就被 turn 打断）。
+                // 总时长 = 两分量各自时长取大，速度上限分别为
+                // LT_MOVE_SPEED_MM_S 与 MECANUM_TURN_SPEED_DEG_S，两分量同时完成。
+                const float move_time_ms =
+                    (fabsf((float)mx) + fabsf((float)my)) /
+                    (float)LT_MOVE_SPEED_MM_S * 1000.0f;
+                const float turn_time_ms =
+                    fabsf((float)turn_deg) / MECANUM_TURN_SPEED_DEG_S * 1000.0f;
+                const uint32_t duration_ms =
+                    (uint32_t)ceilf(fmaxf(move_time_ms, turn_time_ms));
+                Serial.printf("[X] LT move dx=%d dy=%d (%dmm) turn=%d deg\n",
+                              mx, my, lt_translation_mm, turn_deg);
+                mecanum_move_combined(mx, my, turn_deg, duration_ms);
             }
             lt_translation_mm = 0;
         } else if (current_mode == MODE_VELOCITY) {
@@ -229,7 +231,8 @@ void xbox_controller_update(void) {
             target_vy = dir_x * speed;
         }
         const float turn_scale = (float)apply_deadzone(input.joyRHori) / 1000.0f;
-        target_vtheta = turn_scale * rt_scale * (float)MAX_TURN_DEG_S;
+        // 旋转上限由电机物理极限推导（≈6032°/s，见 chassis_config.h）。
+        target_vtheta = turn_scale * rt_scale * MECANUM_MAX_TURN_DEG_S;
     }
 
     current_vx = ramp_axis(current_vx, target_vx,

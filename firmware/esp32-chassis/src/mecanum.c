@@ -1,17 +1,13 @@
 #include "mecanum.h"
 #include "mecanum_internal.h"
+#include "chassis_config.h"
 #include "zdt_motor.h"
 
+#include <Arduino.h>
 #include <math.h>
 
+// 轮数属结构常量，机械/运动学参数在 chassis_config.h（可 -D 覆盖）。
 #define MECANUM_WHEEL_COUNT 4
-#define MECANUM_WHEEL_DIAMETER_MM 100.0f
-#define MECANUM_TRACK_WIDTH_MM 130.0f
-#define MECANUM_WHEELBASE_MM 130.0f
-#define MECANUM_PULSES_PER_REV 3200.0f
-#define MECANUM_MAX_RPM 3000.0f
-#define MECANUM_ACCELERATION 50
-#define MECANUM_TURN_SPEED_DEG_S 60.0f
 
 // ── 轮序与安装极性（已实机验证，勿随意改动）──────────────────
 // 数组下标与车轮位置一一对应，全文件所有 wheel_mm[] 都按此顺序：
@@ -41,15 +37,39 @@ static uint16_t mm_s_to_rpm(float speed_mm_s) {
     const float wheel_circumference = (float)M_PI * MECANUM_WHEEL_DIAMETER_MM;
     const float rpm = speed_mm_s / wheel_circumference * 60.0f;
 
-    if (rpm < 1.0f) return 1;
+    if (rpm < MECANUM_MIN_RPM) return (uint16_t)MECANUM_MIN_RPM;
     if (rpm > MECANUM_MAX_RPM) return (uint16_t)MECANUM_MAX_RPM;
     return (uint16_t)lroundf(rpm);
+}
+
+// 麦轮逆解（全文件唯一实现）：车体速度 (vx, vy) mm/s 与旋转 omega deg/s
+// → 四轮线速度 mm/s。顺序固定 LF, RF, LR, RR（见上方轮序说明）。
+// 正 omega = 逆时针（左侧后退、右侧前进）。
+static void mecanum_wheel_speeds(float vx, float vy, float omega_deg_s,
+                                 float out[MECANUM_WHEEL_COUNT]) {
+    const float rot_mm_s = omega_deg_s / 360.0f * 2.0f * (float)M_PI *
+                           MECANUM_TURN_RADIUS_MM;
+    out[0] = vx + vy - rot_mm_s;  // LF
+    out[1] = vx - vy + rot_mm_s;  // RF
+    out[2] = vx - vy - rot_mm_s;  // LR
+    out[3] = vx + vy + rot_mm_s;  // RR
 }
 
 static void stop_all_motors(void) {
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         zdt_stop(motor_addrs[i], false);
     }
+}
+
+// 初始化：开机使能四台电机并逐台读 3A 状态自检。
+// 此前固件只在 Luckfox 发 ENABLE 命令时使能，上电后电机可能一直松轴；
+// 统一在开机时使能，自检结果经 [Z] 事件回调打印（使能=0 或堵转保护=1 即故障轮）。
+bool mecanum_init(void) {
+    bool ok = mecanum_enable();
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        zdt_read_motor_status(motor_addrs[i]);
+    }
+    return ok;
 }
 
 bool mecanum_enable(void) {
@@ -106,7 +126,7 @@ static bool submit_wheel_distance(const float wheel_mm[MECANUM_WHEEL_COUNT],
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         pulses[i] = mm_to_pulses(wheel_mm[i]) * motor_polarity[i];
         rpms[i] = (uint16_t)lroundf((float)max_rpm * fabsf(wheel_mm[i]) / max_mm);
-        if (rpms[i] == 0) rpms[i] = 1;
+        if (rpms[i] == 0) rpms[i] = MECANUM_MIN_RPM;
     }
 
     return submit_position(pulses, rpms);
@@ -116,31 +136,19 @@ bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s) {
     if (x_mm == 0 && y_mm == 0) return true;
     if (speed_mm_s == 0) return false;
 
-    // X 型麦轮逆解，顺序固定为 LF, RF, LR, RR。
-    const float wheel_mm[MECANUM_WHEEL_COUNT] = {
-        (float)x_mm + (float)y_mm,  // LF
-        (float)x_mm - (float)y_mm,  // RF
-        (float)x_mm - (float)y_mm,  // LR
-        (float)x_mm + (float)y_mm,  // RR
-    };
+    float wheel_mm[MECANUM_WHEEL_COUNT];
+    mecanum_wheel_speeds((float)x_mm, (float)y_mm, 0.0f, wheel_mm);
     return submit_wheel_distance(wheel_mm, (float)speed_mm_s);
 }
 
 bool mecanum_turn(int32_t omega_deg) {
     if (omega_deg == 0) return true;
 
-    const float turn_radius = (MECANUM_TRACK_WIDTH_MM + MECANUM_WHEELBASE_MM) / 2.0f;
-    const float wheel_mm = (float)omega_deg / 360.0f * 2.0f * (float)M_PI * turn_radius;
     const float turn_speed_mm_s = MECANUM_TURN_SPEED_DEG_S / 360.0f *
-                                  2.0f * (float)M_PI * turn_radius;
-    // 逆时针（+omega）时左侧后退、右侧前进。顺序 LF, RF, LR, RR。
-    const float wheel_distances[MECANUM_WHEEL_COUNT] = {
-        -wheel_mm,  // LF
-         wheel_mm,  // RF
-        -wheel_mm,  // LR
-         wheel_mm,  // RR
-    };
-    return submit_wheel_distance(wheel_distances, turn_speed_mm_s);
+                                  2.0f * (float)M_PI * MECANUM_TURN_RADIUS_MM;
+    float wheel_mm[MECANUM_WHEEL_COUNT];
+    mecanum_wheel_speeds(0.0f, 0.0f, (float)omega_deg, wheel_mm);
+    return submit_wheel_distance(wheel_mm, turn_speed_mm_s);
 }
 
 bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
@@ -148,16 +156,8 @@ bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
     if (x_mm == 0 && y_mm == 0 && omega_deg == 0) return true;
     if (duration_ms == 0) return false;
 
-    const float turn_radius = (MECANUM_TRACK_WIDTH_MM + MECANUM_WHEELBASE_MM) / 2.0f;
-    const float rotation_mm = (float)omega_deg / 360.0f *
-                              2.0f * (float)M_PI * turn_radius;
-    // 平移与旋转合成，顺序 LF, RF, LR, RR。
-    const float wheel_mm[MECANUM_WHEEL_COUNT] = {
-        (float)x_mm + (float)y_mm - rotation_mm,  // LF
-        (float)x_mm - (float)y_mm + rotation_mm,  // RF
-        (float)x_mm - (float)y_mm - rotation_mm,  // LR
-        (float)x_mm + (float)y_mm + rotation_mm,  // RR
-    };
+    float wheel_mm[MECANUM_WHEEL_COUNT];
+    mecanum_wheel_speeds((float)x_mm, (float)y_mm, (float)omega_deg, wheel_mm);
 
     float max_mm = 0.0f;
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
@@ -184,43 +184,45 @@ bool mecanum_drive_velocity(int32_t vx_mm_s, int32_t vy_mm_s,
         return ok;
     }
 
-    const float turn_radius = (MECANUM_TRACK_WIDTH_MM + MECANUM_WHEELBASE_MM) / 2.0f;
-    // omega 换算成轮缘线速度 mm/s：omega(deg/s) → 弧度/s × 转向半径
-    const float rot_mm_s = (float)omega_deg_s / 360.0f * 2.0f * (float)M_PI *
-                           turn_radius;
-    // 四轮线速度，顺序 LF, RF, LR, RR（与位置模式公式一致）。
-    const float wheel_mm_s[MECANUM_WHEEL_COUNT] = {
-        (float)vx_mm_s + (float)vy_mm_s - rot_mm_s,  // LF
-        (float)vx_mm_s - (float)vy_mm_s + rot_mm_s,  // RF
-        (float)vx_mm_s - (float)vy_mm_s - rot_mm_s,  // LR
-        (float)vx_mm_s + (float)vy_mm_s + rot_mm_s,  // RR
-    };
+    float wheel_mm_s[MECANUM_WHEEL_COUNT];
+    mecanum_wheel_speeds((float)vx_mm_s, (float)vy_mm_s, (float)omega_deg_s,
+                         wheel_mm_s);
+
+    // 车体速度 → 带极性的四轮 RPM，同时记录最大绝对值。
+    float signed_rpm[MECANUM_WHEEL_COUNT];
+    float max_abs_rpm = 0.0f;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        signed_rpm[i] = wheel_mm_s[i] / ((float)M_PI * MECANUM_WHEEL_DIAMETER_MM) *
+                        60.0f * (float)motor_polarity[i];
+        const float abs_rpm = fabsf(signed_rpm[i]);
+        if (abs_rpm > max_abs_rpm) max_abs_rpm = abs_rpm;
+    }
+
+    // 超过单轮上限时按比例整体缩放，保留车体运动方向。
+    // 逐轮独立 clamp 会破坏四轮比例，大速度平移+旋转合成时实际方向偏离指令。
+    if (max_abs_rpm > MECANUM_MAX_RPM) {
+        const float scale = MECANUM_MAX_RPM / max_abs_rpm;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) signed_rpm[i] *= scale;
+    }
 
     // 全部先缓存（sync=true），最后统一触发，保证四轮同步起转。
-    bool any_motion = false;
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        const float signed_rpm = wheel_mm_s[i] / ((float)M_PI * MECANUM_WHEEL_DIAMETER_MM) *
-                                 60.0f * (float)motor_polarity[i];
-        const float abs_rpm = fabsf(signed_rpm);
+        const float abs_rpm = fabsf(signed_rpm[i]);
         // 速度模式下，单轮低速不再下发电机停止（停止会造成四轮不同步抖动）。
-        // 改为以最低可用转速(1RPM)维持方向，让四轮始终在转。
-        const uint16_t rpm = abs_rpm < 1.0f
-                             ? 1
-                             : (abs_rpm > MECANUM_MAX_RPM
-                                ? (uint16_t)MECANUM_MAX_RPM
-                                : (uint16_t)lroundf(abs_rpm));
-        // 速度为 0 时方向无意义，按正方向处理（rpm 已为 1，实际近似不动）。
-        const zdt_direction_t dir = signed_rpm >= 0.0f ? ZDT_CW : ZDT_CCW;
-        any_motion = true;
-        if (!zdt_set_speed(motor_addrs[i], dir, rpm, MECANUM_ACCELERATION, true)) {
+        // 改为以最低可用转速维持方向，让四轮始终在转。
+        const uint16_t rpm = abs_rpm < (float)MECANUM_MIN_RPM
+                             ? (uint16_t)MECANUM_MIN_RPM
+                             : (uint16_t)lroundf(abs_rpm);
+        // 速度为 0 时方向无意义，按正方向处理（rpm 已为最低，实际近似不动）。
+        const zdt_direction_t dir = signed_rpm[i] >= 0.0f ? ZDT_CW : ZDT_CCW;
+        // 速度命令用 sync=false 立即执行，不用 FF 广播同步触发。
+        // 实测：FF(0x000 最高优先级) 会抢占电机 ACK，导致电机端 tx_err 累积
+        // BUS-OFF，级联到 ESP32 也 BUS-OFF（现象：速度模式反复 Chassis command failed）。
+        // 速度命令每周期都在更新，同步触发无必要。
+        if (!zdt_set_speed(motor_addrs[i], dir, rpm, MECANUM_ACCELERATION, false)) {
             stop_all_motors();
             return false;
         }
-    }
-
-    if (any_motion && !zdt_sync_trigger()) {
-        stop_all_motors();
-        return false;
     }
     return true;
 }

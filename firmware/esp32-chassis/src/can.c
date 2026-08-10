@@ -4,11 +4,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include <Arduino.h>
 #include <string.h>
 
 static bool g_can_ok = false;
 static bool g_rx_task_started = false;
 static can_rx_cb_t g_rx_cb = NULL;
+static uint32_t g_tx_no_ack_cnt = 0;  // 诊断：TX_FAILED(无 ACK) 累计次数
 
 static twai_timing_config_t timing_for_baud(int baud_kbps) {
     twai_timing_config_t t = {0};
@@ -17,7 +19,7 @@ static twai_timing_config_t timing_for_baud(int baud_kbps) {
     switch (baud_kbps) {
     case 1000: t.brp = 4;   t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
     case 800:  t.brp = 5;   t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
-    case 500:  t.brp = 8;   t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
+    case 500:  t.brp = 8;   t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;  // 80% 采样，与电机匹配（79% 实测全灭）
     case 250:  t.brp = 16;  t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
     case 125:  t.brp = 32;  t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
     case 100:  t.brp = 40;  t.tseg_1 = 15; t.tseg_2 = 4; t.sjw = 3; break;
@@ -29,6 +31,35 @@ static twai_timing_config_t timing_for_baud(int baud_kbps) {
 
     t.triple_sampling = false;
     return t;
+}
+
+// 诊断：TWAI 告警任务，区分 BUS_OFF 成因（无 ACK vs 位错误）。
+// TX_FAILED 每帧失败都触发，只计数不打印，避免刷屏。
+static void can_alert_task(void *pv) {
+    (void)pv;
+    uint32_t alerts = 0;
+    while (true) {
+        if (twai_read_alerts(&alerts, portMAX_DELAY) != ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (alerts & TWAI_ALERT_TX_FAILED) {
+            g_tx_no_ack_cnt++;
+        }
+        if (alerts & TWAI_ALERT_ERR_PASS) {
+            printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+        }
+        if (alerts & TWAI_ALERT_BUS_OFF) {
+            twai_status_info_t info;
+            if (twai_get_status_info(&info) == ESP_OK) {
+                printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
+                       (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
+                       (unsigned long)g_tx_no_ack_cnt);
+            } else {
+                printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+            }
+        }
+    }
 }
 
 bool can_init(int tx_pin, int rx_pin, int baud_kbps) {
@@ -48,6 +79,9 @@ bool can_init(int tx_pin, int rx_pin, int baud_kbps) {
         twai_driver_uninstall();
         return false;
     }
+    twai_reconfigure_alerts(TWAI_ALERT_TX_FAILED | TWAI_ALERT_ERR_PASS |
+                            TWAI_ALERT_BUS_OFF, NULL);
+    xTaskCreatePinnedToCore(can_alert_task, "can_alert", 4096, NULL, 10, NULL, 1);
 
     g_can_ok = true;
     return true;
@@ -63,7 +97,21 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     msg.data_length_code = len;
     memcpy(msg.data, data, len);
 
-    return twai_transmit(&msg, pdMS_TO_TICKS(50)) == ESP_OK;
+    const esp_err_t err = twai_transmit(&msg, pdMS_TO_TICKS(50));
+    if (err != ESP_OK) {
+        // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
+        // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
+        twai_status_info_t info;
+        if (twai_get_status_info(&info) == ESP_OK) {
+            printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u\n",
+                   (unsigned long)can_id, (int)err, (int)info.state,
+                   (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter);
+        } else {
+            printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
+                   (unsigned long)can_id, (int)err);
+        }
+    }
+    return err == ESP_OK;
 }
 
 void can_set_rx_callback(can_rx_cb_t cb) {
@@ -95,4 +143,22 @@ void can_start_rx_task(void) {
         == pdPASS) {
         g_rx_task_started = true;
     }
+}
+
+bool can_check_and_recover(void) {
+    if (!g_can_ok) return false;
+
+    twai_status_info_t info;
+    if (twai_get_status_info(&info) != ESP_OK) return false;
+    if (info.state != TWAI_STATE_BUS_OFF) return true;
+
+    // 总线进入 BUS-OFF 后 ESP-IDF 不会自动恢复（未配置自动恢复），
+    // 需主动 initiate_recovery 等驱动回到 stopped，再重新 start。
+    if (twai_initiate_recovery() != ESP_OK) return false;
+    for (int i = 0; i < 100; i++) {
+        if (twai_get_status_info(&info) != ESP_OK) return false;
+        if (info.state == TWAI_STATE_STOPPED) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return twai_start() == ESP_OK;
 }
