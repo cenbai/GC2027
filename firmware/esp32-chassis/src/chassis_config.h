@@ -12,10 +12,10 @@
 #define MECANUM_WHEEL_DIAMETER_MM 100.0f
 #endif
 #ifndef MECANUM_TRACK_WIDTH_MM
-#define MECANUM_TRACK_WIDTH_MM 250.0f  // 实测量得左右轮中心距 25cm
+#define MECANUM_TRACK_WIDTH_MM 227.0f  // 实测量得左右轮中心距 22.7cm
 #endif
 #ifndef MECANUM_WHEELBASE_MM
-#define MECANUM_WHEELBASE_MM 163.0f  // 实测量得前后轮中心距 16.3cm
+#define MECANUM_WHEELBASE_MM 185.0f  // 实测量得前后轮中心距 18.5cm
 #endif
 #ifndef MECANUM_PULSES_PER_REV
 #define MECANUM_PULSES_PER_REV 3200.0f
@@ -24,10 +24,10 @@
 #define MECANUM_MAX_RPM 3000.0f
 #endif
 
-// 麦轮原地旋转半径 = 对角轮心距：sqrt((轴距/2)²+(轮距/2)²) = sqrt(81.5²+125²) ≈ 149.2mm。
+// 麦轮原地旋转半径 = 对角轮心距：sqrt((轴距/2)²+(轮距/2)²) = sqrt(92.5²+113.5²) ≈ 146.4mm。
 // 若实机旋转角度有偏差（轮滑移等因素），直接覆盖此宏校准。
 #ifndef MECANUM_TURN_RADIUS_MM
-#define MECANUM_TURN_RADIUS_MM 149.2f
+#define MECANUM_TURN_RADIUS_MM 146.4f
 #endif
 
 // 旋转上限由电机物理极限推导：轮缘线速度 = RPM/60 × π × 轮径，角速度 = 线速度 / 转向半径。
@@ -104,6 +104,43 @@
 #endif
 #ifndef LT_MOVE_SPEED_MM_S
 #define LT_MOVE_SPEED_MM_S 300  // LT 触发的位置移动速度上限 mm/s
+#endif
+
+// ── IMU 航向保持（速度方向保持，mecanum 私有使用）────────────
+// 速度模式下行驶时，几何旋转 vx/vy 速度向量让底盘全局移动方向
+// 保持起始航向（轨迹直线）。视觉标定实测不可靠（光照/反光），
+// IMU 为长期主力，漂移由场地/任务容忍度决定。
+#ifndef HEADING_KP
+#define HEADING_KP 1.0f  // 修正增益：1.0=全几何修正，<1 渐进修正（实机标定）
+#endif
+#ifndef HEADING_MAX_COMP_DEG
+#define HEADING_MAX_COMP_DEG 15.0f  // 修正角限幅（防暴走）
+#endif
+#ifndef HEADING_SMOOTH
+#define HEADING_SMOOTH 0.3f  // 航向误差低通系数（0-1，防抖动）
+#endif
+#ifndef HEADING_ACTIVE_VTHETA_DEG_S
+#define HEADING_ACTIVE_VTHETA_DEG_S 5  // 用户旋转意图阈值：|vtheta| 低于此值才修正
+#endif
+#ifndef HEADING_LOG_MS
+#define HEADING_LOG_MS 1000  // 航向保持调试打印周期
+#endif
+#ifndef HEADING_IMU_TIMEOUT_MS
+#define HEADING_IMU_TIMEOUT_MS 200  // IMU 数据超时阈值：超时冻结修正
+#endif
+
+// ── 里程计与状态回报（USB CDC 0xAA 帧）──────────────────────
+#ifndef ODOM_PERIOD_MS
+#define ODOM_PERIOD_MS 100  // 编码器读数 + 状态帧发送周期
+#endif
+#ifndef ODOM_STATE_EN
+#define ODOM_STATE_EN 1  // 状态帧使能（0=关闭，调试时可省 USB 流量）
+#endif
+#ifndef ODOM_MM_PER_COUNT
+#define ODOM_MM_PER_COUNT (3.14159265358979f * MECANUM_WHEEL_DIAMETER_MM / 65536.0f)  // 65536 counts/rev
+#endif
+#ifndef MAP_HEADING_DEG
+#define MAP_HEADING_DEG 0  // 启动时车头在场地系（x 右 y 下）的朝向角，符号待实机标定
 #endif
 
 #endif // CHASSIS_CONFIG_H
