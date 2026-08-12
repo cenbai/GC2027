@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智能搬运底盘调试地图</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; background: #1c1e21; color: #f3f4f5; }
+  .page { width: min(100%, 720px); }
+  .topbar, .statusbar, .toolbar, .legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+  }
+  .topbar { justify-content: space-between; margin-bottom: 8px; }
+  h1 { margin: 0; font-size: 17px; font-weight: 700; }
+  .statusbar {
+    min-height: 28px;
+    margin-bottom: 8px;
+    color: #bfc3c8;
+    font-size: 13px;
+  }
+  .statusbar b { color: #fff; font-variant-numeric: tabular-nums; }
+  .toolbar { margin-bottom: 8px; }
+  button {
+    min-height: 30px;
+    padding: 4px 11px;
+    border: 1px solid #565b62;
+    border-radius: 5px;
+    background: #30343a;
+    color: #f7f7f7;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #3b4047; }
+  button.active { border-color: #e9b922; background: #e9b922; color: #181818; }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #d6d9dc;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .toggle input { accent-color: #3f7cff; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    min-height: 22px;
+    padding: 1px 8px;
+    border-radius: 8px;
+    font-size: 12px;
+  }
+  .ok { background: #1c6c32; }
+  .warn { background: #806716; }
+  .err { background: #812829; }
+  .map-shell {
+    width: min(688px, calc(100vw - 28px));
+    aspect-ratio: 1;
+    background: #f7f7f7;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 1px solid #5c6066;
+    background: #f7f7f7;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  .legend { margin-top: 8px; color: #aeb3b8; font-size: 12px; }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 13px; height: 13px; border: 1px solid #777; }
+  .swatch.lane { background: #d8d8d8; }
+  .swatch.block { background: #fffde3; }
+  .swatch.start { background: #102fff; border-color: #102fff; }
+  .swatch.station { background: #fff; }
+  @media (max-width: 520px) {
+    body { padding: 10px; }
+    .topbar { align-items: flex-start; }
+    .statusbar { gap: 5px 10px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+  <div class="topbar">
+    <h1>智能搬运底盘调试地图</h1>
+    <span id="conn" class="badge warn">未连接</span>
+  </div>
+  <div id="info" class="statusbar">
+    <span>小车 (<b id="cx">--</b>, <b id="cy">--</b>) mm</span>
+    <span>航向 <b id="ch">--</b>°</span>
+    <span id="movebadge" class="badge">静止</span>
+    <span>目标 (<b id="tx">--</b>, <b id="ty">--</b>) mm</span>
+    <span>光标 (<b id="mx">--</b>, <b id="my">--</b>) mm</span>
+  </div>
+  <div class="toolbar">
+    <button id="calibBtn" type="button" aria-pressed="false" title="点击后在地图上选择小车当前位置">标定位置</button>
+    <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
+    <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
+  </div>
+  <div class="map-shell">
+    <canvas id="map" width="1376" height="1376" aria-label="2400乘2400毫米智能搬运赛场地图"></canvas>
+  </div>
+  <div class="legend" aria-label="地图图例">
+    <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
+    <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
+    <span class="legend-item"><span class="swatch start"></span>启停区</span>
+    <span class="legend-item"><span class="swatch station"></span>作业工位</span>
+    <span>左上角坐标 (0, 0)，单位 mm</span>
+  </div>
+</main>
+<script>
+"use strict";
+
+const API = "http://192.168.43.28:8080";
+const FIELD = 2400;
+const SCALE = 0.5;
+const PADDING = 88;
+const FIELD_PX = FIELD * SCALE;
+
+const COLORS = {
+  paper: "#f7f7f7",
+  field: "#d8d8d8",
+  block: "#fffde3",
+  blockBorder: "#d8d5ae",
+  start: "#102fff",
+  station: "#ffffff",
+  ink: "#202124",
+  guide: "#3d4146",
+  dimension: "#1748d5",
+  gridMinor: "rgba(61, 65, 70, 0.10)",
+  gridMajor: "rgba(61, 65, 70, 0.20)",
+};
+
+const GEOMETRY = {
+  blocks: [
+    { x: 550, y: 550, w: 450, h: 450 },
+    { x: 1400, y: 550, w: 450, h: 450 },
+    { x: 550, y: 1400, w: 450, h: 450 },
+    { x: 1400, y: 1400, w: 450, h: 450 },
+  ],
+  starts: [
+    { x: 2100, y: 0, w: 300, h: 300 },
+    { x: 2100, y: 2100, w: 300, h: 300 },
+  ],
+  temporary: { x: 0, y: 910, w: 150, h: 580 },
+  rough: { x: 910, y: 2250, w: 580, h: 150 },
+  raw: { x: 1200, y: 0, radius: 80 },
+  qr: { x: 2400, y: 1200, w: 18, h: 180 },
+};
+
+const ROBOT = {
+  length: 290,
+  width: 285,
+};
+
+// 位置指令不包含目标航向，使用车身半对角线保证任意航向都不会越过场地边界。
+const FENCE_MARGIN = Math.hypot(ROBOT.length / 2, ROBOT.width / 2);
+
+const canvas = document.getElementById("map");
+const ctx = canvas.getContext("2d");
+const calibBtn = document.getElementById("calibBtn");
+const dimensionToggle = document.getElementById("dimensionToggle");
+const gridToggle = document.getElementById("gridToggle");
+
+let car = { x: 1200, y: 1200, heading: 0, moving: false, connected: false };
+let target = null;
+let pointer = null;
+let calibMode = false;
+
+function mapX(mm) { return PADDING + mm * SCALE; }
+function mapY(mm) { return PADDING + mm * SCALE; }
+function mmSize(mm) { return mm * SCALE; }
+
+function isInsideFence(x, y) {
+  return Number.isFinite(x) && Number.isFinite(y)
+    && x >= FENCE_MARGIN && x <= FIELD - FENCE_MARGIN
+    && y >= FENCE_MARGIN && y <= FIELD - FENCE_MARGIN;
+}
+
+function setCalibMode(enabled) {
+  calibMode = enabled;
+  calibBtn.classList.toggle("active", enabled);
+  calibBtn.setAttribute("aria-pressed", String(enabled));
+  calibBtn.textContent = enabled ? "选择标定点" : "标定位置";
+}
+
+calibBtn.addEventListener("click", () => setCalibMode(!calibMode));
+
+function fillRectMm(rect, fill, stroke = null) {
+  const x = mapX(rect.x);
+  const y = mapY(rect.y);
+  const w = mmSize(rect.w);
+  const h = mmSize(rect.h);
+  ctx.fillStyle = fill;
+  ctx.fillRect(x, y, w, h);
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x, y, w, h);
+  }
+}
+
+function drawGrid() {
+  if (!gridToggle.checked) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  ctx.clip();
+  for (let mm = 100; mm < FIELD; mm += 100) {
+    const major = mm % 500 === 0;
+    ctx.strokeStyle = major ? COLORS.gridMajor : COLORS.gridMinor;
+    ctx.lineWidth = major ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.moveTo(mapX(mm), mapY(0));
+    ctx.lineTo(mapX(mm), mapY(FIELD));
+    ctx.moveTo(mapX(0), mapY(mm));
+    ctx.lineTo(mapX(FIELD), mapY(mm));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawCenterLines() {
+  ctx.save();
+  ctx.strokeStyle = COLORS.guide;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([18, 12, 3, 12]);
+  ctx.beginPath();
+  ctx.moveTo(mapX(1200), mapY(0));
+  ctx.lineTo(mapX(1200), mapY(FIELD));
+  ctx.moveTo(mapX(0), mapY(1200));
+  ctx.lineTo(mapX(FIELD), mapY(1200));
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawStationRing(x, y, label) {
+  const px = mapX(x);
+  const py = mapY(y);
+  ctx.save();
+  ctx.fillStyle = COLORS.ink;
+  ctx.beginPath();
+  ctx.arc(px, py, mmSize(47), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = COLORS.station;
+  ctx.beginPath();
+  ctx.arc(px, py, mmSize(22), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = COLORS.ink;
+  ctx.font = "700 20px 'Microsoft YaHei', sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, px, py + 1);
+  ctx.restore();
+}
+
+function drawRawArea() {
+  const raw = GEOMETRY.raw;
+  const cx = mapX(raw.x);
+  const cy = mapY(raw.y);
+  ctx.save();
+  ctx.fillStyle = COLORS.station;
+  ctx.strokeStyle = COLORS.ink;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, mmSize(raw.radius), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  for (const [dx, dy] of [[-38, -27], [38, -27], [0, 36]]) {
+    ctx.beginPath();
+    ctx.arc(mapX(raw.x + dx), mapY(raw.y + dy), mmSize(14), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBoxedText(text, x, y, options = {}) {
+  const {
+    align = "center",
+    baseline = "middle",
+    font = "28px 'Microsoft YaHei', sans-serif",
+    rotation = 0,
+    color = COLORS.ink,
+    background = "rgba(255, 255, 255, 0.88)",
+  } = options;
+  ctx.save();
+  ctx.translate(mapX(x), mapY(y));
+  ctx.rotate(rotation);
+  ctx.font = font;
+  ctx.textAlign = align;
+  ctx.textBaseline = baseline;
+  const metrics = ctx.measureText(text);
+  const height = 30;
+  let left = -metrics.width / 2 - 7;
+  if (align === "left") left = -7;
+  if (align === "right") left = -metrics.width - 7;
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(left, -19, metrics.width + 14, height + 8);
+  }
+  ctx.fillStyle = color;
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+function drawArrowHead(x, y, angle) {
+  const size = 9;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x - Math.cos(angle - 0.5) * size, y - Math.sin(angle - 0.5) * size);
+  ctx.lineTo(x - Math.cos(angle + 0.5) * size, y - Math.sin(angle + 0.5) * size);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawDimensionH(x1, x2, y, text) {
+  const px1 = mapX(x1);
+  const px2 = mapX(x2);
+  const py = mapY(y);
+  ctx.save();
+  ctx.strokeStyle = COLORS.dimension;
+  ctx.fillStyle = COLORS.dimension;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px1, py);
+  ctx.lineTo(px2, py);
+  ctx.stroke();
+  drawArrowHead(px1, py, Math.PI);
+  drawArrowHead(px2, py, 0);
+  ctx.font = "22px Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  const width = ctx.measureText(text).width + 12;
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect((px1 + px2 - width) / 2, py - 27, width, 25);
+  ctx.fillStyle = COLORS.dimension;
+  ctx.fillText(text, (px1 + px2) / 2, py - 3);
+  ctx.restore();
+}
+
+function drawDimensionV(x, y1, y2, text) {
+  const px = mapX(x);
+  const py1 = mapY(y1);
+  const py2 = mapY(y2);
+  ctx.save();
+  ctx.strokeStyle = COLORS.dimension;
+  ctx.fillStyle = COLORS.dimension;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px, py1);
+  ctx.lineTo(px, py2);
+  ctx.stroke();
+  drawArrowHead(px, py1, -Math.PI / 2);
+  drawArrowHead(px, py2, Math.PI / 2);
+  ctx.translate(px - 4, (py1 + py2) / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.font = "22px Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  const width = ctx.measureText(text).width + 12;
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect(-width / 2, -25, width, 25);
+  ctx.fillStyle = COLORS.dimension;
+  ctx.fillText(text, 0, -3);
+  ctx.restore();
+}
+
+function drawDimensions() {
+  if (!dimensionToggle.checked) return;
+  drawDimensionH(0, FIELD, FIELD + 118, "2400");
+  drawDimensionV(FIELD + 118, 0, FIELD, "2400");
+  drawDimensionH(2100, 2400, -74, "300");
+  drawDimensionV(2460, 0, 300, "300");
+  drawDimensionH(1000, 1400, 485, "400");
+  drawDimensionV(1945, 1000, 1400, "400");
+  drawDimensionH(550, 1000, 1050, "450");
+  drawDimensionV(505, 550, 1000, "450");
+  drawDimensionV(-58, 910, 1490, "580");
+  drawDimensionH(0, 150, 865, "150");
+  drawDimensionV(865, 2250, 2400, "150");
+  drawBoxedText("中心 x=1100~1300", 1200, -126, {
+    font: "20px 'Microsoft YaHei', sans-serif",
+    color: COLORS.dimension,
+    background: COLORS.paper,
+  });
+  drawBoxedText("y=1100~1300", 2370, 1015, {
+    align: "right",
+    font: "20px 'Microsoft YaHei', sans-serif",
+    color: COLORS.dimension,
+    background: COLORS.paper,
+  });
+}
+
+function drawField() {
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = COLORS.field;
+  ctx.fillRect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  for (const block of GEOMETRY.blocks) fillRectMm(block, COLORS.block, COLORS.blockBorder);
+  for (const start of GEOMETRY.starts) fillRectMm(start, COLORS.start);
+  fillRectMm(GEOMETRY.temporary, COLORS.station, "#b6b6b6");
+  fillRectMm(GEOMETRY.rough, COLORS.station, "#b6b6b6");
+  drawGrid();
+  drawCenterLines();
+  ctx.strokeStyle = COLORS.ink;
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  drawRawArea();
+  drawStationRing(75, 1050, "1");
+  drawStationRing(75, 1200, "2");
+  drawStationRing(75, 1350, "3");
+  drawStationRing(1050, 2325, "1");
+  drawStationRing(1200, 2325, "2");
+  drawStationRing(1350, 2325, "3");
+  const qr = GEOMETRY.qr;
+  ctx.fillStyle = COLORS.ink;
+  ctx.fillRect(mapX(qr.x) - mmSize(qr.w), mapY(qr.y - qr.h / 2), mmSize(qr.w), mmSize(qr.h));
+  drawBoxedText("原料区", 930, -34, { align: "right" });
+  drawBoxedText("启停区1", 2050, 350, { align: "right" });
+  drawBoxedText("启停区2", 2050, 2050, { align: "right" });
+  drawBoxedText("暂存区", 190, 1200, { rotation: -Math.PI / 2 });
+  drawBoxedText("粗加工区", 1200, 2190);
+  drawBoxedText("二维码板", 2335, 1200, { rotation: -Math.PI / 2 });
+  drawDimensions();
+}
+
+function drawCar() {
+  const px = mapX(car.x);
+  const py = mapY(car.y);
+  const heading = car.heading * Math.PI / 180;
+  const length = mmSize(ROBOT.length);
+  const width = mmSize(ROBOT.width);
+  const halfLength = length / 2;
+  const halfWidth = width / 2;
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(heading);
+  ctx.fillStyle = car.moving ? "#f05a3e" : "#20b84b";
+  ctx.strokeStyle = "#111";
+  ctx.lineWidth = 2;
+  ctx.fillRect(-halfLength, -halfWidth, length, width);
+  ctx.strokeRect(-halfLength, -halfWidth, length, width);
+  ctx.beginPath();
+  ctx.moveTo(halfLength + 18, 0);
+  ctx.lineTo(halfLength - 8, -15);
+  ctx.lineTo(halfLength - 8, 15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = car.moving ? "#f05a3e" : "#20b84b";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 5]);
+  ctx.beginPath();
+  ctx.arc(px, py, Math.hypot(halfLength, halfWidth) + 10, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTarget() {
+  if (!target) return;
+  const px = mapX(target.x);
+  const py = mapY(target.y);
+  ctx.save();
+  ctx.strokeStyle = "#e83120";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(px, py, 14, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(px - 9, py);
+  ctx.lineTo(px + 9, py);
+  ctx.moveTo(px, py - 9);
+  ctx.lineTo(px, py + 9);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawPointer() {
+  if (!pointer) return;
+  const px = mapX(pointer.x);
+  const py = mapY(pointer.y);
+  ctx.save();
+  ctx.strokeStyle = "rgba(24, 95, 190, 0.75)";
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([5, 5]);
+  ctx.beginPath();
+  ctx.moveTo(mapX(0), py);
+  ctx.lineTo(mapX(FIELD), py);
+  ctx.moveTo(px, mapY(0));
+  ctx.lineTo(px, mapY(FIELD));
+  ctx.stroke();
+  const text = `${Math.round(pointer.x)}, ${Math.round(pointer.y)}`;
+  ctx.font = "20px Arial, sans-serif";
+  const width = ctx.measureText(text).width + 16;
+  const boxX = Math.min(px + 10, mapX(FIELD) - width - 4);
+  const boxY = Math.max(py - 31, mapY(0) + 4);
+  ctx.fillStyle = "rgba(20, 24, 29, 0.86)";
+  ctx.fillRect(boxX, boxY, width, 27);
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, boxX + 8, boxY + 14);
+  ctx.restore();
+}
+
+function updateStatusText() {
+  document.getElementById("cx").textContent = Math.round(car.x);
+  document.getElementById("cy").textContent = Math.round(car.y);
+  document.getElementById("ch").textContent = Number(car.heading).toFixed(1);
+  const moveBadge = document.getElementById("movebadge");
+  moveBadge.textContent = car.moving ? "移动中" : "静止";
+  moveBadge.className = "badge" + (car.moving ? " ok" : "");
+  const conn = document.getElementById("conn");
+  conn.textContent = car.connected ? "已连接" : "未连接";
+  conn.className = "badge" + (car.connected ? " ok" : " err");
+}
+
+function draw() {
+  drawField();
+  drawTarget();
+  drawCar();
+  drawPointer();
+  updateStatusText();
+  requestAnimationFrame(draw);
+}
+
+async function pollStatus() {
+  try {
+    const response = await fetch(API + "/status");
+    const status = await response.json();
+    car.x = status.x;
+    car.y = status.y;
+    car.heading = status.heading_deg;
+    car.moving = status.moving;
+    car.connected = status.connected;
+  } catch (error) {
+    car.connected = false;
+  }
+}
+
+async function moveTo(tx, ty) {
+  if (!isInsideFence(tx, ty)) return;
+  document.getElementById("tx").textContent = Math.round(tx);
+  document.getElementById("ty").textContent = Math.round(ty);
+  try {
+    const response = await fetch(API + "/move", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tx, ty }),
+    });
+    const result = await response.json();
+    if (!result.ok && result.error) console.error("move error:", result.error);
+  } catch (error) {
+    console.error("move failed:", error);
+  }
+}
+
+async function calibrate(x, y) {
+  if (!isInsideFence(x, y)) return;
+  try {
+    const response = await fetch(API + "/calibrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ x, y }),
+    });
+    const result = await response.json();
+    if (result.ok) {
+      car.x = x;
+      car.y = y;
+    } else if (result.error) {
+      console.error("calibrate error:", result.error);
+    }
+  } catch (error) {
+    console.error("calibrate failed:", error);
+  }
+}
+
+function eventToFieldPoint(event) {
+  const rect = canvas.getBoundingClientRect();
+  const canvasX = (event.clientX - rect.left) / rect.width * canvas.width;
+  const canvasY = (event.clientY - rect.top) / rect.height * canvas.height;
+  const x = (canvasX - PADDING) / SCALE;
+  const y = (canvasY - PADDING) / SCALE;
+  if (!isInsideFence(x, y)) return null;
+  return { x, y };
+}
+
+canvas.addEventListener("pointermove", (event) => {
+  pointer = eventToFieldPoint(event);
+  document.getElementById("mx").textContent = pointer ? Math.round(pointer.x) : "--";
+  document.getElementById("my").textContent = pointer ? Math.round(pointer.y) : "--";
+});
+
+canvas.addEventListener("pointerleave", () => {
+  pointer = null;
+  document.getElementById("mx").textContent = "--";
+  document.getElementById("my").textContent = "--";
+});
+
+canvas.addEventListener("click", (event) => {
+  const point = eventToFieldPoint(event);
+  if (!point) return;
+  if (calibMode) {
+    calibrate(point.x, point.y);
+    setCalibMode(false);
+    return;
+  }
+  target = point;
+  moveTo(point.x, point.y);
+});
+
+setInterval(pollStatus, 500);
+requestAnimationFrame(draw);
+pollStatus();
+</script>
+</body>
+</html>
