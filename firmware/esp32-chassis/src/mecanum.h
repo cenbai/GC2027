@@ -51,6 +51,15 @@ bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
 // 原地完成相对转角。正值逆时针，负值顺时针，单位为度。
 bool mecanum_turn(int32_t omega_deg);
 
+// ── 到位跟踪（跑图 ARRIVED 上报用，docs/06 §4.3）────────────
+// 位置命令提交成功后调用：清空四轮 REACHED 标志并置 moving。
+// 每轮 ZDT 0x9F REACHED 事件置位；命令中零位移的轮视为立即到位。
+void mecanum_nav_arm(void);
+// 解除到位跟踪（如 STOP 中断移动时调用，避免残留标志误报），并清 moving。
+void mecanum_nav_disarm(void);
+// 全部四轮均已 REACHED（未 arm 或未完成返回 false）。返回 true 时清 moving。
+bool mecanum_nav_done(void);
+
 #ifdef __cplusplus
 }
 #endif

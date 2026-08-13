@@ -5,11 +5,13 @@
 
 固件承担全部底盘逻辑（里程计/地图换算/标定/目标移动），本桥只做：
 - 读串口状态帧（0xAA 0x0D 0xFE 0x05）→ /status JSON
+- 读到位事件帧（0xAA 0x0D 0xFE 0x09）→ /status JSON 的 last_arrived
 - HTTP 请求 → 组命令帧写串口
 
 接口：
-- GET  /status → {x, y, heading_deg, moving, connected}
+- GET  /status → {x, y, heading_deg, moving, connected, last_arrived}
 - POST /move   body {"tx": mm, "ty": mm} → 0xFE 0x07 MOVE_TO（地图目标点）
+- POST /turn   body {"heading_deg": deg} → 0xFE 0x08 TURN_TO（绝对航向，四点量化）
 - POST /calibrate body {"x": mm, "y": mm} → 0xFE 0x06 CALIBRATE（标定位置，不移动）
 - GET  /ping
 """
@@ -38,7 +40,7 @@ ser_lock = threading.Lock()
 
 
 def serial_reader():
-    """读 /dev/ttyACM0，解析状态帧 0xAA 0x0D 0xFE 0x05 [x][y][yaw][flags]。"""
+    """读 /dev/ttyACM0，解析状态帧 0xAA 0x0D 0xFE 0x05 与到位帧 0xAA 0x0D 0xFE 0x09。"""
     buf = b""
     while True:
         try:
@@ -53,7 +55,9 @@ def serial_reader():
             continue
         buf += d
         while True:
-            i = buf.find(b"\xAA\x0D\xFE\x05")
+            # 两种帧都是 15 字节，按最早出现的帧头切
+            i = min([j for j in (buf.find(b"\xAA\x0D\xFE\x05"),
+                                 buf.find(b"\xAA\x0D\xFE\x09")) if j >= 0] or [-1])
             if i < 0:
                 if len(buf) > 128:
                     buf = buf[-128:]
@@ -62,15 +66,28 @@ def serial_reader():
                 break
             f = buf[i:i + 15]
             buf = buf[i + 15:]
-            x, y = struct.unpack(">ii", f[4:12])
-            yaw_c = struct.unpack(">h", f[12:14])[0]
-            flags = f[14]
-            with state_lock:
-                odom["x"] = x
-                odom["y"] = y
-                odom["yaw_deg"] = yaw_c / 100.0
-                odom["moving"] = bool(flags & 0x01)
-                odom["connected"] = True
+            if f[3] == 0x05:  # 周期状态帧
+                x, y = struct.unpack(">ii", f[4:12])
+                yaw_c = struct.unpack(">h", f[12:14])[0]
+                flags = f[14]
+                with state_lock:
+                    odom["x"] = x
+                    odom["y"] = y
+                    odom["yaw_deg"] = yaw_c / 100.0
+                    odom["moving"] = bool(flags & 0x01)
+                    odom["connected"] = True
+            else:  # 0x09 到位事件帧 [reason][x_i32][y_i32][yaw_i16]
+                reason = f[4]
+                x, y = struct.unpack(">ii", f[5:13])
+                yaw_c = struct.unpack(">h", f[13:15])[0]
+                with state_lock:
+                    odom["last_arrived"] = {
+                        "reason": reason,
+                        "x": x,
+                        "y": y,
+                        "yaw_deg": yaw_c / 100.0,
+                        "at": time.time(),
+                    }
 
 
 def write_frame(payload):
@@ -109,7 +126,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"x": odom["x"], "y": odom["y"],
                             "heading_deg": odom["yaw_deg"],
                             "moving": odom["moving"],
-                            "connected": odom["connected"]})
+                            "connected": odom["connected"],
+                            "last_arrived": odom.get("last_arrived")})
         elif self.path.startswith("/ping"):
             self._json({"ok": True})
         else:
@@ -142,6 +160,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ok = write_frame(struct.pack(">BBiiH", 0xFE, 0x07, tx, ty, speed))
             self._json({"ok": ok, "tx": tx, "ty": ty, "speed": speed} if ok
+                       else {"error": "serial not connected"}, 200 if ok else 503)
+            return
+
+        if self.path.startswith("/turn"):
+            try:
+                heading_deg = float(body["heading_deg"])
+            except Exception:
+                self._json({"error": "bad body: {\"heading_deg\": deg}"}, 400)
+                return
+            c = int(round(heading_deg * 100))  # 0.01°
+            ok = write_frame(struct.pack(">BBi", 0xFE, 0x08, c))
+            self._json({"ok": ok, "heading_deg": heading_deg} if ok
                        else {"error": "serial not connected"}, 200 if ok else 503)
             return
 

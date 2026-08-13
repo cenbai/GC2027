@@ -19,6 +19,27 @@ void map_calibrate(int32_t map_x, int32_t map_y);
 // 移动到地图系目标点 (tx, ty)：换算成车体系相对位移后走位置模式。
 bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s);
 
+// 转向到地图系绝对航向 target_c（单位 0.01°）。目标取整到四态
+// （0/90/180/270°，见 docs/06 §4.2 四点量化），转到位后把航向基准
+// 锚定为该角度并重置 IMU 基准，吸收本轮转向残差。返回值只代表命令已提交。
+bool map_turn_to(int32_t target_c);
+
+// ── 到位上报（ARRIVED，docs/06 §三）─────────────────────────
+// 位置命令（MOVE/MOVE_TO/TURN/TURN_TO）提交成功后调用；到位后
+// （四轮 REACHED + 静止确认 MAP_NAV_SETTLE_MS）经回调上报。
+// reason：0=平移到位，1=转向到位；看门狗超时上报 reason=2。
+void map_nav_arm(uint8_t reason);
+// 解除到位跟踪（STOP 中断移动时调用，不触发上报）。
+void map_nav_disarm(void);
+// 立即上报 ARRIVED(reason)：零位移命令（已在目标点/目标角）无需动作，
+// 直接确认到位，避免宿主干等看门狗。
+void map_nav_report(uint8_t reason);
+
+// ARRIVED 上报回调（main 注册，负责把帧发到 USB 与 UART1）。
+// yaw_c 单位 0.01°。
+typedef void (*map_arrived_cb_t)(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
+void map_set_arrived_cb(map_arrived_cb_t cb);
+
 // 查询当前地图坐标与航向（heading 单位 0.01°，场地系 y 下视觉角）。
 void map_get(int32_t *mx, int32_t *my, int16_t *heading_c);
 

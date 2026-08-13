@@ -98,12 +98,22 @@
     <span>小车 (<b id="cx">--</b>, <b id="cy">--</b>) mm</span>
     <span>航向 <b id="ch">--</b>°</span>
     <span id="movebadge" class="badge">静止</span>
+    <span id="arrivedbadge" class="badge">--</span>
     <span>目标 (<b id="tx">--</b>, <b id="ty">--</b>) mm</span>
     <span>光标 (<b id="mx">--</b>, <b id="my">--</b>) mm</span>
     <span id="calibhint" style="display:none;color:#e9b922">标定中：拖动=移动小车 滚轮=旋转方向 松手=确认</span>
   </div>
   <div class="toolbar">
     <button id="calibBtn" type="button" aria-pressed="false" title="点击后在地图上选择小车当前位置">标定位置</button>
+    <span style="color:#565b62">|</span>
+    <button type="button" data-heading="0" title="原地转到朝右（0°）">→ 0°</button>
+    <button type="button" data-heading="90" title="原地转到朝下（90°）">↓ 90°</button>
+    <button type="button" data-heading="180" title="原地转到朝左（180°）">← 180°</button>
+    <button type="button" data-heading="270" title="原地转到朝上（270°）">↑ 270°</button>
+    <input id="headingInput" type="number" min="-180" max="360" step="1" value="0"
+      aria-label="转向目标角度" title="任意角度（取整到四态）"
+      style="width:64px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+    <button id="turnBtn" type="button" title="发送 TURN_TO（场地系绝对航向）">转向</button>
     <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
     <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
   </div>
@@ -163,8 +173,18 @@ const ROBOT = {
   width: 285,
 };
 
-// 位置指令不包含目标航向，使用车身半对角线保证任意航向都不会越过场地边界。
-const FENCE_MARGIN = Math.hypot(ROBOT.length / 2, ROBOT.width / 2);
+// 位置指令（MOVE_TO）不改变航向：目标点处机器人占用 = 中心在目标点、
+// 姿态为当前航向的矩形外接框。围栏按当前航向实时计算，而不是固定
+// 半对角线——否则贴边工位（暂存区 x<203、粗加工 y>2197、启停区、
+// 二维码板，见 docs/06 §2.2 停靠点表）全部点不了，也无法标定。
+function fenceMarginAt() {
+  const th = car.rawHeading * Math.PI / 180;
+  const c = Math.abs(Math.cos(th)), s = Math.abs(Math.sin(th));
+  return {
+    x: c * ROBOT.length / 2 + s * ROBOT.width / 2,
+    y: s * ROBOT.length / 2 + c * ROBOT.width / 2,
+  };
+}
 
 const canvas = document.getElementById("map");
 const ctx = canvas.getContext("2d");
@@ -189,9 +209,10 @@ function mapY(mm) { return PADDING + mm * SCALE; }
 function mmSize(mm) { return mm * SCALE; }
 
 function isInsideFence(x, y) {
+  const m = fenceMarginAt();
   return Number.isFinite(x) && Number.isFinite(y)
-    && x >= FENCE_MARGIN && x <= FIELD - FENCE_MARGIN
-    && y >= FENCE_MARGIN && y <= FIELD - FENCE_MARGIN;
+    && x >= m.x && x <= FIELD - m.x
+    && y >= m.y && y <= FIELD - m.y;
 }
 
 function setCalibMode(enabled) {
@@ -530,6 +551,16 @@ function updateStatusText() {
   const moveBadge = document.getElementById("movebadge");
   moveBadge.textContent = car.moving ? "移动中" : "静止";
   moveBadge.className = "badge" + (car.moving ? " ok" : "");
+  const arrivedBadge = document.getElementById("arrivedbadge");
+  if (car.lastArrived) {
+    const reasons = { 0: "平移到位", 1: "转向到位", 2: "超时" };
+    const a = car.lastArrived;
+    arrivedBadge.textContent = `${reasons[a.reason] || "到位"} (${Math.round(a.x)}, ${Math.round(a.y)}, ${Number(a.yaw_deg).toFixed(1)}°)`;
+    arrivedBadge.className = "badge ok";
+  } else {
+    arrivedBadge.textContent = "--";
+    arrivedBadge.className = "badge";
+  }
   const conn = document.getElementById("conn");
   conn.textContent = car.connected ? "已连接" : "未连接";
   conn.className = "badge" + (car.connected ? " ok" : " err");
@@ -550,6 +581,7 @@ async function pollStatus() {
     const status = await response.json();
     car.connected = status.connected;
     car.moving = status.moving;
+    car.lastArrived = status.last_arrived;
     if (overridePos) return; // 标定拖动中：位置/方向以本地为准
     car.x = status.x;
     car.y = status.y;
@@ -559,6 +591,28 @@ async function pollStatus() {
     car.connected = false;
   }
 }
+
+async function turnTo(headingDeg) {
+  const h = ((Number(headingDeg) % 360) + 360) % 360;
+  try {
+    const response = await fetch(API + "/turn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ heading_deg: h }),
+    });
+    const result = await response.json();
+    if (!result.ok && result.error) console.error("turn error:", result.error);
+  } catch (error) {
+    console.error("turn failed:", error);
+  }
+}
+
+document.querySelectorAll("[data-heading]").forEach((btn) => {
+  btn.addEventListener("click", () => turnTo(btn.dataset.heading));
+});
+document.getElementById("turnBtn").addEventListener("click", () => {
+  turnTo(document.getElementById("headingInput").value);
+});
 
 async function moveTo(tx, ty) {
   if (!isInsideFence(tx, ty)) return;

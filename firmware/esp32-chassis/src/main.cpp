@@ -68,6 +68,22 @@ static void uart_ack(uint8_t status, bool to_usb) {
     }
 }
 
+// ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
+// reason：0=平移到位 1=转向到位 2=看门狗超时。双通道：USB（MaixCAM 调试台）
+// + UART1（Luck Fox 决策核，跑图不轮询）。
+static void on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
+    uint8_t f[13] = {0xFE, 0x09, reason,
+                     (uint8_t)(x >> 24), (uint8_t)(x >> 16),
+                     (uint8_t)(x >> 8), (uint8_t)x,
+                     (uint8_t)(y >> 24), (uint8_t)(y >> 16),
+                     (uint8_t)(y >> 8), (uint8_t)y,
+                     (uint8_t)(yaw_c >> 8), (uint8_t)yaw_c};
+    Serial.write(0xAA);
+    Serial.write(sizeof f);
+    Serial.write(f, sizeof f);
+    uart_tx(f, sizeof f);
+}
+
 static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb);
 
 static void parser_timeout(cmd_parser_t *p) {
@@ -123,16 +139,22 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
 
     uint8_t sub = d[1];
     switch (sub) {
-    case 0x01: // MOVE [x_4B][y_4B][speed_2B]
+    case 0x01: // MOVE [x_4B][y_4B][speed_2B] —— 车体系相对平移
         if (len == 12) {
             const int32_t x = read_i32(&d[2]);
             const int32_t y = read_i32(&d[6]);
             const uint16_t speed = read_u16(&d[10]);
-            uart_ack(mecanum_move(x, y, speed) ? 1 : 0, from_usb);
+            const bool ok = mecanum_move(x, y, speed);
+            if (ok) {
+                if (x != 0 || y != 0) map_nav_arm(0);
+                else map_nav_report(0);  // 零位移：立即确认到位
+            }
+            uart_ack(ok ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
 
     case 0x02: // STOP
+        map_nav_disarm();  // 主动中断：不再期待 ARRIVED
         uart_ack(len == 2 && mecanum_stop() ? 1 : 0, from_usb);
         break;
 
@@ -141,10 +163,15 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         else uart_ack(0, from_usb);
         break;
 
-    case 0x04: // TURN [omega_deg_4B]
+    case 0x04: // TURN [omega_deg_4B] —— 车体系相对转角
         if (len == 6) {
             const int32_t omega = read_i32(&d[2]);
-            uart_ack(mecanum_turn(omega) ? 1 : 0, from_usb);
+            const bool ok = mecanum_turn(omega);
+            if (ok) {
+                if (omega != 0) map_nav_arm(1);
+                else map_nav_report(1);  // 零角：立即确认到位
+            }
+            uart_ack(ok ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
 
@@ -162,7 +189,22 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             const int32_t tx = read_i32(&d[2]);
             const int32_t ty = read_i32(&d[6]);
             const uint16_t speed = read_u16(&d[10]);
-            uart_ack(map_move_to(tx, ty, speed) ? 1 : 0, from_usb);
+            const bool ok = map_move_to(tx, ty, speed);
+            if (ok) {
+                int32_t mx, my;
+                int16_t yaw_c;
+                map_get(&mx, &my, &yaw_c);
+                if (tx != mx || ty != my) map_nav_arm(0);
+                else map_nav_report(0);  // 已在目标点：立即确认到位
+            }
+            uart_ack(ok ? 1 : 0, from_usb);
+        } else uart_ack(0, from_usb);
+        break;
+
+    case 0x08: // TURN_TO [target_deg_c_4B] —— 场地系绝对航向（0.01°），四点量化
+        if (len == 6) {
+            const int32_t target_c = read_i32(&d[2]);
+            uart_ack(map_turn_to(target_c) ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
 
@@ -239,6 +281,7 @@ void setup() {
     Serial.println(uart_tx_mutex != NULL ? "[U] UART1 OK" : "[U] UART mutex FAIL");
 
     zdt_set_event_callback(on_zdt_event);  // ACK/故障/状态打串口
+    map_set_arrived_cb(on_arrived);        // 跑图到位上报（USB + UART1）
 
     // CAN 初始化
     if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {

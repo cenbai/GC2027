@@ -129,6 +129,14 @@
 #define HEADING_IMU_TIMEOUT_MS 200  // IMU 数据超时阈值：超时冻结修正
 #endif
 
+// ── 跑图到位确认（map 导航状态机，见 docs/06-跑图方案.md §4.3）─
+#ifndef MAP_NAV_SETTLE_MS
+#define MAP_NAV_SETTLE_MS 150  // 四轮全部 REACHED 后再静止确认的时间（等机械/惯性停稳）
+#endif
+#ifndef MAP_NAV_WATCHDOG_MS
+#define MAP_NAV_WATCHDOG_MS 15000  // 位置命令到位看门狗：超时发 ARRIVED(timeout)，禁止宿主永久等待
+#endif
+
 // ── 里程计与状态回报（USB CDC 0xAA 帧）──────────────────────
 #ifndef ODOM_PERIOD_MS
 #define ODOM_PERIOD_MS 100  // 编码器读数 + 状态帧发送周期

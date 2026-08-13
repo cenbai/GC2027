@@ -13,6 +13,23 @@ static float   calib_map_x = 0.0f, calib_map_y = 0.0f;   // 标定位置（场�
 static float   calib_odom_x = 0.0f, calib_odom_y = 0.0f; // 标定时刻里程计（已翻转 y）
 static bool    calib_done = false;
 
+// 场地系航向基准角（度）：启动值为 MAP_HEADING_DEG，TURN_TO 到位后
+// 锚定为量化目标角（docs/06 §4.2）。位置换算始终按启动常量旋转
+// （里程计保持在启动朝向系），只有航向上报用此基准。
+static float   heading_origin_deg = MAP_HEADING_DEG;
+
+// ── 到位上报（ARRIVED）─────────────────────────────────────
+// 流程：位置命令提交(map_nav_arm) → 四轮 REACHED → 静止确认
+// MAP_NAV_SETTLE_MS → 回调上报 ARRIVED(reason)；看门狗防卡死。
+typedef enum { NAV_IDLE, NAV_MOVING, NAV_SETTLING } nav_state_t;
+static nav_state_t nav_state = NAV_IDLE;
+static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位
+static uint32_t nav_armed_ms = 0;
+static uint32_t nav_settle_ms = 0;
+static int32_t  nav_turn_target_c = 0;   // TURN_TO 量化目标角（0.01°）
+static bool     nav_turn_pending = false;
+static map_arrived_cb_t arrived_cb = NULL;
+
 static float wrap_pi(float angle) {
     while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
     while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
@@ -46,9 +63,9 @@ static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
     *my = calib_map_y + (oxf - calib_odom_x) * s + (oyf - calib_odom_y) * c;
 }
 
-// 场地系车头朝向角（度，y 下系视觉角）：启动角 - yaw_rel。
+// 场地系车头朝向角（度，y 下系视觉角）：基准角 - yaw_rel。
 static float map_heading_deg(const mecanum_odom_t *o) {
-    return MAP_HEADING_DEG - o->yaw_rel_rad * 180.0f / (float)M_PI;
+    return heading_origin_deg - o->yaw_rel_rad * 180.0f / (float)M_PI;
 }
 
 void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
@@ -75,6 +92,93 @@ bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     return mecanum_move(dx_body, dy_body, speed_mm_s);
 }
 
+// 航向取整到四态（0/90/180/270°，输入输出 0.01°）：§4.2 四点量化。
+static int32_t quantize_heading_c(int32_t c) {
+    c %= 36000;
+    if (c < 0) c += 36000;
+    return ((c + 4500) / 9000) % 4 * 9000;
+}
+
+bool map_turn_to(int32_t target_c) {
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    const int32_t q = quantize_heading_c(target_c);
+    const int32_t cur_c = (int32_t)lroundf(map_heading_deg(&o) * 100.0f);
+    int32_t delta_c = q - cur_c;                       // 取短程方向
+    while (delta_c > 18000) delta_c -= 36000;
+    while (delta_c <= -18000) delta_c += 36000;
+    const int32_t delta_deg = (int32_t)lroundf((float)delta_c / 100.0f);
+    if (delta_deg == 0) {
+        // 已在该四态附近（<0.5°）：不动作，锚定基准并立即确认到位。
+        heading_origin_deg = (float)q / 100.0f;
+        mecanum_reset_yaw_reference();
+        map_nav_report(1);
+        return true;
+    }
+    if (!mecanum_turn(delta_deg)) return false;        // 相对转角（度）
+    map_nav_arm(1);
+    nav_turn_pending = true;
+    nav_turn_target_c = q;
+    return true;
+}
+
+// ── 到位上报实现 ───────────────────────────────────────────
+void map_set_arrived_cb(map_arrived_cb_t cb) { arrived_cb = cb; }
+
+void map_nav_arm(uint8_t reason) {
+    nav_state = NAV_MOVING;
+    nav_reason = reason;
+    nav_turn_pending = false;
+    nav_armed_ms = millis();
+    mecanum_nav_arm();
+}
+
+void map_nav_disarm(void) {
+    nav_state = NAV_IDLE;
+    nav_turn_pending = false;
+    mecanum_nav_disarm();
+}
+
+static void map_nav_emit(uint8_t reason) {
+    if (arrived_cb == NULL) return;
+    int32_t mx, my;
+    int16_t yaw_c;
+    map_get(&mx, &my, &yaw_c);
+    arrived_cb(reason, mx, my, yaw_c);
+}
+
+void map_nav_report(uint8_t reason) { map_nav_emit(reason); }
+
+static void map_nav_tick(void) {
+    const uint32_t now = millis();
+    switch (nav_state) {
+    case NAV_IDLE:
+        break;
+    case NAV_MOVING:
+        if (mecanum_nav_done()) {
+            nav_state = NAV_SETTLING;
+            nav_settle_ms = now;
+        } else if (now - nav_armed_ms > MAP_NAV_WATCHDOG_MS) {
+            // 兜底：电机一直不到位（堵转/断连）也要上报，禁止宿主永久等待。
+            map_nav_emit(2);
+            map_nav_disarm();
+        }
+        break;
+    case NAV_SETTLING:
+        if (now - nav_settle_ms >= MAP_NAV_SETTLE_MS) {
+            if (nav_turn_pending) {
+                // 转向到位：航向基准锚定为量化目标角并重置 IMU 基准，
+                // 吸收本轮转向残差，下一段从干净航向出发（§4.2）。
+                heading_origin_deg = (float)nav_turn_target_c / 100.0f;
+                mecanum_reset_yaw_reference();
+            }
+            map_nav_emit(nav_reason);
+            map_nav_disarm();
+        }
+        break;
+    }
+}
+
 // 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]
 void map_tick(void) {
     static uint32_t last_ms = 0;
@@ -96,4 +200,6 @@ void map_tick(void) {
     f[12] = (uint8_t)(yaw_c >> 8); f[13] = (uint8_t)yaw_c;
     f[14] = o.moving ? 0x01 : 0x00;
     Serial.write(f, sizeof f);
+
+    map_nav_tick();  // 到位状态机（ARRIVED 上报）
 }
