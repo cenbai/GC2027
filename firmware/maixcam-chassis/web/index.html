@@ -100,6 +100,7 @@
     <span id="movebadge" class="badge">静止</span>
     <span>目标 (<b id="tx">--</b>, <b id="ty">--</b>) mm</span>
     <span>光标 (<b id="mx">--</b>, <b id="my">--</b>) mm</span>
+    <span id="calibhint" style="display:none;color:#e9b922">标定中：拖动=移动小车 滚轮=旋转方向 松手=确认</span>
   </div>
   <div class="toolbar">
     <button id="calibBtn" type="button" aria-pressed="false" title="点击后在地图上选择小车当前位置">标定位置</button>
@@ -171,10 +172,17 @@ const calibBtn = document.getElementById("calibBtn");
 const dimensionToggle = document.getElementById("dimensionToggle");
 const gridToggle = document.getElementById("gridToggle");
 
-let car = { x: 1200, y: 1200, heading: 0, moving: false, connected: false };
+let car = { x: 1200, y: 1200, heading: 0, rawHeading: 0, moving: false, connected: false };
+// headingOffset：网页侧方向补偿（度）。实机方向与 ESP32 上报方向不一致时，
+// 标定模式下用滚轮旋转图标对正，旋转量保存在 localStorage（key "hc"），
+// 此后显示方向 = ESP32 原始方向 + 补偿，无需改固件。
+let headingOffset = Number(localStorage.getItem("hc") || 0);
 let target = null;
 let pointer = null;
 let calibMode = false;
+// 标定拖动状态：overridePos 期间位置/方向以本地为准（不被 /status 轮询覆盖）
+let dragging = false;
+let overridePos = false;
 
 function mapX(mm) { return PADDING + mm * SCALE; }
 function mapY(mm) { return PADDING + mm * SCALE; }
@@ -191,6 +199,7 @@ function setCalibMode(enabled) {
   calibBtn.classList.toggle("active", enabled);
   calibBtn.setAttribute("aria-pressed", String(enabled));
   calibBtn.textContent = enabled ? "选择标定点" : "标定位置";
+  document.getElementById("calibhint").style.display = enabled ? "inline" : "none";
 }
 
 calibBtn.addEventListener("click", () => setCalibMode(!calibMode));
@@ -539,11 +548,13 @@ async function pollStatus() {
   try {
     const response = await fetch(API + "/status");
     const status = await response.json();
+    car.connected = status.connected;
+    car.moving = status.moving;
+    if (overridePos) return; // 标定拖动中：位置/方向以本地为准
     car.x = status.x;
     car.y = status.y;
-    car.heading = status.heading_deg;
-    car.moving = status.moving;
-    car.connected = status.connected;
+    car.rawHeading = status.heading_deg;
+    car.heading = status.heading_deg + headingOffset;
   } catch (error) {
     car.connected = false;
   }
@@ -600,6 +611,10 @@ canvas.addEventListener("pointermove", (event) => {
   pointer = eventToFieldPoint(event);
   document.getElementById("mx").textContent = pointer ? Math.round(pointer.x) : "--";
   document.getElementById("my").textContent = pointer ? Math.round(pointer.y) : "--";
+  if (calibMode && dragging && pointer) {
+    car.x = pointer.x;
+    car.y = pointer.y;
+  }
 });
 
 canvas.addEventListener("pointerleave", () => {
@@ -608,14 +623,39 @@ canvas.addEventListener("pointerleave", () => {
   document.getElementById("my").textContent = "--";
 });
 
-canvas.addEventListener("click", (event) => {
+// 标定模式：按下=小车跳到鼠标处开始拖动，拖动=跟随鼠标，松开=确认标定
+canvas.addEventListener("pointerdown", (event) => {
+  if (!calibMode) return;
   const point = eventToFieldPoint(event);
   if (!point) return;
-  if (calibMode) {
-    calibrate(point.x, point.y);
-    setCalibMode(false);
-    return;
-  }
+  dragging = true;
+  overridePos = true;
+  car.x = point.x;
+  car.y = point.y;
+});
+
+canvas.addEventListener("pointerup", (event) => {
+  if (!calibMode || !dragging) return;
+  dragging = false;
+  overridePos = false;
+  calibrate(Math.round(car.x), Math.round(car.y));
+  setCalibMode(false);
+});
+
+// 标定模式：滚轮旋转小车方向（顺时针/逆时针各 5°），补偿量持久化
+canvas.addEventListener("wheel", (event) => {
+  if (!calibMode) return;
+  event.preventDefault();
+  const step = event.deltaY > 0 ? -5 : 5;
+  headingOffset = (headingOffset + step + 360) % 360;
+  localStorage.setItem("hc", String(headingOffset));
+  car.heading = car.rawHeading + headingOffset;
+}, { passive: false });
+
+canvas.addEventListener("click", (event) => {
+  if (calibMode) return; // 标定交互由 pointerdown/up 处理
+  const point = eventToFieldPoint(event);
+  if (!point) return;
   target = point;
   moveTo(point.x, point.y);
 });
