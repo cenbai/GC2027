@@ -47,16 +47,16 @@ static void can_alert_task(void *pv) {
             g_tx_no_ack_cnt++;
         }
         if (alerts & TWAI_ALERT_ERR_PASS) {
-            printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+            Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
         }
         if (alerts & TWAI_ALERT_BUS_OFF) {
             twai_status_info_t info;
             if (twai_get_status_info(&info) == ESP_OK) {
-                printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
+                Serial.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
                        (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
                        (unsigned long)g_tx_no_ack_cnt);
             } else {
-                printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+                Serial.printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
             }
         }
     }
@@ -103,11 +103,11 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
         // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
         twai_status_info_t info;
         if (twai_get_status_info(&info) == ESP_OK) {
-            printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u\n",
+            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u\n",
                    (unsigned long)can_id, (int)err, (int)info.state,
                    (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter);
         } else {
-            printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
+            Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
                    (unsigned long)can_id, (int)err);
         }
     }

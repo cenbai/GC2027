@@ -128,18 +128,18 @@ static bool command2(zdt_addr_t addr, uint8_t function, uint8_t first, uint8_t s
 }
 static bool write_save_u8(zdt_addr_t addr, uint8_t function, uint8_t auxiliary,
                           bool save, uint8_t value) {
-    const uint8_t body[] = {auxiliary, save ? 1 : 0, value};
+    const uint8_t body[] = {auxiliary, (uint8_t)(save ? 1 : 0), value};
     return zdt_send_command(addr, function, body, sizeof(body));
 }
 static bool write_save_u16(zdt_addr_t addr, uint8_t function, uint8_t auxiliary,
                            bool save, uint16_t value) {
-    uint8_t body[4] = {auxiliary, save ? 1 : 0};
+    uint8_t body[4] = {auxiliary, (uint8_t)(save ? 1 : 0)};
     write_u16(&body[2], value);
     return zdt_send_command(addr, function, body, sizeof(body));
 }
 static bool write_save_u32(zdt_addr_t addr, uint8_t function, uint8_t auxiliary,
                            bool save, uint32_t value) {
-    uint8_t body[6] = {auxiliary, save ? 1 : 0};
+    uint8_t body[6] = {auxiliary, (uint8_t)(save ? 1 : 0)};
     write_u32(&body[2], value);
     return zdt_send_command(addr, function, body, sizeof(body));
 }
@@ -160,16 +160,16 @@ bool zdt_send_multi(const uint8_t *embedded_commands, uint16_t len) {
 }
 
 bool zdt_set_enable(zdt_addr_t addr, bool enable, bool sync) {
-    const uint8_t body[] = {0xAB, enable ? 1 : 0, sync ? 1 : 0};
+    const uint8_t body[] = {0xAB, (uint8_t)(enable ? 1 : 0), (uint8_t)(sync ? 1 : 0)};
     return zdt_send_command(addr, 0xF3, body, sizeof(body));
 }
-bool zdt_stop(zdt_addr_t addr, bool sync) { return command2(addr, 0xFE, 0x98, sync ? 1 : 0); }
+bool zdt_stop(zdt_addr_t addr, bool sync) { return command2(addr, 0xFE, 0x98, (uint8_t)(sync ? 1 : 0)); }
 bool zdt_sync_trigger(void) { return command1(0, 0xFF, 0x66); }
 
 bool zdt_set_speed(zdt_addr_t addr, zdt_direction_t direction,
                    uint16_t rpm, uint8_t acceleration, bool sync) {
     if (direction > ZDT_CCW || rpm > 3000) return false;
-    uint8_t body[] = {direction, 0, 0, acceleration, sync ? 1 : 0};
+    uint8_t body[] = {direction, 0, 0, acceleration, (uint8_t)(sync ? 1 : 0)};
     write_u16(&body[1], rpm);
     return zdt_send_command(addr, 0xF6, body, sizeof(body));
 }
@@ -177,7 +177,7 @@ bool zdt_set_speed(zdt_addr_t addr, zdt_direction_t direction,
 bool zdt_emm_move(zdt_addr_t addr, zdt_position_t position, uint16_t rpm,
                   uint8_t acceleration, zdt_position_mode_t mode, bool sync) {
     if (position.direction > ZDT_CCW || rpm > 3000 || mode > ZDT_POSITION_RELATIVE_CURRENT) return false;
-    uint8_t body[] = {position.direction, 0, 0, acceleration, 0, 0, 0, 0, mode, sync ? 1 : 0};
+    uint8_t body[] = {position.direction, 0, 0, acceleration, 0, 0, 0, 0, mode, (uint8_t)(sync ? 1 : 0)};
     write_u16(&body[1], rpm);
     write_u32(&body[4], position.pulses);
     return zdt_send_command(addr, 0xFD, body, sizeof(body));
@@ -193,7 +193,7 @@ bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
 bool zdt_set_fast_position_profile(zdt_addr_t addr,
                                    const zdt_fast_position_profile_t *profile) {
     if (profile == NULL || profile->rpm > 3000 || profile->mode > ZDT_POSITION_RELATIVE_CURRENT) return false;
-    uint8_t body[] = {0, 0, profile->acceleration, profile->mode, profile->sync ? 1 : 0};
+    uint8_t body[] = {0, 0, profile->acceleration, profile->mode, profile->sync ? (uint8_t)1 : (uint8_t)0};
     write_u16(body, profile->rpm);
     return zdt_send_command(addr, 0xF1, body, sizeof(body));
 }
@@ -202,20 +202,20 @@ bool zdt_fast_position(zdt_addr_t addr, int32_t pulses) {
     return zdt_send_command(addr, 0xFC, body, sizeof(body));
 }
 
-bool zdt_set_home_zero(zdt_addr_t addr, bool save) { return command2(addr, 0x93, 0x88, save ? 1 : 0); }
+bool zdt_set_home_zero(zdt_addr_t addr, bool save) { return command2(addr, 0x93, 0x88, (uint8_t)(save ? 1 : 0)); }
 bool zdt_start_home(zdt_addr_t addr, zdt_home_mode_t mode, bool sync) {
     if (mode > ZDT_HOME_RESTORE_POWER_LOSS) return false;
-    return command2(addr, 0x9A, mode, sync ? 1 : 0);
+    return command2(addr, 0x9A, mode, (uint8_t)(sync ? 1 : 0));
 }
 bool zdt_abort_home(zdt_addr_t addr) { return command1(addr, 0x9C, 0x48); }
 bool zdt_write_home_config(zdt_addr_t addr, const zdt_home_config_t *config, bool save) {
     if (config == NULL || config->mode > ZDT_HOME_RESTORE_POWER_LOSS ||
         config->direction > ZDT_CCW || config->rpm > 3000 || config->stall_rpm > 3000 ||
         config->stall_current_ma > 5000) return false;
-    uint8_t body[17] = {0xAE, save ? 1 : 0, config->mode, config->direction};
+    uint8_t body[17] = {0xAE, (uint8_t)(save ? 1 : 0), config->mode, config->direction};
     write_u16(&body[4], config->rpm); write_u32(&body[6], config->timeout_ms);
     write_u16(&body[10], config->stall_rpm); write_u16(&body[12], config->stall_current_ma);
-    write_u16(&body[14], config->stall_time_ms); body[16] = config->power_on_home ? 1 : 0;
+    write_u16(&body[14], config->stall_time_ms); body[16] = config->power_on_home ? (uint8_t)1 : (uint8_t)0;
     return zdt_send_command(addr, 0x4C, body, sizeof(body));
 }
 
@@ -262,7 +262,7 @@ bool zdt_set_microsteps(zdt_addr_t addr, uint16_t microsteps, bool save) {
     if (microsteps == 0 || microsteps > 256) return false;
     return write_save_u8(addr, 0x84, 0x8A, save, microsteps == 256 ? 0 : (uint8_t)microsteps);
 }
-bool zdt_set_power_loss_flag(zdt_addr_t addr, bool set) { return command1(addr, 0x50, set ? 1 : 0); }
+bool zdt_set_power_loss_flag(zdt_addr_t addr, bool set) { return command1(addr, 0x50, (uint8_t)(set ? 1 : 0)); }
 bool zdt_set_motor_type(zdt_addr_t addr, zdt_motor_type_t type, bool save) {
     return (type != ZDT_MOTOR_1P8_DEG && type != ZDT_MOTOR_0P9_DEG) ? false : write_save_u8(addr, 0xD7, 0x35, save, type);
 }
@@ -275,13 +275,13 @@ bool zdt_set_control_mode(zdt_addr_t addr, zdt_control_mode_t mode, bool save) {
 bool zdt_set_positive_direction(zdt_addr_t addr, zdt_direction_t direction, bool save) {
     return direction > ZDT_CCW ? false : write_save_u8(addr, 0xD4, 0x60, save, direction);
 }
-bool zdt_set_key_lock(zdt_addr_t addr, bool locked, bool save) { return write_save_u8(addr, 0xD0, 0xB3, save, locked ? 1 : 0); }
-bool zdt_set_speed_scale_tenth(zdt_addr_t addr, bool enabled, bool save) { return write_save_u8(addr, 0x4F, 0x71, save, enabled ? 1 : 0); }
+bool zdt_set_key_lock(zdt_addr_t addr, bool locked, bool save) { return write_save_u8(addr, 0xD0, 0xB3, save, (uint8_t)(locked ? 1 : 0)); }
+bool zdt_set_speed_scale_tenth(zdt_addr_t addr, bool enabled, bool save) { return write_save_u8(addr, 0x4F, 0x71, save, (uint8_t)(enabled ? 1 : 0)); }
 bool zdt_set_open_loop_current(zdt_addr_t addr, uint16_t ma, bool save) { return ma > 5000 ? false : write_save_u16(addr, 0x44, 0x33, save, ma); }
 bool zdt_set_stall_current_limit(zdt_addr_t addr, uint16_t ma, bool save) { return ma > 5000 ? false : write_save_u16(addr, 0x45, 0x66, save, ma); }
 bool zdt_write_pid(zdt_addr_t addr, const zdt_emm_pid_t *pid, bool save) {
     if (pid == NULL) return false;
-    uint8_t body[14] = {0xC3, save ? 1 : 0};
+    uint8_t body[14] = {0xC3, (uint8_t)(save ? 1 : 0)};
     write_u32(&body[2], pid->kp); write_u32(&body[6], pid->ki); write_u32(&body[10], pid->kd);
     return zdt_send_command(addr, 0x4A, body, sizeof(body));
 }
@@ -289,7 +289,7 @@ bool zdt_write_dmx_config(zdt_addr_t addr, const zdt_dmx_config_t *config, bool 
     if (config == NULL || config->total_channels == 0 || config->total_channels > 64 ||
         config->channels_per_motor < 1 || config->channels_per_motor > 2 || config->motion_mode > 1 ||
         config->single_speed_rpm == 0 || config->single_speed_rpm > 3000) return false;
-    uint8_t body[16] = {0x90, save ? 1 : 0};
+    uint8_t body[16] = {0x90, (uint8_t)(save ? 1 : 0)};
     write_u16(&body[2], config->total_channels); body[4] = config->channels_per_motor; body[5] = config->motion_mode;
     write_u16(&body[6], config->single_speed_rpm); write_u16(&body[8], config->acceleration);
     write_u16(&body[10], config->dual_speed_step_rpm); write_u32(&body[12], config->dual_position_step_raw);
@@ -298,7 +298,7 @@ bool zdt_write_dmx_config(zdt_addr_t addr, const zdt_dmx_config_t *config, bool 
 bool zdt_set_position_window(zdt_addr_t addr, uint16_t tenths_deg, bool save) { return write_save_u16(addr, 0xD1, 0x07, save, tenths_deg); }
 bool zdt_set_protection_thresholds(zdt_addr_t addr, const zdt_protection_thresholds_t *thresholds, bool save) {
     if (thresholds == NULL) return false;
-    uint8_t body[8] = {0x56, save ? 1 : 0};
+    uint8_t body[8] = {0x56, (uint8_t)(save ? 1 : 0)};
     write_u16(&body[2], thresholds->overtemperature_c); write_u16(&body[4], thresholds->overcurrent_ma); write_u16(&body[6], thresholds->detection_ms);
     return zdt_send_command(addr, 0xD3, body, sizeof(body));
 }
@@ -308,7 +308,7 @@ bool zdt_set_home_retreat(zdt_addr_t addr, uint16_t tenths_deg, bool save) { ret
 bool zdt_set_parameter_lock(zdt_addr_t addr, uint8_t level, bool save) { return level > 3 ? false : write_save_u8(addr, 0xD6, 0x4B, save, level); }
 bool zdt_set_autorun(zdt_addr_t addr, const zdt_emm_autorun_t *autorun) {
     if (autorun == NULL || autorun->direction > ZDT_CCW || autorun->rpm > 3000) return false;
-    uint8_t body[] = {0x1C, autorun->store ? 1 : 0, autorun->direction, 0, 0, autorun->acceleration, autorun->en_pin_start_stop ? 1 : 0};
+    uint8_t body[] = {0x1C, autorun->store ? (uint8_t)1 : (uint8_t)0, autorun->direction, 0, 0, autorun->acceleration, autorun->en_pin_start_stop ? (uint8_t)1 : (uint8_t)0};
     write_u16(&body[3], autorun->rpm);
     return zdt_send_command(addr, 0xF7, body, sizeof(body));
 }
@@ -320,9 +320,9 @@ bool zdt_write_configuration(zdt_addr_t addr, const zdt_emm_configuration_t *con
         config->open_loop_current_ma > 5000 || config->closed_loop_stall_current_ma > 5000 ||
         config->output_voltage_limit_raw > 5000 || config->stall_rpm > 3000 ||
         config->stall_current_ma > 5000 || config->address == 0) return false;
-    uint8_t body[30] = {0xD1, save ? 1 : 0, config->motor_type_raw, config->pulse_port_mode,
+    uint8_t body[30] = {0xD1, (uint8_t)(save ? 1 : 0), config->motor_type_raw, config->pulse_port_mode,
                         config->serial_port_mode, config->en_active_level, config->dir_active_level,
-                        config->microsteps_raw, config->microstep_interpolation ? 1 : 0, 0};
+                        config->microsteps_raw, config->microstep_interpolation ? (uint8_t)1 : (uint8_t)0, 0};
     write_u16(&body[10], config->open_loop_current_ma); write_u16(&body[12], config->closed_loop_stall_current_ma);
     write_u16(&body[14], config->output_voltage_limit_raw); body[16] = config->uart_baud_index;
     body[17] = config->can_baud_index; body[18] = config->address; body[19] = config->checksum_protocol;
@@ -390,7 +390,7 @@ static void dispatch_message(zdt_addr_t addr, const uint8_t *message, uint16_t l
     case 0x3D: if (body_len == 1) { event.type = ZDT_EVENT_IO_STATUS; event.value.flags = p[0]; emit(&event); return; } break;
     case 0x1A: if (body_len == 1) { event.type = ZDT_EVENT_OPTIONS; event.value.flags = p[0]; emit(&event); return; } break;
     case 0x3C: if (body_len == 2) { event.type = ZDT_EVENT_COMBINED_STATUS; event.value.combined_status.home = p[0]; event.value.combined_status.motor = p[1]; emit(&event); return; } break;
-    case 0x22: if (body_len == 15) { event.type = ZDT_EVENT_HOME_CONFIG; event.value.home_config.mode = p[0]; event.value.home_config.direction = p[1]; event.value.home_config.rpm = read_u16(&p[2]); event.value.home_config.timeout_ms = read_u32(&p[4]); event.value.home_config.stall_rpm = read_u16(&p[8]); event.value.home_config.stall_current_ma = read_u16(&p[10]); event.value.home_config.stall_time_ms = read_u16(&p[12]); event.value.home_config.power_on_home = p[14] != 0; emit(&event); return; } break;
+    case 0x22: if (body_len == 15) { event.type = ZDT_EVENT_HOME_CONFIG; event.value.home_config.mode = (zdt_home_mode_t)p[0]; event.value.home_config.direction = (zdt_direction_t)p[1]; event.value.home_config.rpm = read_u16(&p[2]); event.value.home_config.timeout_ms = read_u32(&p[4]); event.value.home_config.stall_rpm = read_u16(&p[8]); event.value.home_config.stall_current_ma = read_u16(&p[10]); event.value.home_config.stall_time_ms = read_u16(&p[12]); event.value.home_config.power_on_home = p[14] != 0; emit(&event); return; } break;
     case 0x21: if (body_len == 12) { event.type = ZDT_EVENT_PID; event.value.pid.kp = read_u32(p); event.value.pid.ki = read_u32(&p[4]); event.value.pid.kd = read_u32(&p[8]); emit(&event); return; } break;
     case 0x13: if (body_len == 6) { event.type = ZDT_EVENT_PROTECTION; event.value.protection.overtemperature_c = read_u16(p); event.value.protection.overcurrent_ma = read_u16(&p[2]); event.value.protection.detection_ms = read_u16(&p[4]); emit(&event); return; } break;
     case 0x49:

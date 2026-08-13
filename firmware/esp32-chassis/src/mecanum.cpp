@@ -1,6 +1,7 @@
 #include "mecanum.h"
 #include "mecanum_internal.h"
 #include "chassis_config.h"
+#include "imu.h"  // IMU 私有依赖：仅 mecanum 使用（架构约束）
 #include "zdt_motor.h"
 
 #include <Arduino.h>
@@ -65,10 +66,179 @@ static void stop_all_motors(void) {
     }
 }
 
-// 初始化：开机使能四台电机并逐台读 3A 状态自检。
+// ── 航向保持（速度方向保持）状态 ────────────────────────────
+// 速度模式下行驶时，用 IMU yaw 几何旋转 vx/vy 速度向量，
+// 让底盘全局移动方向保持起始航向（轨迹直线）。
+static bool   heading_active = false;
+static float  heading_yaw_target = 0.0f;  // 期望全局方向（锁存的起始 yaw）
+static float  heading_err_smooth = 0.0f;  // 低通后的航向误差（弧度）
+static uint32_t heading_last_frame_cnt = 0;  // IMU 新鲜度检测
+static uint32_t heading_last_frame_ms = 0;
+static bool   heading_imu_ok = true;
+
+// 角度回绕到 [-π, π]。
+static float wrap_pi(float angle) {
+    while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
+    while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
+    return angle;
+}
+
+// ── 里程计（编码器积分，ZDT 65536 counts/rev）───────────────
+// 坐标系：起始朝向系——启动锁存 IMU yaw 为 0 基准，+X = 启动时车头方向。
+// 位置精度受轮子打滑影响，方向由 IMU 航向修正补偿。
+static int32_t odom_x = 0, odom_y = 0;                    // mm
+static float   odom_yaw0 = 0.0f;                          // 启动锁存的 IMU yaw
+static bool    odom_yaw0_locked = false;
+static int32_t odom_wheel_prev[MECANUM_WHEEL_COUNT] = {0};
+static int32_t odom_wheel_delta[MECANUM_WHEEL_COUNT] = {0};
+static bool    odom_wheel_valid[MECANUM_WHEEL_COUNT] = {false};
+static bool    odom_wheel_pending[MECANUM_WHEEL_COUNT] = {false};
+static uint32_t odom_last_ms = 0;
+static bool    chassis_moving = false;                   // 状态帧 moving 标志
+
+static float odom_yaw_rel_rad(void) {
+    const imu_data_t *im = imu_get();
+    return odom_yaw0_locked ? wrap_pi(im->euler[2] - odom_yaw0) : 0.0f;
+}
+
+// 里程计数据查询（供 map 定位层换算使用）。
+void mecanum_get_odom(mecanum_odom_t *out) {
+    if (out == NULL) return;
+    out->x = odom_x;
+    out->y = odom_y;
+    out->yaw_rel_rad = odom_yaw_rel_rad();
+    out->moving = chassis_moving;
+}
+
+// 重置航向基准：以当前 IMU yaw 为 0 基准（标定位置时调用，此时 IMU 已稳定）。
+void mecanum_reset_yaw_reference(void) {
+    odom_yaw0 = imu_get()->euler[2];
+    odom_yaw0_locked = true;
+}
+
+// ZDT 事件转发：0x36 位置应答 → 四轮位移增量（带极性）。
+void mecanum_handle_zdt_event(const zdt_event_t *event) {
+    if (event == NULL || event->type != ZDT_EVENT_SIGNED_U32 ||
+        event->function != 0x36) return;
+    int idx = -1;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        if (motor_addrs[i] == event->addr) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    const int32_t counts = event->value.signed_u32.negative
+                           ? -(int32_t)event->value.signed_u32.magnitude
+                           : (int32_t)event->value.signed_u32.magnitude;
+    if (!odom_wheel_valid[idx]) {
+        odom_wheel_prev[idx] = counts;  // 首轮只设基准
+        odom_wheel_valid[idx] = true;
+        return;
+    }
+    odom_wheel_delta[idx] += counts - odom_wheel_prev[idx];
+    odom_wheel_prev[idx] = counts;
+    odom_wheel_pending[idx] = true;
+}
+
+// 里程计积分：四轮增量齐了才积分一次（麦轮正向运动学），
+// 位移按当前 IMU 航向旋转到起始朝向系。
+static void odom_integrate(void) {
+    float w[MECANUM_WHEEL_COUNT];
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        w[i] = (float)odom_wheel_delta[i] * ODOM_MM_PER_COUNT *
+               (float)motor_polarity[i];
+    }
+    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;
+    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;
+    const imu_data_t *im = imu_get();
+    const float yaw_rel = odom_yaw0_locked
+                          ? im->euler[2] - odom_yaw0 : 0.0f;
+    const float c = cosf(yaw_rel), s = sinf(yaw_rel);
+    odom_x += (int32_t)lroundf(dx * c - dy * s);
+    odom_y += (int32_t)lroundf(dx * s + dy * c);
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        odom_wheel_delta[i] = 0;
+        odom_wheel_pending[i] = false;
+    }
+}
+
+// 速度方向保持：把 (vx, vy) 旋转 α 弧度（大小不变），输出修正后的速度。
+static void heading_rotate(float vx, float vy, float alpha,
+                           float *out_vx, float *out_vy) {
+    const float c = cosf(alpha), s = sinf(alpha);
+    *out_vx = vx * c - vy * s;
+    *out_vy = vx * s + vy * c;
+}
+
+// 主循环周期入口：轮询 IMU + 维护航向状态 + 调试打印。
+// 替代原先 main.cpp 直接调用 imu_update/imu_get 的职责。
+bool mecanum_tick(void) {
+    imu_update();
+
+    const imu_data_t *im = imu_get();
+    const uint32_t now = millis();
+
+    // IMU 新鲜度检测：frame_cnt 不增长视为掉线，冻结修正。
+    if (im->frame_cnt != heading_last_frame_cnt) {
+        heading_last_frame_cnt = im->frame_cnt;
+        heading_last_frame_ms = now;
+        heading_imu_ok = true;
+    } else if (now - heading_last_frame_ms > HEADING_IMU_TIMEOUT_MS) {
+        if (heading_imu_ok) {
+            Serial.printf("[M] IMU timeout: heading hold frozen\n");
+            heading_imu_ok = false;
+        }
+    }
+
+    // 航向保持激活期间持续更新误差平滑（激活/解锁由 drive_velocity 管理）。
+    if (heading_active && heading_imu_ok) {
+        const float err_raw = wrap_pi(heading_yaw_target - im->euler[2]);
+        heading_err_smooth += HEADING_SMOOTH * (err_raw - heading_err_smooth);
+    }
+
+    static uint32_t last_log_ms = 0;
+    if (now - last_log_ms >= HEADING_LOG_MS) {
+        last_log_ms = now;
+        if (heading_active) {
+            Serial.printf("[M] HOLD yaw=%+.1f err=%+.1f comp=%+.1f\n",
+                   im->euler[2] * 180.0f / (float)M_PI,
+                   heading_err_smooth * 180.0f / (float)M_PI,
+                   heading_err_smooth * HEADING_KP * 180.0f / (float)M_PI);
+        }
+    }
+
+    // ── 里程计：周期读四轮编码器 → 积分 → 状态帧 ─────────────
+    if (now - odom_last_ms >= ODOM_PERIOD_MS) {
+        odom_last_ms = now;
+        // 首个 IMU 有效帧锁存航向基准（延迟到 frame_cnt>50 ≈ 2s，避开 IMU
+        // 上电初期输出未收敛的快速漂移段；标定命令也会重置该基准）
+        if (!odom_yaw0_locked && im->frame_cnt > 50) {
+            odom_yaw0 = im->euler[2];
+            odom_yaw0_locked = true;
+        }
+        // 四轮增量齐了才积分（上一轮应答）
+        bool all_pending = true;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+            if (!odom_wheel_valid[i] || !odom_wheel_pending[i]) {
+                all_pending = false;
+                break;
+            }
+        }
+        if (all_pending) odom_integrate();
+        // 发下一轮读命令
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+            zdt_read_position(motor_addrs[i]);
+        }
+        // 状态帧由 map 模块按同一周期发送（map_tick）
+    }
+    return true;
+}
+
+// 初始化：使能全部四台电机并逐台读 3A 状态自检。
 // 此前固件只在 Luckfox 发 ENABLE 命令时使能，上电后电机可能一直松轴；
 // 统一在开机时使能，自检结果经 [Z] 事件回调打印（使能=0 或堵转保护=1 即故障轮）。
 bool mecanum_init(void) {
+    imu_init();
+    heading_last_frame_ms = millis();
+    odom_last_ms = millis();
     bool ok = mecanum_enable();
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         zdt_read_motor_status(motor_addrs[i]);
@@ -181,11 +351,40 @@ bool mecanum_drive_velocity(int32_t vx_mm_s, int32_t vy_mm_s,
                             int32_t omega_deg_s) {
     // 全归零：平滑停止。用 sync=false 逐轮停，避免残留缓存。
     if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0) {
+        chassis_moving = false;
         bool ok = true;
         for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
             ok = zdt_stop(motor_addrs[i], false) && ok;
         }
         return ok;
+    }
+    chassis_moving = true;
+
+    // ── 航向保持（速度方向保持）──────────────────────────────
+    // 平移非零且用户无旋转意图时：锁存起始航向，行驶中几何旋转 vx/vy
+    // 速度向量，让底盘全局移动方向保持起始方向（轨迹直线）。
+    // 旋转方向：err = yaw_target - yaw，α = err×Kp——若实机发现偏航加剧，
+    // 说明 IMU yaw 正方向与预期相反，把 α 取反（或互换 R 矩阵符号）。
+    const float mag = sqrtf((float)vx_mm_s * vx_mm_s +
+                            (float)vy_mm_s * vy_mm_s);
+    const bool translating = mag > 10.0f;  // 低于 10mm/s 视为停车
+    const bool user_turning = abs(omega_deg_s) >= HEADING_ACTIVE_VTHETA_DEG_S;
+    if (translating && !user_turning && heading_imu_ok) {
+        if (!heading_active) {
+            heading_active = true;
+            heading_yaw_target = imu_get()->euler[2];
+            heading_err_smooth = 0.0f;
+        }
+        const float max_alpha = HEADING_MAX_COMP_DEG * (float)M_PI / 180.0f;
+        float comp = heading_err_smooth * HEADING_KP;
+        if (comp > max_alpha) comp = max_alpha;
+        else if (comp < -max_alpha) comp = -max_alpha;
+        float vx_f = 0.0f, vy_f = 0.0f;
+        heading_rotate((float)vx_mm_s, (float)vy_mm_s, comp, &vx_f, &vy_f);
+        vx_mm_s = (int32_t)lroundf(vx_f);
+        vy_mm_s = (int32_t)lroundf(vy_f);
+    } else {
+        heading_active = false;  // 停车 / 用户旋转 / IMU 失效 → 解锁
     }
 
     float wheel_mm_s[MECANUM_WHEEL_COUNT];

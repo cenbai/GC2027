@@ -1,0 +1,99 @@
+#include "map.h"
+#include "mecanum.h"
+#include "chassis_config.h"
+
+#include <Arduino.h>
+#include <math.h>
+
+// ── 标定基准 ───────────────────────────────────────────────
+// 里程计为起始朝向系（y 上右手系），场地系为 x 右 y 下、原点=场地左上角 (0,0)。
+// 换算：y 翻转 + 旋转 MAP_HEADING_DEG + 平移标定偏移。
+// 角度符号约定待实机验证（与航向保持相同：方向反了取反）。
+static float   calib_map_x = 0.0f, calib_map_y = 0.0f;   // 标定位置（场地系）
+static float   calib_odom_x = 0.0f, calib_odom_y = 0.0f; // 标定时刻里程计（已翻转 y）
+static bool    calib_done = false;
+
+static float wrap_pi(float angle) {
+    while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
+    while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
+    return angle;
+}
+
+void map_calibrate(int32_t map_x, int32_t map_y) {
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    calib_map_x = (float)map_x;
+    calib_map_y = (float)map_y;
+    calib_odom_x = (float)o.x;
+    calib_odom_y = -(float)o.y;
+    calib_done = true;
+    // 标定位置时同步重置航向基准（此时 IMU 已稳定），
+    // 避免启动初期锁存的漂移基准持续污染 yaw_rel。
+    mecanum_reset_yaw_reference();
+}
+
+// 里程计 → 场地系（未标定时为翻转后的里程计坐标）。
+static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
+    const float h = MAP_HEADING_DEG * (float)M_PI / 180.0f;
+    const float oxf = (float)o->x, oyf = -(float)o->y;
+    const float c = cosf(h), s = sinf(h);
+    if (!calib_done) {
+        *mx = oxf;
+        *my = oyf;
+        return;
+    }
+    *mx = calib_map_x + (oxf - calib_odom_x) * c - (oyf - calib_odom_y) * s;
+    *my = calib_map_y + (oxf - calib_odom_x) * s + (oyf - calib_odom_y) * c;
+}
+
+// 场地系车头朝向角（度，y 下系视觉角）：启动角 - yaw_rel。
+static float map_heading_deg(const mecanum_odom_t *o) {
+    return MAP_HEADING_DEG - o->yaw_rel_rad * 180.0f / (float)M_PI;
+}
+
+void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    float fx, fy;
+    odom_to_map(&o, &fx, &fy);
+    if (mx) *mx = (int32_t)lroundf(fx);
+    if (my) *my = (int32_t)lroundf(fy);
+    if (heading_c) *heading_c = (int16_t)lroundf(map_heading_deg(&o) * 100.0f);
+}
+
+bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    float mx, my;
+    odom_to_map(&o, &mx, &my);
+    const float dx_map = (float)tx - mx;
+    const float dy_map = (float)ty - my;
+    const float yaw_map = map_heading_deg(&o) * (float)M_PI / 180.0f;
+    const float c = cosf(-yaw_map), s = sinf(-yaw_map);
+    const int32_t dx_body = (int32_t)lroundf(dx_map * c - dy_map * s);
+    const int32_t dy_body = (int32_t)lroundf(dx_map * s + dy_map * c);
+    return mecanum_move(dx_body, dy_body, speed_mm_s);
+}
+
+// 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]
+void map_tick(void) {
+    static uint32_t last_ms = 0;
+    const uint32_t now = millis();
+    if (now - last_ms < ODOM_PERIOD_MS) return;
+    last_ms = now;
+
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    int32_t mx, my;
+    int16_t yaw_c;
+    map_get(&mx, &my, &yaw_c);
+
+    uint8_t f[15] = {0xAA, 0x0D, 0xFE, 0x05};
+    f[4]  = (uint8_t)(mx >> 24); f[5] = (uint8_t)(mx >> 16);
+    f[6]  = (uint8_t)(mx >> 8);  f[7] = (uint8_t)mx;
+    f[8]  = (uint8_t)(my >> 24); f[9] = (uint8_t)(my >> 16);
+    f[10] = (uint8_t)(my >> 8);  f[11] = (uint8_t)my;
+    f[12] = (uint8_t)(yaw_c >> 8); f[13] = (uint8_t)yaw_c;
+    f[14] = o.moving ? 0x01 : 0x00;
+    Serial.write(f, sizeof f);
+}

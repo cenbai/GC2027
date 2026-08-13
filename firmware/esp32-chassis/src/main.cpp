@@ -5,9 +5,9 @@
 #include "can.h"
 #include "zdt_motor.h"
 #include "mecanum.h"
+#include "map.h"
 #include "xbox_controller.h"
 #include "display_task.h"
-#include "imu.h"
 
 // ── 引脚 ───────────────────────────────────────────────────
 #define UART_RX_PIN  18
@@ -19,7 +19,6 @@
 #define UART_BAUD_RATE 115200
 #define CAN_BAUD_KBPS 500
 #define STATUS_REFRESH_MS 1000      // 屏幕状态页刷新周期
-#define IMU_LOG_MS 1000             // IMU 状态串口打印周期
 #define BOOT_STATUS_DELAY_MS 2500   // 开机后切到状态页的延时
 #define MOTOR_POLL_MS 5000          // 电机健康巡检周期（重读 3A 状态）
 #define CAN_RECOVER_MS 1000         // CAN 总线 BUS-OFF 快速恢复检查周期
@@ -28,14 +27,18 @@
 // ── 统计（用于屏幕状态页）─────────────────────────────────
 static volatile uint32_t uart_frame_cnt = 0, can_rx_cnt = 0;
 
-// ── UART 帧解析状态机 ─────────────────────────────────────
+// ── UART/USB 帧解析状态机（Serial1 + USB CDC 共用协议）────
 // 协议格式：0xAA <len 1B> <payload len B>，payload[0]=0xFE 为命令帧。
-enum { ST_HDR, ST_LEN, ST_DAT } st = ST_HDR;
+// USB CDC（Serial）供 MaixCAM 遥控链路使用，ACK 回源通道区分。
+enum { ST_HDR, ST_LEN, ST_DAT };
 static const uint8_t UART_MAX_PAYLOAD = 32;
-static uint8_t flen = 0, fdata[UART_MAX_PAYLOAD];
-static int fidx = 0;
-static uint32_t last_byte_ms = 0;
 static const uint32_t UART_FRAME_TIMEOUT_MS = 50;
+typedef struct {
+    uint8_t st; uint8_t flen; uint8_t fdata[UART_MAX_PAYLOAD];
+    int fidx; uint32_t last_byte_ms;
+} cmd_parser_t;
+static cmd_parser_t uart1_p = {ST_HDR, 0, {0}, 0, 0};
+static cmd_parser_t usb_p = {ST_HDR, 0, {0}, 0, 0};
 static SemaphoreHandle_t uart_tx_mutex = NULL;
 static uint32_t last_dspy_ms = 0;
 
@@ -52,9 +55,43 @@ static void uart_tx(const uint8_t *d, uint8_t len) {
 
     if (uart_tx_mutex != NULL) xSemaphoreGive(uart_tx_mutex);
 }
-static void uart_ack(uint8_t status) {
+
+// ACK 回源通道：USB 命令的 ACK 回 USB（MaixCAM 遥控），UART 命令回 UART1。
+static void uart_ack(uint8_t status, bool to_usb) {
     uint8_t buf[2] = {0x01, status};
-    uart_tx(buf, 2);
+    if (to_usb) {
+        Serial.write(0xAA);
+        Serial.write(2);
+        Serial.write(buf, 2);
+    } else {
+        uart_tx(buf, 2);
+    }
+}
+
+static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb);
+
+static void parser_timeout(cmd_parser_t *p) {
+    if (p->st != ST_HDR && millis() - p->last_byte_ms > UART_FRAME_TIMEOUT_MS) {
+        p->st = ST_HDR;
+        p->fidx = 0;
+    }
+}
+
+static void feed_parser(cmd_parser_t *p, uint8_t b, bool from_usb) {
+    p->last_byte_ms = millis();
+    switch (p->st) {
+    case ST_HDR: if (b == 0xAA) p->st = ST_LEN; break;
+    case ST_LEN:
+        if (b >= 1 && b <= UART_MAX_PAYLOAD) { p->flen = b; p->fidx = 0; p->st = ST_DAT; }
+        else p->st = ST_HDR; break;
+    case ST_DAT:
+        p->fdata[p->fidx++] = b;
+        if (p->fidx >= p->flen) {
+            handle_uart_cmd(p->fdata, p->flen, from_usb);
+            p->st = ST_HDR;
+        }
+        break;
+    }
 }
 
 static int32_t read_i32(const uint8_t *p) {
@@ -77,9 +114,9 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 }
 
 // ── UART 命令分发 ─────────────────────────────────────────
-static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
+static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
     if (len < 2 || d[0] != 0xFE) {
-        uart_ack(0);
+        uart_ack(0, from_usb);
         return;
     }
     uart_frame_cnt++;
@@ -91,24 +128,42 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const int32_t x = read_i32(&d[2]);
             const int32_t y = read_i32(&d[6]);
             const uint16_t speed = read_u16(&d[10]);
-            uart_ack(mecanum_move(x, y, speed) ? 1 : 0);
-        } else uart_ack(0);
+            uart_ack(mecanum_move(x, y, speed) ? 1 : 0, from_usb);
+        } else uart_ack(0, from_usb);
         break;
 
     case 0x02: // STOP
-        uart_ack(len == 2 && mecanum_stop() ? 1 : 0);
+        uart_ack(len == 2 && mecanum_stop() ? 1 : 0, from_usb);
         break;
 
     case 0x03: // ENABLE [1]
-        if (len == 3 && d[2] == 1) uart_ack(mecanum_enable() ? 1 : 0);
-        else uart_ack(0);
+        if (len == 3 && d[2] == 1) uart_ack(mecanum_enable() ? 1 : 0, from_usb);
+        else uart_ack(0, from_usb);
         break;
 
     case 0x04: // TURN [omega_deg_4B]
         if (len == 6) {
             const int32_t omega = read_i32(&d[2]);
-            uart_ack(mecanum_turn(omega) ? 1 : 0);
-        } else uart_ack(0);
+            uart_ack(mecanum_turn(omega) ? 1 : 0, from_usb);
+        } else uart_ack(0, from_usb);
+        break;
+
+    case 0x06: // CALIBRATE [map_x_4B][map_y_4B] —— 标定位置，不触发移动
+        if (len == 10) {
+            const int32_t cx = read_i32(&d[2]);
+            const int32_t cy = read_i32(&d[6]);
+            map_calibrate(cx, cy);
+            uart_ack(1, from_usb);
+        } else uart_ack(0, from_usb);
+        break;
+
+    case 0x07: // MOVE_TO [tx_4B][ty_4B][speed_2B] —— 移动到地图目标点
+        if (len == 12) {
+            const int32_t tx = read_i32(&d[2]);
+            const int32_t ty = read_i32(&d[6]);
+            const uint16_t speed = read_u16(&d[10]);
+            uart_ack(map_move_to(tx, ty, speed) ? 1 : 0, from_usb);
+        } else uart_ack(0, from_usb);
         break;
 
     case 0x10: { // RAW_TO_ADDR [addr][data...]
@@ -116,13 +171,13 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         if (can_len >= 1 && can_len <= 8 && d[2] != 0) {
             const bool ok = can_send(((uint32_t)d[2]) << 8,
                                      &d[3], can_len, true);
-            uart_ack(ok ? 1 : 0);
-        } else uart_ack(0);
+            uart_ack(ok ? 1 : 0, from_usb);
+        } else uart_ack(0, from_usb);
         break;
     }
 
     default:
-        uart_ack(0);
+        uart_ack(0, from_usb);
     }
 }
 
@@ -131,6 +186,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
 // 电机 ACK、堵转保护、使能状态全部不可见。这里把关键事件打到串口。
 static void on_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
+    mecanum_handle_zdt_event(event);  // 里程计：0x36 位置应答积分
     switch (event->type) {
     case ZDT_EVENT_ACK:
         Serial.printf("[Z] A%u ACK func=0x%02X\n", event->addr, event->function);
@@ -157,6 +213,14 @@ static void on_zdt_event(const zdt_event_t *event) {
                       event->value.flags & 0x08 ? 1 : 0,
                       event->value.flags & 0x80 ? 1 : 0);
         break;
+    case ZDT_EVENT_CONFIGURATION: {
+        // 诊断：打印方向有效电平，定位"3号电机方向反"根因
+        const zdt_emm_configuration_t *cfg = &event->value.configuration;
+        Serial.printf("[Z] A%u CFG dir_active=%u addr=%u micro=%u can_baud=%u\n",
+                      event->addr, cfg->dir_active_level, cfg->address,
+                      cfg->microsteps_raw, cfg->can_baud_index);
+        break;
+    }
     default:
         Serial.printf("[Z] A%u EVENT=%d func=0x%02X\n",
                       event->addr, (int)event->type, event->function);
@@ -171,7 +235,7 @@ void setup() {
 
     Serial1.begin(UART_BAUD_RATE, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
     uart_tx_mutex = xSemaphoreCreateMutex();
-    last_byte_ms = millis();
+    uart1_p.last_byte_ms = usb_p.last_byte_ms = millis();
     Serial.println(uart_tx_mutex != NULL ? "[U] UART1 OK" : "[U] UART mutex FAIL");
 
     zdt_set_event_callback(on_zdt_event);  // ACK/故障/状态打串口
@@ -200,7 +264,7 @@ void setup() {
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
     Serial.println("[D] Display task started");
 
-    imu_init();
+    // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     Serial.println("Ready.");
 }
@@ -221,25 +285,12 @@ void loop() {
         display_show_status(l1, l2);
     }
 
-    if (st != ST_HDR && millis() - last_byte_ms > UART_FRAME_TIMEOUT_MS) {
-        st = ST_HDR;
-        fidx = 0;
-    }
+    parser_timeout(&uart1_p);
+    parser_timeout(&usb_p);
 
-    while (Serial1.available()) {
-        uint8_t b = Serial1.read();
-        last_byte_ms = millis();
-        switch (st) {
-        case ST_HDR: if (b == 0xAA) st = ST_LEN; break;
-        case ST_LEN:
-            if (b >= 1 && b <= UART_MAX_PAYLOAD) { flen = b; fidx = 0; st = ST_DAT; }
-            else st = ST_HDR; break;
-        case ST_DAT:
-            fdata[fidx++] = b;
-            if (fidx >= flen) { handle_uart_cmd(fdata, flen); st = ST_HDR; }
-            break;
-        }
-    }
+    while (Serial1.available()) feed_parser(&uart1_p, Serial1.read(), false);
+    while (Serial.available()) feed_parser(&usb_p, Serial.read(), true);
+
     xbox_controller_update();
 
     // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
@@ -264,17 +315,8 @@ void loop() {
         }
     }
 
-    imu_update();
-    static uint32_t last_imu_ms = 0;
-    if (millis() - last_imu_ms >= IMU_LOG_MS) {
-        last_imu_ms = millis();
-        const imu_data_t *im = imu_get();
-        const float rd = 180.0f / 3.14159265f;
-        Serial.printf("[I] R%+.1f P%+.1f Y%+.1f A%.2f/%.2f/%.2f F%lu B%lu\n",
-                      im->euler[0] * rd, im->euler[1] * rd, im->euler[2] * rd,
-                      im->acc[0], im->acc[1], im->acc[2],
-                      (unsigned long)im->frame_cnt, (unsigned long)im->bad_cnt);
-    }
+    mecanum_tick();  // IMU 轮询 + 航向保持 + 里程计（IMU 归 mecanum 私有）
+    map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
 
     delay(1);
 }

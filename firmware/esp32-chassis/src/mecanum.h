@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "zdt_motor.h"  // 事件回调接口用 zdt_event_t
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,6 +16,27 @@ extern "C" {
 // 初始化：使能全部四轮电机（锁轴），并逐台读 3A 状态标志自检。
 // 自检结果经 zdt 事件回调打印（使能=0 或堵转保护=1 即故障轮）。
 bool mecanum_init(void);
+
+// 主循环周期入口：轮询 IMU 并维护航向保持状态（IMU 为 mecanum 私有依赖，
+// 外部一律通过本函数获取 IMU 数据流，不得直接 include imu.h）。
+bool mecanum_tick(void);
+
+// ZDT 事件转发入口：main 的事件回调把电机事件转给本函数，
+// 里程计用 0x36 位置应答积分四轮位移。
+void mecanum_handle_zdt_event(const zdt_event_t *event);
+
+// ── 里程计数据（供 map 定位层换算使用）──────────────────────
+// x/y：起始朝向系 mm（启动位置为原点、启动车头为 +X，y 上右手系）
+// yaw_rel_rad：相对启动航向（弧度，逆时针正）
+typedef struct {
+    int32_t x, y;
+    float yaw_rel_rad;
+    bool moving;
+} mecanum_odom_t;
+void mecanum_get_odom(mecanum_odom_t *out);
+
+// 重置航向基准：以当前 IMU yaw 为 0 基准（map 标定位置时调用）。
+void mecanum_reset_yaw_reference(void);
 
 // 使能全部四轮电机（锁轴）。停用用 mecanum_stop()。
 bool mecanum_enable(void);
