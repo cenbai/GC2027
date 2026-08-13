@@ -48,9 +48,13 @@ class DetectOnly(Component):
             self._disp_w = self._disp_h = 0
         try:
             self._touch_ts = touchscreen.TouchScreen()
-        except Exception:
+            print(f"[detect] touchscreen OK (disp {self._disp_w}x{self._disp_h})",
+                  flush=True)
+        except Exception as exc:
+            print(f"[detect] touchscreen 初始化失败: {exc!r}", flush=True)
             self._touch_ts = None
         self._touch_was_pressed = False
+        self._touch_debug = False
 
     def step(self, bus):
         if self._cam is None:
@@ -100,7 +104,12 @@ class DetectOnly(Component):
         if self._touch_ts is None or self._disp_w == 0:
             return
         try:
+            if not self._touch_ts.available(0):
+                return
             x, y, pressed = self._touch_ts.read()
+            if pressed and not self._touch_debug:
+                print(f"[detect] touch x={x} y={y} pressed={pressed}", flush=True)
+                self._touch_debug = True
             if pressed:
                 self._touch_was_pressed = True
             elif self._touch_was_pressed:
@@ -108,6 +117,7 @@ class DetectOnly(Component):
                 # 触控坐标（屏幕）-> 图像坐标
                 ix = int(x * self._w / self._disp_w)
                 iy = int(y * self._h / self._disp_h)
+                print(f"[detect] release ({ix},{iy}) btn=({self.BTN_X},{self.BTN_Y},{self.BTN_W},{self.BTN_H})", flush=True)
                 if (self.BTN_X <= ix <= self.BTN_X + self.BTN_W
                         and self.BTN_Y <= iy <= self.BTN_Y + self.BTN_H):
                     print("[detect] 退出按钮点击", flush=True)
