@@ -70,7 +70,7 @@ static void uart_ack(uint8_t status, bool to_usb) {
 
 // ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
 // reason：0=平移到位 1=转向到位 2=看门狗超时。双通道：USB（MaixCAM 调试台）
-// + UART1（Luck Fox 决策核，跑图不轮询）。
+// + UART1（MaixCAM 决策核备用链路，跑图不轮询；主链路 USB CDC）。
 static void on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
     uint8_t f[13] = {0xFE, 0x09, reason,
                      (uint8_t)(x >> 24), (uint8_t)(x >> 16),
@@ -293,7 +293,7 @@ void setup() {
     }
 
     // 开机初始化：使能四台电机 + 逐台读 3A 状态自检（结果经 [Z] 回调打印）。
-    // 此前固件只在 Luckfox 发 ENABLE 命令时使能，上电后电机可能一直松轴。
+    // 此前固件只在收到上位机 ENABLE 命令时使能，上电后电机可能一直松轴。
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
 
