@@ -26,7 +26,8 @@ bool mecanum_tick(void);
 void mecanum_handle_zdt_event(const zdt_event_t *event);
 
 // ── 里程计数据（供 map 定位层换算使用）──────────────────────
-// x/y：起始朝向系 mm（启动位置为原点、启动车头为 +X，y 上右手系）
+// x/y：起始朝向车体系 mm（启动位置为原点；+X=车头方向，+Y=车体左侧，
+//      不是全局"y 上"系——map 层换算时按车体系旋转到场地系，勿再翻转 y）
 // yaw_rel_rad：相对启动航向（弧度，逆时针正）
 typedef struct {
     int32_t x, y;
@@ -53,7 +54,9 @@ bool mecanum_turn(int32_t omega_deg);
 
 // ── 到位跟踪（跑图 ARRIVED 上报用，docs/06 §4.3）────────────
 // 位置命令提交成功后调用：清空四轮 REACHED 标志并置 moving。
-// 每轮 ZDT 0x9F REACHED 事件置位；命令中零位移的轮视为立即到位。
+// 置位来源：0x9F REACHED 事件 + 3A 电机状态应答 bit1 到位标志
+// （nav 期间每 100ms 轮询；Emm 固件位置模式不回 0x9F，轮询是主判据）；
+// 命令中零位移的轮视为立即到位。
 void mecanum_nav_arm(void);
 // 解除到位跟踪（如 STOP 中断移动时调用，避免残留标志误报），并清 moving。
 void mecanum_nav_disarm(void);

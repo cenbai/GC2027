@@ -6,11 +6,14 @@
 #include <math.h>
 
 // ── 标定基准 ───────────────────────────────────────────────
-// 里程计为起始朝向系（y 上右手系），场地系为 x 右 y 下、原点=场地左上角 (0,0)。
-// 换算：y 翻转 + 旋转 MAP_HEADING_DEG + 平移标定偏移。
+// 里程计为起始朝向车体系（+X=车头方向、+Y=车体左侧，见 mecanum.h），
+// 场地系为 x 右 y 下、原点=场地左上角 (0,0)。
+// 换算：旋转 MAP_HEADING_DEG + 平移标定偏移（**不翻转 y**——odom 的
+// +Y 是车体左侧，不是全局"y 上"；旋转矩阵已处理方向，实机验证过
+// 再翻转 y 会把"车体左移"镜像成"右移"，表现为地图显示方向与实际相反）。
 // 角度符号约定待实机验证（与航向保持相同：方向反了取反）。
 static float   calib_map_x = 0.0f, calib_map_y = 0.0f;   // 标定位置（场地系）
-static float   calib_odom_x = 0.0f, calib_odom_y = 0.0f; // 标定时刻里程计（已翻转 y）
+static float   calib_odom_x = 0.0f, calib_odom_y = 0.0f; // 标定时刻里程计（车体系）
 static bool    calib_done = false;
 
 // 场地系航向基准角（度）：启动值为 MAP_HEADING_DEG，TURN_TO 到位后
@@ -42,17 +45,19 @@ void map_calibrate(int32_t map_x, int32_t map_y) {
     calib_map_x = (float)map_x;
     calib_map_y = (float)map_y;
     calib_odom_x = (float)o.x;
-    calib_odom_y = -(float)o.y;
+    calib_odom_y = (float)o.y;   // 车体系，不翻转（见文件头注释）
     calib_done = true;
     // 标定位置时同步重置航向基准（此时 IMU 已稳定），
     // 避免启动初期锁存的漂移基准持续污染 yaw_rel。
     mecanum_reset_yaw_reference();
 }
 
-// 里程计 → 场地系（未标定时为翻转后的里程计坐标）。
+// 里程计（车体系）→ 场地系：R(MAP_HEADING_DEG)·(ox, oy) + 标定偏移。
+// 注意不翻转 y：odom +Y = 车体左侧，旋转矩阵处理方向（见文件头注释）。
+// 未标定时直接输出车体系坐标（参考系未定，仅调试用）。
 static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
     const float h = MAP_HEADING_DEG * (float)M_PI / 180.0f;
-    const float oxf = (float)o->x, oyf = -(float)o->y;
+    const float oxf = (float)o->x, oyf = (float)o->y;
     const float c = cosf(h), s = sinf(h);
     if (!calib_done) {
         *mx = oxf;

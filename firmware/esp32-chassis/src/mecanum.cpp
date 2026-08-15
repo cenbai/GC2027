@@ -132,12 +132,20 @@ static int wheel_index_of(zdt_addr_t addr) {
 }
 
 // ZDT 事件转发：0x36 位置应答 → 四轮位移增量（带极性）；
-// 0x9F REACHED → 置位到位跟踪标志（跑图 ARRIVED 用）。
+// 到位跟踪（跑图 ARRIVED 用）两个置位来源：
+//   1) 0x9F REACHED 事件（部分固件/命令会主动上报）
+//   2) 3A 电机状态应答的 bit1 到位标志（nav 期间轮询，官方例程 S_FLAG 同款做法，
+//      实机证实 Emm 固件位置模式完成后不回 0x9F，见 docs/06 §4.3）
 void mecanum_handle_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
     if (event->type == ZDT_EVENT_REACHED) {
         const int idx = wheel_index_of(event->addr);
         if (idx >= 0) nav_reached[idx] = true;
+        return;
+    }
+    if (event->type == ZDT_EVENT_MOTOR_STATUS) {
+        const int idx = wheel_index_of(event->addr);
+        if (idx >= 0 && (event->value.flags & 0x02)) nav_reached[idx] = true;
         return;
     }
     if (event->type != ZDT_EVENT_SIGNED_U32 ||
@@ -245,6 +253,13 @@ bool mecanum_tick(void) {
         // 发下一轮读命令
         for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
             zdt_read_position(motor_addrs[i]);
+        }
+        // 到位跟踪期间（nav_armed）顺带轮询 3A 电机状态：Emm 固件位置模式
+        // 完成后不回 0x9F，只能靠 3A bit1 到位标志确认（官方例程 S_FLAG 同款）。
+        if (nav_armed) {
+            for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+                zdt_read_motor_status(motor_addrs[i]);
+            }
         }
         // 状态帧由 map 模块按同一周期发送（map_tick）
     }
