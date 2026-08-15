@@ -23,3 +23,10 @@ typedef struct {
 bool imu_init(void);
 void imu_update(void);                 // 主循环轮询：读串口+解析
 const imu_data_t *imu_get(void);
+
+// ── 纯陀螺仪 Z 轴积分航向（弧度，连续，无回绕）──────────────
+// 参考 zpclyn 河北冠 HWT101 方案：E56 融合欧拉角混入磁力计，
+// 电机电流磁场干扰下假漂（实测：直线移动假漂 -28°、停止后回漂 6°+）；
+// 陀螺仪积分不受磁场影响，静止零漂由开机静止采样校准。
+// 比赛流程中 map_calibrate / TURN_TO 锚定会周期重置基准（等价 HWT101_AngleCheck）。
+float imu_yaw_gyro_rad(void);

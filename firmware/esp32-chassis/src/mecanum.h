@@ -26,9 +26,9 @@ bool mecanum_tick(void);
 void mecanum_handle_zdt_event(const zdt_event_t *event);
 
 // ── 里程计数据（供 map 定位层换算使用）──────────────────────
-// x/y：起始朝向车体系 mm（启动位置为原点；+X=车头方向，+Y=车体左侧，
-//      不是全局"y 上"系——map 层换算时按车体系旋转到场地系，勿再翻转 y）
-// yaw_rel_rad：相对启动航向（弧度，逆时针正）
+// x/y：纯车体系累积 mm（启动位置为原点；+X=车头方向，+Y=车体左侧，
+//      不随航向旋转——map 层显示时用动态车头朝向旋转到场地系）
+// yaw_rel_rad：相对航向基准（弧度；基准由 reset_yaw_reference 重置）
 typedef struct {
     int32_t x, y;
     float yaw_rel_rad;

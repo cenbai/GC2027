@@ -25,9 +25,10 @@
 #endif
 
 // 麦轮原地旋转半径 = 对角轮心距：sqrt((轴距/2)²+(轮距/2)²) = sqrt(92.5²+113.5²) ≈ 146.4mm。
-// 若实机旋转角度有偏差（轮滑移等因素），直接覆盖此宏校准。
+// 实机标定：TURN_TO(90°) 实测只转 61°（68%，三次恒定非打滑）→ 实际半径 = 146.4/0.68 ≈ 215mm。
+// 若更换轮系或再次标定，直接覆盖此宏校准（平移距离实测准确，轮径不受影响）。
 #ifndef MECANUM_TURN_RADIUS_MM
-#define MECANUM_TURN_RADIUS_MM 146.4f
+#define MECANUM_TURN_RADIUS_MM 216.0f
 #endif
 
 // 旋转上限由电机物理极限推导：轮缘线速度 = RPM/60 × π × 轮径，角速度 = 线速度 / 转向半径。
@@ -148,7 +149,9 @@
 #define ODOM_MM_PER_COUNT (3.14159265358979f * MECANUM_WHEEL_DIAMETER_MM / 65536.0f)  // 65536 counts/rev
 #endif
 #ifndef MAP_HEADING_DEG
-#define MAP_HEADING_DEG 0  // 启动时车头在场地系（x 右 y 下）的朝向角，符号待实机标定
+#define MAP_HEADING_DEG 180  // 启动时车头在场地系（x 右 y 下）的朝向角
+// 实机标定（2026-08-15）：本车启动时刻车头恒朝西（暂存区方向，场地系 180°）。
+// 此值必须与"上电瞬间的车头朝向"一致，否则地图显示整体镜像（实测显示东=实际西）。
 #endif
 
 #endif // CHASSIS_CONFIG_H

@@ -10,6 +10,13 @@
 
 static imu_data_t imu;
 
+// ── 纯陀螺仪 Z 轴积分航向（软件 HWT101，见 imu.h 注释）────────
+static float   yaw_gyro_rad = 0.0f;   // 积分航向（弧度，相对积分起点）
+static float   gyr_bias = 0.0f;       // Z 轴零偏（开机静止采样均值）
+static uint32_t bias_cnt = 0;         // 零偏采样计数（25Hz 下 50 帧=2s）
+static bool    gyr_bias_done = false;
+static uint32_t last_gyro_ms = 0;     // 上一帧时刻（积分 dt 用实测帧间隔）
+
 // ── 帧解析状态机（E56 协议：0x7E 0x23 LEN FUNC DATA SUM）──
 // LENGTH=总字节数，SUM=0x7E 起（含校验位前）全部字节累加低 8 位
 enum { ST_HDR1, ST_HDR2, ST_LEN, ST_FUNC, ST_DAT } st = ST_HDR1;
@@ -32,6 +39,21 @@ static void parse_frame(void) {
             for (int i = 0; i < 3; i++) imu.gyr[i] = to_i16(&d[6+i*2]) * (2000.0f / 32767.0f);
             for (int i = 0; i < 3; i++) imu.mag[i] = to_i16(&d[12+i*2]) * (800.0f / 32767.0f);
         } else return;
+        // 陀螺仪航向积分：开机静止采样 50 帧（≈2s@25Hz）做零偏，
+        // 之后每帧按实测间隔积分 Z 轴角速度（gyr 单位 °/s）。
+        if (!gyr_bias_done) {
+            gyr_bias += imu.gyr[2];
+            if (++bias_cnt >= 50) { gyr_bias /= 50.0f; gyr_bias_done = true; }
+        } else {
+            const uint32_t now = millis();
+            if (last_gyro_ms != 0) {
+                const float dt = (float)(now - last_gyro_ms) * 0.001f;
+                if (dt > 0.0f && dt < 0.5f) {  // 丢弃异常大间隔（掉帧）
+                    yaw_gyro_rad += (imu.gyr[2] - gyr_bias) * dt * 0.01745329252f;
+                }
+            }
+            last_gyro_ms = now;
+        }
         break;
     }
     case 0x16: // 四元数 4×float32
@@ -97,3 +119,5 @@ bool imu_init(void) {
 }
 
 const imu_data_t *imu_get(void) { return &imu; }
+
+float imu_yaw_gyro_rad(void) { return yaw_gyro_rad; }

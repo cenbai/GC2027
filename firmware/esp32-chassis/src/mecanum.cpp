@@ -103,9 +103,11 @@ static bool    chassis_moving = false;                   // 状态帧 moving 标
 static bool    nav_armed = false;
 static bool    nav_reached[MECANUM_WHEEL_COUNT] = {false};
 
+// 相对启动航向：用纯陀螺仪 Z 轴积分（imu_yaw_gyro_rad），弃用 E56 融合
+// 欧拉角——融合混入磁力计，电机磁场干扰下假漂（实测移动假漂 -28°、
+// 停止回漂 6°+）；陀螺仪积分不受磁场影响（参考 zpclyn 河北冠 HWT101 方案）。
 static float odom_yaw_rel_rad(void) {
-    const imu_data_t *im = imu_get();
-    return odom_yaw0_locked ? wrap_pi(im->euler[2] - odom_yaw0) : 0.0f;
+    return odom_yaw0_locked ? wrap_pi(imu_yaw_gyro_rad() - odom_yaw0) : 0.0f;
 }
 
 // 里程计数据查询（供 map 定位层换算使用）。
@@ -117,9 +119,12 @@ void mecanum_get_odom(mecanum_odom_t *out) {
     out->moving = chassis_moving;
 }
 
-// 重置航向基准：以当前 IMU yaw 为 0 基准（标定位置时调用，此时 IMU 已稳定）。
+// 重置航向基准：以当前陀螺仪积分航向为 0 基准（标定/转向锚定时调用，
+// 等价 zpclyn 河北冠 HWT101_AngleCheck——把当前角度吃掉，消除累积漂移）。
+// 不碰 odom 坐标：odom 是纯车体系累积（见 odom_integrate），显示旋转由
+// map 层用动态朝向完成，基准重置只影响 map_heading_deg 的显示/换算。
 void mecanum_reset_yaw_reference(void) {
-    odom_yaw0 = imu_get()->euler[2];
+    odom_yaw0 = imu_yaw_gyro_rad();
     odom_yaw0_locked = true;
 }
 
@@ -165,8 +170,11 @@ void mecanum_handle_zdt_event(const zdt_event_t *event) {
     odom_wheel_pending[idx] = true;
 }
 
-// 里程计积分：四轮增量齐了才积分一次（麦轮正向运动学），
-// 位移按当前 IMU 航向旋转到起始朝向系。
+// 里程计积分：四轮增量齐了才积分一次（麦轮正向运动学）。
+// 注意：odom 是【纯车体系累积】（+X=车头、+Y=车体左），不在这里旋转——
+// 旋转交给 map 层显示时用动态车头朝向完成。原因：TURN_TO 锚定/标定会
+// 重置航向基准，若 odom 内部旋转会与基准重置产生坐标系错乱
+// （实测：TURN_TO 后直线位移显示错乱、距离显示 67%）。
 static void odom_integrate(void) {
     float w[MECANUM_WHEEL_COUNT];
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
@@ -175,12 +183,8 @@ static void odom_integrate(void) {
     }
     const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;
     const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;
-    const imu_data_t *im = imu_get();
-    const float yaw_rel = odom_yaw0_locked
-                          ? im->euler[2] - odom_yaw0 : 0.0f;
-    const float c = cosf(yaw_rel), s = sinf(yaw_rel);
-    odom_x += (int32_t)lroundf(dx * c - dy * s);
-    odom_y += (int32_t)lroundf(dx * s + dy * c);
+    odom_x += (int32_t)lroundf(dx);
+    odom_y += (int32_t)lroundf(dy);
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         odom_wheel_delta[i] = 0;
         odom_wheel_pending[i] = false;
@@ -235,10 +239,10 @@ bool mecanum_tick(void) {
     // ── 里程计：周期读四轮编码器 → 积分 → 状态帧 ─────────────
     if (now - odom_last_ms >= ODOM_PERIOD_MS) {
         odom_last_ms = now;
-        // 首个 IMU 有效帧锁存航向基准（延迟到 frame_cnt>50 ≈ 2s，避开 IMU
-        // 上电初期输出未收敛的快速漂移段；标定命令也会重置该基准）
+        // 首个陀螺仪积分帧锁存航向基准（延迟 frame_cnt>50 ≈ 2s，与零偏采样
+        // 对齐；标定命令也会重置该基准）
         if (!odom_yaw0_locked && im->frame_cnt > 50) {
-            odom_yaw0 = im->euler[2];
+            odom_yaw0 = imu_yaw_gyro_rad();
             odom_yaw0_locked = true;
         }
         // 四轮增量齐了才积分（上一轮应答）

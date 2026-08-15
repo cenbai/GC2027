@@ -52,11 +52,16 @@ void map_calibrate(int32_t map_x, int32_t map_y) {
     mecanum_reset_yaw_reference();
 }
 
-// 里程计（车体系）→ 场地系：R(MAP_HEADING_DEG)·(ox, oy) + 标定偏移。
-// 注意不翻转 y：odom +Y = 车体左侧，旋转矩阵处理方向（见文件头注释）。
+static float map_heading_deg(const mecanum_odom_t *o);  // 前向声明
+
+// 里程计（车体系：+X=车头、+Y=车体左）→ 场地系：
+// R(map_heading_deg)·(ox, oy) + 标定偏移。
+// 用【动态车头朝向】而非 MAP_HEADING_DEG 常量旋转：TURN_TO 锚定/标定会
+// 改变 heading_origin，odom 是纯车体系累积（见 mecanum odom_integrate），
+// 必须按当前车头方向旋转才正确（实测：常量旋转在 TURN_TO 后显示错乱）。
 // 未标定时直接输出车体系坐标（参考系未定，仅调试用）。
 static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
-    const float h = MAP_HEADING_DEG * (float)M_PI / 180.0f;
+    const float h = map_heading_deg(o) * (float)M_PI / 180.0f;
     const float oxf = (float)o->x, oyf = (float)o->y;
     const float c = cosf(h), s = sinf(h);
     if (!calib_done) {
