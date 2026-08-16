@@ -150,15 +150,26 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
     uint8_t sub = d[1];
     switch (sub) {
     case 0x01: // MOVE [x_4B][y_4B][speed_2B] —— 车体系相对平移
+        // 统一走 NAV 速度闭环（map_move_to 场地系目标）：车体系 (x,y) 用
+        // 当前场地系航向 h 旋转成场地系增量 → 目标 = 当前位置 + 增量。
+        // 旧位置模式执行链（mecanum_move → ZDT 位置命令）已废弃。
         if (len == 12) {
             const int32_t x = read_i32(&d[2]);
             const int32_t y = read_i32(&d[6]);
             const uint16_t speed = read_u16(&d[10]);
-            const bool ok = mecanum_move(x, y, speed);
-            if (ok) {
-                if (x != 0 || y != 0) map_nav_arm(0);
-                else map_nav_report(0);  // 零位移：立即确认到位
+            if (x == 0 && y == 0) {
+                map_nav_report(0);  // 零位移：立即确认到位
+                uart_ack(1, from_usb);
+                break;
             }
+            int32_t mx, my;
+            int16_t hc;
+            map_get(&mx, &my, &hc);
+            const float h = (float)hc / 100.0f * (float)M_PI / 180.0f;
+            // 车体系→场地系：车头=(cos h, sin h)，车体左=(sin h, -cos h)
+            const float tx = (float)mx + (float)x * cosf(h) + (float)y * sinf(h);
+            const float ty = (float)my + (float)x * sinf(h) - (float)y * cosf(h);
+            const bool ok = map_move_to((int32_t)lroundf(tx), (int32_t)lroundf(ty), speed);
             uart_ack(ok ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
@@ -174,13 +185,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         break;
 
     case 0x04: // TURN [omega_deg_4B] —— 车体系相对转角
+        // 统一走 NAV 速度闭环（map_turn_to 场地系绝对航向）：
+        // 目标航向 = 当前显示航向 + omega（相对转角语义保留）。
         if (len == 6) {
             const int32_t omega = read_i32(&d[2]);
-            const bool ok = mecanum_turn(omega);
-            if (ok) {
-                if (omega != 0) map_nav_arm(1);
-                else map_nav_report(1);  // 零角：立即确认到位
+            if (omega == 0) {
+                map_nav_report(1);  // 零角：立即确认到位
+                uart_ack(1, from_usb);
+                break;
             }
+            int32_t mx, my;
+            int16_t hc;
+            map_get(&mx, &my, &hc);
+            const int32_t target_c = (int32_t)hc + omega * 100;
+            const bool ok = map_turn_to(target_c);
             uart_ack(ok ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
@@ -210,8 +228,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
                 int32_t mx, my;
                 int16_t yaw_c;
                 map_get(&mx, &my, &yaw_c);
-                if (tx != mx || ty != my) map_nav_arm(0);
-                else map_nav_report(0);  // 已在目标点：立即确认到位
+                if (tx == mx && ty == my) map_nav_report(0);  // 已在目标点：立即确认到位
+                // 非零位移：NAV 状态机到位后由 map_nav_tick 自动上报
             }
             uart_ack(ok ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);

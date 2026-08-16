@@ -102,13 +102,6 @@ static bool    odom_wheel_pending[MECANUM_WHEEL_COUNT] = {false};
 static uint32_t odom_last_ms = 0;
 static bool    chassis_moving = false;                   // 状态帧 moving 标志
 
-// ── 到位跟踪（跑图 ARRIVED 上报用）─────────────────────────
-// 位置命令提交后 arm；每轮 ZDT 0x9F REACHED 事件置位对应轮标志；
-// 命令中零位移的轮在提交时直接视为已到位。moving 标志与导航同步：
-// arm 置 true，全部 REACHED / disarm 清 false（位置模式此前不动 moving）。
-static bool    nav_armed = false;
-static bool    nav_reached[MECANUM_WHEEL_COUNT] = {false};
-
 // 相对启动航向：用纯陀螺仪 Z 轴积分（imu_yaw_gyro_rad），弃用 E56 融合
 // 欧拉角——融合混入磁力计，电机磁场干扰下假漂（实测移动假漂 -28°、
 // 停止回漂 6°+）；陀螺仪积分不受磁场影响（参考 zpclyn 河北冠 HWT101 方案）。
@@ -142,23 +135,11 @@ static int wheel_index_of(zdt_addr_t addr) {
     return -1;
 }
 
-// ZDT 事件转发：0x36 位置应答 → 四轮位移增量（带极性）；
-// 到位跟踪（跑图 ARRIVED 用）两个置位来源：
-//   1) 0x9F REACHED 事件（部分固件/命令会主动上报）
-//   2) 3A 电机状态应答的 bit1 到位标志（nav 期间轮询，官方例程 S_FLAG 同款做法，
-//      实机证实 Emm 固件位置模式完成后不回 0x9F，见 docs/06 §4.3）
+// ZDT 事件转发：0x36 位置应答 → 四轮位移增量（带极性）。
+// （0x9F REACHED / 3A 到位标志的到位跟踪已随位置模式执行链废弃，
+//   到位上报由 NAV 状态机驱动，见 map_nav_tick。）
 void mecanum_handle_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
-    if (event->type == ZDT_EVENT_REACHED) {
-        const int idx = wheel_index_of(event->addr);
-        if (idx >= 0) nav_reached[idx] = true;
-        return;
-    }
-    if (event->type == ZDT_EVENT_MOTOR_STATUS) {
-        const int idx = wheel_index_of(event->addr);
-        if (idx >= 0 && (event->value.flags & 0x02)) nav_reached[idx] = true;
-        return;
-    }
     if (event->type != ZDT_EVENT_SIGNED_U32 ||
         event->function != 0x36) return;
     const int idx = wheel_index_of(event->addr);
@@ -270,13 +251,6 @@ bool mecanum_tick(void) {
         for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
             zdt_read_position(motor_addrs[i]);
         }
-        // 到位跟踪期间（nav_armed）顺带轮询 3A 电机状态：Emm 固件位置模式
-        // 完成后不回 0x9F，只能靠 3A bit1 到位标志确认（官方例程 S_FLAG 同款）。
-        if (nav_armed) {
-            for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-                zdt_read_motor_status(motor_addrs[i]);
-            }
-        }
         // 状态帧由 map 模块按同一周期发送（map_tick）
     }
     return true;
@@ -317,7 +291,6 @@ static bool submit_position(const int32_t pulses[MECANUM_WHEEL_COUNT],
     bool any_motion = false;
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         if (pulses[i] != 0) any_motion = true;
-        else nav_reached[i] = true;  // 零位移轮无需等待 REACHED
     }
     if (any_motion) chassis_moving = true;
 
@@ -378,26 +351,9 @@ bool mecanum_turn(int32_t omega_deg) {
     return submit_wheel_distance(wheel_mm, turn_speed_mm_s);
 }
 
-// ── 到位跟踪实现 ───────────────────────────────────────────
-void mecanum_nav_arm(void) {
-    nav_armed = true;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) nav_reached[i] = false;
-    chassis_moving = true;
-}
-
-void mecanum_nav_disarm(void) {
-    nav_armed = false;
-    chassis_moving = false;
-}
-
-bool mecanum_nav_done(void) {
-    if (!nav_armed) return false;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        if (!nav_reached[i]) return false;
-    }
-    chassis_moving = false;  // 全部到位即视为静止（状态帧 moving 同步）
-    return true;
-}
+// 到位跟踪机制已随位置模式执行链一并废弃（2026-08-16 阶段2）：
+// 到位上报现由 NAV 状态机驱动（map_nav_tick：误差死区 + 静止确认），
+// 不再依赖电机 REACHED/3A 到位标志；mecanum_nav_speed 自行维护 moving。
 
 bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
                            uint32_t duration_ms) {

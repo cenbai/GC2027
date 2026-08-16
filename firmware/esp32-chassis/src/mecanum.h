@@ -61,16 +61,8 @@ bool mecanum_turn(int32_t omega_deg);
 // 全零 = 停车。速度模式下四轮持续旋转，适合 20Hz 周期连续修正。
 bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s);
 
-// ── 到位跟踪（跑图 ARRIVED 上报用，docs/06 §4.3）────────────
-// 位置命令提交成功后调用：清空四轮 REACHED 标志并置 moving。
-// 置位来源：0x9F REACHED 事件 + 3A 电机状态应答 bit1 到位标志
-// （nav 期间每 100ms 轮询；Emm 固件位置模式不回 0x9F，轮询是主判据）；
-// 命令中零位移的轮视为立即到位。
-void mecanum_nav_arm(void);
-// 解除到位跟踪（如 STOP 中断移动时调用，避免残留标志误报），并清 moving。
-void mecanum_nav_disarm(void);
-// 全部四轮均已 REACHED（未 arm 或未完成返回 false）。返回 true 时清 moving。
-bool mecanum_nav_done(void);
+// 到位上报由 map 层 NAV 状态机驱动（误差死区 + NAV_ARRIVE_SETTLE_MS 静止确认），
+// 不再依赖电机 REACHED/3A 到位标志（旧位置模式执行链已废弃，2026-08-16 阶段2）。
 
 #ifdef __cplusplus
 }

@@ -27,11 +27,11 @@ bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s);
 bool map_turn_to(int32_t target_c);
 
 // ── 到位上报（ARRIVED，docs/06 §三）─────────────────────────
-// 位置命令（MOVE/MOVE_TO/TURN/TURN_TO）提交成功后调用；到位后
-// （四轮 REACHED + 静止确认 MAP_NAV_SETTLE_MS）经回调上报。
+// 到位上报由 NAV 状态机驱动（map_nav_tick）：位置/航向误差进死区 +
+// NAV_ARRIVE_SETTLE_MS 静止确认后经回调上报。
 // reason：0=平移到位，1=转向到位；看门狗超时上报 reason=2。
-void map_nav_arm(uint8_t reason);
-// 解除到位跟踪（STOP 中断移动时调用，不触发上报）。
+// 零位移命令（已在目标点/目标角）由 main 调用 map_nav_report 立即确认。
+// 解除到位跟踪（STOP 中断移动时调用，不触发上报；同时清空命令队列）。
 void map_nav_disarm(void);
 // 立即上报 ARRIVED(reason)：零位移命令（已在目标点/目标角）无需动作，
 // 直接确认到位，避免宿主干等看门狗。

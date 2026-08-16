@@ -180,14 +180,11 @@ bool map_turn_to(int32_t target_c) {
 // ── 到位上报实现 ───────────────────────────────────────────
 void map_set_arrived_cb(map_arrived_cb_t cb) { arrived_cb = cb; }
 
-// 速度闭环模式下命令提交时状态已由 map_move_to/map_turn_to 设置；
-// 此接口保留供 main.cpp 兼容调用（仅记录 reason，不干预状态机）。
-void map_nav_arm(uint8_t reason) { nav_reason = reason; }
-
 void map_nav_disarm(void) {
     nav_state = NAV_IDLE;
-    mecanum_nav_speed(0, 0, 0.0f);   // 停车
-    mecanum_nav_disarm();
+    pending_cmd = CMD_NONE;           // 停止时清空命令队列：残留命令不得自动执行
+    nav_reason = 0;
+    mecanum_nav_speed(0, 0, 0.0f);   // 停车（内部置 chassis_moving=false）
 }
 
 static void map_nav_emit(uint8_t reason) {
