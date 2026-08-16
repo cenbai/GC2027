@@ -128,7 +128,15 @@ void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
     odom_to_map(&o, &fx, &fy);
     if (mx) *mx = (int32_t)lroundf(fx);
     if (my) *my = (int32_t)lroundf(fy);
-    if (heading_c) *heading_c = (int16_t)lroundf(map_heading_deg(&o) * 100.0f);
+    if (heading_c) {
+        // 归一化到 ±180°：真实航向可能落在 359.x°（去锚定后显示真实值），
+        // ×100 = 35960 超 int16 上限(32767) 溢出变负数（实测显示 -295.76，
+        // 实际是 359.6°）。归一化后 ×100 ∈ ±18000，永不溢出。
+        float hd = map_heading_deg(&o);
+        while (hd > 180.0f) hd -= 360.0f;
+        while (hd <= -180.0f) hd += 360.0f;
+        *heading_c = (int16_t)lroundf(hd * 100.0f);
+    }
 }
 
 // 速度闭环平移提交：锁存目标点与目标航向（当前航向四点量化），
@@ -201,9 +209,10 @@ bool map_turn_to(int32_t target_c) {
     while (delta_c > 18000) delta_c -= 36000;
     while (delta_c <= -18000) delta_c += 36000;
     if (lroundf((float)delta_c / 100.0f) == 0) {
-        // 已在该四态附近（<0.5°）：不动作，锚定基准并立即确认到位。
-        heading_origin_deg = (float)q / 100.0f;
-        mecanum_reset_yaw_reference();
+        // 已在该四态附近（<0.5°）：不动作，立即确认到位。
+        // 注意：不再锚定 heading_origin / 重置 yaw0——锚定会把显示角强设为
+        // 目标角、吃掉真实转向误差，导致位置环投影用假航向 → 轨迹弧线
+        // （实测：IMU 高精度但跑一圈偏 15°，根源是锚定制造假航向，2026-08-16）。
         map_nav_report(1);
         return true;
     }
@@ -312,9 +321,9 @@ static void map_nav_tick(void) {
     // ── NAV_TURN：航向环（ω = KP×误差，限幅）──────────────
     if (nav_state == NAV_TURN) {
         if (fabsf(yaw_err) <= yaw_dead_deg) {
-            // 到位：锚定航向基准并重置 IMU 基准（§4.2 四点量化）
-            heading_origin_deg = (float)nav_yaw_target_c / 100.0f;
-            mecanum_reset_yaw_reference();
+            // 到位：不再锚定/重置基准（删除锚定——见 map_turn_to 注释：
+            // 锚定制造假航向导致位置环投影错、轨迹弧线、跑圈偏 15°）。
+            // 显示角 = 标定角 − 真实陀螺仪累积转角，即真实物理航向。
             mecanum_nav_speed(0, 0, 0.0f);
             nav_state = NAV_SETTLING;
             nav_settle_ms = now;
