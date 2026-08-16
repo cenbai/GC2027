@@ -92,14 +92,17 @@ static float wrap_pi(float angle) {
 // ── 里程计（编码器积分，ZDT 65536 counts/rev）───────────────
 // 坐标系：起始朝向系——启动锁存 IMU yaw 为 0 基准，+X = 启动时车头方向。
 // 位置精度受轮子打滑影响，方向由 IMU 航向修正补偿。
-static int32_t odom_x = 0, odom_y = 0;                    // mm
-static float   odom_yaw0 = 0.0f;                          // 启动锁存的 IMU yaw
+static int32_t odom_x = 0, odom_y = 0;                    // mm（世界系）
+static float   odom_yaw0 = 0.0f;                          // 启动锁存的 IMU yaw（显示基准）
 static bool    odom_yaw0_locked = false;
+static float   world_yaw0 = 0.0f;                         // 世界系旋转基准（标定可重置）
+static bool    world_yaw0_locked = false;                 // 首次锁存=启动锁存
 static int32_t odom_wheel_prev[MECANUM_WHEEL_COUNT] = {0};
 static int32_t odom_wheel_delta[MECANUM_WHEEL_COUNT] = {0};
 static bool    odom_wheel_valid[MECANUM_WHEEL_COUNT] = {false};
 static bool    odom_wheel_pending[MECANUM_WHEEL_COUNT] = {false};
 static uint32_t odom_last_ms = 0;
+static uint32_t odom_degrade_cnt = 0;   // odom 降级次数（单轮断链时累计，诊断用）
 static bool    chassis_moving = false;                   // 状态帧 moving 标志
 
 // 相对启动航向：用纯陀螺仪 Z 轴积分（imu_yaw_gyro_rad），弃用 E56 融合
@@ -107,6 +110,23 @@ static bool    chassis_moving = false;                   // 状态帧 moving 标
 // 停止回漂 6°+）；陀螺仪积分不受磁场影响（参考 zpclyn 河北冠 HWT101 方案）。
 static float odom_yaw_rel_rad(void) {
     return odom_yaw0_locked ? wrap_pi(imu_yaw_gyro_rad() - odom_yaw0) : 0.0f;
+}
+
+// 世界系航向（弧度）：相对 world_yaw0 基准的绝对陀螺仪积分。
+// 与 yaw_rel 的区别：world_yaw0 只在【启动】与【带航向标定】时重置，
+// 不受 TURN_TO 锚定影响——odom 世界系旋转必须用它，否则搬运污染
+// （实测：搬车后 odom 坐标飞 7.9m、车头偏 37°）会永久带进位置换算。
+float odom_world_yaw_rad(void) {
+    if (!world_yaw0_locked) {  // 首次访问锁存（与 odom_yaw0 同刻，见 mecanum_tick）
+        world_yaw0 = imu_yaw_gyro_rad();
+        world_yaw0_locked = true;
+    }
+    return imu_yaw_gyro_rad() - world_yaw0;
+}
+
+void mecanum_reset_world_yaw_reference(void) {
+    world_yaw0 = imu_yaw_gyro_rad();
+    world_yaw0_locked = true;
 }
 
 // 里程计数据查询（供 map 定位层换算使用）。
@@ -173,7 +193,7 @@ static void odom_integrate(void) {
     }
     const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;  // 车体系 +X 增量
     const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;  // 车体系 +Y 增量（车体左）
-    const float yaw = imu_yaw_gyro_rad();                 // 绝对航向（逆时针为正）
+    const float yaw = odom_world_yaw_rad();               // 世界系航向（标定可重置基准）
     const float c = cosf(yaw), s = sinf(yaw);
     // 车体系 → 世界系：dx_w = dx*cos - dy*sin；dy_w = dx*sin + dy*cos
     odom_x += (int32_t)lroundf(dx * c - dy * s);
@@ -237,16 +257,45 @@ bool mecanum_tick(void) {
         if (!odom_yaw0_locked && im->frame_cnt > 50) {
             odom_yaw0 = imu_yaw_gyro_rad();
             odom_yaw0_locked = true;
-        }
-        // 四轮增量齐了才积分（上一轮应答）
-        bool all_pending = true;
-        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-            if (!odom_wheel_valid[i] || !odom_wheel_pending[i]) {
-                all_pending = false;
-                break;
+            if (!world_yaw0_locked) {   // 世界系基准首次锁存同刻（启动基准）
+                world_yaw0 = imu_yaw_gyro_rad();
+                world_yaw0_locked = true;
             }
         }
-        if (all_pending) odom_integrate();
+        // 四轮增量齐了才积分（上一轮应答）。
+        // 【降级加固 2026-08-16】单轮 CAN 应答间歇断链（实测 A1/A3 都出现过，
+        // 接线接触不良）时，四轮齐备要求会让 odom 整体冻结 → 位置环开环 →
+        // 全速超跑撞墙。麦轮运动学 3 轮即可解算，缺失轮用其余轮均值补偿：
+        // 标记缺失轮，积分时该轮增量按已应答轮均值补（近似，能保住闭环）。
+        int missing = 0;
+        float sum_ok = 0.0f;
+        int count_ok = 0;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+            if (odom_wheel_valid[i] && odom_wheel_pending[i]) {
+                sum_ok += (float)odom_wheel_delta[i];
+                count_ok++;
+            } else {
+                missing++;
+            }
+        }
+        if (count_ok > 0) {
+            if (missing > 0) {
+                // 缺失轮用均值近似（降级：精度下降但闭环不断）
+                const float avg = sum_ok / (float)count_ok;
+                for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+                    if (!(odom_wheel_valid[i] && odom_wheel_pending[i])) {
+                        odom_wheel_delta[i] = (int32_t)lroundf(avg);
+                        odom_wheel_pending[i] = true;
+                    }
+                }
+                if (odom_degrade_cnt < 0x7FFFFFFF) odom_degrade_cnt++;
+                if (odom_degrade_cnt == 1) {
+                    Serial.printf("[O] odom degraded: %d wheel(s) no reply, using mean\n",
+                                  missing);
+                }
+            }
+            odom_integrate();
+        }
         // 发下一轮读命令
         for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
             zdt_read_position(motor_addrs[i]);
