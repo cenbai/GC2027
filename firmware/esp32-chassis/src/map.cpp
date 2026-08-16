@@ -17,9 +17,14 @@ static float   calib_odom_x = 0.0f, calib_odom_y = 0.0f; // 标定时刻里程�
 static bool    calib_done = false;
 
 // 场地系航向基准角（度）：启动值为 MAP_HEADING_DEG，TURN_TO 到位后
-// 锚定为量化目标角（docs/06 §4.2）。位置换算始终按启动常量旋转
-// （里程计保持在启动朝向系），只有航向上报用此基准。
+// 锚定为量化目标角（docs/06 §4.2）。只有航向上报用此基准。
 static float   heading_origin_deg = MAP_HEADING_DEG;
+
+// 世界系→场地系旋转角（度）：初始 = MAP_HEADING_DEG（上电车头假设），
+// 带航向标定（map_calibrate_heading）时锚定为车实际物理朝向并同步重置
+// odom 世界系旋转基准——清除搬运/旋转污染（实测：搬车后 odom 飞 7.9m、
+// 车头偏 37°，标定只修位置修不了旋转是根源）。
+static float   world_heading_deg = MAP_HEADING_DEG;
 
 // ── 导航状态机（速度闭环内核，2026-08-15 重构）──────────────
 // MOVE_TO/TURN_TO 提交目标后进入 NAV_MOVE/NAV_TURN；map_nav_tick 每
@@ -72,9 +77,15 @@ void map_calibrate(int32_t map_x, int32_t map_y) {
 
 // 带航向标定：位置同 map_calibrate，另将场地系航向基准锚定为
 // heading_c（0.01°）——web /calibrate 带 heading_deg 时使用。
+// 【关键】同时重置 odom 世界系旋转基准（world_yaw0）并把世界系→场地系
+// 旋转角锚定为 heading_c：清除此前搬运/手动旋转对 yaw_abs 的污染。
+// 实测教训：仅 map_calibrate（不带航向）修不了旋转基准，搬车后
+// odom 坐标飞 7.9m、轨迹弧线、回不到原位（2026-08-16）。
 void map_calibrate_heading(int32_t map_x, int32_t map_y, int32_t heading_c) {
     map_calibrate(map_x, map_y);
     heading_origin_deg = (float)heading_c / 100.0f;
+    world_heading_deg = (float)heading_c / 100.0f;
+    mecanum_reset_world_yaw_reference();   // 世界系 +X = 当前车头
 }
 
 static float map_heading_deg(const mecanum_odom_t *o);  // 前向声明
@@ -90,7 +101,8 @@ static int32_t quantize_heading_c(int32_t c);                 // 前向声明（
 // 此旋转只依赖启动朝向常量，TURN_TO 锚定/标定不改变它（世界系语义自洽）。
 // 未标定时直接输出世界系坐标（参考系未定，仅调试用）。
 static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
-    const float h = MAP_HEADING_DEG * (float)M_PI / 180.0f;
+    // 旋转角用 world_heading_deg（启动=MAP_HEADING_DEG，带航向标定后=实际物理朝向）
+    const float h = world_heading_deg * (float)M_PI / 180.0f;
     const float oxf = (float)o->x, oyf = (float)o->y;
     const float c = cosf(h), s = sinf(h);
     if (!calib_done) {
@@ -123,6 +135,12 @@ void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
 // 进入 NAV_MOVE；实际运动由 map_nav_tick 的位置环驱动。
 // 零位移（已在目标点）返回 true 不动作——由调用方按需立即确认到位。
 bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
+    if (!calib_done) {
+        // 未标定禁止移动：复位后坐标基准丢失，执行会按错误坐标系跑飞
+        // （实测：复位后 calib=False，车往反方向全速跑 1m+ 撞墙）。
+        // 上位机必须先 CALIBRATE 重新建立坐标系。
+        return false;
+    }
     if (nav_state != NAV_IDLE) {               // 忙：排队待当前命令完成后执行
         pending_cmd = CMD_MOVE;
         pend_x = tx; pend_y = ty;
@@ -166,6 +184,10 @@ static int32_t quantize_heading_c(int32_t c) {
 // 速度闭环转向提交：锁存量化目标角，进入 NAV_TURN；由 map_nav_tick
 // 的航向环驱动（ω = KP×yaw误差），误差进死区后锚定基准并确认到位。
 bool map_turn_to(int32_t target_c) {
+    if (!calib_done) {
+        // 未标定禁止转向（同 map_move_to：复位后坐标系丢失，先标定）
+        return false;
+    }
     if (nav_state != NAV_IDLE) {               // 忙：排队
         pending_cmd = CMD_TURN;
         pend_target_c = target_c;

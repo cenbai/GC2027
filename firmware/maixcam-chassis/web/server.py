@@ -38,6 +38,54 @@ odom = {"x": 0.0, "y": 0.0, "yaw_deg": 0.0, "moving": False, "connected": False}
 ser = None
 ser_lock = threading.Lock()
 
+# 命令 ACK 等待机制：写命令帧后等待 ESP32 的 0xAA 0x02 0x01 <status> 应答。
+# status: 1=执行成功 0=被拒绝（如未标定）。此前桥只看"写串口成功"返回 ok:True，
+# 固件拒绝的命令也报成功，导致上位机误以为已执行（实测：未标定跑飞根因之一）。
+ack_lock = threading.Lock()
+ack_status = None          # None=无待处理应答；0/1=最近一条命令的 ACK
+ack_req = None             # 当前等待 ACK 的请求标识（None=不在等待）
+
+
+def extract_acks(buf):
+    """从串口缓冲中提取 ACK 帧（0xAA 0x02 0x01 <status>，4 字节），
+    更新 ack_status 并唤醒等待者。返回剩余缓冲。"""
+    global ack_status
+    while True:
+        i = buf.find(b"\xAA\x02\x01")
+        if i < 0 or i + 4 > len(buf):
+            break
+        status = buf[i + 3]
+        buf = buf[:i] + buf[i + 4:]
+        with ack_lock:
+            ack_status = status
+        # 不在这里 notify——由等待线程轮询 ack_status（简单可靠，避免锁时序问题）
+    return buf
+
+
+def write_frame_ack(payload, timeout=1.5):
+    """写命令帧并等待 ESP32 ACK。
+    返回 (written, ack_received, status)：
+      written=True 帧已写入串口；
+      ack_received=True 收到了固件 ACK；
+      status: 1=执行成功 0=被拒绝 None=超时未应答。"""
+    global ack_status
+    frame = bytearray([0xAA, len(payload)]) + payload
+    with ser_lock:
+        if ser is None:
+            return False, False, None
+        with ack_lock:
+            ack_status = None  # 清旧应答
+        ser.write(bytes(frame))
+    # 轮询等待 ACK（serial_reader 线程持续解析）
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with ack_lock:
+            st = ack_status
+        if st is not None:
+            return True, True, st
+        time.sleep(0.02)
+    return True, False, None
+
 
 def find_esp_port():
     """自动发现 ESP32 串口：ESP32 USB 重枚举后可能是 ttyACM0/1/...（实测）。"""
@@ -78,10 +126,12 @@ def serial_reader():
         if not d:
             continue
         buf += d
+        buf = extract_acks(buf)  # 先提取 ACK 帧（4 字节，独立于 15 字节帧）
         while True:
-            # 两种帧都是 15 字节，按最早出现的帧头切
+            # 三种帧都是 15 字节，按最早出现的帧头切（0x0A=BOOT 事件）
             i = min([j for j in (buf.find(b"\xAA\x0D\xFE\x05"),
-                                 buf.find(b"\xAA\x0D\xFE\x09")) if j >= 0] or [-1])
+                                 buf.find(b"\xAA\x0D\xFE\x09"),
+                                 buf.find(b"\xAA\x0D\xFE\x0A")) if j >= 0] or [-1])
             if i < 0:
                 if len(buf) > 128:
                     buf = buf[-128:]
@@ -99,7 +149,19 @@ def serial_reader():
                     odom["y"] = y
                     odom["yaw_deg"] = yaw_c / 100.0
                     odom["moving"] = bool(flags & 0x01)
+                    odom["calibrated"] = bool(flags & 0x02)  # ESP32 标定真相
                     odom["connected"] = True
+            elif f[3] == 0x0A:  # BOOT 事件帧 [reason][seq_i32]：ESP32 刚启动/复位
+                boot_reason = f[4]
+                boot_seq = struct.unpack(">i", f[5:9])[0]
+                with state_lock:
+                    odom["boot"] = {
+                        "reason": boot_reason,
+                        "seq": boot_seq,
+                        "at": time.time(),
+                    }
+                    # 复位后坐标系/标定全部丢失，强制标记未标定
+                    odom["calibrated"] = False
             else:  # 0x09 到位事件帧 [reason][x_i32][y_i32][yaw_i16]
                 reason = f[4]
                 x, y = struct.unpack(">ii", f[5:13])
@@ -151,6 +213,8 @@ class Handler(BaseHTTPRequestHandler):
                             "heading_deg": odom["yaw_deg"],
                             "moving": odom["moving"],
                             "connected": odom["connected"],
+                            "calibrated": odom.get("calibrated", False),
+                            "boot": odom.get("boot"),
                             "last_arrived": odom.get("last_arrived")})
         elif self.path.startswith("/ping"):
             self._json({"ok": True})
@@ -171,8 +235,24 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._json({"error": "bad body: {\"x\": mm, \"y\": mm}"}, 400)
                 return
-            ok = write_frame(struct.pack(">BBii", 0xFE, 0x06, x, y))
-            self._json({"ok": ok} if ok else {"error": "serial not connected"}, 200 if ok else 503)
+            if "heading_deg" in body:
+                # 带航向标定：14 字节帧，固件 map_calibrate_heading 同步重置世界系旋转基准
+                try:
+                    h = int(round(float(body["heading_deg"]) * 100))
+                except Exception:
+                    self._json({"error": "bad heading_deg"}, 400)
+                    return
+                written, acked, st = write_frame_ack(struct.pack(">BBiii", 0xFE, 0x06, x, y, h))
+            else:
+                written, acked, st = write_frame_ack(struct.pack(">BBii", 0xFE, 0x06, x, y))
+            if not written:
+                self._json({"ok": False, "error": "serial not connected"}, 503)
+            elif not acked:
+                self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+            elif st == 1:
+                self._json({"ok": True, "calibrated": True})
+            else:
+                self._json({"ok": False, "error": "ESP32 拒绝标定（帧格式错误？）"}, 400)
             return
 
         if self.path.startswith("/move"):
@@ -182,9 +262,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._json({"error": "bad body: {\"tx\": mm, \"ty\": mm}"}, 400)
                 return
-            ok = write_frame(struct.pack(">BBiiH", 0xFE, 0x07, tx, ty, speed))
-            self._json({"ok": ok, "tx": tx, "ty": ty, "speed": speed} if ok
-                       else {"error": "serial not connected"}, 200 if ok else 503)
+            written, acked, st = write_frame_ack(struct.pack(">BBiiH", 0xFE, 0x07, tx, ty, speed))
+            if not written:
+                self._json({"ok": False, "error": "serial not connected"}, 503)
+            elif not acked:
+                self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+            elif st == 1:
+                self._json({"ok": True, "tx": tx, "ty": ty, "speed": speed})
+            else:
+                self._json({"ok": False, "error": "ESP32 拒绝移动（未标定？）",
+                            "hint": "先 POST /calibrate 建立坐标系"}, 403)
             return
 
         if self.path.startswith("/turn"):
@@ -194,9 +281,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "bad body: {\"heading_deg\": deg}"}, 400)
                 return
             c = int(round(heading_deg * 100))  # 0.01°
-            ok = write_frame(struct.pack(">BBi", 0xFE, 0x08, c))
-            self._json({"ok": ok, "heading_deg": heading_deg} if ok
-                       else {"error": "serial not connected"}, 200 if ok else 503)
+            written, acked, st = write_frame_ack(struct.pack(">BBi", 0xFE, 0x08, c))
+            if not written:
+                self._json({"ok": False, "error": "serial not connected"}, 503)
+            elif not acked:
+                self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+            elif st == 1:
+                self._json({"ok": True, "heading_deg": heading_deg})
+            else:
+                self._json({"ok": False, "error": "ESP32 拒绝转向（未标定？）",
+                            "hint": "先 POST /calibrate 建立坐标系"}, 403)
             return
 
         self._json({"error": "not found"}, 404)

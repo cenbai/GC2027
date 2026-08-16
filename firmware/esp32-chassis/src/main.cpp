@@ -358,6 +358,32 @@ void setup() {
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     Serial.println("Ready.");
+
+    // ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
+    // 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失，需重新
+    // CALIBRATE"。此前复位静默，上位机继续按旧坐标发命令导致跑飞撞墙
+    // （实测 2026-08-16：复位后 calib=False 车反方向全速跑 1m+）。
+    // reason: 0=正常上电 1=软件重启 2=看门狗 3=掉电复位 4=其他
+    // 帧结构与 0x05/0x09 一致（15 字节），server.py 解析后置 boot 标志。
+    {
+        uint8_t boot_f[15] = {0xAA, 0x0D, 0xFE, 0x0A, 0x00};
+        const esp_reset_reason_t rr = esp_reset_reason();
+        uint8_t reason = 4;  // 其他
+        if (rr == ESP_RST_POWERON) reason = 0;
+        else if (rr == ESP_RST_SW) reason = 1;
+        else if (rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) reason = 2;
+        else if (rr == ESP_RST_POWERON) reason = 3;
+        boot_f[4] = reason;
+        static uint32_t boot_seq = 0;
+        const uint32_t seq = ++boot_seq;
+        boot_f[5] = (uint8_t)(seq >> 24); boot_f[6] = (uint8_t)(seq >> 16);
+        boot_f[7] = (uint8_t)(seq >> 8);  boot_f[8] = (uint8_t)seq;
+        memset(&boot_f[9], 0, 6);
+        Serial.write(boot_f, sizeof boot_f);
+        Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，需重新标定)\n",
+                      (unsigned)reason, (unsigned long)seq);
+        uart_tx(boot_f, sizeof boot_f);
+    }
 }
 
 // ── Loop ───────────────────────────────────────────────────
