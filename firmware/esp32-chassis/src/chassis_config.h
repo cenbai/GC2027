@@ -51,6 +51,12 @@
 #endif
 
 // ── Xbox 手柄（蓝牙）────────────────────────────────────────
+// 总开关：比赛不选手柄，默认禁用（禁用后不初始化 BLE，避免扫描日志风暴
+// 灌 USB + 连接失败触发整机重启，实测拖垮 odom 反馈链路）。调试时
+// -DXBOX_ENABLE=1 打开。
+#ifndef XBOX_ENABLE
+#define XBOX_ENABLE 0
+#endif
 #ifndef XBOX_CONTROLLER_MAC
 #define XBOX_CONTROLLER_MAC "3c:fa:06:22:4a:00"
 #endif
@@ -71,6 +77,14 @@
 #endif
 #ifndef XBOX_FAIL_RESTART_THRESHOLD
 #define XBOX_FAIL_RESTART_THRESHOLD 3  // 连续连接失败次数，超过则整机重启重建 BLE 栈
+#endif
+
+// ── CAN 帧转发 UART1（备用链路镜像）───────────────────────────
+// 默认关闭：每帧应答都转发 UART1 + Serial1.flush() 会在 UART1 无接收者时
+// FIFO 满阻塞 can_rx_task，0x36/3A 应答丢失 → odom 永不积分 → 位置环开环
+// 冲出（实测 200mm 目标冲出 2m+）。需要 UART1 看 CAN 原始帧时开。
+#ifndef UART_CAN_FWD
+#define UART_CAN_FWD 0
 #endif
 
 // 速度斜坡；单位 mm/s²、deg/s²。
@@ -136,6 +150,41 @@
 #endif
 #ifndef MAP_NAV_WATCHDOG_MS
 #define MAP_NAV_WATCHDOG_MS 15000  // 位置命令到位看门狗：超时发 ARRIVED(timeout)，禁止宿主永久等待
+#endif
+
+// ── 导航速度闭环（MOVE_TO/TURN_TO 执行内核，参考 hh169874 轮速PID+位置环）──
+// 位置模式（ZDT 闭环步进）无中途航向修正能力，直线偏航只能靠"每段对正"或
+// 速度闭环。本组参数控制速度模式执行：位置环（距离→速度）+ 航向环（yaw→ω）。
+// 全部需实机标定（docs/06 §七 误差表）。
+#ifndef NAV_CTRL_PERIOD_MS
+#define NAV_CTRL_PERIOD_MS 50      // 导航控制周期（IMU 25Hz 上报，取 20Hz 控制）
+#endif
+#ifndef NAV_POS_KP
+#define NAV_POS_KP 1.2f             // 位置环比例：速度 = KP × 距离误差（mm/s per mm）
+#endif
+#ifndef NAV_POS_DEAD_MM
+#define NAV_POS_DEAD_MM 5           // 到位死区（mm）：误差进入后停车确认（定量精度核心，实机标定）
+#endif
+#ifndef NAV_MAX_SPEED_MM_S
+#define NAV_MAX_SPEED_MM_S 400      // 移动速度上限（mm/s）
+#endif
+#ifndef NAV_MIN_SPEED_MM_S
+#define NAV_MIN_SPEED_MM_S 20       // 接近段最低速度（防 PID 输出过小爬行/失步）
+#endif
+#ifndef NAV_SLOW_DIST_MM
+#define NAV_SLOW_DIST_MM 120        // 减速距离：误差小于此值按比例降速
+#endif
+#ifndef NAV_YAW_KP
+#define NAV_YAW_KP 1.5f             // 航向环比例：ω = KP × yaw误差（deg/s per deg）
+#endif
+#ifndef NAV_YAW_DEAD_CDEG
+#define NAV_YAW_DEAD_CDEG 50        // 航向到位死区（0.01°，即 0.5°）
+#endif
+#ifndef NAV_YAW_MAX_DEG_S
+#define NAV_YAW_MAX_DEG_S 90        // 转向角速度上限（deg/s）
+#endif
+#ifndef NAV_ARRIVE_SETTLE_MS
+#define NAV_ARRIVE_SETTLE_MS 200    // 到位稳定确认时间（位置/航向同时进死区后计时）
 #endif
 
 // ── 里程计与状态回报（USB CDC 0xAA 帧）──────────────────────

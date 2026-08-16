@@ -33,6 +33,12 @@
 static const uint8_t motor_addrs[MECANUM_WHEEL_COUNT] = {1, 2, 3, 4};   // LF, RF, LR, RR
 static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, 1, 1, 1}; // LF, RF, LR(补偿), RR
 
+// 轮位移补偿系数（实机标定）：LR（下标2，3号电机）慢 ~1%
+// （500mm 直线四轮编码器增量：LR -494.8mm vs 其他 -500mm）。
+// 曾误判为随机波动回退，后确认是"测试撞墙导致数据失真"——补偿方向有效，
+// 重新启用并实测验证（更换电机后需重新标定）。
+static const float wheel_comp_mm[4] = {1.0f, 1.0f, 1.0104f, 1.0f};
+
 static int32_t mm_to_pulses(float mm) {
     const float wheel_circumference = (float)M_PI * MECANUM_WHEEL_DIAMETER_MM;
     return (int32_t)lroundf(mm / wheel_circumference * MECANUM_PULSES_PER_REV);
@@ -171,20 +177,26 @@ void mecanum_handle_zdt_event(const zdt_event_t *event) {
 }
 
 // 里程计积分：四轮增量齐了才积分一次（麦轮正向运动学）。
-// 注意：odom 是【纯车体系累积】（+X=车头、+Y=车体左），不在这里旋转——
-// 旋转交给 map 层显示时用动态车头朝向完成。原因：TURN_TO 锚定/标定会
-// 重置航向基准，若 odom 内部旋转会与基准重置产生坐标系错乱
-// （实测：TURN_TO 后直线位移显示错乱、距离显示 67%）。
+// odom 语义：世界系（启动朝向系）累积——车体系位移增量 (dx,dy) 用
+// 【绝对陀螺仪角】imu_yaw_gyro_rad()（开机起积分，永不重置）旋转到
+// 世界系再累加。这是标准里程计做法；纯车体系累积在 TURN_TO 转向后
+// 数学失效（车体系 +X 方向变了仍无条件累加 → odom 不是任何固定系
+// 下的真实位移 → 位置环误差方向反 → 冲出，实测 2026-08-16 口字形）。
+// reset_yaw_reference 只改显示基准 yaw0，不影响本世界系累积
+// （历史"内部旋转错乱"教训源于用会被重置的 yaw_rel 旋转，绝对角无此问题）。
 static void odom_integrate(void) {
     float w[MECANUM_WHEEL_COUNT];
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         w[i] = (float)odom_wheel_delta[i] * ODOM_MM_PER_COUNT *
                (float)motor_polarity[i];
     }
-    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;
-    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;
-    odom_x += (int32_t)lroundf(dx);
-    odom_y += (int32_t)lroundf(dy);
+    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;  // 车体系 +X 增量
+    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;  // 车体系 +Y 增量（车体左）
+    const float yaw = imu_yaw_gyro_rad();                 // 绝对航向（逆时针为正）
+    const float c = cosf(yaw), s = sinf(yaw);
+    // 车体系 → 世界系：dx_w = dx*cos - dy*sin；dy_w = dx*sin + dy*cos
+    odom_x += (int32_t)lroundf(dx * c - dy * s);
+    odom_y += (int32_t)lroundf(dx * s + dy * c);
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         odom_wheel_delta[i] = 0;
         odom_wheel_pending[i] = false;
@@ -338,8 +350,9 @@ static bool submit_wheel_distance(const float wheel_mm[MECANUM_WHEEL_COUNT],
     int32_t pulses[MECANUM_WHEEL_COUNT];
     uint16_t rpms[MECANUM_WHEEL_COUNT];
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        pulses[i] = mm_to_pulses(wheel_mm[i]) * motor_polarity[i];
-        rpms[i] = (uint16_t)lroundf((float)max_rpm * fabsf(wheel_mm[i]) / max_mm);
+        const float comp_mm = wheel_mm[i] * wheel_comp_mm[i];  // 轮补偿（LR 慢 1%）
+        pulses[i] = mm_to_pulses(comp_mm) * motor_polarity[i];
+        rpms[i] = (uint16_t)lroundf((float)max_rpm * fabsf(comp_mm) / max_mm);
         if (rpms[i] == 0) rpms[i] = MECANUM_MIN_RPM;
     }
 
@@ -403,6 +416,59 @@ bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
 
     const float max_speed_mm_s = max_mm * 1000.0f / (float)duration_ms;
     return submit_wheel_distance(wheel_mm, max_speed_mm_s);
+}
+
+// ── 导航速度闭环执行（map 层控制器的执行器）────────────────
+// 纯速度合成：车体系 (vx, vy) mm/s + 旋转 omega deg/s → 四轮 RPM 下发。
+// 不做 IMU 航向保持（map 层 yaw 环已把修正量算进 omega）。
+// 与 drive_velocity 区别：无 heading_rotate、无用户意图判定、无最低速钳制
+// （0 速度 = 精确停车；map 层负责加减速曲线）。
+bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
+    if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0.0f) {
+        chassis_moving = false;
+        bool ok = true;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+            ok = zdt_stop(motor_addrs[i], false) && ok;
+        }
+        return ok;
+    }
+    chassis_moving = true;
+
+    float wheel_mm_s[MECANUM_WHEEL_COUNT];
+    mecanum_wheel_speeds((float)vx_mm_s, (float)vy_mm_s, omega_deg_s,
+                         wheel_mm_s);
+
+    // 车体速度 → 带极性的四轮 RPM，同时记录最大绝对值。
+    float signed_rpm[MECANUM_WHEEL_COUNT];
+    float max_abs_rpm = 0.0f;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        signed_rpm[i] = wheel_mm_s[i] / ((float)M_PI * MECANUM_WHEEL_DIAMETER_MM) *
+                        60.0f * (float)motor_polarity[i];
+        const float abs_rpm = fabsf(signed_rpm[i]);
+        if (abs_rpm > max_abs_rpm) max_abs_rpm = abs_rpm;
+    }
+
+    // 超过单轮上限时按比例整体缩放，保留运动方向。
+    if (max_abs_rpm > MECANUM_MAX_RPM) {
+        const float scale = MECANUM_MAX_RPM / max_abs_rpm;
+        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) signed_rpm[i] *= scale;
+    }
+
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        const float abs_rpm = fabsf(signed_rpm[i]);
+        // 导航闭环速度命令与摇杆不同：低速段由 map 层比例控制，不做
+        // 最低速钳制（钳制会破坏合成方向）。低于电机最低可用转速的
+        // 分量直接以 MECANUM_MIN_RPM 保持方向（近似不动）。
+        const uint16_t rpm = abs_rpm < (float)MECANUM_MIN_RPM
+                             ? (uint16_t)MECANUM_MIN_RPM
+                             : (uint16_t)lroundf(abs_rpm);
+        const zdt_direction_t dir = signed_rpm[i] >= 0.0f ? ZDT_CW : ZDT_CCW;
+        if (!zdt_set_speed(motor_addrs[i], dir, rpm, MECANUM_ACCELERATION, false)) {
+            stop_all_motors();
+            return false;
+        }
+    }
+    return true;
 }
 
 // ── 速度模式（摇杆连续控制）──────────────────────────────────

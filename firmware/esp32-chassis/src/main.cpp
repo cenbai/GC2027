@@ -120,13 +120,23 @@ static int32_t read_i32(const uint8_t *p) {
 static uint16_t read_u16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
 
 // ── CAN 接收回调 ──────────────────────────────────────────
+// 注：不逐帧打印 [C←]——高频打印会灌满 USB-Serial/JTAG 缓冲：
+// 1) MaixCAM 侧桥一停就打印风暴拖垮系统（实测反复崩溃）
+// 2) 无人读取时 printf 阻塞卡死 ESP32 主循环（实测）
+// 排障需要帧级日志时，临时打开 CAN_RX_VERBOSE 宏重编。
 static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ext) {
     can_rx_cnt++;
     zdt_handle_can_rx(can_id, data, len, ext);
+#if UART_CAN_FWD
+    // 默认关闭：UART1 无接收者时 flush 阻塞 can_rx_task，0x36 应答丢失
+    // → odom 永不积分 → 位置环开环冲出（实测 200mm 目标冲出 2m+）。
     uart_tx(data, len);
+#endif
+#ifdef CAN_RX_VERBOSE
     Serial.printf("[C←] ID=0x%03lX %dB:", can_id, len);
     for (int i=0; i<len; i++) Serial.printf(" %02X", data[i]);
     Serial.println();
+#endif
 }
 
 // ── UART 命令分发 ─────────────────────────────────────────
@@ -175,11 +185,17 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         } else uart_ack(0, from_usb);
         break;
 
-    case 0x06: // CALIBRATE [map_x_4B][map_y_4B] —— 标定位置，不触发移动
+    case 0x06: // CALIBRATE [map_x_4B][map_y_4B]（可选 [heading_c_4B 0.01°]）——标定位置，不触发移动
         if (len == 10) {
             const int32_t cx = read_i32(&d[2]);
             const int32_t cy = read_i32(&d[6]);
             map_calibrate(cx, cy);
+            uart_ack(1, from_usb);
+        } else if (len == 14) {  // 带航向：web /calibrate 传 heading_deg 时
+            const int32_t cx = read_i32(&d[2]);
+            const int32_t cy = read_i32(&d[6]);
+            const int32_t hc = read_i32(&d[10]);
+            map_calibrate_heading(cx, cy, hc);
             uart_ack(1, from_usb);
         } else uart_ack(0, from_usb);
         break;
@@ -226,12 +242,16 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
 // ── ZDT 事件回调（诊断用）────────────────────────────────────
 // 此前固件丢弃全部电机事件（zdt_set_event_callback(NULL)），导致
 // 电机 ACK、堵转保护、使能状态全部不可见。这里把关键事件打到串口。
+// 注：ACK/REACHED 等高频事件不打印（打印风暴，见 on_can_rx 注释）；
+// 只保留错误与状态诊断。需要事件级日志时开 ZDT_EVENT_VERBOSE 宏重编。
 static void on_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
     mecanum_handle_zdt_event(event);  // 里程计：0x36 位置应答积分
     switch (event->type) {
     case ZDT_EVENT_ACK:
+#ifdef ZDT_EVENT_VERBOSE
         Serial.printf("[Z] A%u ACK func=0x%02X\n", event->addr, event->function);
+#endif
         break;
     case ZDT_EVENT_PARAMETER_ERROR:
         Serial.printf("[Z] A%u PARAM_ERR func=0x%02X\n", event->addr, event->function);
@@ -240,7 +260,9 @@ static void on_zdt_event(const zdt_event_t *event) {
         Serial.printf("[Z] A%u FORMAT_ERR func=0x%02X\n", event->addr, event->function);
         break;
     case ZDT_EVENT_REACHED:
+#ifdef ZDT_EVENT_VERBOSE
         Serial.printf("[Z] A%u REACHED func=0x%02X\n", event->addr, event->function);
+#endif
         break;
     case ZDT_EVENT_PROTOCOL_ERROR:
         Serial.printf("[Z] A%u PROTOCOL_ERR=%d func=0x%02X\n",
@@ -264,8 +286,12 @@ static void on_zdt_event(const zdt_event_t *event) {
         break;
     }
     default:
+        // 静默：0x36 位置应答等高频正常事件（每 100ms×4）打印会成风暴。
+        // 需要事件级日志时开 ZDT_EVENT_VERBOSE 宏重编。
+#ifdef ZDT_EVENT_VERBOSE
         Serial.printf("[Z] A%u EVENT=%d func=0x%02X\n",
                       event->addr, (int)event->type, event->function);
+#endif
         break;
     }
 }
@@ -297,11 +323,15 @@ void setup() {
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
 
+#if XBOX_ENABLE
     if (xbox_controller_init()) {
         Serial.println("[X] Xbox controller ready");
     } else {
         Serial.println("[X] Xbox controller init FAIL");
     }
+#else
+    Serial.println("[X] Xbox disabled (XBOX_ENABLE=0)");
+#endif
 
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
@@ -334,7 +364,9 @@ void loop() {
     while (Serial1.available()) feed_parser(&uart1_p, Serial1.read(), false);
     while (Serial.available()) feed_parser(&usb_p, Serial.read(), true);
 
+#if XBOX_ENABLE
     xbox_controller_update();
+#endif
 
     // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
     // 实测 FF 广播触发过级联 BUS-OFF，恢复越快越好。

@@ -21,17 +21,31 @@ static bool    calib_done = false;
 // （里程计保持在启动朝向系），只有航向上报用此基准。
 static float   heading_origin_deg = MAP_HEADING_DEG;
 
-// ── 到位上报（ARRIVED）─────────────────────────────────────
-// 流程：位置命令提交(map_nav_arm) → 四轮 REACHED → 静止确认
-// MAP_NAV_SETTLE_MS → 回调上报 ARRIVED(reason)；看门狗防卡死。
-typedef enum { NAV_IDLE, NAV_MOVING, NAV_SETTLING } nav_state_t;
+// ── 导航状态机（速度闭环内核，2026-08-15 重构）──────────────
+// MOVE_TO/TURN_TO 提交目标后进入 NAV_MOVE/NAV_TURN；map_nav_tick 每
+// NAV_CTRL_PERIOD_MS 执行一次位置环 + 航向环，输出车体系速度到
+// mecanum_nav_speed。到位：位置/航向误差进死区 → 停车 → 静止确认 →
+// ARRIVED(reason)。参考 hh169874 轮速PID+位置环（国奖），用速度模式
+// 闭环替代 ZDT 位置模式——获得移动中 IMU 航向主动修正能力。
+typedef enum { NAV_IDLE, NAV_MOVE, NAV_TURN, NAV_SETTLING } nav_state_t;
 static nav_state_t nav_state = NAV_IDLE;
-static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位
+static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位 2=看门狗超时
 static uint32_t nav_armed_ms = 0;
 static uint32_t nav_settle_ms = 0;
-static int32_t  nav_turn_target_c = 0;   // TURN_TO 量化目标角（0.01°）
-static bool     nav_turn_pending = false;
+static int32_t  nav_target_x = 0, nav_target_y = 0;  // MOVE_TO 目标（场地系）
+static uint16_t nav_speed_limit = 250;   // MOVE_TO 速度上限
+static int32_t  nav_yaw_target_c = 0;    // 航向目标（0.01°，四点量化）
+static uint32_t nav_ctrl_last_ms = 0;    // 控制周期计时
 static map_arrived_cb_t arrived_cb = NULL;
+
+// ── 命令队列：nav 忙时排队，当前命令完成后自动执行下一条 ──────
+// 解决"连续下发 MOVE_TO/TURN_TO 时后一条静默失败"的时序问题
+// （实测：标定后立即 TURN_TO 会因上一命令未完成被拒绝）。
+typedef enum { CMD_NONE, CMD_MOVE, CMD_TURN } pending_cmd_t;
+static pending_cmd_t pending_cmd = CMD_NONE;
+static int32_t  pend_x = 0, pend_y = 0;       // CMD_MOVE 参数
+static uint16_t pend_speed = 250;
+static int32_t  pend_target_c = 0;            // CMD_TURN 参数
 
 static float wrap_pi(float angle) {
     while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
@@ -52,16 +66,27 @@ void map_calibrate(int32_t map_x, int32_t map_y) {
     mecanum_reset_yaw_reference();
 }
 
-static float map_heading_deg(const mecanum_odom_t *o);  // 前向声明
+// 带航向标定：位置同 map_calibrate，另将场地系航向基准锚定为
+// heading_c（0.01°）——web /calibrate 带 heading_deg 时使用。
+void map_calibrate_heading(int32_t map_x, int32_t map_y, int32_t heading_c) {
+    map_calibrate(map_x, map_y);
+    heading_origin_deg = (float)heading_c / 100.0f;
+}
 
-// 里程计（车体系：+X=车头、+Y=车体左）→ 场地系：
-// R(map_heading_deg)·(ox, oy) + 标定偏移。
-// 用【动态车头朝向】而非 MAP_HEADING_DEG 常量旋转：TURN_TO 锚定/标定会
-// 改变 heading_origin，odom 是纯车体系累积（见 mecanum odom_integrate），
-// 必须按当前车头方向旋转才正确（实测：常量旋转在 TURN_TO 后显示错乱）。
-// 未标定时直接输出车体系坐标（参考系未定，仅调试用）。
+static float map_heading_deg(const mecanum_odom_t *o);  // 前向声明
+static int32_t quantize_heading_c(int32_t c);                 // 前向声明（四点量化）
+
+// 里程计（世界系：+X=启动车头、+Y=启动车体左，odom_integrate 已用
+// 绝对陀螺仪角把车体系增量旋转到世界系）→ 场地系：
+// R(MAP_HEADING_DEG)·(ox, oy) + 标定偏移——【常量旋转】。
+// 场地系为 x 右 y 下，y 下系旋转矩阵（视觉角 h，顺时针为正）：
+//   mx = Δox*cos h - Δoy*sin h
+//   my = -Δox*sin h - Δoy*cos h      （y 下系翻转，勿用数学系公式）
+// 验证（MAP_HEADING_DEG=180，启动车头朝西）：+X→(-1,0) 西、+Y→(0,+1) 南 ✓
+// 此旋转只依赖启动朝向常量，TURN_TO 锚定/标定不改变它（世界系语义自洽）。
+// 未标定时直接输出世界系坐标（参考系未定，仅调试用）。
 static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
-    const float h = map_heading_deg(o) * (float)M_PI / 180.0f;
+    const float h = MAP_HEADING_DEG * (float)M_PI / 180.0f;
     const float oxf = (float)o->x, oyf = (float)o->y;
     const float c = cosf(h), s = sinf(h);
     if (!calib_done) {
@@ -69,8 +94,10 @@ static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
         *my = oyf;
         return;
     }
-    *mx = calib_map_x + (oxf - calib_odom_x) * c - (oyf - calib_odom_y) * s;
-    *my = calib_map_y + (oxf - calib_odom_x) * s + (oyf - calib_odom_y) * c;
+    const float dx = oxf - calib_odom_x;
+    const float dy = oyf - calib_odom_y;
+    *mx = calib_map_x + dx * c - dy * s;
+    *my = calib_map_y - dx * s - dy * c;
 }
 
 // 场地系车头朝向角（度，y 下系视觉角）：基准角 - yaw_rel。
@@ -88,18 +115,29 @@ void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
     if (heading_c) *heading_c = (int16_t)lroundf(map_heading_deg(&o) * 100.0f);
 }
 
+// 速度闭环平移提交：锁存目标点与目标航向（当前航向四点量化），
+// 进入 NAV_MOVE；实际运动由 map_nav_tick 的位置环驱动。
+// 零位移（已在目标点）返回 true 不动作——由调用方按需立即确认到位。
 bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
-    mecanum_odom_t o;
-    mecanum_get_odom(&o);
-    float mx, my;
-    odom_to_map(&o, &mx, &my);
-    const float dx_map = (float)tx - mx;
-    const float dy_map = (float)ty - my;
-    const float yaw_map = map_heading_deg(&o) * (float)M_PI / 180.0f;
-    const float c = cosf(-yaw_map), s = sinf(-yaw_map);
-    const int32_t dx_body = (int32_t)lroundf(dx_map * c - dy_map * s);
-    const int32_t dy_body = (int32_t)lroundf(dx_map * s + dy_map * c);
-    return mecanum_move(dx_body, dy_body, speed_mm_s);
+    if (nav_state != NAV_IDLE) {               // 忙：排队待当前命令完成后执行
+        pending_cmd = CMD_MOVE;
+        pend_x = tx; pend_y = ty;
+        pend_speed = (speed_mm_s == 0) ? 250 : speed_mm_s;
+        return true;
+    }
+    int32_t mx, my;
+    int16_t hc;
+    map_get(&mx, &my, &hc);
+    if (tx == mx && ty == my) return true;     // 零位移：调用方立即确认
+    nav_target_x = tx;
+    nav_target_y = ty;
+    nav_speed_limit = (speed_mm_s == 0) ? 250 : speed_mm_s;
+    nav_yaw_target_c = quantize_heading_c(hc); // 移动中保持起始航向（四态）
+    nav_state = NAV_MOVE;
+    nav_reason = 0;
+    nav_armed_ms = millis();
+    nav_ctrl_last_ms = 0;                      // 下一 tick 立即控制
+    return true;
 }
 
 // 航向取整到四态（0/90/180/270°，输入输出 0.01°）：§4.2 四点量化。
@@ -109,7 +147,14 @@ static int32_t quantize_heading_c(int32_t c) {
     return ((c + 4500) / 9000) % 4 * 9000;
 }
 
+// 速度闭环转向提交：锁存量化目标角，进入 NAV_TURN；由 map_nav_tick
+// 的航向环驱动（ω = KP×yaw误差），误差进死区后锚定基准并确认到位。
 bool map_turn_to(int32_t target_c) {
+    if (nav_state != NAV_IDLE) {               // 忙：排队
+        pending_cmd = CMD_TURN;
+        pend_target_c = target_c;
+        return true;
+    }
     mecanum_odom_t o;
     mecanum_get_odom(&o);
     const int32_t q = quantize_heading_c(target_c);
@@ -117,35 +162,31 @@ bool map_turn_to(int32_t target_c) {
     int32_t delta_c = q - cur_c;                       // 取短程方向
     while (delta_c > 18000) delta_c -= 36000;
     while (delta_c <= -18000) delta_c += 36000;
-    const int32_t delta_deg = (int32_t)lroundf((float)delta_c / 100.0f);
-    if (delta_deg == 0) {
+    if (lroundf((float)delta_c / 100.0f) == 0) {
         // 已在该四态附近（<0.5°）：不动作，锚定基准并立即确认到位。
         heading_origin_deg = (float)q / 100.0f;
         mecanum_reset_yaw_reference();
         map_nav_report(1);
         return true;
     }
-    if (!mecanum_turn(delta_deg)) return false;        // 相对转角（度）
-    map_nav_arm(1);
-    nav_turn_pending = true;
-    nav_turn_target_c = q;
+    nav_yaw_target_c = q;
+    nav_state = NAV_TURN;
+    nav_reason = 1;
+    nav_armed_ms = millis();
+    nav_ctrl_last_ms = 0;
     return true;
 }
 
 // ── 到位上报实现 ───────────────────────────────────────────
 void map_set_arrived_cb(map_arrived_cb_t cb) { arrived_cb = cb; }
 
-void map_nav_arm(uint8_t reason) {
-    nav_state = NAV_MOVING;
-    nav_reason = reason;
-    nav_turn_pending = false;
-    nav_armed_ms = millis();
-    mecanum_nav_arm();
-}
+// 速度闭环模式下命令提交时状态已由 map_move_to/map_turn_to 设置；
+// 此接口保留供 main.cpp 兼容调用（仅记录 reason，不干预状态机）。
+void map_nav_arm(uint8_t reason) { nav_reason = reason; }
 
 void map_nav_disarm(void) {
     nav_state = NAV_IDLE;
-    nav_turn_pending = false;
+    mecanum_nav_speed(0, 0, 0.0f);   // 停车
     mecanum_nav_disarm();
 }
 
@@ -161,32 +202,106 @@ void map_nav_report(uint8_t reason) { map_nav_emit(reason); }
 
 static void map_nav_tick(void) {
     const uint32_t now = millis();
-    switch (nav_state) {
-    case NAV_IDLE:
-        break;
-    case NAV_MOVING:
-        if (mecanum_nav_done()) {
+
+    // 静止确认：位置/航向已进死区并停车，稳定计时后上报到位
+    if (nav_state == NAV_SETTLING) {
+        if (now - nav_settle_ms >= NAV_ARRIVE_SETTLE_MS) {
+            map_nav_emit(nav_reason);
+            nav_state = NAV_IDLE;
+            // 取出队列中的下一条命令自动执行（连续下发不丢命令）
+            if (pending_cmd == CMD_MOVE) {
+                pending_cmd = CMD_NONE;
+                map_move_to(pend_x, pend_y, pend_speed);
+            } else if (pending_cmd == CMD_TURN) {
+                pending_cmd = CMD_NONE;
+                map_turn_to(pend_target_c);
+            }
+        }
+        return;
+    }
+    if (nav_state == NAV_IDLE) return;
+
+    // 控制周期节流（与状态帧 ODOM_PERIOD_MS 独立）
+    if (now - nav_ctrl_last_ms < NAV_CTRL_PERIOD_MS) return;
+    nav_ctrl_last_ms = now;
+
+    // 看门狗：长时间不到位（堵转/打滑异常）也要上报，禁止宿主永久等待
+    if (now - nav_armed_ms > MAP_NAV_WATCHDOG_MS) {
+        mecanum_nav_speed(0, 0, 0.0f);
+        map_nav_emit(2);
+        nav_state = NAV_IDLE;
+        return;
+    }
+
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    const float heading = map_heading_deg(&o);          // 场地系视觉角（度）
+    float yaw_err = (float)nav_yaw_target_c / 100.0f - heading;
+    while (yaw_err > 180.0f) yaw_err -= 360.0f;         // 短程化
+    while (yaw_err < -180.0f) yaw_err += 360.0f;
+    const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
+
+    // ── NAV_TURN：航向环（ω = KP×误差，限幅）──────────────
+    if (nav_state == NAV_TURN) {
+        if (fabsf(yaw_err) <= yaw_dead_deg) {
+            // 到位：锚定航向基准并重置 IMU 基准（§4.2 四点量化）
+            heading_origin_deg = (float)nav_yaw_target_c / 100.0f;
+            mecanum_reset_yaw_reference();
+            mecanum_nav_speed(0, 0, 0.0f);
             nav_state = NAV_SETTLING;
             nav_settle_ms = now;
-        } else if (now - nav_armed_ms > MAP_NAV_WATCHDOG_MS) {
-            // 兜底：电机一直不到位（堵转/断连）也要上报，禁止宿主永久等待。
-            map_nav_emit(2);
-            map_nav_disarm();
+            return;
         }
-        break;
-    case NAV_SETTLING:
-        if (now - nav_settle_ms >= MAP_NAV_SETTLE_MS) {
-            if (nav_turn_pending) {
-                // 转向到位：航向基准锚定为量化目标角并重置 IMU 基准，
-                // 吸收本轮转向残差，下一段从干净航向出发（§4.2）。
-                heading_origin_deg = (float)nav_turn_target_c / 100.0f;
-                mecanum_reset_yaw_reference();
-            }
-            map_nav_emit(nav_reason);
-            map_nav_disarm();
-        }
-        break;
+        float omega = NAV_YAW_KP * yaw_err;
+        if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
+        else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+        mecanum_nav_speed(0, 0, omega);
+        return;
     }
+
+    // ── NAV_MOVE：位置环 + 航向环 ─────────────────────────
+    int32_t mx, my;
+    int16_t hc;
+    map_get(&mx, &my, &hc);
+    const float ex = (float)nav_target_x - (float)mx;   // 场地系误差
+    const float ey = (float)nav_target_y - (float)my;
+    const float dist = sqrtf(ex * ex + ey * ey);
+
+    // 位置与航向同时进死区 → 停车确认
+    if (dist <= (float)NAV_POS_DEAD_MM && fabsf(yaw_err) <= yaw_dead_deg) {
+        mecanum_nav_speed(0, 0, 0.0f);
+        nav_state = NAV_SETTLING;
+        nav_settle_ms = now;
+        return;
+    }
+
+    // 车体系误差（场地系误差投影到车体系单位向量，y 下系）
+    // 车头方向=(cos h, sin h)，车体左=(sin h, -cos h)，故：
+    //   ex_b = ex*cos h + ey*sin h；ey_b = ex*sin h - ey*cos h
+    // （旧公式用数学系 -h 旋转，ey_b 符号反；x 方向对称所以直线测试未暴露）
+    const float h = heading * (float)M_PI / 180.0f;
+    const float ex_b = ex * cosf(h) + ey * sinf(h);
+    const float ey_b = ex * sinf(h) - ey * cosf(h);
+
+    // 速度：比例 + 减速区曲线 + 上限/下限（命令速度参数参与限制）
+    float v = NAV_POS_KP * dist;
+    if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
+    if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
+    if (dist < (float)NAV_SLOW_DIST_MM) {
+        const float v_slow = (float)NAV_MAX_SPEED_MM_S * dist / (float)NAV_SLOW_DIST_MM;
+        if (v > v_slow) {
+            v = v_slow < (float)NAV_MIN_SPEED_MM_S ? (float)NAV_MIN_SPEED_MM_S : v_slow;
+        }
+    }
+
+    // 航向环：ω 修正（移动中保持目标航向，限幅）
+    float omega = NAV_YAW_KP * yaw_err;
+    if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
+    else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+
+    const int32_t vx = (int32_t)lroundf(ex_b / dist * v);
+    const int32_t vy = (int32_t)lroundf(ey_b / dist * v);
+    mecanum_nav_speed(vx, vy, omega);
 }
 
 // 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]

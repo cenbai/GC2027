@@ -15,6 +15,8 @@ extern "C" {
 // 标定：地图系 (map_x, map_y) = 小车当前位置（不触发移动）。
 // 之后所有换算以该点为基准，消除里程计累积误差。
 void map_calibrate(int32_t map_x, int32_t map_y);
+// 带航向标定：额外锚定场地系航向 heading_c（0.01°），供 web 标定带 heading_deg 用。
+void map_calibrate_heading(int32_t map_x, int32_t map_y, int32_t heading_c);
 
 // 移动到地图系目标点 (tx, ty)：换算成车体系相对位移后走位置模式。
 bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s);

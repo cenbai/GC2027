@@ -26,9 +26,11 @@ bool mecanum_tick(void);
 void mecanum_handle_zdt_event(const zdt_event_t *event);
 
 // ── 里程计数据（供 map 定位层换算使用）──────────────────────
-// x/y：纯车体系累积 mm（启动位置为原点；+X=车头方向，+Y=车体左侧，
-//      不随航向旋转——map 层显示时用动态车头朝向旋转到场地系）
-// yaw_rel_rad：相对航向基准（弧度；基准由 reset_yaw_reference 重置）
+// x/y：世界系（启动朝向系）累积 mm（启动位置为原点；+X=启动车头方向，
+//      +Y=启动车体左侧；odom_integrate 用绝对陀螺仪角把车体系增量旋转
+//      到世界系，TURN_TO 转向后语义仍然正确）
+// yaw_rel_rad：相对航向基准（弧度；基准由 reset_yaw_reference 重置，
+//      仅用于显示角，不影响世界系坐标）
 typedef struct {
     int32_t x, y;
     float yaw_rel_rad;
@@ -37,6 +39,7 @@ typedef struct {
 void mecanum_get_odom(mecanum_odom_t *out);
 
 // 重置航向基准：以当前 IMU yaw 为 0 基准（map 标定位置时调用）。
+// 只影响 yaw_rel 显示基准，不改变 odom 世界系坐标。
 void mecanum_reset_yaw_reference(void);
 
 // 使能全部四轮电机（锁轴）。停用用 mecanum_stop()。
@@ -51,6 +54,12 @@ bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
 
 // 原地完成相对转角。正值逆时针，负值顺时针，单位为度。
 bool mecanum_turn(int32_t omega_deg);
+
+// ── 导航速度闭环（map 层控制器的执行器）──────────────────
+// map 层每控制周期计算车体系速度 (vx, vy) mm/s 与修正角速度 omega_deg_s，
+// 本函数纯合成下发（无航向保持——保持逻辑在 map 层 yaw 环）。
+// 全零 = 停车。速度模式下四轮持续旋转，适合 20Hz 周期连续修正。
+bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s);
 
 // ── 到位跟踪（跑图 ARRIVED 上报用，docs/06 §4.3）────────────
 // 位置命令提交成功后调用：清空四轮 REACHED 标志并置 moving。
