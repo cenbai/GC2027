@@ -151,6 +151,15 @@
 #ifndef MAP_NAV_WATCHDOG_MS
 #define MAP_NAV_WATCHDOG_MS 15000  // 位置命令到位看门狗：超时发 ARRIVED(timeout)，禁止宿主永久等待
 #endif
+#ifndef NAV_STALL_TIMEOUT_MS
+#define NAV_STALL_TIMEOUT_MS 2000  // 停滞检测：位置/航向连续无变化超时即停（堵转/odom失效）
+#endif
+#ifndef NAV_STALL_MOVE_MM2
+#define NAV_STALL_MOVE_MM2 16      // MOVE 停滞判定：位置变化 <4mm 视为无变化（4²）
+#endif
+#ifndef NAV_STALL_YAW_CDEG
+#define NAV_STALL_YAW_CDEG 50      // TURN 停滞判定：航向变化 <0.5° 视为无变化（0.01°）
+#endif
 
 // ── 导航速度闭环（MOVE_TO/TURN_TO 执行内核，参考 hh169874 轮速PID+位置环）──
 // 位置模式（ZDT 闭环步进）无中途航向修正能力，直线偏航只能靠"每段对正"或

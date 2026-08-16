@@ -31,6 +31,10 @@ typedef enum { NAV_IDLE, NAV_MOVE, NAV_TURN, NAV_SETTLING } nav_state_t;
 static nav_state_t nav_state = NAV_IDLE;
 static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位 2=看门狗超时
 static uint32_t nav_armed_ms = 0;
+static uint32_t nav_watchdog_ms = MAP_NAV_WATCHDOG_MS;  // 动态看门狗（按距离缩放）
+static uint32_t nav_stall_ms = 0;         // 停滞检测：最近一次位置/航向变化时刻
+static int32_t  nav_last_pos_x = 0, nav_last_pos_y = 0;  // 停滞检测用
+static float    nav_stall_yaw_deg = 0.0f;  // 停滞检测：最近一次航向基准（度）
 static uint32_t nav_settle_ms = 0;
 static int32_t  nav_target_x = 0, nav_target_y = 0;  // MOVE_TO 目标（场地系）
 static uint16_t nav_speed_limit = 250;   // MOVE_TO 速度上限
@@ -133,9 +137,21 @@ bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     nav_target_y = ty;
     nav_speed_limit = (speed_mm_s == 0) ? 250 : speed_mm_s;
     nav_yaw_target_c = quantize_heading_c(hc); // 移动中保持起始航向（四态）
+    // 看门狗按距离缩放：期望 = 距离/速度下限 ×3 + 3s，封顶 MAP_NAV_WATCHDOG_MS。
+    // 例：200mm → (200/20)×3+3 = 33s 封顶 15s；实际用 dist/期望速度更准：
+    // 期望 = dist/(限速或 max) + 6s。避免 15s 固定窗口下小距离堵转也等满 15s。
+    const int32_t dx_ = tx - mx, dy_ = ty - my;
+    const float dist_ = sqrtf((float)dx_ * dx_ + (float)dy_ * dy_);
+    const float spd = (nav_speed_limit > 0) ? (float)nav_speed_limit
+                                            : (float)NAV_MAX_SPEED_MM_S;
+    uint32_t wd = (uint32_t)(dist_ / spd * 1000.0f * 3.0f) + 3000;
+    nav_watchdog_ms = (wd > MAP_NAV_WATCHDOG_MS) ? MAP_NAV_WATCHDOG_MS : wd;
     nav_state = NAV_MOVE;
     nav_reason = 0;
     nav_armed_ms = millis();
+    nav_stall_ms = nav_armed_ms;
+    nav_last_pos_x = mx; nav_last_pos_y = my;
+    nav_stall_yaw_deg = (float)hc / 100.0f;
     nav_ctrl_last_ms = 0;                      // 下一 tick 立即控制
     return true;
 }
@@ -173,6 +189,9 @@ bool map_turn_to(int32_t target_c) {
     nav_state = NAV_TURN;
     nav_reason = 1;
     nav_armed_ms = millis();
+    nav_watchdog_ms = MAP_NAV_WATCHDOG_MS;   // 转向用固定窗口（角度差≤180°，15s 足够）
+    nav_stall_ms = nav_armed_ms;
+    nav_stall_yaw_deg = map_heading_deg(&o);
     nav_ctrl_last_ms = 0;
     return true;
 }
@@ -222,16 +241,46 @@ static void map_nav_tick(void) {
     if (now - nav_ctrl_last_ms < NAV_CTRL_PERIOD_MS) return;
     nav_ctrl_last_ms = now;
 
-    // 看门狗：长时间不到位（堵转/打滑异常）也要上报，禁止宿主永久等待
-    if (now - nav_armed_ms > MAP_NAV_WATCHDOG_MS) {
+    // 看门狗：长时间不到位（堵转/打滑/odom 失效）也要上报，禁止宿主永久等待。
+    // 双判据：
+    //  1) 动态超时（nav_watchdog_ms，按目标距离缩放，提交时算好）
+    //  2) 停滞检测：位置/航向持续 NAV_STALL_TIMEOUT_MS 无变化 → 反馈失效/堵转
+    if (now - nav_armed_ms > nav_watchdog_ms) {
         mecanum_nav_speed(0, 0, 0.0f);
         map_nav_emit(2);
         nav_state = NAV_IDLE;
         return;
     }
-
     mecanum_odom_t o;
     mecanum_get_odom(&o);
+    // 停滞检测：MOVE 看位置（x,y），TURN 看航向（yaw_rel 变化）
+    if (nav_state == NAV_MOVE) {
+        const int32_t pos_dx = (int32_t)o.x - nav_last_pos_x;
+        const int32_t pos_dy = (int32_t)o.y - nav_last_pos_y;
+        if (pos_dx * pos_dx + pos_dy * pos_dy >= NAV_STALL_MOVE_MM2) {
+            nav_stall_ms = now;                 // 位置有实质变化：复位停滞计时
+            nav_last_pos_x = (int32_t)o.x; nav_last_pos_y = (int32_t)o.y;
+        } else if (now - nav_stall_ms > NAV_STALL_TIMEOUT_MS) {
+            mecanum_nav_speed(0, 0, 0.0f);      // 堵转/打滑/odom 失效：立即停
+            map_nav_emit(2);
+            nav_state = NAV_IDLE;
+            return;
+        }
+    } else if (nav_state == NAV_TURN) {
+        // 航向变化停滞：当前显示航向与提交时差值 < NAV_STALL_YAW_CDEG 持续超时
+        const float stall_yaw_deg = fabsf(map_heading_deg(&o) - nav_stall_yaw_deg);
+        if (stall_yaw_deg < (float)NAV_STALL_YAW_CDEG / 100.0f) {
+            if (now - nav_stall_ms > NAV_STALL_TIMEOUT_MS) {
+                mecanum_nav_speed(0, 0, 0.0f);
+                map_nav_emit(2);
+                nav_state = NAV_IDLE;
+                return;
+            }
+        } else {
+            nav_stall_ms = now;
+            nav_stall_yaw_deg = map_heading_deg(&o);
+        }
+    }
     const float heading = map_heading_deg(&o);          // 场地系视觉角（度）
     float yaw_err = (float)nav_yaw_target_c / 100.0f - heading;
     while (yaw_err > 180.0f) yaw_err -= 360.0f;         // 短程化
@@ -320,7 +369,8 @@ void map_tick(void) {
     f[8]  = (uint8_t)(my >> 24); f[9] = (uint8_t)(my >> 16);
     f[10] = (uint8_t)(my >> 8);  f[11] = (uint8_t)my;
     f[12] = (uint8_t)(yaw_c >> 8); f[13] = (uint8_t)yaw_c;
-    f[14] = o.moving ? 0x01 : 0x00;
+    // flags: bit0=moving, bit1=calibrated（标定真相，web 标定状态显示）
+    f[14] = (o.moving ? 0x01 : 0x00) | (calib_done ? 0x02 : 0x00);
     Serial.write(f, sizeof f);
 
     map_nav_tick();  // 到位状态机（ARRIVED 上报）
