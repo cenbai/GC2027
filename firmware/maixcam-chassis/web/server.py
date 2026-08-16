@@ -39,16 +39,40 @@ ser = None
 ser_lock = threading.Lock()
 
 
+def find_esp_port():
+    """自动发现 ESP32 串口：ESP32 USB 重枚举后可能是 ttyACM0/1/...（实测）。"""
+    import glob
+    ports = sorted(glob.glob("/dev/ttyACM*"))
+    return ports[0] if ports else None
+
+
 def serial_reader():
-    """读 /dev/ttyACM0，解析状态帧 0xAA 0x0D 0xFE 0x05 与到位帧 0xAA 0x0D 0xFE 0x09。"""
+    """读 ESP 串口，解析状态帧 0xAA 0x0D 0xFE 0x05 与到位帧 0xAA 0x0D 0xFE 0x09。
+    串口断开/重枚举时自动重连（find_esp_port 优先）；持续失败则退出进程，
+    由 chassis_bridge 守护自动重启并重新发现端口。"""
+    global ser
     buf = b""
     while True:
         try:
             if ser is None or not ser.is_open:
+                try:
+                    p = find_esp_port() or PORT
+                    ser = serial.Serial(p, BAUD, timeout=0.1)
+                    buf = b""
+                    print(f"[bridge] serial reopened {p}")
+                except Exception:
+                    pass  # 设备还没回来，等下轮
                 time.sleep(1)
                 continue
             d = ser.read(4096)
         except Exception:
+            # 串口断开（USB 重枚举/掉线）：关闭句柄，下轮重连
+            try:
+                if ser is not None:
+                    ser.close()
+            except Exception:
+                pass
+            ser = None
             time.sleep(1)
             continue
         if not d:
@@ -182,19 +206,32 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ser, DEFAULT_SPEED_MM_S
+    global ser, PORT, BAUD, DEFAULT_SPEED_MM_S
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default=DEFAULT_PORT)
     ap.add_argument("--baud", type=int, default=DEFAULT_BAUD)
     ap.add_argument("--http", type=int, default=DEFAULT_HTTP)
     ap.add_argument("--speed", type=int, default=DEFAULT_SPEED_MM_S)
     args = ap.parse_args()
+    PORT, BAUD = args.port, args.baud
     DEFAULT_SPEED_MM_S = args.speed
 
     if serial is None:
         print("FATAL: pyserial not installed")
         return
-    ser = serial.Serial(args.port, args.baud, timeout=0.1)
+    # 初始打开：优先自动发现端口，失败重试（ESP32 可能正在枚举）
+    port = find_esp_port() or args.port
+    ser = None
+    for _attempt in range(20):
+        try:
+            ser = serial.Serial(port, args.baud, timeout=0.1)
+            break
+        except Exception:
+            port = find_esp_port() or args.port
+            time.sleep(1)
+    if ser is None:
+        print(f"FATAL: cannot open {port}")
+        return
     threading.Thread(target=serial_reader, daemon=True).start()
 
     srv = ThreadingHTTPServer(("0.0.0.0", args.http), Handler)
