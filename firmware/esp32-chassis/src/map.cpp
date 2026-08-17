@@ -247,6 +247,34 @@ static void map_nav_emit(uint8_t reason) {
 
 void map_nav_report(uint8_t reason) { map_nav_emit(reason); }
 
+// ── 航向双环 PI（Tuzfucius 结构，方案B：外环 PI 消除稳态误差）──────
+// 外环：角度差 → 期望角速度 ω_ref = KP×err + KI_ang×∫err（PI，限幅）
+// 内环：ω_ref 与实测角速度（gyro_z）之差 → 输出 ω（P，阻尼）
+// 外环积分消除 P-P 级联的稳态角度残差（实测纯P双环 90° 转向误差 -1.23°，
+// 加积分后应收敛到死区内）。抗积分饱和 + 新目标清零。
+static float nav_yaw_int = 0.0f;   // 外环积分（度·控制周期，抗饱和限幅）
+static float nav_yaw_omega(float yaw_err_deg) {
+    float omega;
+    if (NAV_YAW_KI > 0.0f) {
+        // 外环 PI：期望角速度（积分消除稳态误差）
+        // 误差方向反转（过冲/新目标）清零积分，防超调；抗饱和限幅。
+        if (nav_yaw_int * yaw_err_deg < 0.0f) nav_yaw_int = 0.0f;
+        nav_yaw_int += yaw_err_deg;   // 每控制周期（50ms）累加
+        const float int_lim = NAV_YAW_INT_LIMIT_DEG;
+        if (nav_yaw_int > int_lim) nav_yaw_int = int_lim;
+        else if (nav_yaw_int < -int_lim) nav_yaw_int = -int_lim;
+        float ref = NAV_YAW_KP * yaw_err_deg + NAV_YAW_KI_ANG * nav_yaw_int;
+        if (ref > NAV_YAW_MAX_DEG_S) ref = NAV_YAW_MAX_DEG_S;
+        else if (ref < -NAV_YAW_MAX_DEG_S) ref = -NAV_YAW_MAX_DEG_S;
+        omega = NAV_YAW_KI * (ref - mecanum_yaw_rate_deg_s());
+    } else {
+        omega = NAV_YAW_KP * yaw_err_deg;
+    }
+    if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
+    else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+    return omega;
+}
+
 static void map_nav_tick(void) {
     const uint32_t now = millis();
 
@@ -329,9 +357,7 @@ static void map_nav_tick(void) {
             nav_settle_ms = now;
             return;
         }
-        float omega = NAV_YAW_KP * yaw_err;
-        if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
-        else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+        float omega = nav_yaw_omega(yaw_err);
         mecanum_nav_speed(0, 0, omega);
         return;
     }
@@ -371,10 +397,8 @@ static void map_nav_tick(void) {
         }
     }
 
-    // 航向环：ω 修正（移动中保持目标航向，限幅）
-    float omega = NAV_YAW_KP * yaw_err;
-    if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
-    else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+    // 航向环：ω 修正（移动中保持目标航向，双环限幅，见 nav_yaw_omega）
+    float omega = nav_yaw_omega(yaw_err);
 
     const int32_t vx = (int32_t)lroundf(ex_b / dist * v);
     const int32_t vy = (int32_t)lroundf(ey_b / dist * v);

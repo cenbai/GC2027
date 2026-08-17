@@ -66,6 +66,11 @@ bool mecanum_turn(int32_t omega_deg);
 // 全零 = 停车。速度模式下四轮持续旋转，适合 20Hz 周期连续修正。
 bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s);
 
+// 实测 Z 轴角速度（deg/s）：map 层航向双环内环的反馈量
+// （ω = NAV_YAW_KI×(ω_ref − gyro_z)）。IMU 归 mecanum 私有，不经本接口
+// 外部不得读取（见头注释架构约束）。
+float mecanum_yaw_rate_deg_s(void);
+
 // 到位上报由 map 层 NAV 状态机驱动（误差死区 + NAV_ARRIVE_SETTLE_MS 静止确认），
 // 不再依赖电机 REACHED/3A 到位标志（旧位置模式执行链已废弃，2026-08-16 阶段2）。
 

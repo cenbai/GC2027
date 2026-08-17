@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <string.h>
 #include "imu.h"
+#include "chassis_config.h"  // IMU_YAW_DELTA_MAX_DEG / IMU_EULER_JUMP_DEG（yaw 突变过滤）
 
 // ── 引脚与波特率 ───────────────────────────────────────────
 // 实测：IMU TX 接 GPIO6（数据流），IMU RX 接 GPIO7
@@ -16,6 +17,10 @@ static float   gyr_bias = 0.0f;       // Z 轴零偏（开机静止采样均值�
 static uint32_t bias_cnt = 0;         // 零偏采样计数（25Hz 下 50 帧=2s）
 static bool    gyr_bias_done = false;
 static uint32_t last_gyro_ms = 0;     // 上一帧时刻（积分 dt 用实测帧间隔）
+// 融合欧拉角 yaw 跳变过滤状态（kirltrz EIC 思想，见 0x26 分支）
+static bool    euler_yaw_prev_ok = false;   // 是否有上一帧合法 yaw
+static float   euler_yaw_prev = 0.0f;       // 上一帧 yaw（弧度）
+static uint32_t imu_euler_drop_cnt = 0;     // 跳变帧丢弃计数（诊断，仅打印一次）
 
 // 陀螺仪 Z 轴标度校正系数（实测标定 2026-08-16，三点迭代）：
 //  GYRO_SCALE=1.00 → 90×4 超转 7°（实际 367°）
@@ -24,6 +29,10 @@ static uint32_t last_gyro_ms = 0;     // 上一帧时刻（积分 dt 用实测�
 // 2026-08-16 追加：已发 E56 官方校准命令（0x70）——若校准生效，
 // 标度应回到 1.0（验证中：回退 1.0 测物理，若准则校准成功）。
 #define GYRO_SCALE 1.0f
+
+// yaw 突变过滤阈值（度→弧度，见 chassis_config.h 注释）
+#define IMU_YAW_DELTA_MAX_RAD (IMU_YAW_DELTA_MAX_DEG * 0.0174532925199433f)
+#define IMU_EULER_JUMP_RAD     (IMU_EULER_JUMP_DEG     * 0.0174532925199433f)
 
 // ── 帧解析状态机（E56 协议：0x7E 0x23 LEN FUNC DATA SUM）──
 // LENGTH=总字节数，SUM=0x7E 起（含校验位前）全部字节累加低 8 位
@@ -64,7 +73,14 @@ static void parse_frame(void) {
             if (last_gyro_ms != 0) {
                 const float dt = (float)(now - last_gyro_ms) * 0.001f;
                 if (dt > 0.0f && dt < 0.5f) {  // 丢弃异常大间隔（掉帧）
-                    yaw_gyro_rad += (imu.gyr[2] - gyr_bias) * dt * 0.01745329252f * GYRO_SCALE;
+                    // yaw 突变过滤（kirltrz EIC 国赛）：单帧积分增量超物理上限
+                    // 视为坏帧丢弃，防陀螺仪毛刺让积分航向瞬时突跳、污染 odom
+                    // 世界系旋转（正常转向 ≤40°/s×~0.04s ≈1.6°/帧）。
+                    const float drad = (imu.gyr[2] - gyr_bias) * dt *
+                                       0.01745329252f * GYRO_SCALE;
+                    if (fabsf(drad) <= IMU_YAW_DELTA_MAX_RAD) {
+                        yaw_gyro_rad += drad;
+                    }
                 }
             }
             last_gyro_ms = now;
@@ -75,10 +91,30 @@ static void parse_frame(void) {
         if (dl >= 16) memcpy(imu.quat, d, 16);
         else return;
         break;
-    case 0x26: // 欧拉角 3×float32（弧度）
-        if (dl >= 12) memcpy(imu.euler, d, 12);
-        else return;
+    case 0x26: { // 欧拉角 3×float32（弧度）
+        if (dl < 12) return;
+        float ne[3];
+        memcpy(ne, d, 12);
+        // yaw 跳变过滤（kirltrz EIC 国赛）：相邻帧跳变超阈值视为坏帧保留旧值。
+        // E56 融合角混入磁力计，电机磁场/冲击会瞬时跳变几十度（实测直线假漂
+        // -28°），heading hold 消费过滤后稳定值（阈值见 chassis_config.h）。
+        const float kPi = 3.14159265358979f;
+        bool accept;
+        if (!euler_yaw_prev_ok) {
+            euler_yaw_prev_ok = true; accept = true;
+        } else {
+            float dy = fabsf(ne[2] - euler_yaw_prev);
+            while (dy > kPi) dy = 2.0f * kPi - dy;   // 环绕短程差
+            accept = (dy <= IMU_EULER_JUMP_RAD);
+        }
+        if (accept) {
+            memcpy(imu.euler, ne, 12);
+            euler_yaw_prev = ne[2];
+        } else if (imu_euler_drop_cnt++ == 0) {
+            Serial.println("[I] euler yaw jump filtered (bad frame)");
+        }
         break;
+    }
     case 0x32: // 气压 4×float32
         if (dl >= 16) memcpy(imu.baro, d, 16);
         else return;
@@ -154,3 +190,8 @@ bool imu_calibrate_gyro(void) {
 }
 
 float imu_yaw_gyro_rad(void) { return yaw_gyro_rad; }
+
+float imu_yaw_rate_deg_s(void) {
+    // 实测 Z 轴角速度（去零偏；零偏未完成采样时返回原始值）
+    return imu.gyr[2] - (gyr_bias_done ? gyr_bias : 0.0f);
+}

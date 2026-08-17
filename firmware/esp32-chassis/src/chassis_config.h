@@ -144,6 +144,18 @@
 #define HEADING_IMU_TIMEOUT_MS 200  // IMU 数据超时阈值：超时冻结修正
 #endif
 
+// ── IMU 数据质量（imu.cpp，yaw 突变过滤，参考 kirltrz EIC 国赛）──
+// 陀螺仪积分单帧增量限幅：E56 25Hz 上报，正常转向 40°/s 单帧增量
+// ≈1.6°；超阈值视为坏帧丢弃（防毛刺让积分航向瞬时突跳、污染 odom）。
+#ifndef IMU_YAW_DELTA_MAX_DEG
+#define IMU_YAW_DELTA_MAX_DEG 12   // 单帧积分增量上限（°），12°/帧≈300°/s
+#endif
+// 融合欧拉角（yaw）单帧跳变拒收：E56 融合角含磁力计，电机磁场/冲击下
+// 会瞬时跳变几十度（实测直线假漂 -28°）；heading hold 消费过滤后稳定值。
+#ifndef IMU_EULER_JUMP_DEG
+#define IMU_EULER_JUMP_DEG 20      // 相邻帧 yaw 跳变阈值（°，参考 kirltrz 20°）
+#endif
+
 // ── 跑图到位确认（map 导航状态机，见 docs/06-跑图方案.md §4.3）─
 #ifndef MAP_NAV_SETTLE_MS
 #define MAP_NAV_SETTLE_MS 150  // 四轮全部 REACHED 后再静止确认的时间（等机械/惯性停稳）
@@ -197,6 +209,28 @@
 #define NAV_YAW_MAX_DEG_S 40        // 转向角速度上限（deg/s）
 // 2026-08-16 实测：90°/s 转向时麦轮打滑 ~1.8°/次（编码器 vs 陀螺仪交叉验证），
 // 多次转向累积 15°。降到 40°/s 减少打滑（打滑与角速度正相关）。待实测验证。
+#endif
+// 航向角速度内环比例（双环航向控制，Tuzfucius 结构）：外环 Kp=NAV_YAW_KP
+// 算期望角速度 ω_ref（限幅），内环 ω=KI×(ω_ref−实测角速度) 输出到电机。
+// 内环提供阻尼，抑制 90° 转向末端过冲/回弹、抗扰动。实测角速度源=imu
+// gyro_z（E56 ±2000°/s，imu_yaw_rate_deg_s）。置 0 退化为原纯 P 航向环。
+#ifndef NAV_YAW_KI
+// 角速度内环比例（双环航向控制，Tuzfucius 结构）：内环 ω=KI×(ω_ref−实测角速度)。
+// 实测（2026-08-16 实机）：
+//   纯 P（KI=0）       ：90° 转向误差 ≤0.16°，时间 4.6s 稳定【最优】
+//   双环 P（KI=0.8）    ：误差 -1.23°（内环稳态误差无积分消除）
+//   双环 PI（外环+积分）：误差 -0.98°，时间 4.4~8.2s（积分部分改善但内环限速拖慢）
+// 结论：双环无论 P/PI 均不如纯 P（0.2° 死区内已最优）。置 0 退化为纯 P，
+// 双环框架保留（nav_yaw_omega 结构），便于日后需要角速度阻尼时启用。
+#define NAV_YAW_KI 0.0f             // 角速度内环比例（0=纯P航向环，实测最优）
+#endif
+// 外环积分增益（双环 PI 用，NAV_YAW_KI=0 时无效）：实测 0.1 未达纯 P 精度。
+#ifndef NAV_YAW_KI_ANG
+#define NAV_YAW_KI_ANG 0.1f         // 外环积分增益（保留，禁用）
+#endif
+// 外环积分抗饱和限幅（双环 PI 用，NAV_YAW_KI=0 时无效）。
+#ifndef NAV_YAW_INT_LIMIT_DEG
+#define NAV_YAW_INT_LIMIT_DEG 30.0f // 积分限幅（保留，禁用）
 #endif
 #ifndef NAV_ARRIVE_SETTLE_MS
 #define NAV_ARRIVE_SETTLE_MS 200    // 到位稳定确认时间（位置/航向同时进死区后计时）

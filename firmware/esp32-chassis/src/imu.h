@@ -31,6 +31,11 @@ const imu_data_t *imu_get(void);
 // 比赛流程中 map_calibrate / TURN_TO 锚定会周期重置基准（等价 HWT101_AngleCheck）。
 float imu_yaw_gyro_rad(void);
 
+// 实测 Z 轴角速度（deg/s，已去零偏，0x04 帧 25Hz 更新）：供 map 层航向
+// 双环内环作角速度反馈（omega = KI*(omega_ref - gyro_z)）。零偏未完成
+// 采样时返回原始值（开机静止 2s 内，nav 未启动无影响）。
+float imu_yaw_rate_deg_s(void);
+
 // ── E56 官方校准（UART2 直发命令）─────────────────────────────
 // 陀螺仪/加速度计校准（协议 0x70）：车必须完全静止时触发。
 // 校准将 IMU 内部零偏/标度写入 EEPROM——从未校准过的 IMU 标度可能
