@@ -190,7 +190,9 @@
 #define NAV_YAW_DEAD_CDEG 50        // 航向到位死区（0.01°，即 0.5°）
 #endif
 #ifndef NAV_YAW_MAX_DEG_S
-#define NAV_YAW_MAX_DEG_S 90        // 转向角速度上限（deg/s）
+#define NAV_YAW_MAX_DEG_S 40        // 转向角速度上限（deg/s）
+// 2026-08-16 实测：90°/s 转向时麦轮打滑 ~1.8°/次（编码器 vs 陀螺仪交叉验证），
+// 多次转向累积 15°。降到 40°/s 减少打滑（打滑与角速度正相关）。待实测验证。
 #endif
 #ifndef NAV_ARRIVE_SETTLE_MS
 #define NAV_ARRIVE_SETTLE_MS 200    // 到位稳定确认时间（位置/航向同时进死区后计时）

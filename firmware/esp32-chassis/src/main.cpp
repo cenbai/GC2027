@@ -6,6 +6,7 @@
 #include "zdt_motor.h"
 #include "mecanum.h"
 #include "map.h"
+#include "imu.h"               // imu_calibrate_gyro（E56 官方校准）
 #include "xbox_controller.h"
 #include "display_task.h"
 
@@ -133,9 +134,13 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
     uart_tx(data, len);
 #endif
 #ifdef CAN_RX_VERBOSE
-    Serial.printf("[C←] ID=0x%03lX %dB:", can_id, len);
-    for (int i=0; i<len; i++) Serial.printf(" %02X", data[i]);
-    Serial.println();
+    // 诊断模式只打 0x36 位置应答（轮 1-4：ID 0x100/0x200/0x300/0x400，
+    // data[0]=0x36 功能码），其余帧静默——避免打印风暴阻塞。
+    if (len >= 6 && data[0] == 0x36 &&
+        (can_id == 0x100 || can_id == 0x200 || can_id == 0x300 || can_id == 0x400)) {
+        Serial.printf("[C←] ID=0x%03lX 36 %02X %02X %02X %02X %02X\n",
+                      can_id, data[1], data[2], data[3], data[4], data[5]);
+    }
 #endif
 }
 
@@ -240,6 +245,10 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             const int32_t target_c = read_i32(&d[2]);
             uart_ack(map_turn_to(target_c) ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
+        break;
+
+    case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
+        uart_ack(imu_calibrate_gyro() ? 1 : 0, from_usb);
         break;
 
     case 0x10: { // RAW_TO_ADDR [addr][data...]

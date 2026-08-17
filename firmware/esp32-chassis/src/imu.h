@@ -30,3 +30,10 @@ const imu_data_t *imu_get(void);
 // 陀螺仪积分不受磁场影响，静止零漂由开机静止采样校准。
 // 比赛流程中 map_calibrate / TURN_TO 锚定会周期重置基准（等价 HWT101_AngleCheck）。
 float imu_yaw_gyro_rad(void);
+
+// ── E56 官方校准（UART2 直发命令）─────────────────────────────
+// 陀螺仪/加速度计校准（协议 0x70）：车必须完全静止时触发。
+// 校准将 IMU 内部零偏/标度写入 EEPROM——从未校准过的 IMU 标度可能
+// 偏差 1.5%（实测 2026-08-16：360° 转向原始积分仅 354.68°）。
+// 返回：true=命令已发送（结果经串口打印 0x81 应答）。
+bool imu_calibrate_gyro(void);
