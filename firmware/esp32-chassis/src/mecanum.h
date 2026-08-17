@@ -42,6 +42,11 @@ void mecanum_get_odom(mecanum_odom_t *out);
 // 只影响 yaw_rel 显示基准，不改变 odom 世界系坐标。
 void mecanum_reset_yaw_reference(void);
 
+// 重置世界系旋转基准：以当前 IMU yaw 为世界系 +X 基准。
+// 搬运/旋转过车后调用（带航向标定），清除 yaw_abs 的历史污染。
+// 之后 odom 世界系 = 标定时刻朝向系；map 层用 world_heading_deg 转场地系。
+void mecanum_reset_world_yaw_reference(void);
+
 // 使能全部四轮电机（锁轴）。停用用 mecanum_stop()。
 bool mecanum_enable(void);
 

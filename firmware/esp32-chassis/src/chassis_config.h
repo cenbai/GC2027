@@ -187,7 +187,11 @@
 #define NAV_YAW_KP 1.5f             // 航向环比例：ω = KP × yaw误差（deg/s per deg）
 #endif
 #ifndef NAV_YAW_DEAD_CDEG
-#define NAV_YAW_DEAD_CDEG 50        // 航向到位死区（0.01°，即 0.5°）
+// 航向到位死区（0.01°）：0.5°(50) 时每次 90° 转向欠转 ~0.65° 停在死区边，
+// 每圈累积 2.6°、5 圈 15°（实测跑圈偏航根因，2026-08-16，见 docs/07 四·五）。
+// 收紧到 0.2°(20) 后 8 次 90° 转向欠转均值 0.64° → 0.14°（↓78%），
+// 5 圈口字形朝向差 -0.20°（原 15° 级别），位置精度不受影响。
+#define NAV_YAW_DEAD_CDEG 20        // 航向到位死区（0.01°，即 0.2°）
 #endif
 #ifndef NAV_YAW_MAX_DEG_S
 #define NAV_YAW_MAX_DEG_S 40        // 转向角速度上限（deg/s）
