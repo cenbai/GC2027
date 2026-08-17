@@ -38,7 +38,7 @@ c.close()
 或用工具脚本：
 
 ```bash
-python 当前工作目录/.zcode/skills/maixcam-ssh/scripts/maixcam_ssh.py cmd "print('hello')"
+python ./scripts/maixcam_ssh.py cmd "print('hello')"
 ```
 
 ### 模式 B：推送脚本并运行 `push + run`
@@ -62,19 +62,19 @@ c.close()
 或用工具脚本：
 
 ```bash
-python 当前工作目录/.zcode/skills/maixcam-ssh/scripts/maixcam_ssh.py push local_main.py --run
+python ./scripts/maixcam_ssh.py push local_main.py --run
 ```
 
 ### 模式 C：运行已有远程脚本 `run`
 
 ```bash
-python 当前工作目录/.zcode/skills/maixcam-ssh/scripts/maixcam_ssh.py run /tmp/maixpy_run/main.py
+python ./scripts/maixcam_ssh.py run /tmp/maixpy_run/main.py
 ```
 
 ### 模式 D：交互终端 `shell`
 
 ```bash
-python 当前工作目录/.zcode/skills/maixcam-ssh/scripts/maixcam_ssh.py shell
+python ./scripts/maixcam_ssh.py shell
 ```
 
 ## 关键注意事项

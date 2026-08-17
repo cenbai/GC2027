@@ -45,13 +45,13 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 技能已附带可复用脚本：
 
 ```text
-.zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py
+./scripts/maixcam_esp_flash.py
 ```
 
 ### 只检查下载链路（不上传、不烧录）
 
 ```bash
-python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" check
+python "./scripts/maixcam_esp_flash.py" check
 ```
 
 脚本会确认 MaixCAM SSH、`/dev/ttyACM0`、远端 `esptool` 和 ESP32-S3 `chip-id`。这是用户只要求检查链路时使用的命令。
@@ -59,7 +59,7 @@ python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" check
 ### 抓取 ESP32 串口日志（只读，验证启动/运行输出）
 
 ```bash
-python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" log --duration 8
+python "./scripts/maixcam_esp_flash.py" log --duration 8
 ```
 
 - `--duration 8`：抓取 8 秒后自动退出（默认）；`--duration 0` 持续监控，Ctrl+C 停止
@@ -73,7 +73,7 @@ python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" log --dura
 在项目根目录执行：
 
 ```bash
-python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" flash \
+python "./scripts/maixcam_esp_flash.py" flash \
   --project "E:/Project/GC2027/firmware/esp32-chassis"
 ```
 
@@ -97,7 +97,7 @@ python ".zcode/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py" flash \
 ### 1. 先构建本地固件
 
 ```bash
-pio run -d "E:/Project/GC2027/firmware/esp32-chassis"
+pio run -d "工作区/firmware/esp32-chassis"
 ```
 
 构建失败时停止，不上传旧产物冒充新版本。
@@ -105,7 +105,7 @@ pio run -d "E:/Project/GC2027/firmware/esp32-chassis"
 确认产物存在：
 
 ```text
-E:/Project/GC2027/firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin
+工作区/firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin
 ```
 
 ### 2. 检查 MaixCAM 与 ESP USB 枚举

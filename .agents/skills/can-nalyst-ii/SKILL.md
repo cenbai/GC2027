@@ -39,7 +39,7 @@ unzip -q python32.zip -d python32
 # 使用 32-bit Python 运行脚本
 temp/python32/python.exe your_script.py
 ```
-技能自带： .\tool\python32
+技能文件夹自带32-bit Python，无需额外下载： .\tool\python32
 
 ---
 
