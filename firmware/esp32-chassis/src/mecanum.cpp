@@ -4,10 +4,6 @@
 #include "imu.h"  // IMU 私有依赖：仅 mecanum 使用（架构约束）
 #include "zdt_motor.h"
 
-// 实测 Z 轴角速度（°/s）：map 层航向双环内环反馈（IMU 归 mecanum 私有，
-// 不经本接口外部不得读取，见 mecanum.h 架构约束）。转发 imu 驱动实际值。
-float mecanum_yaw_rate_deg_s(void) { return imu_yaw_rate_deg_s(); }
-
 #include <Arduino.h>
 #include <math.h>
 
