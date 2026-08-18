@@ -1,35 +1,106 @@
 # AGENTS.md
 
-## temp目录约定
-- 项目缓存目录：`temp/`（即 `E:\Project\GC2027\temp`，已在 .gitignore 中排除，不纳入 git）。
-- 所有项目相关的临时脚本、测试文件、调试截图一律放 `temp/`，不要放系统用户目录（如 `C:\Users\...\temp`）。
-- 需要随仓库交付的正式工具放对应功能目录（如 `firmware/maixcam-streaming/tools/`）。
+> 给 AI 编码代理看的"仓库说明书"（README for agents）。本文件只做**指向 + 红线约束**，
+> 详细设计与"为什么"在 `docs/` 里，不要在本文件重复展开。
+> 写法依据 https://agents.md 开放标准：无强制字段、命令优先、描述当前状态而非变更历史、
+> 约 100 行指针式内容；本仓库是文档+固件双主线，关键架构红线必须显式列出以防代理搞错。
 
-## Project purpose
-- This workspace documents a 2027 engineering competition entry: an autonomous intelligent material-handling robot for the “智能搬运赛项”.
-- The repo is currently documentation-first; no buildable source tree or package-manager/project files were found.
+## 项目是什么
 
-## Important files
-- `docs/01-方案总览与系统架构.md`: overall task flow, hardware split, architecture, key design decisions.
-- `docs/02-硬件系统设计.md`: mechanical/electrical hardware details.
-- `docs/03-软件系统设计.md`: state machines, dual-controller (MaixCAM+ESP32) data flow, positioning/path planning, protocol expectations.
-- `docs/04-开发计划与任务分工.md`: roadmap and team/task planning.
-- `docs/技术方案.md`, `docs/赛道图.md`, and `智能搬运赛项比赛命题.md`: competition/solution reference material.
+2027 中国大学生工程实践与创新能力大赛"智能搬运赛项"自主物料搬运机器人（场地上自动识别
+二维码 → 取料 → 中转/码垛的完整跑图任务）。仓库现状：**文档 + 可构建固件双主线**。
 
-## Architecture facts to preserve
-- Main compute split: MaixCAM Pro handles top-level decision/state machine, QR/task parsing, waypoint table, localization fusion, display, and laptop communication. (Luck Fox was removed from the design; its former roles were merged into MaixCAM.)
-- There are two MaixCAM Pro boards: chassis MaixCAM #1 is the decision core with the chassis camera (QR scanning, waypoint table, calibration fusion); arm-end MaixCAM #2 is the end-effector/top-down vision module for color recognition, material/ring detection, placement and stacking validation.
-- ESP32 S3 owns motion execution: chassis PID/odometry, SCARA + Z-axis + gripper control, IMU fusion, sensors, and local pick/place substates.
-- The chassis MaixCAM communicates with ESP32 over USB CDC at 115200 baud (the debug-bridge link); UART1 is kept as a backup link. The arm-end MaixCAM reports vision results (color/ring/material deviations) to the chassis MaixCAM over UART/WiFi.
-- Map maintenance (coordinate frame, position estimation, calibration reseeding) lives entirely in the ESP32 map module (`map.cpp`); MaixCAM issues target poses and calibration values only and never holds position state.
-- Core task state includes `pits[0..2]` for onboard material storage and `temp_placed_color[1..3]` for matching second-batch stacking to first-batch colors.
+## 仓库地图
 
-## Editing guidance
-- Keep documentation in Chinese unless adding tool-facing metadata like this file.
-- Preserve competition constraints and measurements exactly: robot max size 300×300×400mm, field 2400×2400mm, cross lane width 400mm, material dimensions/weights as documented.
-- Before changing software behavior or protocols, read `docs/03-软件系统设计.md`; before changing mechanical/electrical assumptions, read `docs/02-硬件系统设计.md`.
-- There are no discovered build, lint, typecheck, or test commands yet. If code is added later, update this file with the exact focused commands.
+| 路径 | 是什么 | 关键文件 |
+|---|---|---|
+| `docs/` | 方案与设计文档（中文） | `01-总览` `02-硬件` `03-软件` `04-计划` `06-跑图方案` `07-架构梳理与技术债` |
+| `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏 |
+| `firmware/maixcam-chassis/web/` | 调试台：`server.py`（HTTP 桥↔ESP32 串口）+ `index.html`（地图 UI，本地打开） | |
+| `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
+| `.agents/skills/` | 会话技能：`maixcam-ssh`（SSH 推码/跑码）、`maixcam-esp-flash`（烧录 ESP32）、`zdt-motor`、`can-nalyst-ii` | |
+| `temp/` | 项目缓存：临时脚本/测试/截图（git 忽略，不入库） | |
 
-## Repository notes
-- `README.md` is currently empty.
-- `git status` may fail with a Windows safe-directory warning because the repo is owned by `BUILTIN/Administrators`; do not assume the working tree is clean unless that is resolved.
+## 核心架构事实（红线，别搞错）
+
+- **两块 MaixCAM Pro**：
+  - **底盘 MaixCAM #1** = 决策核，自带**底盘相机**（扫二维码、维护航点表、任务状态机、收臂端偏差、发指令）。它不是臂端相机。
+  - **臂端 MaixCAM #2** = 末端/俯视视觉（色环、物料、圆环、码垛验证），把偏差量回传底盘 MaixCAM。
+- **ESP32-S3 = 唯一运动执行者**：底盘 PID/里程计、SCARA+Z+夹爪、IMU、传感器、本地取放子状态。
+- **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**MaixCAM 只下发目标/标定值、只读状态帧，绝不持有/推算位置**。
+- 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200**（主链路，即调试桥），UART1 为备用；臂端 MaixCAM → 底盘 MaixCAM = UART/WiFi。
+- 任务核心状态：`pits[0..2]`（车载物料位）+ `temp_placed_color[1..3]`（第二趟码垛颜色与第一趟对齐）。
+- Luck Fox 已从设计移除（其职责并入 MaixCAM），不要再引入。
+
+## 坐标系与关键常量（勿改，改前读 `docs/06 §2`）
+
+- 场地 **2400×2400mm**，车道宽 400mm；车体限 **300×300×400mm**；物料尺寸/重量以 `docs/02`、命题文档为准。
+- 场地系：**x 右为正、y 下为正**，原点=场地左上角 (0,0)，中心 (1200,1200)。启停区1 中心 (2250,150)、启停区2 中心 (2250,2250)。
+- 航向角单位 **0.01°**（场地系 y 下视觉角：朝右 0°、朝下 +90°、朝左 180°、朝上 -90°）；目标航向一律四态 0/90/180/270°。
+- `MAP_HEADING_DEG=180`（`chassis_config.h`）：上电车头朝西（朝向暂存区）的场地系角；换发车区须重标定符号。
+- 启动定位不找中心：直接 `CALIBRATE(启停区中心坐标)` 初始化。
+
+## 航向与定位（已实测定案，勿回退）
+
+- **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；`GYRO_SCALE=1.0`，已发 E56 0x70 官方校准）。
+- **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用 E56 euler[2] 或尝试引入磁力计。
+- **odom = 世界系累积**（绝对陀螺角把车体系增量旋转到世界系），不是"纯车体系标量累加"——后者转向后数学失效（历史跑飞根因，见 `docs/07`）。
+- **执行链 = NAV 速度闭环**（位置环 `NAV_POS_KP=1.2` + 航向环 `NAV_YAW_KP=1.5`，20Hz；位置死区 5mm、航向死区 **0.2°**=NAV_YAW_DEAD_CDEG 20、到位稳定 200ms、看门狗动态超时+停滞检测）。旧 ZDT 位置模式执行链已废弃（0x01/0x04 已改走 NAV），不要再切回位置模式。
+- **NAV_YAW_DEAD_CDEG=20（0.2°）是跑圈偏航根治值**：0.5° 死区曾致每次 90° 欠转 0.64°、5 圈偏 15°。勿改回。
+- 双环 PID / yaw 突变过滤已实测：纯 P 最优（0.13°），双环均不如；框架保留但 `NAV_YAW_KI=0`。
+- 实测精度现状（`docs/07`）：口字形单圈闭合 <5mm、航向差 <0.2°；5 圈仍有 ~3°/圈陀螺残余漂移（已知限制，靠站点视觉标定兜底）；位置长程漂移 ~20-24mm（轮打滑，另案）。
+
+## 协议帧（0xAA [len] 0xFE [cmd] ...，`main.cpp` / `docs/06 §三`）
+
+- 命令：`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（清队列不回 ARRIVED）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
+- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）。
+- 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。
+
+## 构建 / 烧录 / 运行 / 验证
+
+- **ESP32 固件构建**：`firmware/esp32-chassis/` 下 `pio run`（PlatformIO，env `esp32-s3-devkitc-1`）。
+- **烧录**：通过技能 `maixcam-esp-flash`（脚本 `.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py`）。烧录前**必须先停桥**（串口被占），烧录后**重启 MaixCAM** 让 launcher 重新绑定 ttyACM0。烧录是对硬件的更改，未获明确授权只检查不烧录。
+- **MaixCAM**：SSH `root@192.168.43.28 / root`（技能 `maixcam-ssh`）；桥 `server.py :8080 ↔ /dev/ttyACM0`；`index.html` 在本地浏览器打开并指向 `http://192.168.43.28:8080`。
+- **没有单元测试/CI**；"验证" = 实机跑。改完行为必须实机回归（先直线、再口字形逐步验证），不要只靠静态分析下结论。
+- 固件 `platformio.ini` 默认 `CAN_RX_VERBOSE`/`ZDT_EVENT_VERBOSE` 关闭（防 printf 风暴把 MaixCAM 打崩），**日常构建不要打开**。
+
+## 实机调试纪律（最高优先级，源自血泪教训）
+
+- **实事求是，只信实测**：结论必须附实机依据（读了什么 / 跑出什么）。不要猜，不要拿猜测当结论。
+- **实机打日志/直接验证，优先于静态找茬**："实机上打个日志就能解决的问题"不要在代码里猜谜。
+- **禁止用旧日志解当前 bug**：日志必须针对当前行为现抓；跨时间的旧日志会误导（曾因此出过严重乌龙）。
+- **一次一变量，分步验证**：实机测试按用户要求逐步执行、逐步报告，**不要擅自塞一次性循环脚本**（除非用户明确要求）。
+- **涉及实机动作（移动/转向/标定/烧录/重启）先确认**，除非用户已明确授权；不做多余操作（"按我的来做"）。
+- **不要断言车的位置/航向**而不读状态帧：桥 `/status` 是唯一来源；不确定就说"需要读 status/上实机确认"。
+- **撞墙/堵转=大电流=损坏供电**：控制移动范围、避免超跑；移车/复位前与用户对齐。
+
+## 修改前先读什么
+
+| 改哪里 | 先读 |
+|---|---|
+| 软件行为 / 协议 / 状态机 | `docs/03-软件系统设计.md`、`docs/06-跑图方案.md`、`docs/07` |
+| 机械 / 电气假设 | `docs/02-硬件系统设计.md` |
+| 航向 / 定位 / 里程计 | `src/imu.cpp`、`src/mecanum.cpp`、`src/map.cpp`、`docs/07` |
+| 导航参数 / 常量 | `src/chassis_config.h`（所有 NAV_*/MAP_* 都在此） |
+| 桥 / 调试台 | `firmware/maixcam-chassis/web/server.py`、`index.html` |
+| 电机 / CAN 协议 | 技能 `zdt-motor`（协议细节在 `temp/ZDT_XS系列.../用户手册`） |
+
+## 文档约定
+
+- 文档用**中文**；竞争约束与测量值（尺寸/坐标/参数）**精确保留原值**，不近似。
+- **写当前状态，不写变更历史**：避免"之前/现在/不再/已改名"。变更故事放 git 提交与 `docs/07`。
+- 新结论/技术债/实测数据 → 记入 `docs/07-架构梳理与技术债.md`（含"为什么"）。
+- 正式工具随仓库交付放对应功能目录（如 `firmware/maixcam-streaming/tools/`）；临时脚本一律 `temp/`。
+
+## 安全与风险（实机）
+
+- **供电脆弱**：撞墙堵转大电流曾损坏供电线；接线松动会致轮子失联/角度异常。异常先让用户查硬件。
+- **IMU 陷阱**：`0x70` 陀螺校准要求车完全静止；**绝对不要擅自发 0x71 磁力计校准**（需三维 8 字旋转，麦轮底盘做不到，中途中断会卡死 IMU 直到断电）。
+- **USB 重枚举**：桥死/大电流时 ttyACM0↔ttyACM1 循环出现；重启 MaixCAM 通常恢复，别当成固件崩溃。
+- **已知遗留**（勿当新 bug 反复排查）：CAN ERR_PASSIVE 偶发 0x36 丢包→odom 降级（查总线终端电阻）；陀螺长期漂移 ~2°/min（单程 <2min 可接受，靠视觉标定兜底）。
+
+## 仓库注意
+
+- `temp/` 已被 `.gitignore` 排除，任何临时产物放这里，不放在系统用户目录。
+- `README.md` 目前为空。给代理看的是本 AGENTS.md；README 留给人类，可后续补写。
+- git 安全目录已配置（`E:/Project/GC2027` 在全局 `safe.directory`），`git status` 正常工作；提交前检查 `git status` 干净、`git log --oneline origin/main..HEAD` 确认待推送内容，push 前与用户确认。
