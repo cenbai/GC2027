@@ -32,7 +32,18 @@ static uint32_t last_gyro_ms = 0;     // 上一帧时刻（积分 dt 用实测�
 //  → 标度仍偏大 0.15%（2.7/1800=0.0015）。
 //  GYRO_SCALE_new = 1.0083×(1−2.7/1800) = 1.00679。
 //  验证：改后纯 CW 5 圈（temp/rotate_cw.py）胶带法应落回 ~0°。
-#define GYRO_SCALE 1.0068f
+// 2026-08-18 方向不对称（CW 修好后 CCW 暴露）：
+//  GYRO_SCALE=1.0068 下 CW 5 圈 ~0°，但 CCW 每转稳定超转 ~0.9°
+//  （CCW×5=+17°、CCW×1=+4°），方向相关（CW 欠 / CCW 超，静止零漂）。
+//  机理：旋转时运动诱发零偏（~0.09°/s，热/振动整流，静止消失）或
+//  传感器方向不对称标度；单标度无法同时修正两方向。
+//  修复：积分按旋转方向选标度。CCW 方向迭代调参（与 CW 同方法论，反复烧录收敛）：
+//  1.0068→欠转15°、0.9985→欠转12°、0.9918→超调13°、0.9953→超调5°、
+//  0.9962→超调4° → 满补偿 0.9962×(1+4/1800)=0.9984。
+//  【符号】E56 gyr[2] 与视觉角相反：物理顺时针(用户CW)时 gyr[2]<0 → 用 CW 标度；
+//  物理逆时针(用户CCW)时 gyr[2]>0 → 用 CCW 标度。
+#define GYRO_SCALE_CW  1.0068f   // 用户 CW（物理顺时针，gyr[2]<0）已实测回归 ~0°
+#define GYRO_SCALE_CCW 0.9984f   // 用户 CCW（物理逆时针，gyr[2]>0）超调4°→ 0.9962×1804/1800
 
 // ── 帧解析状态机（E56 协议：0x7E 0x23 LEN FUNC DATA SUM）──
 // LENGTH=总字节数，SUM=0x7E 起（含校验位前）全部字节累加低 8 位
@@ -73,7 +84,12 @@ static void parse_frame(void) {
             if (last_gyro_ms != 0) {
                 const float dt = (float)(now - last_gyro_ms) * 0.001f;
                 if (dt > 0.0f && dt < 0.5f) {  // 丢弃异常大间隔（掉帧）
-                    yaw_gyro_rad += (imu.gyr[2] - gyr_bias) * dt * 0.01745329252f * GYRO_SCALE;
+                    // 方向相关标度：正/负向陀螺标度不一致（实测标定），按角速度符号选标度。
+                    // 【符号】E56 gyr[2] 与视觉角约定相反：物理顺时针(用户CW,heading递增)
+                    // 时 gyr[2]<0，物理逆时针(CCW,heading递减)时 gyr[2]>0（map_heading 取负）。
+                    const float rate = imu.gyr[2] - gyr_bias;
+                    const float gs = (rate >= 0.0f) ? GYRO_SCALE_CCW : GYRO_SCALE_CW;
+                    yaw_gyro_rad += rate * dt * 0.01745329252f * gs;
                 }
             }
             last_gyro_ms = now;
