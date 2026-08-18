@@ -19,7 +19,7 @@
 | `firmware/maixcam-chassis/web/` | 调试台：`server.py`（HTTP 桥↔ESP32 串口）+ `index.html`（地图 UI，本地打开） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`（SSH 推码/跑码）、`maixcam-esp-flash`（烧录 ESP32）、`zdt-motor`、`can-nalyst-ii` | |
-| `script/` | 实机测试脚本（已定案，随仓库交付） | `rotate_complex.py` 复杂转向回归（CW2+CCW2+CW1，终点航向=起点） |
+| `script/` | 实机测试脚本（已定案，随仓库交付） | `rotate_complex.py` 复杂转向回归（CW2+CCW2+CW1）、`rotate_cw.py` 纯顺时针 N 圈（标度验证） |
 | `temp/` | 项目缓存：临时脚本/测试/截图（git 忽略，不入库） | |
 
 ## 核心架构事实（红线，别搞错）
@@ -43,7 +43,7 @@
 
 ## 航向与定位（已实测定案，勿回退）
 
-- **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；`GYRO_SCALE=1.0083`：E56 0x70 官方校准后仍有 0.83% 少报，已实机标定补偿，勿改回 1.0）。
+- **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；`GYRO_SCALE=1.0068`：E56 0x70 官方校准后仍有少报，已实机两轮标定补偿，勿改回 1.0）。
 - **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用 E56 euler[2] 或尝试引入磁力计。
 - **odom = 世界系累积**（绝对陀螺角把车体系增量旋转到世界系），不是"纯车体系标量累加"——后者转向后数学失效（历史跑飞根因，见 `docs/07`）。
 - **执行链 = NAV 速度闭环**（位置环 `NAV_POS_KP=1.2` + 航向环 `NAV_YAW_KP=1.5`，20Hz；位置死区 5mm、航向死区 **0.2°**=NAV_YAW_DEAD_CDEG 20、到位稳定 200ms、看门狗动态超时+停滞检测）。旧 ZDT 位置模式执行链已废弃（0x01/0x04 已改走 NAV），不要再切回位置模式。
