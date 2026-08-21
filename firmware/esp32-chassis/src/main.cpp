@@ -369,9 +369,11 @@ void setup() {
     Serial.println("Ready.");
 
     // ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
-    // 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失，需重新
-    // CALIBRATE"。此前复位静默，上位机继续按旧坐标发命令导致跑飞撞墙
-    // （实测 2026-08-16：复位后 calib=False 车反方向全速跑 1m+）。
+    // 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"。此前复位
+    // 静默，上位机继续按旧坐标发命令导致跑飞撞墙（实测 2026-08-16：复位后
+    // calib=False 车反方向全速跑 1m+）。此后坐标系由启动默认标定重建
+    // （MAP_DEFAULT_CALIB_EN=1：上电 3s 后自动标定启停区1，见 map_tick），
+    // 自动标定前发来的命令仍会被"未标定拒绝"安全网挡下。
     // reason: 0=正常上电 1=软件重启 2=看门狗 3=掉电复位 4=其他
     // 帧结构与 0x05/0x09 一致（15 字节），server.py 解析后置 boot 标志。
     {
@@ -389,7 +391,7 @@ void setup() {
         boot_f[7] = (uint8_t)(seq >> 8);  boot_f[8] = (uint8_t)seq;
         memset(&boot_f[9], 0, 6);
         Serial.write(boot_f, sizeof boot_f);
-        Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，需重新标定)\n",
+        Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
                       (unsigned)reason, (unsigned long)seq);
         uart_tx(boot_f, sizeof boot_f);
     }

@@ -10,33 +10,36 @@
 // 轮数属结构常量，机械/运动学参数在 chassis_config.h（可 -D 覆盖）。
 #define MECANUM_WHEEL_COUNT 4
 
-// ── 轮序与安装极性（已实机验证，勿随意改动）──────────────────
+// ── 轮序与安装极性（2026-08-20 前后翻转修正，实机验证后勿随意改动）──
 // 数组下标与车轮位置一一对应，全文件所有 wheel_mm[] 都按此顺序：
 //
 //   下标  车位   CAN 地址
-//     0   左前 LF    1
-//     1   右前 RF    2
-//     2   左后 LR    3
-//     3   右后 RR    4
+//     0   左前 LF    3
+//     1   右前 RF    4
+//     2   左后 LR    1
+//     3   右后 RR    2
 //
 // 车体坐标系（定义在 mecanum.h）：
 //   +X = 车头前方   +Y = 车体左侧   正转 = 逆时针（俯视）
 //
-// 左右两侧电机镜像安装：同样的"车轮前进"对应相反的电机轴正转向。
-// 因此右侧（RF/RR）极性取负，把运动学算出的轮位移换算成电机脉冲时补偿。
-// 若整车前后反向，应改输入端（xbox_controller.cpp 的 target_vx 符号），
-// 而不是改这里的极性——否则会同时破坏横移/旋转方向。
+// 【翻转修正 2026-08-20】此前轮序表把 1/2 号电机当作前轮（LF/RF），但物理
+// 车头（机械臂侧，正对 12 号电机）实为 3/4 号电机一侧——整车前后颠倒，
+// "前进"命令实际把车推向物理车尾，odom +X 指向物理后方（方向问题根因）。
+// 翻转轮序后：前轮 = 3/4 号、后轮 = 1/2 号，odom +X 恢复为物理车头方向
+// （配套：map.cpp odom_to_map 旋转公式同步修正，见该文件注释）。
 //
-// 3号(LR) 例外：实测其 CW 命令转向与同侧 1 号(LF) 相反（电机端方向参数与
-// 同侧不一致；0x42 配置无差异、0xD4 正方向命令实测无效），故极性取 +1
-// 软件补偿。若更换该电机或修复电机参数后，应把此值改回 -1 并实机验证。
-static const uint8_t motor_addrs[MECANUM_WHEEL_COUNT] = {1, 2, 3, 4};   // LF, RF, LR, RR
-static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, 1, 1, 1}; // LF, RF, LR(补偿), RR
+// 极性是"电机脉冲 ↔ 车体系轮位移"的换算系数，随车体系定义翻转整体取反：
+// 同一电机轴转向相对新 +X（物理车头）的滚动方向与旧 +X 相反，故四轮极性
+// 全部取反。3 号电机"与同侧 1 号命令方向相反"的硬件差异在取反后仍保持
+// （m1:+1 vs m3:-1，同侧异号）。若更换电机或修复电机方向参数，须重新
+// 实机标定本表（逐轮点动验证）。
+static const uint8_t motor_addrs[MECANUM_WHEEL_COUNT] = {3, 4, 1, 2};   // LF, RF, LR, RR
+static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, -1, 1, -1}; // LF, RF, LR, RR
 
-// 轮位移补偿系数（实机标定）：LR（下标2，3号电机）慢 ~1%
+// 轮位移补偿系数（实机标定）：LR 角（下标2，左后轮位）慢 ~1%
 // （500mm 直线四轮编码器增量：LR -494.8mm vs 其他 -500mm）。
 // 曾误判为随机波动回退，后确认是"测试撞墙导致数据失真"——补偿方向有效，
-// 重新启用并实测验证（更换电机后需重新标定）。
+// 重新启用并实测验证（补偿属该角车轮/机械特性，更换车轮后需重新标定）。
 static const float wheel_comp_mm[4] = {1.0f, 1.0f, 1.0104f, 1.0f};
 
 static int32_t mm_to_pulses(float mm) {
@@ -191,8 +194,8 @@ static void odom_integrate(void) {
         w[i] = (float)odom_wheel_delta[i] * ODOM_MM_PER_COUNT *
                (float)motor_polarity[i];
     }
-    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f;  // 车体系 +X 增量
-    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f;  // 车体系 +Y 增量（车体左）
+    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f * ODOM_SCALE_KX;  // 车体系 +X 增量（纵向标定系数）
+    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f * ODOM_SCALE_KY;  // 车体系 +Y 增量（横向标定系数，车体左）
     const float yaw = odom_world_yaw_rad();               // 世界系航向（标定可重置基准）
     const float c = cosf(yaw), s = sinf(yaw);
     // 车体系 → 世界系：dx_w = dx*cos - dy*sin；dy_w = dx*sin + dy*cos
