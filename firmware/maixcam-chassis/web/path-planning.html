@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>智能搬运赛场路径规划</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font-family: "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 14px; background: #1c1e21; color: #f3f4f5; }
+  .page { width: min(100%, 900px); }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    margin-bottom: 8px;
+  }
+  h1 { margin: 0; font-size: 17px; font-weight: 700; }
+  .viewopts { display: flex; align-items: center; gap: 14px; }
+  .toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: #d6d9dc;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .toggle input { accent-color: #3f7cff; }
+  button {
+    min-height: 30px;
+    padding: 4px 11px;
+    border: 1px solid #565b62;
+    border-radius: 5px;
+    background: #30343a;
+    color: #f7f7f7;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #3b4047; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 18px;
+    margin-bottom: 10px;
+  }
+  input[type="range"] { width: 150px; accent-color: #3f7cff; }
+  .toolbar b { color: #fff; font-variant-numeric: tabular-nums; min-width: 1.2em; display: inline-block; }
+  .hint { color: #aeb3b8; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .map-shell {
+    width: 100%;
+    aspect-ratio: 1;
+    background: #f7f7f7;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 1px solid #5c6066;
+    background: #f7f7f7;
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    margin-top: 8px;
+    color: #aeb3b8;
+    font-size: 12px;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+  .swatch { width: 13px; height: 13px; border: 1px solid #777; }
+  .swatch.lane { background: #d8d8d8; }
+  .swatch.block { background: #fffde3; }
+  .swatch.start { background: #102fff; border-color: #102fff; }
+  .swatch.station { background: #fff; }
+</style>
+</head>
+<body>
+<main class="page">
+  <div class="topbar">
+    <h1>智能搬运赛场路径规划</h1>
+    <div class="viewopts">
+      <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
+      <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
+    </div>
+  </div>
+  <div class="toolbar">
+    <button id="placeBtn" type="button">随机摆放障碍物</button>
+    <button id="startBtn" type="button">发车区：启停区1</button>
+    <button id="runBtn" type="button">运行</button>
+    <button id="allBtn" type="button">随机并运行</button>
+    <label class="toggle">障碍物数量 <input id="obstacleCount" type="range" min="1" max="4" step="1" value="2"><b id="obstacleCountText">2</b></label>
+    <span id="obstacleInfo" class="hint"></span>
+  </div>
+  <div class="toolbar">
+    <span id="routeInfo" class="hint"></span>
+  </div>
+  <div class="map-shell">
+    <canvas id="map" width="1376" height="1376" aria-label="2400乘2400毫米智能搬运赛场地图"></canvas>
+  </div>
+  <div class="legend" aria-label="地图图例">
+    <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
+    <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
+    <span class="legend-item"><span class="swatch start"></span>启停区</span>
+    <span class="legend-item"><span class="swatch station"></span>作业工位</span>
+    <span>左上角坐标 (0, 0)，单位 mm</span>
+  </div>
+</main>
+<script>
+"use strict";
+
+const FIELD = 2400;
+const SCALE = 0.5;
+const PADDING = 88;
+const FIELD_PX = FIELD * SCALE;
+
+const COLORS = {
+  paper: "#f7f7f7",
+  field: "#d8d8d8",
+  block: "#fffde3",
+  blockBorder: "#d8d5ae",
+  start: "#102fff",
+  station: "#ffffff",
+  ink: "#202124",
+  guide: "#3d4146",
+  dimension: "#1748d5",
+  gridMinor: "rgba(61, 65, 70, 0.10)",
+  gridMajor: "rgba(61, 65, 70, 0.20)",
+};
+
+const GEOMETRY = {
+  blocks: [
+    { x: 550, y: 550, w: 450, h: 450 },
+    { x: 1400, y: 550, w: 450, h: 450 },
+    { x: 550, y: 1400, w: 450, h: 450 },
+    { x: 1400, y: 1400, w: 450, h: 450 },
+  ],
+  starts: [
+    { x: 2100, y: 0, w: 300, h: 300 },
+    { x: 2100, y: 2100, w: 300, h: 300 },
+  ],
+  temporary: { x: 0, y: 910, w: 150, h: 580 },
+  rough: { x: 910, y: 2250, w: 580, h: 150 },
+  raw: { x: 1200, y: 0, radius: 80 },
+  qr: { x: 2400, y: 1200, w: 18, h: 180 },
+};
+
+const ROBOT = {
+  length: 290,
+  width: 285,
+};
+
+// 小车位姿（本地，不连底盘）。默认停在启停区 1 中心 docs/06 §2.2 (2250, 150)。
+// 场地系 x 右为正、y 下为正；初始朝向**永远朝暂存区**（暂存区在左侧）→ heading 180° = 朝左，
+// 与固件 MAP_HEADING_DEG=180「上电车头朝西（朝向暂存区）」一致。
+const car = { x: 2250, y: 150, heading: 180, moving: false };
+
+// 路径规划位点图：5×5，节点**不是几何带心**，而是"车体中心的可停区间中点"。
+// 场地的 5 条带由四角 450×450 块切出（x、y 同）：
+//   0~550 | 550~1000(450 块) | 1000~1400 | 1400~1850(450 块) | 1850~2400
+// 四个 150 深的禁区，与四角 450 块同等对待：左侧**暂存区**、底部**粗加工区**、
+// 顶部**原料区转盘**、右侧**二维码区**。车体压在它们上面会挡住机械臂取放料，
+// 所以带内可停区间还要让开车体半宽/半长：
+//   x：0 带 [0,550] 让开暂存区 150 → [150,550] → 中点 350
+//      1000 带 [1000,1400] → 1200
+//      1850 带 [1850,2400] 让开二维码区 150 → [1850,2250] → 中点 2050
+//   y：0 带 [0,550] 让开原料区 150 → [150,550] → 中点 350
+//      1000 带 [1000,1400] → 1200
+//      1850 带 [1850,2400] 让开粗加工区 150 → [1850,2250] → 中点 2050
+// 区间中点与车体尺寸无关（车放得下时中心就是中点），对 290×285 实车同样成立。
+const CAR_CLEAR = { halfX: 150, halfY: 150 }; // 车体半宽/半长，取竞赛上限 300×300 的一半（比实车保守）
+// 原料区转盘（φ300，贴顶边）、二维码区（贴右边）都按 150 深的禁区处理。
+const RAW_ZONE = { x: GEOMETRY.raw.x - 150, y: 0, w: 300, h: 150 };
+const QR_ZONE = { x: FIELD - 150, y: GEOMETRY.qr.y - GEOMETRY.qr.h / 2, w: 150, h: GEOMETRY.qr.h };
+const OBSTACLES = [...GEOMETRY.blocks, GEOMETRY.temporary, GEOMETRY.rough, RAW_ZONE, QR_ZONE]; // 车体禁止压上的矩形
+const GRID = {
+  n: 5,
+  x: [350, 775, 1200, 1625, 2050],
+  y: [350, 775, 1200, 1625, 2050],
+  xy(i, j) { return { x: this.x[i], y: this.y[j] }; },
+  // 车体轮廓压上任何障碍矩形（450 块 / 暂存区 / 粗加工区）→ 该位点不可通行
+  blocked(i, j) {
+    const p = this.xy(i, j);
+    return OBSTACLES.some((b) =>
+      p.x - CAR_CLEAR.halfX < b.x + b.w && p.x + CAR_CLEAR.halfX > b.x &&
+      p.y - CAR_CLEAR.halfY < b.y + b.h && p.y + CAR_CLEAR.halfY > b.y);
+  },
+  // 必要区域（主办方不会在其内放置障碍物）的服务位点 → 这些点位恒定可通行，
+  // 画成加粗圆点 + 紫色描边。一区一位点（启停区两个）。
+  safePoints: [
+    [0, 2], // 暂存区
+    [2, 4], // 粗加工区
+    [4, 0], // 启停区 1
+    [4, 4], // 启停区 2
+    [2, 0], // 原料区
+    [4, 2], // 二维码板
+  ],
+  safe(i, j) { return this.safePoints.some(([a, b]) => a === i && b === j); },
+};
+
+const GRID_COLOR = "#e02020";
+const SAFE_COLOR = "#9b30ff"; // 必要区域标注色（紫）
+
+// 24 条相邻点位之间的边（两端都可通行）
+const GRID_EDGES = (() => {
+  const out = [];
+  for (let j = 0; j < GRID.n; j++) {
+    for (let i = 0; i < GRID.n; i++) {
+      if (GRID.blocked(i, j)) continue;
+      for (const [di, dj] of [[1, 0], [0, 1]]) {
+        const i2 = i + di;
+        const j2 = j + dj;
+        if (i2 >= GRID.n || j2 >= GRID.n || GRID.blocked(i2, j2)) continue;
+        out.push({ i1: i, j1: j, i2, j2, a: GRID.xy(i, j), b: GRID.xy(i2, j2) });
+      }
+    }
+  }
+  return out;
+})();
+
+// 点位 → [邻居, 边下标]，供"完赛可行性"判定用
+const GRID_ADJ = new Map();
+for (let j = 0; j < GRID.n; j++) {
+  for (let i = 0; i < GRID.n; i++) GRID_ADJ.set(i + "," + j, []);
+}
+GRID_EDGES.forEach((e, idx) => {
+  GRID_ADJ.get(e.i1 + "," + e.j1).push([e.i2 + "," + e.j2, idx]);
+  GRID_ADJ.get(e.i2 + "," + e.j2).push([e.i1 + "," + e.j1, idx]);
+});
+
+const OBSTACLE_RADIUS = 25; // 障碍物 φ50
+const CUT_COLOR = "#585858"; // 被障碍封住的点位 / 被切断的通道
+let obstacles = [];        // 本次障碍物（场地系连续坐标，不落在格点上）
+let blockedNodes = new Set(); // 被障碍封住的点位 "i,j"
+let cutEdges = new Set();     // 被障碍切断的通道（GRID_EDGES 下标）
+let startChoice = "4,0";      // 选定发车区：启停区1 "4,0" / 启停区2 "4,4"
+
+// 障碍物随机位置：场地内**连续均匀**，只避开主办方不会放障碍的必要区域
+// （四角 450 块、暂存区、粗加工区、原料区、二维码区、两个启停区）。
+const OBSTACLE_FORBIDDEN = [
+  ...GEOMETRY.blocks, GEOMETRY.temporary, GEOMETRY.rough, ...GEOMETRY.starts, RAW_ZONE, QR_ZONE,
+];
+function randomObstaclePosition() {
+  for (let guard = 0; guard < 2000; guard++) {
+    const x = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
+    const y = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
+    const bad = OBSTACLE_FORBIDDEN.some((r) =>
+      x > r.x - OBSTACLE_RADIUS && x < r.x + r.w + OBSTACLE_RADIUS &&
+      y > r.y - OBSTACLE_RADIUS && y < r.y + r.h + OBSTACLE_RADIUS)
+      || blocksSafePoint(x, y);
+    if (!bad) return { x, y };
+  }
+  return { x: 1200, y: 1200 };
+}
+
+// 必达点（必要区域服务点）保护：障碍不许封住任何一个必达点，
+// 否则车根本停不进去 / 发不了车——这是硬约束，摆放时直接排除这种位置。
+function blocksSafePoint(x, y) {
+  const hx = CAR_CLEAR.halfX;
+  const hy = CAR_CLEAR.halfY;
+  const r = OBSTACLE_RADIUS;
+  for (let j = 0; j < GRID.n; j++) {
+    for (let i = 0; i < GRID.n; i++) {
+      if (!GRID.safe(i, j)) continue;
+      const p = GRID.xy(i, j);
+      const dx = Math.max(Math.abs(x - p.x) - hx, 0);
+      const dy = Math.max(Math.abs(y - p.y) - hy, 0);
+      if (dx * dx + dy * dy <= r * r) return true;
+    }
+  }
+  return false;
+}
+
+// 完赛可行性：从**选定的发车区**出发，4 个作业区都还能走到（发车区本身也不能被封）
+const TASK_NEED = ["4,2", "2,0", "2,4", "0,2"];
+function taskFeasible() {
+  const start = startChoice;
+  if (blockedNodes.has(start)) return false;
+  const seen = new Set([start]);
+  const queue = [start];
+  while (queue.length) {
+    const u = queue.pop();
+    for (const [v, idx] of GRID_ADJ.get(u)) {
+      if (blockedNodes.has(v) || cutEdges.has(idx) || seen.has(v)) continue;
+      seen.add(v);
+      queue.push(v);
+    }
+  }
+  return TASK_NEED.every((n) => seen.has(n));
+}
+
+// 点位判断：障碍物（φ50 圆）对规划图的影响，按车体 300×300 做几何相交判定。
+//  - 点位被封：障碍圆 ∩ "车停在点位上的车身(300×300)"
+//  - 通道被切：障碍圆 ∩ "车沿该边行驶的扫掠矩形(长 = 边长+300，宽 = 300)"
+function computeObstacleEffect() {
+  blockedNodes = new Set();
+  cutEdges = new Set();
+  const hx = CAR_CLEAR.halfX;
+  const hy = CAR_CLEAR.halfY;
+  const r = OBSTACLE_RADIUS;
+  for (let j = 0; j < GRID.n; j++) {
+    for (let i = 0; i < GRID.n; i++) {
+      if (GRID.blocked(i, j)) continue;
+      const p = GRID.xy(i, j);
+      for (const o of obstacles) {
+        const dx = Math.max(Math.abs(o.x - p.x) - hx, 0);
+        const dy = Math.max(Math.abs(o.y - p.y) - hy, 0);
+        if (dx * dx + dy * dy <= r * r) { blockedNodes.add(i + "," + j); break; }
+      }
+    }
+  }
+  GRID_EDGES.forEach((e, idx) => {
+    const horiz = e.a.y === e.b.y;
+    const lo = horiz ? Math.min(e.a.x, e.b.x) : Math.min(e.a.y, e.b.y);
+    const hi = horiz ? Math.max(e.a.x, e.b.x) : Math.max(e.a.y, e.b.y);
+    const line = horiz ? e.a.y : e.a.x;
+    for (const o of obstacles) {
+      const along = horiz ? o.x : o.y;
+      const perp = Math.abs((horiz ? o.y : o.x) - line);
+      if (perp <= hy + r && along >= lo - hx - r && along <= hi + hx + r) { cutEdges.add(idx); break; }
+    }
+  });
+}
+
+const canvas = document.getElementById("map");
+const ctx = canvas.getContext("2d");
+const dimensionToggle = document.getElementById("dimensionToggle");
+const gridToggle = document.getElementById("gridToggle");
+
+function mapX(mm) { return PADDING + mm * SCALE; }
+function mapY(mm) { return PADDING + mm * SCALE; }
+function mmSize(mm) { return mm * SCALE; }
+
+function fillRectMm(rect, fill, stroke = null) {
+  const x = mapX(rect.x);
+  const y = mapY(rect.y);
+  const w = mmSize(rect.w);
+  const h = mmSize(rect.h);
+  ctx.fillStyle = fill;
+  ctx.fillRect(x, y, w, h);
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x, y, w, h);
+  }
+}
+
+function drawGrid() {
+  if (!gridToggle.checked) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  ctx.clip();
+  for (let mm = 100; mm < FIELD; mm += 100) {
+    const major = mm % 500 === 0;
+    ctx.strokeStyle = major ? COLORS.gridMajor : COLORS.gridMinor;
+    ctx.lineWidth = major ? 1.4 : 1;
+    ctx.beginPath();
+    ctx.moveTo(mapX(mm), mapY(0));
+    ctx.lineTo(mapX(mm), mapY(FIELD));
+    ctx.moveTo(mapX(0), mapY(mm));
+    ctx.lineTo(mapX(FIELD), mapY(mm));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawCenterLines() {
+  ctx.save();
+  ctx.strokeStyle = COLORS.guide;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([18, 12, 3, 12]);
+  ctx.beginPath();
+  ctx.moveTo(mapX(1200), mapY(0));
+  ctx.lineTo(mapX(1200), mapY(FIELD));
+  ctx.moveTo(mapX(0), mapY(1200));
+  ctx.lineTo(mapX(FIELD), mapY(1200));
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawStationRing(x, y, label) {
+  const px = mapX(x);
+  const py = mapY(y);
+  ctx.save();
+  ctx.fillStyle = COLORS.ink;
+  ctx.beginPath();
+  ctx.arc(px, py, mmSize(47), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = COLORS.station;
+  ctx.beginPath();
+  ctx.arc(px, py, mmSize(22), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = COLORS.ink;
+  ctx.font = "700 20px 'Microsoft YaHei', sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, px, py + 1);
+  ctx.restore();
+}
+
+function drawRawArea() {
+  const raw = GEOMETRY.raw;
+  const cx = mapX(raw.x);
+  const cy = mapY(raw.y);
+  ctx.save();
+  ctx.fillStyle = COLORS.station;
+  ctx.strokeStyle = COLORS.ink;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, mmSize(raw.radius), 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  for (const [dx, dy] of [[-38, -27], [38, -27], [0, 36]]) {
+    ctx.beginPath();
+    ctx.arc(mapX(raw.x + dx), mapY(raw.y + dy), mmSize(14), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBoxedText(text, x, y, options = {}) {
+  const {
+    align = "center",
+    baseline = "middle",
+    font = "28px 'Microsoft YaHei', sans-serif",
+    rotation = 0,
+    color = COLORS.ink,
+    background = "rgba(255, 255, 255, 0.88)",
+  } = options;
+  ctx.save();
+  ctx.translate(mapX(x), mapY(y));
+  ctx.rotate(rotation);
+  ctx.font = font;
+  ctx.textAlign = align;
+  ctx.textBaseline = baseline;
+  const metrics = ctx.measureText(text);
+  const height = 30;
+  let left = -metrics.width / 2 - 7;
+  if (align === "left") left = -7;
+  if (align === "right") left = -metrics.width - 7;
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(left, -19, metrics.width + 14, height + 8);
+  }
+  ctx.fillStyle = color;
+  ctx.fillText(text, 0, 0);
+  ctx.restore();
+}
+
+function drawArrowHead(x, y, angle) {
+  const size = 9;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x - Math.cos(angle - 0.5) * size, y - Math.sin(angle - 0.5) * size);
+  ctx.lineTo(x - Math.cos(angle + 0.5) * size, y - Math.sin(angle + 0.5) * size);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawDimensionH(x1, x2, y, text) {
+  const px1 = mapX(x1);
+  const px2 = mapX(x2);
+  const py = mapY(y);
+  ctx.save();
+  ctx.strokeStyle = COLORS.dimension;
+  ctx.fillStyle = COLORS.dimension;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px1, py);
+  ctx.lineTo(px2, py);
+  ctx.stroke();
+  drawArrowHead(px1, py, Math.PI);
+  drawArrowHead(px2, py, 0);
+  ctx.font = "22px Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  const width = ctx.measureText(text).width + 12;
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect((px1 + px2 - width) / 2, py - 27, width, 25);
+  ctx.fillStyle = COLORS.dimension;
+  ctx.fillText(text, (px1 + px2) / 2, py - 3);
+  ctx.restore();
+}
+
+function drawDimensionV(x, y1, y2, text) {
+  const px = mapX(x);
+  const py1 = mapY(y1);
+  const py2 = mapY(y2);
+  ctx.save();
+  ctx.strokeStyle = COLORS.dimension;
+  ctx.fillStyle = COLORS.dimension;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px, py1);
+  ctx.lineTo(px, py2);
+  ctx.stroke();
+  drawArrowHead(px, py1, -Math.PI / 2);
+  drawArrowHead(px, py2, Math.PI / 2);
+  ctx.translate(px - 4, (py1 + py2) / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.font = "22px Arial, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  const width = ctx.measureText(text).width + 12;
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect(-width / 2, -25, width, 25);
+  ctx.fillStyle = COLORS.dimension;
+  ctx.fillText(text, 0, -3);
+  ctx.restore();
+}
+
+function drawDimensions() {
+  if (!dimensionToggle.checked) return;
+  drawDimensionH(0, FIELD, FIELD + 118, "2400");
+  drawDimensionV(FIELD + 118, 0, FIELD, "2400");
+  drawDimensionH(2100, 2400, -74, "300");
+  drawDimensionV(2460, 0, 300, "300");
+  drawDimensionH(1000, 1400, 485, "400");
+  drawDimensionV(1945, 1000, 1400, "400");
+  drawDimensionH(550, 1000, 1050, "450");
+  drawDimensionV(505, 550, 1000, "450");
+  drawDimensionV(-58, 910, 1490, "580");
+  drawDimensionH(0, 150, 865, "150");
+  drawDimensionV(865, 2250, 2400, "150");
+  drawBoxedText("中心 x=1100~1300", 1200, -126, {
+    font: "20px 'Microsoft YaHei', sans-serif",
+    color: COLORS.dimension,
+    background: COLORS.paper,
+  });
+  drawBoxedText("y=1100~1300", 2370, 1015, {
+    align: "right",
+    font: "20px 'Microsoft YaHei', sans-serif",
+    color: COLORS.dimension,
+    background: COLORS.paper,
+  });
+}
+
+function drawField() {
+  ctx.fillStyle = COLORS.paper;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = COLORS.field;
+  ctx.fillRect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  for (const block of GEOMETRY.blocks) fillRectMm(block, COLORS.block, COLORS.blockBorder);
+  for (const start of GEOMETRY.starts) fillRectMm(start, COLORS.start);
+  fillRectMm(GEOMETRY.temporary, COLORS.station, "#b6b6b6");
+  fillRectMm(GEOMETRY.rough, COLORS.station, "#b6b6b6");
+  drawGrid();
+  drawCenterLines();
+  ctx.strokeStyle = COLORS.ink;
+  ctx.lineWidth = 2.5;
+  ctx.strokeRect(mapX(0), mapY(0), FIELD_PX, FIELD_PX);
+  drawRawArea();
+  drawStationRing(75, 1050, "1");
+  drawStationRing(75, 1200, "2");
+  drawStationRing(75, 1350, "3");
+  drawStationRing(1050, 2325, "1");
+  drawStationRing(1200, 2325, "2");
+  drawStationRing(1350, 2325, "3");
+  const qr = GEOMETRY.qr;
+  ctx.fillStyle = COLORS.ink;
+  ctx.fillRect(mapX(qr.x) - mmSize(qr.w), mapY(qr.y - qr.h / 2), mmSize(qr.w), mmSize(qr.h));
+  drawBoxedText("原料区", 930, -34, { align: "right" });
+  drawBoxedText("启停区1", 2050, 350, { align: "right" });
+  drawBoxedText("启停区2", 2050, 2050, { align: "right" });
+  drawBoxedText("暂存区", 190, 1200, { rotation: -Math.PI / 2 });
+  drawBoxedText("粗加工区", 1200, 2190);
+  drawBoxedText("二维码板", 2335, 1200, { rotation: -Math.PI / 2 });
+  drawDimensions();
+}
+
+function drawCar() {
+  const px = mapX(car.x);
+  const py = mapY(car.y);
+  const heading = car.heading * Math.PI / 180;
+  const length = mmSize(ROBOT.length);
+  const width = mmSize(ROBOT.width);
+  const halfLength = length / 2;
+  const halfWidth = width / 2;
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(heading);
+  ctx.fillStyle = car.moving ? "#f05a3e" : "#20b84b";
+  ctx.strokeStyle = "#111";
+  ctx.lineWidth = 2;
+  ctx.fillRect(-halfLength, -halfWidth, length, width);
+  ctx.strokeRect(-halfLength, -halfWidth, length, width);
+  ctx.beginPath();
+  ctx.moveTo(halfLength + 18, 0);
+  ctx.lineTo(halfLength - 8, -15);
+  ctx.lineTo(halfLength - 8, 15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.strokeStyle = car.moving ? "#f05a3e" : "#20b84b";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 5]);
+  ctx.beginPath();
+  ctx.arc(px, py, Math.hypot(halfLength, halfWidth) + 10, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawGridNodes() {
+  const n = GRID.n;
+  ctx.save();
+  ctx.fillStyle = GRID_COLOR;
+  // 连边：可通行 = 红色虚线；被障碍切断 = 深灰粗虚线
+  ctx.setLineDash([8, 6]);
+  for (const cut of [false, true]) {
+    ctx.beginPath();
+    GRID_EDGES.forEach((e, idx) => {
+      if (cutEdges.has(idx) !== cut) return;
+      ctx.moveTo(mapX(e.a.x), mapY(e.a.y));
+      ctx.lineTo(mapX(e.b.x), mapY(e.b.y));
+    });
+    ctx.strokeStyle = cut ? CUT_COLOR : GRID_COLOR;
+    ctx.lineWidth = cut ? 3 : 1.5;
+    ctx.stroke();
+  }
+  // 点位：可通行 = 红点（必要区域加粗 + 紫边）；被障碍封住 = 深灰
+  ctx.setLineDash([]);
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      if (GRID.blocked(i, j)) continue;
+      const p = GRID.xy(i, j);
+      const px = mapX(p.x);
+      const py = mapY(p.y);
+      const dead = blockedNodes.has(i + "," + j);
+      const safe = GRID.safe(i, j);
+      ctx.fillStyle = dead ? CUT_COLOR : GRID_COLOR;
+      ctx.beginPath();
+      ctx.arc(px, py, safe ? 9.5 : 7, 0, Math.PI * 2);
+      ctx.fill();
+      if (safe) {
+        ctx.save();
+        ctx.strokeStyle = dead ? CUT_COLOR : SAFE_COLOR;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+  // 不可通行位点（落在 450×450 块内）：红叉
+  ctx.lineWidth = 3;
+  const arm = 11;
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      if (!GRID.blocked(i, j)) continue;
+      const p = GRID.xy(i, j);
+      const px = mapX(p.x);
+      const py = mapY(p.y);
+      ctx.beginPath();
+      ctx.moveTo(px - arm, py - arm);
+      ctx.lineTo(px + arm, py + arm);
+      ctx.moveTo(px + arm, py - arm);
+      ctx.lineTo(px - arm, py + arm);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// ===== 路径规划本体 =====
+// 任务序列（docs/06 §6.2 两趟展开）：起点 → 二维码 → 原料区 → 粗加工区 → 暂存区
+//                                              → 原料区 → 粗加工区 → 暂存区 → 回起点
+const TASK_SEQUENCE = ["4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2"];
+const NODE_NAME = {
+  "4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
+  "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区",
+};
+const EDGE_MM = 425; // 相邻点位间距（425 = 775-350 = …）
+
+// 两点之间的最短点位路径（BFS；点数少、边长一致，BFS 即最短路）
+function shortestPath(from, to) {
+  const prev = new Map([[from, null]]);
+  const queue = [from];
+  while (queue.length) {
+    const u = queue.shift();
+    if (u === to) break;
+    for (const [v, idx] of GRID_ADJ.get(u)) {
+      if (prev.has(v) || blockedNodes.has(v) || cutEdges.has(idx)) continue;
+      prev.set(v, u);
+      queue.push(v);
+    }
+  }
+  if (!prev.has(to)) return null;
+  const path = [];
+  for (let cur = to; cur !== null; cur = prev.get(cur)) path.unshift(cur);
+  return path;
+}
+
+let route = [];   // 规划出的完整路径（点位 "i,j" 序列）
+let routeStart = null;
+
+// 规划：按任务序列逐段求最短路；启停区1 优先，不可用则退到启停区2
+function planRoute() {
+  const start = startChoice; // 只从选定发车区出发
+  route = [];
+  routeStart = null;
+  if (blockedNodes.has(start)) return;
+  const targets = [start, ...TASK_SEQUENCE, start];
+  const full = [start];
+  for (let k = 1; k < targets.length; k++) {
+    const leg = shortestPath(full[full.length - 1], targets[k]);
+    if (!leg) return;
+    for (let m = 1; m < leg.length; m++) full.push(leg[m]);
+  }
+  route = full;
+  routeStart = start;
+}
+
+function routeText() {
+  if (!route.length) return "路径：无可行路径（必达点被完全切断）";
+  const seq = [routeStart, ...TASK_SEQUENCE, routeStart].map((k) => NODE_NAME[k] || k);
+  const steps = route.length - 1;
+  return "路径：" + seq.join(" → ") + "　全程 " + steps + " 步 ≈ " + (steps * EDGE_MM / 1000).toFixed(2) + " m";
+}
+
+function drawRoute() {
+  if (route.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = "#0aa2ff";
+  ctx.lineWidth = 5;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  route.forEach((key, k) => {
+    const [i, j] = key.split(",").map(Number);
+    const p = GRID.xy(i, j);
+    if (k === 0) ctx.moveTo(mapX(p.x), mapY(p.y));
+    else ctx.lineTo(mapX(p.x), mapY(p.y));
+  });
+  ctx.stroke();
+  // 途经的必达点
+  ctx.fillStyle = "#0aa2ff";
+  for (const key of new Set(TASK_SEQUENCE)) {
+    const [i, j] = key.split(",").map(Number);
+    const p = GRID.xy(i, j);
+    ctx.beginPath();
+    ctx.arc(mapX(p.x), mapY(p.y), 5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ===== 模拟运行 =====
+// 两个启停区的实际停车位姿（docs/06 §2.2），车头一律朝暂存区 = 180°
+const DOCK = {
+  "4,0": { x: 2250, y: 150, heading: 180 },
+  "4,4": { x: 2250, y: 2250, heading: 180 },
+};
+const SIM_SPEED = 400;   // mm/s
+const TURN_SPEED = 180;  // °/s（到位后原地转到停车朝向）
+let sim = null;
+
+function headingOf(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 0 : 180;
+  return dy >= 0 ? 90 : 270;
+}
+
+// 转向规划：走短边、给出总角度与方向（+1 顺时针 / -1 逆时针）
+function turnPlan(from, to) {
+  const diff = ((to - from) % 360 + 360) % 360;
+  const cw = diff <= 180;
+  return { total: cw ? diff : 360 - diff, dir: cw ? 1 : -1 };
+}
+
+// 动作序列执行：turn 原地转到目标朝向 → drive 直行；一个动作按时间切片推进，绝不跳变
+function simTick(now) {
+  if (!sim) return;
+  const dt = Math.min((now - sim.last) / 1000, 0.1);
+  sim.last = now;
+  let budget = dt; // 秒
+  while (budget > 0 && sim.act < sim.actions.length) {
+    const act = sim.actions[sim.act];
+    if (act.type === "turn") {
+      const remain = act.total - sim.p;
+      const step = TURN_SPEED * budget;
+      if (step >= remain) {
+        car.heading = act.to;
+        sim.act++; sim.p = 0;
+        budget -= remain / TURN_SPEED;
+      } else {
+        sim.p += step;
+        car.heading = ((act.from + act.dir * sim.p) % 360 + 360) % 360;
+        budget = 0;
+      }
+    } else {
+      const seg = act.seg;
+      const remain = seg.len - sim.p;
+      const step = SIM_SPEED * budget;
+      if (step >= remain) {
+        car.x = seg.b.x;
+        car.y = seg.b.y;
+        sim.act++; sim.p = 0;
+        budget -= remain / SIM_SPEED;
+      } else {
+        sim.p += step;
+        const t = sim.p / seg.len;
+        car.x = seg.a.x + (seg.b.x - seg.a.x) * t;
+        car.y = seg.a.y + (seg.b.y - seg.a.y) * t;
+        budget = 0;
+      }
+    }
+  }
+  if (sim.act >= sim.actions.length) { stopSim(false); return; }
+  render();
+  requestAnimationFrame(simTick);
+}
+
+function startSim() {
+  if (route.length < 2 || !routeStart) return;
+  const dock = DOCK[routeStart];
+  const inner = route.map((k) => {
+    const [i, j] = k.split(",").map(Number);
+    return GRID.xy(i, j);
+  });
+  // 出区 / 入区两段：先把 y 对到格点行，再水平开进/开出格点（左右 200mm + 上下 200mm）
+  const entry = [{ x: dock.x, y: dock.y }, { x: inner[0].x, y: dock.y }];
+  const exit = [{ x: inner[inner.length - 1].x, y: dock.y }, { x: dock.x, y: dock.y }];
+  const pts = [...entry, ...inner, ...exit];
+  const segs = [];
+  for (let k = 0; k + 1 < pts.length; k++) {
+    const len = Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+    if (len <= 0) continue; // 重复点跳过
+    segs.push({ a: pts[k], b: pts[k + 1], len });
+  }
+  // 展开成动作序列：每次改朝向都插一段原地转向；最后转回停车朝向
+  const actions = [];
+  let heading = dock.heading;
+  for (const seg of segs) {
+    const h = headingOf(seg.a, seg.b);
+    if (h !== heading) {
+      const t = turnPlan(heading, h);
+      actions.push({ type: "turn", from: heading, to: h, total: t.total, dir: t.dir });
+      heading = h;
+    }
+    actions.push({ type: "drive", seg });
+  }
+  if (heading !== dock.heading) {
+    const t = turnPlan(heading, dock.heading);
+    actions.push({ type: "turn", from: heading, to: dock.heading, total: t.total, dir: t.dir });
+  }
+  sim = { actions, act: 0, p: 0, last: performance.now() };
+  car.moving = true;
+  car.x = dock.x;
+  car.y = dock.y;
+  car.heading = dock.heading; // 从真实停车位姿、停车朝向出发
+  document.getElementById("runBtn").textContent = "停止";
+  render();
+  requestAnimationFrame(simTick);
+}
+
+function stopSim(silent) {
+  sim = null;
+  car.moving = false;
+  const btn = document.getElementById("runBtn");
+  if (btn) btn.textContent = "运行";
+  if (!silent) render();
+}
+
+// 障碍状态 → 重算影响 → 重新规划 → 刷新读数与画面
+function refresh() {
+  stopSim(true);
+  const dock = DOCK[startChoice];
+  car.x = dock.x;
+  car.y = dock.y;
+  car.heading = dock.heading;
+  computeObstacleEffect();
+  planRoute();
+  document.getElementById("obstacleInfo").textContent =
+    "封锁点位 " + blockedNodes.size + " 个 · 切断通道 " + cutEdges.size + " 条";
+  document.getElementById("routeInfo").textContent = routeText();
+  render();
+}
+
+function drawObstacles() {
+  ctx.save();
+  ctx.fillStyle = "#000000";
+  for (const o of obstacles) {
+    ctx.beginPath();
+    ctx.arc(mapX(o.x), mapY(o.y), mmSize(OBSTACLE_RADIUS), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// 随机摆放 n 个障碍物（场地内连续随机位置），并算出它们对规划图的影响
+function placeObstacles() {
+  const n = Number(document.getElementById("obstacleCount").value);
+  // 随机摆放，但必须满足：不封任何必达点、且放完之后任务仍可完赛
+  for (let attempt = 0; attempt < 400; attempt++) {
+    obstacles = [];
+    for (let i = 0; i < n; i++) obstacles.push(randomObstaclePosition());
+    computeObstacleEffect();
+    if (taskFeasible()) break;
+  }
+  refresh();
+}
+
+document.getElementById("placeBtn").addEventListener("click", placeObstacles);
+// 随机并运行：随机障碍数量 + 随机障碍位置 + 随机发车区，然后立刻开始模拟运行
+function randomAllAndRun() {
+  const n = 1 + Math.floor(Math.random() * 4); // 1~4
+  document.getElementById("obstacleCount").value = n;
+  document.getElementById("obstacleCountText").textContent = n;
+  startChoice = Math.random() < 0.5 ? "4,0" : "4,4";
+  document.getElementById("startBtn").textContent = "发车区：" + NODE_NAME[startChoice];
+  placeObstacles(); // 内部按选定发车区校验可行性并重规划
+  startSim();
+}
+
+document.getElementById("allBtn").addEventListener("click", randomAllAndRun);
+document.getElementById("startBtn").addEventListener("click", () => {
+  startChoice = startChoice === "4,0" ? "4,4" : "4,0";
+  document.getElementById("startBtn").textContent = "发车区：" + NODE_NAME[startChoice];
+  computeObstacleEffect();
+  // 换了发车区后如果路被切断了，就重摆一组（保持"总有路可走"）
+  if (obstacles.length && !taskFeasible()) { placeObstacles(); return; }
+  refresh();
+});
+document.getElementById("runBtn").addEventListener("click", () => {
+  if (sim) stopSim(false);
+  else startSim();
+});
+document.getElementById("obstacleCount").addEventListener("input", (event) => {
+  document.getElementById("obstacleCountText").textContent = event.target.value;
+  placeObstacles();
+});
+
+function render() {
+  drawField();
+  drawGridNodes();
+  drawRoute();
+  drawObstacles();
+  drawCar();
+}
+
+dimensionToggle.addEventListener("change", render);
+gridToggle.addEventListener("change", render);
+refresh();
+</script>
+</body>
+</html>
