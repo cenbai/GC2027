@@ -5,6 +5,10 @@
 #include <Arduino.h>
 #include <math.h>
 
+// 启动默认标定延时：IMU 航向基准在 frame_cnt>50（≈2s）锁存，
+// 延时取 3s 保证标定发生在 IMU 稳定之后（见 map_tick 自动标定）。
+#define DEFAULT_CALIB_DELAY_MS 3000
+
 // ── 标定基准 ───────────────────────────────────────────────
 // 里程计为起始朝向车体系（+X=车头方向、+Y=车体左侧，见 mecanum.h），
 // 场地系为 x 右 y 下、原点=场地左上角 (0,0)。
@@ -93,11 +97,13 @@ static int32_t quantize_heading_c(int32_t c);                 // 前向声明（
 
 // 里程计（世界系：+X=启动车头、+Y=启动车体左，odom_integrate 已用
 // 绝对陀螺仪角把车体系增量旋转到世界系）→ 场地系：
-// R(MAP_HEADING_DEG)·(ox, oy) + 标定偏移——【常量旋转】。
-// 场地系为 x 右 y 下，y 下系旋转矩阵（视觉角 h，顺时针为正）：
-//   mx = Δox*cos h - Δoy*sin h
-//   my = -Δox*sin h - Δoy*cos h      （y 下系翻转，勿用数学系公式）
-// 验证（MAP_HEADING_DEG=180，启动车头朝西）：+X→(-1,0) 西、+Y→(0,+1) 南 ✓
+// R(world_heading_deg)·(ox, oy) + 标定偏移——【常量旋转】。
+// 场地系为 x 右 y 下。世界系 +X=车头（场地角 h）、+Y=车体左=(sin h,-cos h)：
+// 场地坐标 = Δox·(cos h,sin h) + Δoy·(sin h,-cos h)：
+//   mx = Δox*cos h + Δoy*sin h
+//   my = Δox*sin h - Δoy*cos h
+// 验证（MAP_HEADING_DEG=180，车头朝西）：+X→(-1,0) 西、+Y→(0,+1) 南 ✓；
+//      车头朝北 270°：+X→(0,-1) 北 ✓（旧版 sin 项符号错，90/270 时显示与物理差 180°）
 // 此旋转只依赖启动朝向常量，TURN_TO 锚定/标定不改变它（世界系语义自洽）。
 // 未标定时直接输出世界系坐标（参考系未定，仅调试用）。
 static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
@@ -112,8 +118,8 @@ static void odom_to_map(const mecanum_odom_t *o, float *mx, float *my) {
     }
     const float dx = oxf - calib_odom_x;
     const float dy = oyf - calib_odom_y;
-    *mx = calib_map_x + dx * c - dy * s;
-    *my = calib_map_y - dx * s - dy * c;
+    *mx = calib_map_x + dx * c + dy * s;
+    *my = calib_map_y + dx * s - dy * c;
 }
 
 // 场地系车头朝向角（度，y 下系视觉角）：基准角 - yaw_rel。
@@ -313,7 +319,11 @@ static void map_nav_tick(void) {
         }
     }
     const float heading = map_heading_deg(&o);          // 场地系视觉角（度）
-    float yaw_err = (float)nav_yaw_target_c / 100.0f - heading;
+    // 【轮序翻转后符号】正 omega 物理=逆时针（mecanum.cpp 轮序表），而显示
+    // 航向逆时针时递减（heading=origin−yaw_rel，陀螺正=物理逆时针），故误差
+    // 取 heading−target 才能让 omega>0 对应"需要逆时针"——负反馈。
+    // 翻转前（旧轮序正 omega 物理=顺时针）此式是 target−heading，勿改回。
+    float yaw_err = heading - (float)nav_yaw_target_c / 100.0f;
     while (yaw_err > 180.0f) yaw_err -= 360.0f;         // 短程化
     while (yaw_err < -180.0f) yaw_err += 360.0f;
     const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
@@ -360,25 +370,73 @@ static void map_nav_tick(void) {
     const float ex_b = ex * cosf(h) + ey * sinf(h);
     const float ey_b = ex * sinf(h) - ey * cosf(h);
 
-    // 速度：比例 + 减速区曲线 + 上限/下限（命令速度参数参与限制）
-    float v = NAV_POS_KP * dist;
-    if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
-    if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
-    if (dist < (float)NAV_SLOW_DIST_MM) {
+    // ── 位置环：结构由 NAV_POS_AXIS_INDEP 选择（2026-08-21 A/B 对照）─
+    // 模式 1（逐轴独立）：v = KP×误差，各自限幅。**只能逐轴限幅，不能对
+    // 合成向量整体缩放**——主轴误差 2000mm 时整体缩放会把次轴 38mm/s 的
+    // 修正等比压成 ~4mm/s（弓形复现 32mm 的根因）。对角合成超限用
+    // 1.414×限速软上限兜底（仅两轴同时满幅的对角工况）。
+    // 模式 0（旧分配）：vx = ex_b/dist × v——长程移动时次要轴修正 ≈ 偏差/
+    // 总距离 × 限速（左移 2000 时 x 偏 25mm 仅 ~3mm/s 修正），弓形 ~26mm；
+    // 运动轮廓平滑（无连续横向修正），用于 A/B 对照验证打滑差异。
+    float vx, vy;
+#if NAV_POS_AXIS_INDEP
+    vx = NAV_POS_KP * ex_b;
+    vy = NAV_POS_KP * ey_b;
+#else
+    {
+        const float dist = sqrtf(ex * ex + ey * ey);
+        float v = NAV_POS_KP * dist;
+        if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
+        if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
+        if (dist < (float)NAV_SLOW_DIST_MM) {
+            const float v_slow = (float)NAV_MAX_SPEED_MM_S * dist / (float)NAV_SLOW_DIST_MM;
+            if (v > v_slow) {
+                v = v_slow < (float)NAV_MIN_SPEED_MM_S ? (float)NAV_MIN_SPEED_MM_S : v_slow;
+            }
+        }
+        const float inv = dist > 0.001f ? v / dist : 0.0f;
+        vx = ex_b * inv;
+        vy = ey_b * inv;
+    }
+#endif
+
+    // ── 航向环→位置环耦合：航向误差 ε≠0 时航向环正把车转回目标方向
+    // （ω∝ε），旋转中的路径向旋转侧弯曲 → 叠加反向横向修正，让航向信息
+    // 参与位置输出。符号：车头偏右(ε>0) → ω<0 顺时针 → 路径偏右(−Y) →
+    // 修正向左(+Y)：vy += −K×ε。单位 mm/s/度（NAV_YAW_POS_KP 可标定）。
+    vy += -NAV_YAW_POS_KP * yaw_err;
+
+#if NAV_POS_AXIS_INDEP
+    // 逐轴限幅（物理上限与命令限速的最小值）
+    const float vcap = (float)NAV_MAX_SPEED_MM_S < (float)nav_speed_limit
+                       ? (float)NAV_MAX_SPEED_MM_S : (float)nav_speed_limit;
+    if (vx > vcap) vx = vcap; else if (vx < -vcap) vx = -vcap;
+    if (vy > vcap) vy = vcap; else if (vy < -vcap) vy = -vcap;
+
+    // 对角软上限（√2×限速，仅两轴同时满幅时触发，保留方向）
+    float vmag = sqrtf(vx * vx + vy * vy);
+    const float vdiag = vcap * 1.41421356f;
+    if (vmag > vdiag) {
+        vx *= vdiag / vmag;
+        vy *= vdiag / vmag;
+        vmag = vdiag;
+    }
+    // 减速区：接近目标线性降速（两轴误差都小，等比缩放不伤修正方向）
+    if (dist < (float)NAV_SLOW_DIST_MM && vmag > 0.001f) {
         const float v_slow = (float)NAV_MAX_SPEED_MM_S * dist / (float)NAV_SLOW_DIST_MM;
-        if (v > v_slow) {
-            v = v_slow < (float)NAV_MIN_SPEED_MM_S ? (float)NAV_MIN_SPEED_MM_S : v_slow;
+        if (vmag > v_slow) {
+            vx *= v_slow / vmag;
+            vy *= v_slow / vmag;
         }
     }
+#endif
 
     // 航向环：ω 修正（移动中保持目标航向，限幅）
     float omega = NAV_YAW_KP * yaw_err;
     if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
     else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
 
-    const int32_t vx = (int32_t)lroundf(ex_b / dist * v);
-    const int32_t vy = (int32_t)lroundf(ey_b / dist * v);
-    mecanum_nav_speed(vx, vy, omega);
+    mecanum_nav_speed((int32_t)lroundf(vx), (int32_t)lroundf(vy), omega);
 }
 
 // 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]
@@ -387,6 +445,17 @@ void map_tick(void) {
     const uint32_t now = millis();
     if (now - last_ms < ODOM_PERIOD_MS) return;
     last_ms = now;
+
+    // ── 启动默认标定（MAP_DEFAULT_CALIB_EN=1 时）──────────────
+    // 上电后未标定且已过 IMU 稳定延时（航向基准 frame_cnt>50 ≈2s 锁存），
+    // 自动把当前点标定为默认位置（启停区1 中心），配合 MAP_HEADING_DEG
+    // 默认发车朝向，无需上位机先发 CALIBRATE。外部标定优先：执行后
+    // calib_done=true 不再触发；若外部先标定到别处，本分支也不会覆盖。
+    if (MAP_DEFAULT_CALIB_EN && !calib_done && now >= DEFAULT_CALIB_DELAY_MS) {
+        Serial.printf("[M] Auto-calibrate to default start point (%d, %d)\n",
+                      (int)MAP_DEFAULT_CALIB_X, (int)MAP_DEFAULT_CALIB_Y);
+        map_calibrate(MAP_DEFAULT_CALIB_X, MAP_DEFAULT_CALIB_Y);
+    }
 
     mecanum_odom_t o;
     mecanum_get_odom(&o);

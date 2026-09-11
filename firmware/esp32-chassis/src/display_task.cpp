@@ -7,6 +7,14 @@
 // BL 接 3V3 常亮则保持 -1；接 GPIO 调光时取消注释填引脚
 #define DSPY_BL_PIN -1
 
+// ⚠ 显示任务被 DSPY_EN 编译开关禁用（默认关）：
+// TFT_eSPI 在 ESP32-S3+核心2.0.17 下 SPI 写路径崩溃（GPIO 寄存器基址算错 →
+// StoreProhibited 整机重启循环，2.5.34/2.5.43 均复现）。恢复显示前需专项修复
+// 该驱动问题；需要显示时在 build_flags 加 -DDSPY_EN=1。
+#ifndef DSPY_EN
+#define DSPY_EN 0
+#endif
+
 static TFT_eSPI tft = TFT_eSPI();
 static QueueHandle_t dspy_q = NULL;
 
@@ -15,6 +23,8 @@ typedef struct {
     char a[13];        // 12 位任务码 或 第一行
     char b[13];        // 第二行
 } dspy_msg_t;
+
+#if DSPY_EN
 
 // ── 任务码界面：标题 + 2行×6位（FONT4 26px）──────────────
 static void draw_task_code(const char *code) {
@@ -59,9 +69,15 @@ static void display_task_fn(void *arg) {
     }
 }
 
+#endif // DSPY_EN —— 以上为 TFT 相关实现，禁用时不编译
+
 void display_init(void) {
+#if DSPY_EN
     dspy_q = xQueueCreate(4, sizeof(dspy_msg_t));
     xTaskCreatePinnedToCore(display_task_fn, "dspy", 4096, NULL, 1, NULL, 0);
+#else
+    (void)dspy_q;  // 显示禁用：不创建任务，避免 TFT_eSPI 崩溃整机（见 DSPY_EN 注释）
+#endif
 }
 
 void display_show_task_code(const char *code12) {

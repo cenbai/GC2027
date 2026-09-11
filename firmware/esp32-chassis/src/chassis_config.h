@@ -198,6 +198,23 @@
 // 2026-08-16 实测：90°/s 转向时麦轮打滑 ~1.8°/次（编码器 vs 陀螺仪交叉验证），
 // 多次转向累积 15°。降到 40°/s 减少打滑（打滑与角速度正相关）。待实测验证。
 #endif
+#ifndef NAV_YAW_POS_KP
+// 航向环→位置环耦合增益（mm/s per 度航向误差，2026-08-21 走不直修复）：
+// 航向误差 ε≠0 时航向环正把车转回目标方向（ω∝ε），旋转中的路径向旋转侧
+// 弯曲 → 叠加反向横向修正让全局路径保持直线。
+// 【实测结论 2026-08-21】当前置 0（关闭）：1) 稳态收益已被位置环逐轴独立
+// 修正覆盖（投影用实时航向，本身就是耦合）；2) 突发扰动时（实测 22° 陀螺
+// 尖峰/打滑）ε 骤增会把横向命令放大 +210mm/s 加剧过冲。若实机发现持续性
+// 路径弯曲且逐轴修正不足，再从小到大试此系数（正负符号见 map.cpp 注释）。
+#define NAV_YAW_POS_KP 0.0f
+#endif
+#ifndef NAV_POS_AXIS_INDEP
+// 位置环结构选择（2026-08-21 A/B 对照）：1=逐轴独立比例（修弓形，
+// 但运动轮廓含连续横向修正，待验证是否增加打滑）；0=旧总速按误差比例
+// 分配（弓形 ~26mm 但运动轮廓平滑）。当前烧 0 做对照实验（卷尺 1980
+// 问题定位），确认后置 1 并复测。
+#define NAV_POS_AXIS_INDEP 0
+#endif
 #ifndef NAV_ARRIVE_SETTLE_MS
 #define NAV_ARRIVE_SETTLE_MS 200    // 到位稳定确认时间（位置/航向同时进死区后计时）
 #endif
@@ -212,10 +229,37 @@
 #ifndef ODOM_MM_PER_COUNT
 #define ODOM_MM_PER_COUNT (3.14159265358979f * MECANUM_WHEEL_DIAMETER_MM / 65536.0f)  // 65536 counts/rev
 #endif
+// ── 里程计方向标定系数（2026-08-21 四向 2000mm 卷尺实测标定）──────
+// 编码器读数系统性短报/超报为纯比例误差：物理距离 = 编码器读数 × 系数。
+// 纵向（车体系 +X 前后）与横向（车体系 +Y 左右）必须分开标定——麦轮侧向
+// 由滚筒滚动实现，等效半径与轮径不同（实测横向短报 ~5.5% vs 纵向 ~2%）。
+// 标定样本（指令 2000mm）：前进 1997/1997→卷尺 1950/1960，后退 1996/1996
+// →卷尺 1960/1965，左移 1997→1895，右移 1996→1885（2026-08-21）。
+// 换轮子/换地面/换麦轮滚筒后必须重新标定。
+#ifndef ODOM_SCALE_KX
+#define ODOM_SCALE_KX 0.9802f  // 纵向系数 = 卷尺实测/编码器读数
+#endif
+#ifndef ODOM_SCALE_KY
+#define ODOM_SCALE_KY 0.9450f  // 横向系数 = 卷尺实测/编码器读数
+#endif
 #ifndef MAP_HEADING_DEG
 #define MAP_HEADING_DEG 180  // 启动时车头在场地系（x 右 y 下）的朝向角
 // 实机标定（2026-08-15）：本车启动时刻车头恒朝西（暂存区方向，场地系 180°）。
 // 此值必须与"上电瞬间的车头朝向"一致，否则地图显示整体镜像（实测显示东=实际西）。
+#endif
+
+// ── 启动默认标定（上电自动建立坐标系，docs/06 §2.2 启停区1 发车）──
+// 上电后 IMU 稳定（≈2s）且未收到外部 CALIBRATE 时，自动把当前点标定为
+// 默认位置（启停区1 中心），配合 MAP_HEADING_DEG 默认发车朝向，无需手动标定。
+// 若比赛改从启停区2 发车，改 MAP_DEFAULT_CALIB_Y=2250；外部标定优先（覆盖默认）。
+#ifndef MAP_DEFAULT_CALIB_EN
+#define MAP_DEFAULT_CALIB_EN 1  // 1=上电自动标定默认位置 0=关闭（保持旧行为：必须外部标定）
+#endif
+#ifndef MAP_DEFAULT_CALIB_X
+#define MAP_DEFAULT_CALIB_X 2250  // 启停区1 中心 x（docs/06 §2.2）
+#endif
+#ifndef MAP_DEFAULT_CALIB_Y
+#define MAP_DEFAULT_CALIB_Y 150   // 启停区1 中心 y
 #endif
 
 #endif // CHASSIS_CONFIG_H
