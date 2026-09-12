@@ -6,6 +6,7 @@
 ```
 camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器读环号(1/2/3)
                 → 抖动滤波(几何中值 + 环号多数投票) → 画框 + 环号 → 屏幕
+                  环 = 绿框 + 圆心红点 + 环号    物料(ball) = 蓝框
 ```
 
 ## 文件
@@ -24,15 +25,18 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 
 ## 输出契约
 
-`RingDigitDetector.detect(img)` 返回 `(rings, ms)`，元素为 6 元组：
+`RingDigitDetector.detect(img)` 返回 `(rings, balls, ms)`，两个列表元素均为 6 元组：
 
 ```
 (x, y, w, h, score, ring_no)
 ```
 
-`x/y/w/h` 是环的**外接框**（YOLO 原样输出，不做圆形拟合），圆心 = `(x+w/2, y+h/2)`。
-`ring_no` 为 1/2/3，读不出时为 `None`。绘制在 `detect_stream.draw_result()`：
-方框 + 圆心红点 + 右侧环号。
+`x/y/w/h` 是**外接框**（YOLO 原样输出，不做圆形拟合），圆心 = `(x+w/2, y+h/2)`。
+`rings` 的 `ring_no` 为 1/2/3，读不出时为 `None`；`balls`（环心物料块）无环号，
+末位恒为 `None`（只为与 rings 同构，便于共用 `JitterFilter`）。
+
+绘制在 `detect_stream.draw_result()`：环 = **绿框 + 圆心红点 + 右侧环号**，
+物料 = **蓝框**。两者都过 `JitterFilter` 去抖。
 
 ## 部署
 
@@ -84,6 +88,7 @@ python deploy.py --host 192.168.43.xx
 
 - 检测结果**没有接出去**：目前只上屏，未按 `docs/03 §二` 的
   `扫描圆环(环号) → (圆心x,y)` / `验证放置(期望环号) → (实际环号,偏移量)`
-  经 UART/WiFi 回传底盘 MaixCAM。`ball`（物料）类别已检出但未使用。
+  经 UART/WiFi 回传底盘 MaixCAM。`balls`（物料框）已检出并上屏，但还没参与
+  放置偏移量计算。
 - 未做全视频回归：PC 上 48 帧手标基准（准确率 83.3%）没在板上重跑。
 - `v4-3`(416) 未上板，当前用 `v4-2`(320)。

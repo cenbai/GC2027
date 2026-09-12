@@ -8,8 +8,11 @@
 
 输出契约（与 DetectOnly / JitterFilter 对接）：
     rings = [(x, y, w, h, score, ring_no), ...]
-    x/y/w/h 是环的外接框（YOLO 原样输出，不做圆形拟合）；
-    ring_no 为 1/2/3，读不出时为 None。圆心由 x+w/2, y+h/2 得到。
+    balls = [(x, y, w, h, score, None), ...]
+    x/y/w/h 是外接框（YOLO 原样输出，不做圆形拟合）；ring_no 为 1/2/3，
+    读不出时为 None。圆心由 x+w/2, y+h/2 得到。
+    ball 是环心的物料块，无环号，末位恒为 None（只为和 rings 同构，便于共用
+    JitterFilter）。
 
 设备端实测（LicheeRv Nano / SG2002, MaixPy 4.12.5）：
     detect 13.5ms + classify 4.0ms/裁剪 -> 两级 21.3ms/帧（dual_buff=False）
@@ -123,16 +126,17 @@ class RingDigitDetector:
                 ring["num_box"] = best[1]["box"]
 
     def detect(self, img):
-        """img: maix.image.Image。返回 (rings, elapsed_ms)。
+        """img: maix.image.Image。返回 (rings, balls, elapsed_ms)。
 
-        rings 元素为 (x, y, w, h, score, ring_no)，x/y/w/h 为外接框。
+        rings / balls 元素均为 (x, y, w, h, score, ring_no)，x/y/w/h 为外接框；
+        balls 的 ring_no 恒为 None。
         """
         if self._det is None:
             raise RuntimeError("detect() 前必须先 load()")
         t0 = time.monotonic()
         objs = self._det.detect(img, conf_th=self.conf_th, iou_th=self.iou_th)
         names = self._det.labels
-        rings, nums = [], []
+        rings, nums, balls = [], [], []
         for o in objs:
             name = names[o.class_id]
             box = (int(o.x), int(o.y), int(o.w), int(o.h))
@@ -140,6 +144,8 @@ class RingDigitDetector:
                 nums.append({"box": box, "score": float(o.score)})
             elif name == RING:
                 rings.append({"box": box, "score": float(o.score)})
+            elif name == BALL:
+                balls.append({"box": box, "score": float(o.score)})
         # 先读所有数字，再配对（配对只需一次遍历）
         for num in nums:
             x, y, w, h = num["box"]
@@ -154,7 +160,9 @@ class RingDigitDetector:
         self._associate(rings, nums)
         out = [(r["box"][0], r["box"][1], r["box"][2], r["box"][3],
                 r["score"], r.get("ring_no")) for r in rings]
-        return out, (time.monotonic() - t0) * 1000.0
+        out_balls = [(b["box"][0], b["box"][1], b["box"][2], b["box"][3],
+                      b["score"], None) for b in balls]
+        return out, out_balls, (time.monotonic() - t0) * 1000.0
 
 
 def detect_ring_group_v4(img, detector):

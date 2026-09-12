@@ -13,8 +13,8 @@ from .jitter_filter import JitterFilter
 from .ring_detector_v4 import RingDigitDetector
 
 
-def draw_result(img, rings, im):
-    """把检测结果画到 img 上：外接框 + 圆心 + 环号。
+def draw_result(img, rings, balls, im):
+    """把检测结果画到 img 上：环（绿框 + 圆心红点 + 环号）+ 物料（蓝框）。
 
     抽成纯函数是为了设备端能直接调真实绘制代码做验证（不必复制一份而漂移）。
     im 是 maix.image 模块（Color/Format 从这里取，便于桌面复用）。
@@ -22,7 +22,11 @@ def draw_result(img, rings, im):
     green = im.Color(0, 255, 0, format=im.Format.FMT_RGB888)
     red = im.Color(255, 0, 0, format=im.Format.FMT_RGB888)
     yellow = im.Color(255, 255, 0, format=im.Format.FMT_RGB888)
+    blue = im.Color(0, 0, 255, format=im.Format.FMT_RGB888)
     W, H = img.width(), img.height()
+    # 先画物料再画环：环是主目标，重叠时压在上层
+    for (x, y, w, h, _score, _no) in balls:
+        img.draw_rect(x, y, w, h, blue, 2)
     for (x, y, w, h, _score, ring_no) in rings:
         img.draw_rect(x, y, w, h, green, 2)          # 环外接框
         cx, cy = x + w // 2, y + h // 2
@@ -52,7 +56,8 @@ class DetectOnly(Component):
         self._detect_ms = 0.0
         self._detect_n = 0
         self._last_log = 0.0
-        self._jitter = JitterFilter()
+        self._jitter = JitterFilter()        # 环：几何中值 + 环号投票
+        self._jitter_ball = JitterFilter()   # 物料：同一套去抖，环号位恒为 None
         self._touch_ts = None
         self._touch_was_pressed = False
         self._touch_debug = False
@@ -115,16 +120,17 @@ class DetectOnly(Component):
         img = self._cam.read()
         if img is None:
             return
-        rings = []
+        rings, balls = [], []
         if self._detector is not None:
             try:
-                rings, ms = self._detector.detect(img)
-                rings = self._jitter.update(rings)  # 几何中值 + 环号投票
+                rings, balls, ms = self._detector.detect(img)
+                rings = self._jitter.update(rings)        # 几何中值 + 环号投票
+                balls = self._jitter_ball.update(balls)   # 同样的去抖（无环号）
                 self._detect_ms = ms
                 self._detect_n = len(rings)
                 # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
                 # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
-                draw_result(img, rings, self._im)
+                draw_result(img, rings, balls, self._im)
             except Exception as exc:
                 print(f"[detect] 检测失败: {exc!r}", flush=True)
                 self._detect_ms = -1
@@ -142,7 +148,8 @@ class DetectOnly(Component):
         now = time.monotonic()
         if now - self._last_log >= 2.0:
             info = [(x, y, w, h, no) for (x, y, w, h, s, no) in rings]
-            print(f"[detect] {self._detect_ms:.0f}ms 环(x,y,w,h,环号)={info}",
+            binfo = [(x, y, w, h) for (x, y, w, h, s, no) in balls]
+            print(f"[detect] {self._detect_ms:.0f}ms 环={info} 物料={binfo}",
                   flush=True)
             self._last_log = now
 
