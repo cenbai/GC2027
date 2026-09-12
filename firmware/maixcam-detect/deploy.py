@@ -181,11 +181,20 @@ def _tail_log(ssh, lines=20):
     return _exec(ssh, 'tail -%d %s 2>/dev/null' % (lines, RUN_LOG), timeout=5).strip()
 
 
+def _read_log(ssh):
+    """读完整日志。就绪判据不能只看 tail：模型加载那行会被后续检测日志挤出窗口。"""
+    return _exec(ssh, 'cat %s 2>/dev/null' % RUN_LOG, timeout=8)
+
+
 def run_app(ssh):
     """通过 launcher_daemon + auto_start.txt 启动 app，输出重定向到 last_run.log。
 
     本 app 没有可探的监听端口，就绪判据取进程存活 + 日志里出现模型加载结果。
+
+    启动前先清空日志：launcher 是追加写的，不清空则上一轮的日志会让判据命中
+    早已改掉的旧标记，报出假的"已就绪"（实机踩过）。
     """
+    _exec(ssh, ': > %s' % RUN_LOG, timeout=3)
     _exec(ssh, 'echo %s > %s' % (APP_ID, AUTO_START), timeout=3)
     _exec(ssh, 'killall launcher_daemon 2>/dev/null', timeout=3)
     time.sleep(0.5)
@@ -193,26 +202,25 @@ def run_app(ssh):
 
     deadline = time.monotonic() + 25.0
     pids = []
+    log = ''
     while time.monotonic() < deadline:
         pids = _app_pids(ssh)
-        log = _tail_log(ssh, 60)
-        # 就绪判据：检测循环已经在打点（说明 step 在跑），或明确报告模型加载失败。
-        # 不能只看"V4 模型加载完成"——它会被后续检测日志挤出 tail 窗口。
-        if pids and ('环(cx,cy,ro,环号)' in log or '退化为纯预览' in log):
+        log = _read_log(ssh)
+        if pids and ('V4 模型加载完成' in log or '退化为纯预览' in log):
             print('[运行] app 已就绪 (PID %s)' % pids[0])
             if '退化为纯预览' in log:
                 print('[运行] 注意：模型加载失败，当前是纯预览模式')
             print('[运行] 画面应出现在 MaixCAM 屏幕')
             return True
-        if not pids and log and 'Traceback' in log:
+        if not pids and 'Traceback' in log:
             break
         time.sleep(0.5)
 
     print('[运行] 启动失败：PID=%s' % (','.join(pids) if pids else '<none>'))
-    log = _tail_log(ssh, 25)
-    if log:
+    tail = _tail_log(ssh, 25)
+    if tail:
         print('[运行] 最近日志：')
-        for line in log.split('\n')[-12:]:
+        for line in tail.split('\n')[-12:]:
             print('  |', line)
     else:
         print('[运行] 日志为空')
