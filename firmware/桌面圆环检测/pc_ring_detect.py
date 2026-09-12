@@ -2,7 +2,7 @@
 """桌面圆环检测：连 MaixCAM 图传拉流，实时检测黑环外圆/内圆并画框。
 
 检测场景：白色圆心 + 黑白相间圆环（看作一个整体） + 白色背景。
-算法（ring_detector.py）：
+算法（ring_detector_deprecated.py，已废弃留档）：
   1. HoughCircles 粗定位圆心（参数对齐参考脚本
      zongchengxu20250724chusai.py 的 run_sehuanyuanxin2：
      GaussianBlur(3,3,0), dp=1, minDist=30, param1=50, param2=30）
@@ -34,7 +34,7 @@ import websockets
 
 from mxt1_protocol import (FRAME_REQUEST, PULL_SUBPROTOCOL, clock_sync,
                            unpack_frame)
-from ring_detector import detect_ring_group
+from ring_detector_deprecated import detect_ring_group
 from jitter_filter import JitterFilter
 from tk_viewer import TkViewer
 

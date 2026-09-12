@@ -1,4 +1,6 @@
-/* ring_profile.c — 黑环检测核心剖面的 C 加速实现（供 ctypes 调用）。
+/* ring_profile_deprecated.c — 黑环检测核心剖面的 C 加速实现（供 ctypes 调用）。
+ *
+ * 【已废弃 · deprecated】仅配合 ring_detector_deprecated.py 留档，不再维护。
  *
  * 替代 numpy 版 _radial_profile / dir_profiles：
  *   numpy 版在 MaixCAM A53 上因 mgrid/sqrt/arctan2/bincount 多次
@@ -7,7 +9,7 @@
  *
  * 编译（Zig 交叉编译，目标 MaixCAM riscv64-musl）：
  *   zig cc -target riscv64-linux-musl -O2 -shared -fPIC \
- *        -o ring_profile.so ring_profile.c
+ *        -o ring_profile_deprecated.so ring_profile_deprecated.c
  *
  * 接口（ctypes）：
  *   void radial_profile(const uint8_t* gray, int h, int w,

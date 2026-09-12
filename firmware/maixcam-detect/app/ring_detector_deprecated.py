@@ -1,4 +1,7 @@
-"""设备端黑环检测：整体环带法（160x160 降采样，无圆心修正）。
+"""【已废弃 · deprecated】设备端黑环检测：整体环带法（160x160 降采样，无圆心修正）。
+
+环定位与环号检测现由 YOLO 模型承担（检测 ring/num + 专用分类 1/2/3）。
+本文件仅作算法留档，不再维护；主流程不再调用它。
 
 场景：白色圆心 + 黑白相间圆环（整体） + 白色背景。
 环带整体 = 白心外第一段暗带：内圆 = 第一段暗带起点，外圆 = 第一段
@@ -20,14 +23,14 @@ import time
 import cv2
 import numpy as np
 
-# ── C 加速库（ring_profile.so，Zig 交叉编译 riscv64） ──────────
+# ── C 加速库（ring_profile_deprecated.so，Zig 交叉编译 riscv64） ──
 # numpy 版 _radial_profile/dir_profiles 在 A53 上因多次数组分配极慢
 # （dir_profiles ~150ms），C 版一次遍历 ROI 累加（预估 ~2ms）。
 # .so 缺失或加载失败时自动退回 numpy 版。
 _LIB = None
 try:
     _so = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       'ring_profile.so')
+                       'ring_profile_deprecated.so')
     _LIB = ctypes.CDLL(_so)
     _LIB.radial_profile.restype = None
     _LIB.radial_profile.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_void_p] * 2
@@ -147,7 +150,7 @@ def _first_band(prof, core):
 def dir_profiles(gray, cx, cy, rmax=RMAX, nb=20):
     """20 桶方向剖面 prof[θ][r]（桶内像素按半径平均灰度）。
 
-    设备端 160 图单次 numpy ~150ms；C 版（ring_profile.so）~2ms。
+    设备端 160 图单次 numpy ~150ms；C 版（ring_profile_deprecated.so）~2ms。
     """
     if _LIB is not None:
         return _dir_profiles_c(gray, cx, cy, rmax, nb)
