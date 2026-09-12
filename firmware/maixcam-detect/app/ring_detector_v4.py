@@ -7,8 +7,9 @@
   2. 分类器（yolov8n-cls, 64x64, 3 类 1/2/3）—— 把 num 框裁出来读成环号
 
 输出契约（与 DetectOnly / JitterFilter 对接）：
-    rings = [(cx, cy, ro, ri, score, ring_no), ...]
-    ring_no 为 1/2/3，读不出时为 None；ro/ri 仅供画框，ri 是按比例的估计值。
+    rings = [(x, y, w, h, score, ring_no), ...]
+    x/y/w/h 是环的外接框（YOLO 原样输出，不做圆形拟合）；
+    ring_no 为 1/2/3，读不出时为 None。圆心由 x+w/2, y+h/2 得到。
 
 设备端实测（LicheeRv Nano / SG2002, MaixPy 4.12.5）：
     detect 13.5ms + classify 4.0ms/裁剪 -> 两级 21.3ms/帧（dual_buff=False）
@@ -43,7 +44,7 @@ class RingDigitDetector:
     """YOLO 两级检测器。构造阶段不碰硬件/模型，load() 才初始化（Framework 约定）。"""
 
     def __init__(self, dual_buff=False, conf_th=0.25, iou_th=0.45,
-                 assoc_frac=1.3, inner_ratio=0.72):
+                 assoc_frac=1.3):
         self.dual_buff = bool(dual_buff)
         self.conf_th = float(conf_th)
         self.iou_th = float(iou_th)
@@ -52,7 +53,6 @@ class RingDigitDetector:
         # assoc_frac<=1.0 会让兜底分支永远不生效（框外点必然 >ro），
         # 默认取 1.3 才是有意义的"稍微出框也认"。
         self.assoc_frac = float(assoc_frac)
-        self.inner_ratio = float(inner_ratio)
         self._det = None
         self._cls = None
         self._mean = None
@@ -125,7 +125,7 @@ class RingDigitDetector:
     def detect(self, img):
         """img: maix.image.Image。返回 (rings, elapsed_ms)。
 
-        rings 元素为 (cx, cy, ro, ri, score, ring_no)。
+        rings 元素为 (x, y, w, h, score, ring_no)，x/y/w/h 为外接框。
         """
         if self._det is None:
             raise RuntimeError("detect() 前必须先 load()")
@@ -152,13 +152,8 @@ class RingDigitDetector:
             else:
                 num["digit"], num["digit_score"] = None, 0.0
         self._associate(rings, nums)
-        out = []
-        for ring in rings:
-            x, y, w, h = ring["box"]
-            cx, cy = int(x + w * 0.5), int(y + h * 0.5)
-            ro = int(round(max(w, h) * 0.5))
-            out.append((cx, cy, ro, int(round(ro * self.inner_ratio)),
-                        ring["score"], ring.get("ring_no")))
+        out = [(r["box"][0], r["box"][1], r["box"][2], r["box"][3],
+                r["score"], r.get("ring_no")) for r in rings]
         return out, (time.monotonic() - t0) * 1000.0
 
 

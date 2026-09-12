@@ -27,11 +27,12 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 `RingDigitDetector.detect(img)` 返回 `(rings, ms)`，元素为 6 元组：
 
 ```
-(cx, cy, ro, ri, score, ring_no)
+(x, y, w, h, score, ring_no)
 ```
 
-`ring_no` 为 1/2/3，读不出时为 `None`；`ro` 是环外接框半宽，`ri` 是按
-`DET_INNER_RATIO` 估计的内圆（YOLO 只给外接框），**仅供画框**，不参与定位。
+`x/y/w/h` 是环的**外接框**（YOLO 原样输出，不做圆形拟合），圆心 = `(x+w/2, y+h/2)`。
+`ring_no` 为 1/2/3，读不出时为 `None`。绘制在 `detect_stream.draw_result()`：
+方框 + 圆心红点 + 右侧环号。
 
 ## 部署
 

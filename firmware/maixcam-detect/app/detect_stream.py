@@ -1,5 +1,5 @@
 """设备端圆环检测：相机读帧 -> V4 两级检测（YOLO ring/ball/num + 读环号）
--> 画框 + 环号 -> 屏幕显示（无推流）。
+-> 画外接框 + 圆心 + 环号 -> 屏幕显示（无推流）。
 
 模型直接吃 maix.image.Image，不再需要 to_bytes() 转 numpy（旧霍夫路径的
 开销），检测耗时见 params，实测两级 ~21ms/帧。
@@ -11,6 +11,27 @@ from fw import Component
 from . import params
 from .jitter_filter import JitterFilter
 from .ring_detector_v4 import RingDigitDetector
+
+
+def draw_result(img, rings, im):
+    """把检测结果画到 img 上：外接框 + 圆心 + 环号。
+
+    抽成纯函数是为了设备端能直接调真实绘制代码做验证（不必复制一份而漂移）。
+    im 是 maix.image 模块（Color/Format 从这里取，便于桌面复用）。
+    """
+    green = im.Color(0, 255, 0, format=im.Format.FMT_RGB888)
+    red = im.Color(255, 0, 0, format=im.Format.FMT_RGB888)
+    yellow = im.Color(255, 255, 0, format=im.Format.FMT_RGB888)
+    W, H = img.width(), img.height()
+    for (x, y, w, h, _score, ring_no) in rings:
+        img.draw_rect(x, y, w, h, green, 2)          # 环外接框
+        cx, cy = x + w // 2, y + h // 2
+        img.draw_circle(cx, cy, 2, red, -1)          # 圆心
+        if ring_no is not None:
+            # 环贴着画面边缘时右边会出界被裁掉，夹回可视区
+            tx = min(max(0, x + w + 2), W - 26)
+            ty = min(max(0, cy - 8), H - 26)
+            img.draw_string(tx, ty, str(ring_no), yellow, scale=1.2)
 
 
 class DetectOnly(Component):
@@ -27,8 +48,7 @@ class DetectOnly(Component):
             dual_buff=params.DET_DUAL_BUFF,
             conf_th=params.DET_CONF_TH,
             iou_th=params.DET_IOU_TH,
-            assoc_frac=params.DET_ASSOC_FRAC,
-            inner_ratio=params.DET_INNER_RATIO)
+            assoc_frac=params.DET_ASSOC_FRAC)
         self._detect_ms = 0.0
         self._detect_n = 0
         self._last_log = 0.0
@@ -102,21 +122,9 @@ class DetectOnly(Component):
                 rings = self._jitter.update(rings)  # 几何中值 + 环号投票
                 self._detect_ms = ms
                 self._detect_n = len(rings)
-                # draw_circle 的 color 需要 maix.image.Color + FMT_RGB888
-                # （Color 默认 FMT_GRAYSCALE，只取 ch1，实测 (0,255,0) 画成全黑）
-                green = self._im.Color(0, 255, 0, format=self._im.Format.FMT_RGB888)
-                red = self._im.Color(255, 0, 0, format=self._im.Format.FMT_RGB888)
-                yellow = self._im.Color(255, 255, 0,
-                                        format=self._im.Format.FMT_RGB888)
-                for (cx, cy, ro, ri, score, ring_no) in rings:
-                    img.draw_circle(cx, cy, ro, green, 2)   # 外圆
-                    img.draw_circle(cx, cy, ri, green, 1)   # 内圆（估计）
-                    img.draw_circle(cx, cy, 2, red, -1)     # 圆心
-                    if ring_no is not None:
-                        # 环贴着画面边缘时 cx+ro 会出界被裁掉，夹回可视区
-                        tx = min(max(0, cx + ro + 2), self._w - 26)
-                        ty = min(max(0, cy - 8), self._h - 26)
-                        img.draw_string(tx, ty, str(ring_no), yellow, scale=1.2)
+                # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
+                # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
+                draw_result(img, rings, self._im)
             except Exception as exc:
                 print(f"[detect] 检测失败: {exc!r}", flush=True)
                 self._detect_ms = -1
@@ -133,8 +141,8 @@ class DetectOnly(Component):
                 pass
         now = time.monotonic()
         if now - self._last_log >= 2.0:
-            info = [(cx, cy, ro, no) for (cx, cy, ro, ri, s, no) in rings]
-            print(f"[detect] {self._detect_ms:.0f}ms 环(cx,cy,ro,环号)={info}",
+            info = [(x, y, w, h, no) for (x, y, w, h, s, no) in rings]
+            print(f"[detect] {self._detect_ms:.0f}ms 环(x,y,w,h,环号)={info}",
                   flush=True)
             self._last_log = now
 
