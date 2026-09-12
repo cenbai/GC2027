@@ -49,7 +49,7 @@ PRODUCTION_FILES = frozenset({
     'app/params.py',
     'app/run.py',
     'app/detect_stream.py',
-    'app/jitter_filter.py',
+    'app/smoother.py',
     'app/ring_detector_v4.py',
     'fw/__init__.py',
     'fw/channel.py',

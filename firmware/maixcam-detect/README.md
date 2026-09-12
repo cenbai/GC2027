@@ -15,7 +15,7 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 |---|---|
 | `main.py` | MaixVision 部署入口，`runpy` 起 `app` 包 |
 | `app/ring_detector_v4.py` | V4 两级检测器：加载模型、推理、num→环 配对 |
-| `app/jitter_filter.py` | 输出滤波：几何取最近 3 帧中值，环号取众数（去抖） |
+| `app/smoother.py` | 极简防抖：就近配对 + EMA 位置平滑（无确认帧/无抑制） |
 | `app/detect_stream.py` | DetectOnly 组件：相机 → 检测 → 画框 → 屏幕 |
 | `app/params.py` | 全部可调参数（置信度/双缓冲/配对半径等） |
 | `app/ring_detector_deprecated.py` | 旧霍夫检测，仅留档，主流程不再调用 |
@@ -33,10 +33,14 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 
 `x/y/w/h` 是**外接框**（YOLO 原样输出，不做圆形拟合），圆心 = `(x+w/2, y+h/2)`。
 `rings` 的 `ring_no` 为 1/2/3，读不出时为 `None`；`balls`（环心物料块）无环号，
-末位恒为 `None`（只为与 rings 同构，便于共用 `JitterFilter`）。
+末位恒为 `None`（只为与 rings 同构，便于共用 `SimpleSmoother`）。
 
 绘制在 `detect_stream.draw_result()`：环 = **绿框 + 圆心红点 + 右侧环号**，
-物料 = **蓝框**。两者都过 `JitterFilter` 去抖。
+物料 = **蓝框**。
+
+两者是否过 `SimpleSmoother` 防抖由 `params.DET_SMOOTH_ENABLE` 控制（默认开）。
+它只做"与上一帧就近配对 + EMA 位置平滑"：新目标立即出现、模型报什么画什么、
+环号直接取当前帧读数。`DET_SMOOTH_ALPHA` 控制平滑强度（0.5 约 1 帧收敛）。
 
 ## 部署
 

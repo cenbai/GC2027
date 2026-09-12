@@ -9,7 +9,7 @@ import time
 
 from fw import Component
 from . import params
-from .jitter_filter import JitterFilter
+from .smoother import SimpleSmoother
 from .ring_detector_v4 import RingDigitDetector
 
 
@@ -56,8 +56,11 @@ class DetectOnly(Component):
         self._detect_ms = 0.0
         self._detect_n = 0
         self._last_log = 0.0
-        self._jitter = JitterFilter()        # 环：几何中值 + 环号投票
-        self._jitter_ball = JitterFilter()   # 物料：同一套去抖，环号位恒为 None
+        # 极简防抖：就近配对 + EMA，无确认帧/无抑制（见 smoother.py 的设计取舍）
+        self._smooth = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
+                                      max_move=params.DET_SMOOTH_MAX_MOVE)
+        self._smooth_ball = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
+                                           max_move=params.DET_SMOOTH_MAX_MOVE)
         self._touch_ts = None
         self._touch_was_pressed = False
         self._touch_debug = False
@@ -124,8 +127,9 @@ class DetectOnly(Component):
         if self._detector is not None:
             try:
                 rings, balls, ms = self._detector.detect(img)
-                rings = self._jitter.update(rings)        # 几何中值 + 环号投票
-                balls = self._jitter_ball.update(balls)   # 同样的去抖（无环号）
+                if params.DET_SMOOTH_ENABLE:
+                    rings = self._smooth.update(rings)
+                    balls = self._smooth_ball.update(balls)
                 self._detect_ms = ms
                 self._detect_n = len(rings)
                 # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888

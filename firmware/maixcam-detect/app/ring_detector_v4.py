@@ -6,13 +6,13 @@
   1. 检测器（yolov8n, 320x320, 3 类 ring/ball/num）—— 环定位 + 物料 + 数字框
   2. 分类器（yolov8n-cls, 64x64, 3 类 1/2/3）—— 把 num 框裁出来读成环号
 
-输出契约（与 DetectOnly / JitterFilter 对接）：
+输出契约（与 DetectOnly / SimpleSmoother 对接）：
     rings = [(x, y, w, h, score, ring_no), ...]
     balls = [(x, y, w, h, score, None), ...]
     x/y/w/h 是外接框（YOLO 原样输出，不做圆形拟合）；ring_no 为 1/2/3，
     读不出时为 None。圆心由 x+w/2, y+h/2 得到。
     ball 是环心的物料块，无环号，末位恒为 None（只为和 rings 同构，便于共用
-    JitterFilter）。
+    SimpleSmoother）。
 
 设备端实测（LicheeRv Nano / SG2002, MaixPy 4.12.5）：
     detect 13.5ms + classify 4.0ms/裁剪 -> 两级 21.3ms/帧（dual_buff=False）
