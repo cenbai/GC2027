@@ -1,17 +1,16 @@
-"""设备端纯检测：相机读帧 -> 黑环检测 -> 画框 -> 屏幕显示（无推流）。
+"""设备端圆环检测：相机读帧 -> V4 两级检测（YOLO ring/ball/num + 读环号）
+-> 画框 + 环号 -> 屏幕显示（无推流）。
 
-maix.image.to_bytes() 直接返回 RGB888 原始像素（零拷贝转 numpy），
-检测在 160x160 降采样空间跑（设备端 A53 全尺寸 numpy 太慢），
-结果放大回相机分辨率后用 image.draw_circle 画框。
+模型直接吃 maix.image.Image，不再需要 to_bytes() 转 numpy（旧霍夫路径的
+开销），检测耗时见 params，实测两级 ~21ms/帧。
 """
+import os
 import time
-
-import numpy as np
 
 from fw import Component
 from . import params
 from .jitter_filter import JitterFilter
-from .ring_detector import detect_ring_group_dev
+from .ring_detector_v4 import RingDigitDetector
 
 
 class DetectOnly(Component):
@@ -24,21 +23,55 @@ class DetectOnly(Component):
         self._cam = None
         self._disp = None
         self._im = None
+        self._detector = RingDigitDetector(
+            dual_buff=params.DET_DUAL_BUFF,
+            conf_th=params.DET_CONF_TH,
+            iou_th=params.DET_IOU_TH,
+            assoc_frac=params.DET_ASSOC_FRAC,
+            inner_ratio=params.DET_INNER_RATIO)
         self._detect_ms = 0.0
         self._detect_n = 0
         self._last_log = 0.0
         self._jitter = JitterFilter()
-        self._refine_cache = {}  # 圆心修正缓存（静止复用，移动重算）
         self._touch_ts = None
         self._touch_was_pressed = False
+        self._touch_debug = False
         self._disp_w = self._disp_h = 0
 
     # 退出按钮区域（图像坐标系 320x320，左上角）
     BTN_X, BTN_Y, BTN_W, BTN_H = 5, 5, 70, 30
 
+    # 屏幕上的中文（"退出" 按钮）需要显式加载中文字体：MaixPy 内置字体只有
+    # ASCII，不加载时中文被画成 "?????"。字体缺失不影响检测，降级即可。
+    CJK_FONT = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
+
+    def _load_font(self):
+        try:
+            if not os.path.isfile(self.CJK_FONT):
+                print("[detect] 中文字体缺失，界面文字将不可读: %s" % self.CJK_FONT,
+                      flush=True)
+                return
+            self._im.load_font("cjk", self.CJK_FONT, size=20)
+            self._im.set_default_font("cjk")
+            print("[detect] 中文字体已加载", flush=True)
+        except Exception as exc:
+            print("[detect] 中文字体加载失败: %r" % (exc,), flush=True)
+
     def setup(self, bus):
         from maix import camera, display, image, touchscreen
         self._im = image
+        self._load_font()
+        if params.DETECT_ENABLE:
+            # 模型加载失败不阻断整个 app：退化成纯画面预览，并在日志里说清楚。
+            try:
+                t0 = time.monotonic()
+                self._detector.load()
+                print("[detect] V4 模型加载完成 %.2fs labels=%s" % (
+                    time.monotonic() - t0, self._detector.labels), flush=True)
+            except Exception as exc:
+                print("[detect] V4 模型加载失败，退化为纯预览: %r" % (exc,),
+                      flush=True)
+                self._detector = None
         self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
         if self._show_display:
             self._disp = display.Display()
@@ -62,25 +95,31 @@ class DetectOnly(Component):
         img = self._cam.read()
         if img is None:
             return
-        t0 = time.monotonic()
-        try:
-            raw = np.frombuffer(img.to_bytes(), np.uint8).reshape(
-                img.height(), img.width(), 3)
-            rings, ms = detect_ring_group_dev(raw, refine_cache=self._refine_cache)
-            rings = self._jitter.update(rings)  # 3 帧中值 + 突变剔除
-            self._detect_ms = ms
-            self._detect_n = len(rings)
-            # draw_circle 的 color 需要 maix.image.Color + FMT_RGB888
-            # （Color 默认 FMT_GRAYSCALE，只取 ch1，实测 (0,255,0) 画成全黑）
-            green = self._im.Color(0, 255, 0, format=self._im.Format.FMT_RGB888)
-            red = self._im.Color(255, 0, 0, format=self._im.Format.FMT_RGB888)
-            for (cx, cy, ro, ri, score) in rings:
-                img.draw_circle(cx, cy, ro, green, 2)   # 外圆
-                img.draw_circle(cx, cy, ri, green, 1)   # 内圆
-                img.draw_circle(cx, cy, 2, red, -1)     # 圆心
-        except Exception as exc:
-            print(f"[detect] 检测失败: {exc!r}", flush=True)
-            self._detect_ms = -1
+        rings = []
+        if self._detector is not None:
+            try:
+                rings, ms = self._detector.detect(img)
+                rings = self._jitter.update(rings)  # 几何中值 + 环号投票
+                self._detect_ms = ms
+                self._detect_n = len(rings)
+                # draw_circle 的 color 需要 maix.image.Color + FMT_RGB888
+                # （Color 默认 FMT_GRAYSCALE，只取 ch1，实测 (0,255,0) 画成全黑）
+                green = self._im.Color(0, 255, 0, format=self._im.Format.FMT_RGB888)
+                red = self._im.Color(255, 0, 0, format=self._im.Format.FMT_RGB888)
+                yellow = self._im.Color(255, 255, 0,
+                                        format=self._im.Format.FMT_RGB888)
+                for (cx, cy, ro, ri, score, ring_no) in rings:
+                    img.draw_circle(cx, cy, ro, green, 2)   # 外圆
+                    img.draw_circle(cx, cy, ri, green, 1)   # 内圆（估计）
+                    img.draw_circle(cx, cy, 2, red, -1)     # 圆心
+                    if ring_no is not None:
+                        # 环贴着画面边缘时 cx+ro 会出界被裁掉，夹回可视区
+                        tx = min(max(0, cx + ro + 2), self._w - 26)
+                        ty = min(max(0, cy - 8), self._h - 26)
+                        img.draw_string(tx, ty, str(ring_no), yellow, scale=1.2)
+            except Exception as exc:
+                print(f"[detect] 检测失败: {exc!r}", flush=True)
+                self._detect_ms = -1
         # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
         img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
                       self._im.COLOR_RED, 2)
@@ -94,8 +133,8 @@ class DetectOnly(Component):
                 pass
         now = time.monotonic()
         if now - self._last_log >= 2.0:
-            rings_info = [(cx, cy, ro, ri) for (cx, cy, ro, ri, s) in rings]
-            print(f"[detect] {self._detect_ms:.0f}ms 环={rings_info}",
+            info = [(cx, cy, ro, no) for (cx, cy, ro, ri, s, no) in rings]
+            print(f"[detect] {self._detect_ms:.0f}ms 环(cx,cy,ro,环号)={info}",
                   flush=True)
             self._last_log = now
 

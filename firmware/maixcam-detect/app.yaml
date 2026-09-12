@@ -1,5 +1,5 @@
 id: ring-detect
 name: 圆环检测
-version: 1.0.0
+version: 2.0.0
 author: GC2027
-desc: 设备端黑环检测（外圆/内圆）+ WS 推流，PC 端 viewer 查看
+desc: 设备端 V4 两级检测（YOLO ring/ball/num + 分类读环号），画框上屏，无推流

@@ -1,0 +1,88 @@
+# maixcam-detect — 臂端 MaixCAM 圆环检测
+
+臂端俯视视觉 app：相机读帧 → 检测圆环与环心数字 → 画框上屏。
+环定位与环号检测由 **V4 两级 YOLO 模型**承担，取代原先的霍夫圆 + 环形剖面。
+
+```
+camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器读环号(1/2/3)
+                → 抖动滤波(几何中值 + 环号多数投票) → 画框 + 环号 → 屏幕
+```
+
+## 文件
+
+| 文件 | 作用 |
+|---|---|
+| `main.py` | MaixVision 部署入口，`runpy` 起 `app` 包 |
+| `app/ring_detector_v4.py` | V4 两级检测器：加载模型、推理、num→环 配对 |
+| `app/jitter_filter.py` | 输出滤波：几何取最近 3 帧中值，环号取众数（去抖） |
+| `app/detect_stream.py` | DetectOnly 组件：相机 → 检测 → 画框 → 屏幕 |
+| `app/params.py` | 全部可调参数（置信度/双缓冲/配对半径等） |
+| `app/ring_detector_deprecated.py` | 旧霍夫检测，仅留档，主流程不再调用 |
+| `models/` | 两个 cvimodel + .mud（入库，4.6 MB），见 `models/README.md` |
+| `deploy.py` | 部署工具：推代码+模型，launcher 启动，实时日志 |
+| `fw/` | 与 streaming 同源的组件框架（Channel/Component/Runtime） |
+
+## 输出契约
+
+`RingDigitDetector.detect(img)` 返回 `(rings, ms)`，元素为 6 元组：
+
+```
+(cx, cy, ro, ri, score, ring_no)
+```
+
+`ring_no` 为 1/2/3，读不出时为 `None`；`ro` 是环外接框半宽，`ri` 是按
+`DET_INNER_RATIO` 估计的内圆（YOLO 只给外接框），**仅供画框**，不参与定位。
+
+## 部署
+
+模型随仓库入库，克隆下来可直接部署。缺文件时 deploy 会直接报错而不是推一半。
+
+```bash
+python deploy.py --full --keep   # 全量推送 + 启动 + 保持运行
+python deploy.py --run           # 推送 + 启动 + 前台实时日志
+python deploy.py --stop          # 停止 + 清 auto_start + 回桌面
+python deploy.py --host 192.168.43.xx
+```
+
+设备 IP 默认 `192.168.43.5`。app 装在 `/maixapp/apps/ring-detect/`，
+经 `/maixapp/auto_start.txt` 注册，日志在 `/maixapp/tmp/last_run.log`。
+
+## 实测（LicheeRv Nano / SG2002, MaixPy 4.12.5, 320×320）
+
+| 项 | 值 |
+|---|---|
+| 检测器 `dual_buff=False` | 13.5 ms/帧 |
+| 分类器 | 4.0 ms/裁剪 |
+| 两级合计（同步） | 21.3 ms/帧 → 46.9 fps |
+| 两级合计（流水线 `dual_buff=True`） | 16.1 ms/帧 → 62 fps（滞后一帧） |
+| 实机 app 整帧（含相机读帧+画框+上屏） | 15–24 ms/帧 |
+| 模型加载 | 0.36 s |
+| 内存 | 128 MB 总量，运行中约 58 MB 可用 |
+
+板端结果与 PC fp32 一致：坐标差 ≤4px、置信度差 ≤0.03；数字 1/2/3 全部读对。
+对照：旧霍夫圆约 60 ms/帧。
+
+## 四条设备端约定（都是实机踩出来的，改代码前先读）
+
+1. **分类器必须是"去掉图尾 Softmax"的版本**（`v4-2-cls-ls`）。MaixPy 约定模型
+   输出原始 logits、由它自己 softmax；带 Softmax 的模型会二次 softmax，把
+   `[0,0,1]` 压成 `[0.212,0.212,0.576]`，环号全错。
+2. **不要用 `nn.Classifier`** 跑这个分类器：实测它返回错误的 top-1
+   （原始输出 `[-7.84,13.5,-6.41]` 却报 class 0）。用 `nn.NN` +
+   `forward_image` + argmax。
+3. **`.cvimodel` 上板必须配 `.mud`**，否则报 `model_type key not found`。
+   `.mud` 里的 `model =` 相对 `.mud` 所在目录解析。
+4. **`nn.YOLOv8(dual_buff=True)` 的 `detect()` 返回上一帧结果**，首次调用必然
+   0 个目标。连续相机循环可用（+25% 帧率），单帧语义必须 `False`。
+
+另：屏幕中文（"退出"）需 `image.load_font` 加载
+`/maixapp/share/font/SourceHanSansCN-Regular.otf`，内置字体只有 ASCII，
+不加载时中文画成 `?????`。字体缺失不影响检测，代码里已降级。
+
+## 尚未做
+
+- 检测结果**没有接出去**：目前只上屏，未按 `docs/03 §二` 的
+  `扫描圆环(环号) → (圆心x,y)` / `验证放置(期望环号) → (实际环号,偏移量)`
+  经 UART/WiFi 回传底盘 MaixCAM。`ball`（物料）类别已检出但未使用。
+- 未做全视频回归：PC 上 48 帧手标基准（准确率 83.3%）没在板上重跑。
+- `v4-3`(416) 未上板，当前用 `v4-2`(320)。

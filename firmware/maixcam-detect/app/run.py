@@ -1,4 +1,8 @@
-"""Top-level app for pure JPEG streaming (no on-device detection)."""
+"""圆环检测 app 的顶层组装：只挂 DetectOnly 一个组件。
+
+DetectOnly 自己开相机 -> V4 两级检测（YOLO ring/ball/num + 分类读环号）
+-> 画框上屏。不推流、不发 UART；检测结果由后续需求再接出去。
+"""
 
 import time as _time
 
@@ -16,7 +20,7 @@ def _have_maix():
 
 
 def build_runtime():
-    """构建纯图传 Runtime：只挂 CamWsStream。"""
+    """构建 Runtime：设备上挂 DetectOnly；桌面无 maix 时返回空 Runtime。"""
     on_maix = _have_maix()
     rt = Runtime()
 
@@ -31,20 +35,20 @@ def build_runtime():
 def main():
     on_maix = _have_maix()
     if on_maix:
-        print("[app] Maix detected, WS/JPEG streaming (PC 端检测)", flush=True)
+        print("[app] Maix detected, V4 两级环检测", flush=True)
         mode = "real"
     else:
-        print("[app] desktop mode (no streaming)", flush=True)
+        print("[app] desktop mode (无 maix，空转)", flush=True)
         mode = "desktop"
 
     rt = build_runtime()
-    print("[app] %s + DetectOnly(设备端检测, 无推流, scheduler<=%dHz)" % (
+    print("[app] %s + DetectOnly(设备端 V4 检测, 无推流, scheduler<=%dHz)" % (
         mode, params.STREAM_FPS), flush=True)
 
     # 主循环：等待退出信号（实机: app.need_exit / SIGTERM / 桌面: Ctrl+C）
     # SIGTERM 处理关键：deploy.py 的 stop_app 发 SIGTERM。若不捕获，Python 默认
-    # 直接终止进程，不执行 finally 的 rt.stop() -> 组件 teardown 不跑 -> 相机/venc
-    # 等硬件资源不释放 -> 下个进程 mmf/venc 初始化失败。捕获后走正常 teardown。
+    # 直接终止进程，不执行 finally 的 rt.stop() -> 组件 teardown 不跑 -> 相机
+    # 等硬件资源不释放 -> 下个进程 mmf/camera 初始化失败。捕获后走正常 teardown。
     import signal
     exiting = {"flag": False}
     def _on_sigterm(signum, frame):
