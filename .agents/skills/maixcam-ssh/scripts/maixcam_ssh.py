@@ -16,7 +16,7 @@ Usage:
         Open an interactive paramiko shell (best-effort).
 
 Environment variables (optional):
-  MAIXCAM_HOST  – default 192.168.43.28
+  MAIXCAM_HOST  – default 10.42.0.1 (USB RNDIS); 192.168.43.29 = Wi-Fi fallback
   MAIXCAM_USER  – default root
   MAIXCAM_PASS  – default root
 """
@@ -25,7 +25,7 @@ import sys
 import os
 import paramiko
 
-HOST = os.environ.get("MAIXCAM_HOST", "192.168.43.28")
+HOST = os.environ.get("MAIXCAM_HOST", "10.42.0.1")  # USB RNDIS; "192.168.43.29" = Wi-Fi
 USER = os.environ.get("MAIXCAM_USER", "root")
 PASS = os.environ.get("MAIXCAM_PASS", "root")
 
