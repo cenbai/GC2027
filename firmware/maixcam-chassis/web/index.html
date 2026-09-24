@@ -184,9 +184,9 @@
 <script>
 "use strict";
 
-// 桥地址：MaixCAM 上 server.py 的 IP:端口（热点变化时改这里；
-// 也可用 ?host=IP:端口 覆盖，例如 index.html?host=172.20.10.2:8080）
-const API = "http://" + (new URLSearchParams(location.search).get("host") || "172.20.10.2:8080");
+// 桥地址：MaixCAM 调试桥 app 的 IP:端口（默认只是一个常用地址，
+// 换设备/换网段用 ?host=IP:端口 覆盖，例如 index.html?host=192.168.43.8:8080）
+const API = "http://" + (new URLSearchParams(location.search).get("host") || "192.168.43.8:8080");
 const FIELD = 2400;
 const SCALE = 0.5;
 const PADDING = 88;

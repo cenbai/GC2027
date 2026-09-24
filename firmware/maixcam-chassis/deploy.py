@@ -1,130 +1,329 @@
 # -*- coding: utf-8 -*-
-"""底盘调试桥部署工具 —— 上传 + 注册开机自启动（MaixCAM launcher app 机制）。
+"""底盘调试桥部署工具 —— 推送 app / 注册自启动 / 启动 / 停 / 拉屏幕截图。
 
-用法:
-    python deploy.py upload            # 上传 server.py/index.html 到 /maixapp/web/
-    python deploy.py register          # 注册 chassis_bridge 到 auto_start.txt（幂等）
-    python deploy.py verify            # 检查进程 / 8080 / API 状态
-    python deploy.py all               # 依次 upload + register（默认）
+app 是标准 MaixCAM 应用（/maixapp/apps/chassis_bridge），由 launcher 拉起：
+屏幕上有退出按钮和调试信息，HTTP :8080 API 由 app 自己提供（不再有单独的
+/maixapp/web/server.py 后台脚本）。
 
-可选环境变量:
-    MAIXCAM_IP=192.168.43.28           # 覆盖默认设备 IP
+用法：
+    python deploy.py                      # 推送 + 注册 + 启动（默认）
+    python deploy.py --full               # 先清空远端 app 目录再全量推送
+    python deploy.py --stop               # 停 app + 清 auto_start + 恢复桌面
+    python deploy.py --run                # 推送后前台实时跟日志（Ctrl+C 退出）
+    python deploy.py --keep               # 推送后启动，不跟日志
+    python deploy.py --shot               # 拉一张当前屏幕截图到 temp/bridge_ui.png
+    python deploy.py --shot out.png       # 指定本地输出路径
+    python deploy.py --host 192.168.43.8  # 指定设备 IP（默认自动探测）
 
-部署目标（设备上）:
-    /maixapp/web/                      桥代码（server.py + index.html）
-    /maixapp/apps/chassis_bridge/      自启动 app（main.py 启动器 + app.yaml）
-    /maixapp/auto_start.txt            注册 chassis_bridge
+环境变量：MAIXCAM_IP 覆盖默认目标 IP（优先级低于 --host）。
 
-自启动链路: 开机 → launcher 读 auto_start.txt → 跑 chassis_bridge/main.py
-            → 等 /dev/ttyACM0 → 起 server.py（HTTP :8080），崩溃自动重启
+目标 IP 不再写死：未指定时按候选列表探测 SSH 端口，命中即用（换网段不用改代码）。
 """
+
 import os
+import socket
 import sys
+import time
+import urllib.request
 
 import paramiko
 
-HOST = os.environ.get("MAIXCAM_IP", "192.168.43.28")
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# 探测顺序：仓库文档里的底盘 MaixCAM 地址 → 现场 DHCP 地址 → USB RNDIS 固定地址
+HOST_CANDIDATES = ("192.168.43.28", "192.168.43.8", "192.168.43.29", "10.42.0.1")
 USER = "root"
 PWD = "root"
+APP_ID = "chassis_bridge"
+REMOTE = "/maixapp/apps/" + APP_ID
+AUTO_START = "/maixapp/auto_start.txt"
+LAUNCHER_DAEMON = "/maixapp/apps/launcher/launcher_daemon"
+RUN_LOG = "/maixapp/tmp/last_run.log"
+LEGACY_WEB = "/maixapp/web"          # 旧桥（独立 server.py 后台脚本）已废弃
+SHOT_REMOTE = "/maixapp/tmp/" + "bridge_ui.png"
+SHOT_LOCAL = os.path.join(ROOT, "..", "..", "temp", "bridge_ui.png")
 
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+PRODUCTION_FILES = (
+    "app.yaml",
+    "main.py",
+    "app/__init__.py",
+    "app/__main__.py",
+    "app/params.py",
+    "app/protocol.py",
+    "app/bridge.py",
+    "app/httpd.py",
+    "app/ui.py",
+)
 
-BRIDGE_MAIN = r'''"""底盘调试桥自启动入口（launcher app）。
 
-启动 /maixapp/web/server.py（HTTP :8080 <-> ESP32 USB 串口）。
-- 等待 /dev/ttyACM0 枚举（上电晚于脚本启动时兜底）
-- server 异常退出后 3 秒自动重启
-"""
-import os
-import subprocess
-import time
+def log(msg):
+    print(msg, flush=True)
 
-SERVER = "/maixapp/web/server.py"
-LOG = "/maixapp/web/server.log"
+
+def _exec(ssh, cmd, timeout=8):
+    try:
+        _, out, _ = ssh.exec_command(cmd, timeout=timeout)
+        out.channel.settimeout(timeout)
+        return out.read().decode(errors="replace")
+    except Exception:
+        return ""
+
+
+def resolve_host(explicit=None):
+    """--host > MAIXCAM_IP > 候选列表探测（SSH 22 端口）。"""
+    if explicit:
+        return explicit
+    env = os.environ.get("MAIXCAM_IP")
+    if env:
+        return env
+    for host in HOST_CANDIDATES:
+        s = socket.socket()
+        s.settimeout(0.6)
+        try:
+            s.connect((host, 22))
+            log("[探测] 命中 %s" % host)
+            return host
+        except Exception:
+            continue
+        finally:
+            s.close()
+    log("错误：候选地址都连不上（%s）；用 --host 指定或设 MAIXCAM_IP" % ", ".join(HOST_CANDIDATES))
+    sys.exit(1)
+
+
+def connect(host):
+    c = paramiko.SSHClient()
+    c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    log("[SSH] 连接 %s …" % host)
+    try:
+        c.connect(host, username=USER, password=PWD, timeout=8,
+                  banner_timeout=12, auth_timeout=8,
+                  allow_agent=False, look_for_keys=False)
+    except Exception as exc:
+        log("错误：无法连接 %s — %s" % (host, exc))
+        sys.exit(1)
+    log("[SSH] OK")
+    return c
+
+
+def collect_files():
+    missing = [rel for rel in PRODUCTION_FILES
+               if not os.path.isfile(os.path.join(ROOT, rel.replace("/", os.sep)))]
+    if missing:
+        raise SystemExit("推送清单缺文件: " + ", ".join(missing))
+    return sorted(PRODUCTION_FILES)
+
+
+def app_pids(ssh):
+    """只匹配从本 app 目录启动的进程，不误伤别的 python。"""
+    cmd = ("self=$$; for p in /proc/[0-9]*; do pid=$(basename \"$p\"); "
+           "[ \"$pid\" = \"$self\" ] && continue; "
+           "cmd=$(tr '\\000' ' ' < \"$p/cmdline\" 2>/dev/null) || continue; "
+           "cwd=$(readlink \"$p/cwd\" 2>/dev/null); "
+           "case \"$cmd $cwd\" in *'%s'*) printf '%%s\\n' \"$pid\";; esac; done" % REMOTE)
+    return _exec(ssh, cmd, timeout=5).split()
+
+
+def remote_preflight(ssh):
+    errors = []
+    if "MAIX_OK" not in _exec(ssh, "python -c 'import maix' >/dev/null 2>&1 && echo MAIX_OK", 12):
+        errors.append("设备上 python 无法 import maix")
+    if "SERIAL_OK" not in _exec(ssh, "python -c 'import serial' >/dev/null 2>&1 && echo SERIAL_OK", 12):
+        errors.append("设备上缺 pyserial（桥开不了串口）")
+    if errors:
+        log("[预检] 失败：")
+        for e in errors:
+            log("  - " + e)
+        return False
+    log("[预检] maix + pyserial 就绪")
+    return True
+
+
+def stop_app(ssh):
+    """停 app + 清 auto_start + 重启 launcher_daemon 恢复桌面。"""
+    _exec(ssh, "rm -f %s" % AUTO_START, timeout=3)
+    pids = app_pids(ssh)
+    if pids:
+        for pid in pids:
+            _exec(ssh, "kill %s 2>/dev/null" % pid, timeout=3)
+        for _ in range(20):
+            time.sleep(0.2)
+            if not app_pids(ssh):
+                break
+        left = app_pids(ssh)
+        if left:
+            log("[停止] 失败：SIGTERM 后仍存活 (PID %s)，不发 SIGKILL，请人工检查" % ",".join(left))
+            return False
+        log("[停止] 已优雅停止")
+    else:
+        log("[停止] 无本 app 进程")
+    _exec(ssh, "killall launcher_daemon 2>/dev/null; %s > /dev/null 2>&1 &" % LAUNCHER_DAEMON, timeout=3)
+    time.sleep(1.0)
+    _exec(ssh, "rm -f %s" % AUTO_START, timeout=3)
+    return True
+
+
+def push(ssh, files, full=False):
+    if full:
+        log("[清空] %s" % REMOTE)
+        _exec(ssh, "rm -rf %s" % REMOTE, timeout=15)
+    _exec(ssh, "mkdir -p %s %s/app" % (REMOTE, REMOTE), timeout=8)
+    sftp = ssh.open_sftp()
+    try:
+        for rel in files:
+            local = os.path.join(ROOT, rel.replace("/", os.sep))
+            sftp.put(local, REMOTE + "/" + rel)
+            log("  [推] %s (%d B)" % (rel, os.path.getsize(local)))
+    finally:
+        sftp.close()
+    # 陈旧字节码会让"改了没生效"这种鬼故事发生，一律清掉
+    _exec(ssh, "rm -rf %s/__pycache__ %s/app/__pycache__" % (REMOTE, REMOTE), timeout=8)
+
+
+def drop_legacy(ssh):
+    """删掉旧桥的独立后台脚本与它 3MB 的陈旧日志（新 app 自带 HTTP，无引用）。"""
+    if _exec(ssh, "test -d %s && echo YES" % LEGACY_WEB, timeout=5).strip() == "YES":
+        _exec(ssh, "rm -rf %s" % LEGACY_WEB, timeout=15)
+        log("[清理] 已删除旧桥部署目录 %s（含陈旧 server.log）" % LEGACY_WEB)
+
+
+def start_app(ssh, wait_ready=True):
+    """通过 launcher_daemon + auto_start.txt 启动 app（launcher 会先释放显示/相机）。"""
+    _exec(ssh, ": > %s" % RUN_LOG, timeout=5)
+    _exec(ssh, "echo %s > %s" % (APP_ID, AUTO_START), timeout=5)
+    _exec(ssh, "killall launcher_daemon 2>/dev/null", timeout=5)
+    time.sleep(0.5)
+    _exec(ssh, "%s > /dev/null 2>&1 &" % LAUNCHER_DAEMON, timeout=5)
+    if not wait_ready:
+        return True
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        pids = app_pids(ssh)
+        text = _exec(ssh, "cat %s 2>/dev/null" % RUN_LOG, timeout=8)
+        if pids and "HTTP 已监听" in text:
+            log("[运行] app 已就绪 (PID %s)" % pids[0])
+            return True
+        if not pids and "Traceback" in text:
+            break
+        time.sleep(0.5)
+    log("[运行] 启动失败或未就绪，最近日志：")
+    for line in _exec(ssh, "tail -20 %s 2>/dev/null" % RUN_LOG, timeout=8).splitlines()[-14:]:
+        log("  | " + line)
+    return False
+
+
+def follow_log(ssh):
+    chan = ssh.get_transport().open_session(timeout=10)
+    chan.exec_command("tail -f %s 2>&1" % RUN_LOG)
+    log("=" * 52)
+    log("[日志] 实时输出（Ctrl+C 停止，app 继续运行）")
+    log("=" * 52)
+    try:
+        while not chan.exit_status_ready():
+            if chan.recv_ready():
+                data = chan.recv(4096)
+                if data:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+            time.sleep(0.05)
+    except (KeyboardInterrupt, socket.timeout, EOFError, OSError):
+        pass
+    finally:
+        chan.close()
+        log("")
+
+
+def fetch_shot(host, ssh, local_path):
+    """让 app 把当前帧落盘（GET /screenshot），再用 SFTP 拉回来。"""
+    url = "http://%s:%d/screenshot" % (host, 8080)
+    try:
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            import json
+            data = json.loads(resp.read().decode())
+    except Exception as exc:
+        log("错误：GET /screenshot 失败 — %s（app 在跑吗？）" % exc)
+        return False
+    if not data.get("ok"):
+        log("错误：app 返回 %s" % data)
+        return False
+    remote = data["path"]
+    os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+    sftp = ssh.open_sftp()
+    try:
+        sftp.get(remote, local_path)
+    finally:
+        sftp.close()
+    log("[截图] %s:%s → %s (%d B)" % (host, remote, local_path, os.path.getsize(local_path)))
+    return True
 
 
 def main():
-    log = open(LOG, "ab")
-    while True:
-        if os.path.exists("/dev/ttyACM0"):
-            try:
-                subprocess.run(["python3", SERVER, "--http", "8080"],
-                               stdout=log, stderr=log)
-            except Exception as e:
-                log.write(("bridge crash: %s\n" % e).encode())
-                log.flush()
-        time.sleep(3)
+    args, flags, shot_path = [], set(), None
+    host_arg = None
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--host":
+            i += 1
+            if i >= len(argv):
+                raise SystemExit("错误：--host 缺少 IP")
+            host_arg = argv[i]
+        elif a == "--shot":
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                i += 1
+                shot_path = argv[i]
+            else:
+                shot_path = SHOT_LOCAL
+        elif a.startswith("--"):
+            flags.add(a)
+        else:
+            args.append(a)
+        i += 1
+
+    unknown = sorted(flags - {"--full", "--run", "--stop", "--keep"})
+    if unknown:
+        raise SystemExit("错误：未知参数 " + ", ".join(unknown))
+
+    host = resolve_host(host_arg)
+
+    if shot_path:
+        ssh = connect(host)
+        try:
+            ok = fetch_shot(host, ssh, shot_path)
+        finally:
+            ssh.close()
+        sys.exit(0 if ok else 1)
+
+    stop_only = "--stop" in flags and not (flags & {"--run", "--keep", "--full"})
+    files = [] if stop_only else collect_files()
+
+    ssh = connect(host)
+    try:
+        if not remote_preflight(ssh):
+            sys.exit(1)
+        if "--stop" in flags:
+            if not stop_app(ssh):
+                sys.exit(1)
+            if stop_only:
+                log("[完成]")
+                return
+        elif not ("--keep" in flags or "--run" in flags):
+            stop_app(ssh)          # 默认路径也要先停旧实例，避免两个进程抢 8080/串口
+        push(ssh, files, full="--full" in flags)
+        drop_legacy(ssh)
+        _exec(ssh, "python /maixapp/apps/gen_app_info.py 2>/dev/null", timeout=15)
+        log("[注册] 桌面应用列表已刷新")
+
+        if "--run" in flags or "--keep" in flags or "--stop" not in flags:
+            if not start_app(ssh):
+                sys.exit(1)
+            if "--run" in flags:
+                follow_log(ssh)
+    finally:
+        ssh.close()
+    log("[完成]")
 
 
 if __name__ == "__main__":
     main()
-'''
-
-APP_YAML = """id: chassis_bridge
-name: Chassis Debug Bridge
-name[zh]: 底盘调试桥
-version: 1.0.0
-author: local
-desc: HTTP :8080 <-> ESP32 USB serial bridge
-"""
-
-
-def connect():
-    c = paramiko.SSHClient()
-    c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(HOST, username=USER, password=PWD, timeout=8)
-    return c
-
-
-def upload():
-    c = connect()
-    sftp = c.open_sftp()
-    for name in ("server.py", "index.html"):
-        sftp.put(os.path.join(WEB_DIR, name), f"/maixapp/web/{name}")
-        print(f"[upload] /maixapp/web/{name}")
-    try:
-        sftp.mkdir("/maixapp/apps/chassis_bridge")
-    except OSError:
-        pass  # 已存在
-    with sftp.file("/maixapp/apps/chassis_bridge/main.py", "w") as f:
-        f.write(BRIDGE_MAIN)
-    with sftp.file("/maixapp/apps/chassis_bridge/app.yaml", "w") as f:
-        f.write(APP_YAML)
-    print("[upload] /maixapp/apps/chassis_bridge/{main.py,app.yaml}")
-    sftp.close()
-    c.close()
-
-
-def register():
-    c = connect()
-    _, out, _ = c.exec_command("cat /maixapp/auto_start.txt")
-    cur = out.read().decode()
-    if "chassis_bridge" in cur:
-        print("[register] 已在 auto_start.txt 中，跳过")
-    else:
-        c.exec_command("printf 'chassis_bridge\\n' >> /maixapp/auto_start.txt")
-        print("[register] auto_start.txt 追加 chassis_bridge")
-    _, out, _ = c.exec_command("cat /maixapp/auto_start.txt")
-    print("[register] 当前内容:", repr(out.read().decode()))
-    c.close()
-
-
-def verify():
-    c = connect()
-    _, out, _ = c.exec_command(
-        "ps -ef | grep -E 'server.py|chassis_bridge' | grep -v grep; "
-        "netstat -tln 2>/dev/null | grep 8080; "
-        "python3 -c \"import urllib.request;print(urllib.request.urlopen("
-        "'http://127.0.0.1:8080/ping',timeout=3).read().decode())\" 2>&1")
-    print(out.read().decode())
-    c.close()
-
-
-if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) > 1 else "all"
-    if mode in ("all", "upload"):
-        upload()
-    if mode in ("all", "register"):
-        register()
-    if mode in ("all", "verify"):
-        verify()

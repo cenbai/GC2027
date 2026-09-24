@@ -1,0 +1,47 @@
+# -*- coding: utf-8 -*-
+"""底盘调试桥 —— 全部可调参数与界面布局常量（只改这里，不散落在逻辑里）。
+
+屏幕坐标基于 MaixCAM Pro 面板 640x480（实测 display.Display().width/height）。
+"""
+
+APP_ID = "chassis_bridge"
+APP_NAME = "底盘调试桥"
+APP_VERSION = "2.0.0"
+
+# ── 链路参数 ───────────────────────────────────────────────
+HTTP_BIND = "0.0.0.0"
+HTTP_PORT = 8080
+SERIAL_BAUD = 115200
+# ESP32 USB CDC 重枚举后可能是 ttyACM0/1/...（实测），按顺序取第一个存在的
+SERIAL_GLOBS = ("/dev/ttyACM*", "/dev/ttyUSB*")
+SERIAL_RETRY_S = 1.0            # 无串口/串口掉线后的重试间隔
+CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
+STATUS_TTL_S = 1.0              # 状态帧超过该时间未刷新 → connected=false
+DEFAULT_SPEED_MM_S = 250        # /move 未带 speed 时的默认速度
+EVENT_KEEP = 40                 # 内存事件环形缓冲（屏幕上只画最近几条）
+SHOT_TIMEOUT_S = 2.0
+
+# ── 界面刷新 ───────────────────────────────────────────────
+UI_FPS = 10
+
+# ── 界面布局（屏幕像素）─────────────────────────────────────
+# 退出按钮固定在左上角；顶栏右侧才放标题，顶栏之下才是调试信息，
+# 三块区域互不相交（按钮底边 < 顶栏底边 < 信息区顶边）。
+BTN_X, BTN_Y, BTN_W, BTN_H = 6, 5, 88, 36
+BTN_BORDER = 2
+TOP_BAR_H = 47                  # 顶栏高度：按钮只占顶栏左侧
+TITLE_X = BTN_X + BTN_W + 14    # 标题左边界 = 按钮右边界 + 14px
+TITLE_Y = 12
+BODY_X = 12                     # 调试信息左边界（在顶栏之下）
+LABEL_X = 12
+LABEL_MIN_W = 116               # 标签列最小宽度（按实际文字测量后取大）
+BODY_TOP_GAP = 8
+LINE_H = 21
+EVENT_LINES = 5
+FOOTER_MARGIN = 26
+
+# ── 字体 ───────────────────────────────────────────────────
+FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
+FONT_BODY, FONT_BODY_SIZE = "cjk20", 20
+FONT_TITLE, FONT_TITLE_SIZE = "cjk26", 26
+SHOT_FILE = "bridge_ui.png"     # 落盘到 app.get_tmp_path()（/maixapp/tmp）
