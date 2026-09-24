@@ -10,11 +10,16 @@
 #include "xbox_controller.h"
 #include "display_task.h"
 
-// ── 引脚 ───────────────────────────────────────────────────
-#define UART_RX_PIN  18
-#define UART_TX_PIN  17
-#define CAN_TX_PIN   15
-#define CAN_RX_PIN   16
+// ── 引脚（按 GC2027PCB-v260920-2 原理图网络名对应）──────────────
+// 网络名以"对端模块的脚名"命名：TX-<对端> = 对端发、本机收。
+//   TX-底盘 = GPIO15 → UART_RX_PIN      RX-底盘 = GPIO16 → UART_TX_PIN
+//   TX-CAN  = GPIO17 → CAN_TX_PIN       RX-CAN  = GPIO18 → CAN_RX_PIN
+// 注意：CAN 收发器的 TXD 是输入脚，故 TX-CAN 直接由本机 TX 驱动（同常见
+// TJA1050/SN65HVD230 模块的 TXD 命名）。若实测仍无 ACK，先怀疑这一对反过来。
+#define UART_RX_PIN  15
+#define UART_TX_PIN  16
+#define CAN_TX_PIN   17
+#define CAN_RX_PIN   18
 
 // ── 通信与周期参数 ─────────────────────────────────────────
 #define UART_BAUD_RATE 115200

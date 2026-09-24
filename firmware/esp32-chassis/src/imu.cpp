@@ -3,9 +3,12 @@
 #include "imu.h"
 
 // ── 引脚与波特率 ───────────────────────────────────────────
-// 实测：IMU TX 接 GPIO6（数据流），IMU RX 接 GPIO7
-#define IMU_RX_PIN 6   // 收 IMU TX
-#define IMU_TX_PIN 7   // 发 IMU RX
+// 按 GC2027PCB-v260920-2 原理图：IMU 接在模块的 UART0 脚（符号上标 RX/TX）
+//   TX-IMU（IMU 发）→ U0RXD = GPIO44 → IMU_RX_PIN
+//   RX-IMU（IMU 收）→ U0TXD = GPIO43 → IMU_TX_PIN
+// 注意：GPIO43/44 是 ROM 引导的默认串口脚，上电瞬间引导信息会打到 IMU 线上。
+#define IMU_RX_PIN 44   // 收 IMU TX
+#define IMU_TX_PIN 43   // 发 IMU RX
 #define IMU_BAUD   115200
 
 static imu_data_t imu;
