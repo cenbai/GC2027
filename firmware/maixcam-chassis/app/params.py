@@ -19,6 +19,9 @@ CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
 STATUS_TTL_S = 1.0              # 状态帧超过该时间未刷新 → connected=false
 DEFAULT_SPEED_MM_S = 250        # /move 未带 speed 时的默认速度
 EVENT_KEEP = 40                 # 内存事件环形缓冲（屏幕上只画最近几条）
+RAWLOG_LINES = 150              # ESP32 串口文字日志（printf）保留行数（诊断时够翻）
+RAWLOG_LINE_MAX = 200           # 单行截断长度（防一条超长行刷屏）
+RAWLOG_TEXT_MAX = 512           # 未成行文本的暂存上限
 SHOT_TIMEOUT_S = 2.0
 
 # ── 界面刷新 ───────────────────────────────────────────────

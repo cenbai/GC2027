@@ -63,6 +63,16 @@ def pack_stop():
     return struct.pack(">BB", STREAM, CMD_STOP)
 
 
+def pack_imu_calib():
+    """0x11 IMU_GYRO_CALIB：E56 官方陀螺校准（0x70），车必须完全静止。
+
+    注意：固件对该命令恒回 ACK=1（只表示帧已写入 IMU 串口），
+    "IMU 是否在线"要看 IMU 回的 0x81 应答 —— 固件会打印
+    `[I] calib resp cmd=0x70 status=1 OK`，用 GET /rawlog 取。
+    """
+    return struct.pack(">BB", STREAM, CMD_IMU_GYRO_CALIB)
+
+
 def extract_ack(buf):
     """提取第一个 ACK 帧，返回 (status|None, 剩余缓冲)。"""
     tag = bytes([HEAD, 0x02, RPT_ACK])
@@ -72,13 +82,23 @@ def extract_ack(buf):
     return buf[i + 3], buf[:i] + buf[i + ACK_LEN:]
 
 
-def split_reports(buf):
-    """按 15 字节定长切上报帧，返回 (frames, 剩余缓冲)。
+# 保底的"可能的帧头残片"长度：一帧 15 字节，头部 4 字节，留够跨界拼接的余量
+KEEP_TAIL = 32
 
-    只认三种已知帧头，其余字节（噪声/半截帧）留在缓冲里等下次拼接；
-    缓冲长期找不到帧头时只保留尾部，避免无界增长。
+
+def split_reports_ex(buf):
+    """按 15 字节定长切上报帧，返回 (frames, 剩余缓冲, junk)。
+
+    junk = 确定不属于任何上报帧的字节：ESP32 用同一个 USB CDC 打印的文字日志
+    （[C] CAN OK / [Z] CAN bus not operational / [M] Motors ENABLE ...）就混在
+    帧流里。以前这些字节被静默丢弃，排查"命令 ACK 了但底盘不动"时等于瞎猜；
+    现在原样交回调用方，由 bridge 收集成可读文本。
+
+    只认三种已知帧头；找不到帧头时除尾部 KEEP_TAIL 字节（可能是跨读取的帧头残片）
+    外都算 junk。
     """
     frames = []
+    junk = b""
     tags = [bytes([HEAD, 0x0D, STREAM, c]) for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT)]
     while True:
         i = -1
@@ -87,13 +107,23 @@ def split_reports(buf):
             if j >= 0 and (i < 0 or j < i):
                 i = j
         if i < 0:
-            if len(buf) > 256:
-                buf = buf[-256:]
-            return frames, buf
-        if len(buf) < i + REPORT_LEN:
-            return frames, buf[i:]
-        frames.append(buf[i:i + REPORT_LEN])
-        buf = buf[i + REPORT_LEN:]
+            if len(buf) > KEEP_TAIL:
+                junk += buf[:-KEEP_TAIL]
+                buf = buf[-KEEP_TAIL:]
+            return frames, buf, junk
+        if i > 0:
+            junk += buf[:i]
+            buf = buf[i:]
+        if len(buf) < REPORT_LEN:
+            return frames, buf, junk
+        frames.append(buf[:REPORT_LEN])
+        buf = buf[REPORT_LEN:]
+
+
+def split_reports(buf):
+    """兼容旧签名：只取 (frames, 剩余缓冲)。"""
+    frames, rest, _junk = split_reports_ex(buf)
+    return frames, rest
 
 
 def parse_report(frame):

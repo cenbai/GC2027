@@ -24,7 +24,7 @@ except Exception:      # 桌面上无 maix：桥照跑，只是没有界面
     HAVE_MAIX = False
 
 ROW_LABELS = ("串口", "HTTP", "ESP32", "底盘", "坐标", "航向",
-              "最近到位", "BOOT", "命令", "最近命令")
+              "最近到位", "BOOT", "命令", "最近命令", "ESP32输出")
 
 
 def _lan_ip():
@@ -252,6 +252,12 @@ class Panel:
                      % (cmds["sent"], cmds["acked"], cmds["timeouts"], cmds["rejected"]),
                      bad if (cmds["timeouts"] or cmds["rejected"]) else plain))
         rows.append(("最近命令", cmds["last"] or "无", plain))
+        raw = s["raw"]["lines"]
+        if raw:
+            rows.append(("ESP32输出", "%s  %s" % (_fmt_age(raw[-1]["age_s"]), raw[-1]["text"]),
+                         image.Color(170, 170, 170)))
+        else:
+            rows.append(("ESP32输出", "（无文字输出）", image.Color(120, 120, 120)))
         return rows
 
     def _draw_rows(self, img, s):

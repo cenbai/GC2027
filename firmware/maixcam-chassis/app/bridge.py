@@ -50,6 +50,11 @@ class Bridge:
                      "last": None, "last_ts": 0.0}
         self.http_requests = 0
         self.events = deque(maxlen=params.EVENT_KEEP)
+        # ESP32 用同一个 USB CDC 打印文字日志，混在帧流里。以前被当噪声丢弃，
+        # 结果是"命令 ACK=1 但底盘不动"时无处可查；现在收集起来给 /rawlog 与屏幕。
+        self.raw_lines = deque(maxlen=params.RAWLOG_LINES)
+        self.raw_bytes = 0
+        self._raw_text = ""
 
     # ── 生命周期 ──────────────────────────────────────────
     def start(self):
@@ -145,9 +150,27 @@ class Bridge:
                     break
                 with self._ack_lock:
                     self._ack = status
-            frames, buf = protocol.split_reports(buf)
+            frames, buf, junk = protocol.split_reports_ex(buf)
+            if junk:
+                self._note_raw(junk)
             for frame in frames:
                 self._on_report(frame)
+
+    def _note_raw(self, data):
+        """把帧流里的非帧字节当 ESP32 的文字日志收下来（按行切，环形保留）。"""
+        with self._lock:
+            self.raw_bytes += len(data)
+        text = self._raw_text + data.decode("utf-8", errors="replace")
+        lines = text.split("\n")
+        self._raw_text = lines.pop()[-params.RAWLOG_TEXT_MAX:]
+        if not lines:
+            return
+        now = time.time()
+        with self._lock:
+            for line in lines:
+                line = line.rstrip("\r").rstrip()
+                if line:
+                    self.raw_lines.append((now, line[:params.RAWLOG_LINE_MAX]))
 
     def _on_report(self, frame):
         r = protocol.parse_report(frame)
@@ -230,6 +253,8 @@ class Bridge:
             boot = dict(self.boot) if self.boot else None
             arrived = dict(self.arrived) if self.arrived else None
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
+            raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
+            raw_bytes = self.raw_bytes
             requests = self.http_requests
 
         age = (now - link["last_frame_ts"]) if link["last_frame_ts"] else None
@@ -243,5 +268,6 @@ class Bridge:
         snap["boot"] = boot
         snap["last_arrived"] = arrived
         snap["events"] = events
+        snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at
         return snap

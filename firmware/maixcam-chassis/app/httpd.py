@@ -74,6 +74,11 @@ def make_server(bridge, panel):
                 self._json(bridge.snapshot())
             elif self.path.startswith("/ping"):
                 self._json({"ok": True})
+            elif self.path.startswith("/rawlog"):
+                # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里
+                snap = bridge.snapshot()
+                self._json({"ok": True, "bytes": snap["raw"]["bytes"],
+                            "lines": snap["raw"]["lines"]})
             elif self.path.startswith("/screenshot"):
                 path = panel.request_shot() if panel else None
                 if path:
@@ -83,9 +88,11 @@ def make_server(bridge, panel):
             elif self.path == "/" or self.path.startswith("/?"):
                 self._json({"ok": True, "app": params.APP_NAME,
                             "version": params.APP_VERSION,
-                            "endpoints": ["GET /status", "GET /ping", "GET /screenshot",
+                            "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
+                                          "GET /screenshot",
                                           "POST /calibrate", "POST /move",
-                                          "POST /turn", "POST /stop"]})
+                                          "POST /turn", "POST /stop",
+                                          "POST /imu_calib"]})
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -143,6 +150,20 @@ def make_server(bridge, panel):
                 self._reply_cmd("turn", written, acked, status,
                                 {"heading_deg": heading_deg},
                                 "ESP32 拒绝转向（未标定？）")
+                return
+
+            if self.path.startswith("/imu_calib"):
+                # 0x11 陀螺校准：ACK=1 只说明帧已发出，IMU 在不在线看 /rawlog 的
+                # "[I] calib resp cmd=0x70 status=1 OK"。车必须完全静止！
+                written, acked, status = bridge.send("IMU_GYRO_CALIB", protocol.pack_imu_calib())
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": True,
+                                "note": "命令已下发；IMU 是否在线请看 GET /rawlog 的 "
+                                        "[I] calib resp cmd=0x70 status=1 OK"})
                 return
 
             if self.path.startswith("/stop"):

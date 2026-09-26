@@ -56,6 +56,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
+| POST | `/imu_calib` | 0x11 E56 官方陀螺校准（**车必须完全静止**）；ACK 只表示帧已下发，IMU 是否在线看 `/rawlog` 里的 `[I] calib resp cmd=0x70 status=1 OK` |
 
 命令响应四态，**只有收到 ESP32 ACK=1 才回 `ok:true`**：
 
