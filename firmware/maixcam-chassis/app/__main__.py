@@ -6,12 +6,14 @@
 清理：关界面 → 停 HTTP → 关串口，保证下次启动还能重新打开串口。
 """
 
+import os
 import signal
 import threading
 import time
 
 from . import params
 from .bridge import Bridge
+from .flash import FlashManager
 from .httpd import make_server
 from .ui import Panel
 
@@ -24,12 +26,14 @@ def main():
     bridge = Bridge()
     bridge.start()
 
-    panel = Panel(bridge)
+    flash = FlashManager(bridge)
+
+    panel = Panel(bridge, flash)
     panel.setup()
 
     srv = None
     try:
-        srv = make_server(bridge, panel)
+        srv = make_server(bridge, panel, flash)
     except Exception as exc:
         # 8080 被占（例如旧桥还在跑）时不要把整个 app 拖死，界面照常显示并说明原因
         print("[app] HTTP 监听失败（%d 被占用？）：%r" % (params.HTTP_PORT, exc), flush=True)
@@ -40,9 +44,26 @@ def main():
 
     exiting = {"flag": False}
 
+    def _shutdown():
+        """一次性清理：关界面 → 停 HTTP → 关串口（保证下次启动还能重新打开端口）。"""
+        panel.teardown()
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        bridge.stop()
+        print("[app] 已退出", flush=True)
+
     def _on_signal(signum, _frame):
-        print("[app] 收到信号 %d，优雅退出" % signum, flush=True)
-        exiting["flag"] = True
+        # 必须有兜底：主循环若卡住（曾因锁死），只置标志会让进程带着串口赖着不走，
+        # 变成"两个桥抢一个 /dev/ttyACM0"的鬼故事。信号处理器直接硬退出。
+        print("[app] 收到信号 %d，退出" % signum, flush=True)
+        try:
+            _shutdown()
+        finally:
+            os._exit(0)
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -61,15 +82,7 @@ def main():
     except KeyboardInterrupt:
         print("[app] Ctrl+C，退出中", flush=True)
     finally:
-        panel.teardown()
-        if srv is not None:
-            try:
-                srv.shutdown()
-                srv.server_close()
-            except Exception:
-                pass
-        bridge.stop()
-        print("[app] 已退出", flush=True)
+        _shutdown()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,10 @@
   _ack_lock  最近一条 ACK
   _cmd_lock  一次只允许一条命令在飞 —— 否则并发 /move + /turn 会互相抢 ACK，
              把别人的应答当成自己的结果（旧桥的 ack_req 定义了却没用，属此类隐患）
+
+维护态（烧录）：hold_port() 关句柄并置 _maintenance，reader 停止抢读与重开；
+release_port() 放开，reader 在下一秒自动重连（ESP 复位重枚举换号也能跟上）。
+维护期的命令一律拒绝（503），不允许静默写失败。
 """
 
 import glob
@@ -35,6 +39,9 @@ class Bridge:
         self._cmd_lock = threading.Lock()
         self._stop = threading.Event()
         self._ser = None
+        self._maintenance = False      # 维护态：串口让给烧录，reader 停止抢读/重开
+        self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
+        self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
         self._thread = None
         self.started_at = time.time()
@@ -42,7 +49,7 @@ class Bridge:
                        "moving": False, "calibrated": False}
         self.link = {"open": False, "port": None, "hint": None,
                      "baud": params.SERIAL_BAUD, "frames": 0, "last_frame_ts": 0.0,
-                     "reopens": 0, "last_error": None,
+                     "reopens": 0, "last_error": None, "maintenance": False,
                      "driver": (serial is not None)}
         self.boot = None
         self.arrived = None
@@ -88,6 +95,8 @@ class Bridge:
     def _try_open(self):
         if serial is None:
             return
+        if self._maintenance:          # 维护期绝不重开（否则会抢走烧录要用的端口）
+            return
         port = self.find_port()
         with self._lock:
             self.link["hint"] = port
@@ -106,19 +115,67 @@ class Bridge:
             self.link["port"] = port
             self.link["reopens"] += 1
             self.link["last_error"] = None
+        self._port_closed.clear()
         self.log("串口已连接 %s @%d" % (port, params.SERIAL_BAUD))
 
-    def _drop_serial(self):
+    def _close_ser(self):
+        """关串口句柄（只碰 _ser_lock，绝不碰 _lock、绝不长时间阻塞）。
+
+        锁序红线：_lock → _ser_lock 是允许的，_ser_lock → _lock 是死锁路径。
+        reader 处理数据时要 _lock，所以任何"持 _ser_lock 再等 _lock"的写法
+        都会把桥锁死（v2.1.0 首次实测就是这么卡住的，见 docs/07）。
+        """
         with self._ser_lock:
             ser, self._ser = self._ser, None
+            self._port_closed.set()
         if ser is not None:
             try:
                 ser.close()
             except Exception:
                 pass
+
+    def _drop_serial(self):
+        """关串口并更新对外可见的链路状态（不含长阻塞，仍须在 _lock 之外调用）。"""
+        self._close_ser()
         with self._lock:
             self.link["open"] = False
             self.link["port"] = None
+
+    # ── 维护态（把串口让给烧录）──────────────────────────
+    def hold_port(self):
+        """让出串口：置维护态 + 关句柄（reader 不再抢读/重开）。
+
+        返回 True 表示串口已交给调用方；False 表示当前没有可让出的串口
+        （没接 ESP32 / 节点还没出现），调用方应据此报错而不是盲烧。
+        锁纪律：_lock 内只置标志，关闭动作在锁外做 —— 否则与 reader 成环死锁。
+        """
+        with self._lock:
+            if not self._maintenance and self._ser is None:
+                return False
+            self._maintenance = True
+            self.link["maintenance"] = True
+            self.link["open"] = False            # 句柄即将关闭：对外状态同步如实
+            self.link["port"] = None
+            self.link["last_frame_ts"] = 0.0     # 帧龄失效：connected 如实变 false
+        with self._ack_lock:
+            self._ack = None
+        self._close_ser()
+        self.log("串口已让出给烧录（维护态）")
+        return True
+
+    def release_port(self):
+        """收回串口：解除维护态，reader 会在下一次循环自动重连。"""
+        with self._lock:
+            if not self._maintenance:
+                return False
+            self._maintenance = False
+            self.link["maintenance"] = False
+        self.log("串口维护态解除，等待重连")
+        return True
+
+    def wait_port_closed(self, timeout=3.0):
+        """等句柄真正关闭（烧录方据此确认可以安全抢占串口）。"""
+        return self._port_closed.wait(timeout)
 
     def _reader(self):
         buf = b""
@@ -126,6 +183,10 @@ class Bridge:
             with self._ser_lock:
                 ser = self._ser
             if ser is None:
+                if self._maintenance:
+                    # 串口被让出去了：不扫描、不重开，等 release_port() 放开
+                    self._stop.wait(params.SERIAL_RETRY_S)
+                    continue
                 if self.find_port() is None:
                     with self._lock:
                         self.link["hint"] = None
@@ -135,11 +196,22 @@ class Bridge:
             try:
                 data = ser.read(4096)
             except Exception as exc:
+                # 维护期是我们主动关的句柄，reader 这边的 read 报错属预期噪声，不刷事件
+                if self._maintenance:
+                    self._drop_serial()
+                    self._stop.wait(params.SERIAL_RETRY_S)
+                    continue
                 with self._lock:
                     self.link["last_error"] = repr(exc)
                 self.log("串口读失败，准备重连：%r" % (exc,))
                 self._drop_serial()
                 self._stop.wait(params.SERIAL_RETRY_S)
+                continue
+            with self._lock:
+                maint = self._maintenance
+            if maint:
+                # 维护态：read 已返回，此处不持任何锁，安全关闭后交出串口
+                self._drop_serial()
                 continue
             if not data:
                 continue
@@ -198,6 +270,11 @@ class Bridge:
         """写命令并等 ACK。返回 (written, acked, status)；status 1=执行 0=拒绝。"""
         timeout = params.CMD_TIMEOUT_S if timeout is None else timeout
         with self._cmd_lock:
+            with self._lock:
+                if self._maintenance:
+                    self.cmds["last"] = "%s → 串口维护中（烧录）" % name
+                    self.cmds["last_ts"] = time.time()
+                    return False, False, "maintenance"
             with self._ser_lock:
                 ser = self._ser
                 if ser is None:
@@ -247,6 +324,7 @@ class Bridge:
         """一次性读走当前状态（含派生字段：帧龄、connected、运行时长）。"""
         now = time.time()
         with self._lock:
+            self.link["maintenance"] = self._maintenance   # 与真值同步（UI 靠它显示）
             snap = {k: v for k, v in self.status.items()}
             link = dict(self.link)
             cmds = dict(self.cmds)

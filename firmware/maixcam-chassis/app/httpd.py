@@ -11,6 +11,13 @@
   POST /turn      {heading_deg}
   POST /stop                        → 0x02 停机（清队列，不发 ARRIVED）
 
+桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
+  POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
+  POST /esp/flash  [{address,baud}] → 让出串口并烧录，立即返回（进度看 /esp/state）
+  GET  /esp/state                   → 烧录状态 + 进度 + 输出尾部
+  GET  /esp/log                     → 完整 esptool 输出
+  POST /esp/abort                   → 中止本次烧录
+
 只有收到 ESP32 ACK 才回 ok:true；ACK=0（如未标定被拒）返回 403 —— 不允许
 "写串口成功就算成功"（旧桥这一条曾让上位机误判，实机跑飞）。
 """
@@ -22,9 +29,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import params, protocol
 
 
-def make_server(bridge, panel):
+def make_server(bridge, panel, flash=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "ChassisBridge/2.0"
+
+        def _esp_enabled(self):
+            return flash is not None and flash.available()
 
         # ── 工具 ──────────────────────────────────────────
         def _cors(self):
@@ -48,9 +58,23 @@ def make_server(bridge, panel):
             except Exception:
                 return None
 
+        def _raw_body(self):
+            """读原始 body（固件上传是二进制，不能走 JSON 解析）。"""
+            try:
+                n = int(self.headers.get("Content-Length", 0))
+            except Exception:
+                return None
+            if n <= 0 or n > params.FLASH_MAX_UPLOAD:
+                return None
+            data = self.rfile.read(n)
+            return data if len(data) == n else None
+
         def _reply_cmd(self, name, written, acked, status, ok_body, reject_msg):
             """统一处理"写-ACK"三态，避免每个接口各写一遍。"""
-            if not written:
+            if status == "maintenance":
+                self._json({"ok": False, "error": "串口维护中（正在桥内烧录 ESP32）",
+                            "hint": "等 GET /esp/state 变 idle/done/failed 再发命令"}, 503)
+            elif not written:
                 self._json({"ok": False, "error": "串口未连接（ESP32 未接入或被占用）"}, 503)
             elif not acked:
                 self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
@@ -79,6 +103,17 @@ def make_server(bridge, panel):
                 snap = bridge.snapshot()
                 self._json({"ok": True, "bytes": snap["raw"]["bytes"],
                             "lines": snap["raw"]["lines"]})
+            elif self.path.startswith("/esp/state"):
+                if not self._esp_enabled():
+                    self._json({"error": "not found"}, 404)
+                    return
+                self._json({"ok": True, "esp": flash.snapshot()})
+            elif self.path.startswith("/esp/log"):
+                if not self._esp_enabled():
+                    self._json({"error": "not found"}, 404)
+                    return
+                self._json({"ok": True, "lines": flash.full_log(),
+                            "path": flash.snapshot()["log_path"]})
             elif self.path.startswith("/screenshot"):
                 path = panel.request_shot() if panel else None
                 if path:
@@ -90,14 +125,69 @@ def make_server(bridge, panel):
                             "version": params.APP_VERSION,
                             "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
                                           "GET /screenshot",
+                                          "GET /esp/state", "GET /esp/log",
                                           "POST /calibrate", "POST /move",
                                           "POST /turn", "POST /stop",
-                                          "POST /imu_calib"]})
+                                          "POST /imu_calib",
+                                          "POST /esp/firmware", "POST /esp/flash",
+                                          "POST /esp/abort"]})
             else:
                 self._json({"error": "not found"}, 404)
 
         def do_POST(self):
             bridge.count_http()
+
+            # ── 桥内烧录：上传固件（raw 二进制 body，不解析 JSON）──
+            if self.path.startswith("/esp/firmware"):
+                if not self._esp_enabled():
+                    self._json({"error": "not found"}, 404)
+                    return
+                data = self._raw_body()
+                if data is None:
+                    self._json({"ok": False, "error": "body 为空或超过 %d 字节"
+                                % params.FLASH_MAX_UPLOAD,
+                                "hint": "POST 原始固件字节（Content-Type: application/octet-stream）"},
+                               400)
+                    return
+                try:
+                    info = flash.store_firmware(data)
+                except Exception as exc:
+                    self._json({"ok": False, "error": "%s" % exc}, 400)
+                    return
+                self._json({"ok": True, "firmware": info,
+                            "note": "接下来 POST /esp/flash 开始烧录"})
+                return
+
+            if self.path.startswith("/esp/flash"):
+                if not self._esp_enabled():
+                    self._json({"error": "not found"}, 404)
+                    return
+                body = self._body()
+                if body is None:
+                    self._json({"error": "bad JSON body"}, 400)
+                    return
+                try:
+                    address = body.get("address") or params.FLASH_ADDRESS
+                    baud = int(body.get("baud") or params.FLASH_BAUD)
+                except Exception:
+                    self._json({"error": "bad address/baud"}, 400)
+                    return
+                started, why = flash.start(address=address, baud=baud)
+                if not started:
+                    self._json({"ok": False, "error": why}, 409)
+                    return
+                self._json({"ok": True, "started": True, "address": address, "baud": baud,
+                            "note": "进度轮询 GET /esp/state；esp 复位会重枚举串口，桥自动重连"})
+                return
+
+            if self.path.startswith("/esp/abort"):
+                if not self._esp_enabled():
+                    self._json({"error": "not found"}, 404)
+                    return
+                done, why = flash.abort()
+                self._json({"ok": bool(done), "error": why}, 200 if done else 409)
+                return
+
             body = self._body()
             if body is None:
                 self._json({"error": "bad JSON body"}, 400)

@@ -51,6 +51,7 @@ PRODUCTION_FILES = (
     "app/params.py",
     "app/protocol.py",
     "app/bridge.py",
+    "app/flash.py",
     "app/httpd.py",
     "app/ui.py",
 )
@@ -146,15 +147,25 @@ def stop_app(ssh):
     if pids:
         for pid in pids:
             _exec(ssh, "kill %s 2>/dev/null" % pid, timeout=3)
-        for _ in range(20):
+        for _ in range(25):
             time.sleep(0.2)
             if not app_pids(ssh):
                 break
         left = app_pids(ssh)
         if left:
-            log("[停止] 失败：SIGTERM 后仍存活 (PID %s)，不发 SIGKILL，请人工检查" % ",".join(left))
-            return False
-        log("[停止] 已优雅停止")
+            # 死锁过的桥对 SIGTERM 无反应却仍攥着 /dev/ttyACM0（实测），
+            # 必须 SIGKILL 收尾，否则留下"两个桥抢一个串口"的烂摊子。
+            log("[停止] SIGTERM 后仍存活 (PID %s)，发 SIGKILL" % ",".join(left))
+            for pid in left:
+                _exec(ssh, "kill -9 %s 2>/dev/null" % pid, timeout=3)
+            time.sleep(0.6)
+            left = app_pids(ssh)
+            if left:
+                log("[停止] 失败：SIGKILL 后仍存活 (PID %s)，请人工检查" % ",".join(left))
+                return False
+            log("[停止] 已强制停止")
+        else:
+            log("[停止] 已优雅停止")
     else:
         log("[停止] 无本 app 进程")
     _exec(ssh, "killall launcher_daemon 2>/dev/null; %s > /dev/null 2>&1 &" % LAUNCHER_DAEMON, timeout=3)

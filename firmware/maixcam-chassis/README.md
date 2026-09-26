@@ -14,8 +14,10 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | `app.yaml` / `main.py` | MaixCAM app 元数据与入口（runpy → `app/__main__.py`） |
 | `app/params.py` | 端口/波特率/超时 + 界面布局常量（调参只改这里） |
 | `app/protocol.py` | ESP32 帧协议：组帧 / 定长切帧 / ACK（与 `esp32-chassis/src/main.cpp` 对齐） |
-| `app/bridge.py` | 桥核心：串口发现与重连、状态快照（HTTP 与界面共用的唯一真相） |
+| `app/bridge.py` | 桥核心：串口发现与重连、状态快照、维护态（烧录时让出/收回串口） |
+| `app/flash.py` | 桥内 esptool 烧录：收固件 → 让出串口 → 跑 esptool → 收回重连 |
 | `app/httpd.py` | HTTP API 线程 |
+| `tests/test_bridge_maintenance.py` | 维护态回归测试（假 serial 模块，复现锁序死锁场景，无需硬件） |
 | `app/ui.py` | 屏幕面板：退出按钮 + 调试信息布局 + 截图落盘 |
 | `app/__main__.py` | 组装与主循环（信号处理、退出清理） |
 | `web/index.html` | 浏览器调试地图（本地打开，`?host=IP:8080` 指定桥地址） |
@@ -57,6 +59,11 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
 | POST | `/imu_calib` | 0x11 E56 官方陀螺校准（**车必须完全静止**）；ACK 只表示帧已下发，IMU 是否在线看 `/rawlog` 里的 `[I] calib resp cmd=0x70 status=1 OK` |
+| GET | `/esp/state` | 桥内烧录状态：`phase`(idle/holding/running/done/failed/aborted)、进度、输出尾部、耗时 |
+| GET | `/esp/log` | 完整 esptool 输出（同时落盘 `/maixapp/tmp/esp_flash.log`） |
+| POST | `/esp/firmware` | 上传固件（raw 二进制 body，校验 ESP32 镜像魔数 + 原子落盘） |
+| POST | `/esp/flash` | 让出串口并烧录，立即返回；进度轮询 `/esp/state`（可选 `{"address","baud"}`） |
+| POST | `/esp/abort` | 中止本次烧录（SIGTERM esptool） |
 
 命令响应四态，**只有收到 ESP32 ACK=1 才回 `ok:true`**：
 
@@ -68,6 +75,24 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | 写成功但无 ACK | 504 |
 
 ## 部署 / 使用
+
+### 桥内烧录 ESP32（烧录是高频操作，不停桥、不重启 MaixCAM）
+
+```bash
+python ../../.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py \
+  flash --project ../../firmware/esp32-chassis        # 本机构建 → 走桥烧录
+```
+
+链路：本机构建 → `POST /esp/firmware` 上传 → `POST /esp/flash`（桥自己让出串口）
+→ 桥内 `python3 -m esptool write-flash` → 桥收回串口并自动重连。
+
+- 维护期（让出串口期间）`/move` `/turn` `/calibrate` `/stop` `/imu_calib` 一律 503，
+  不允许静默写失败；屏幕"烧录"行与"串口"行会显示进度/已让出。
+- 只有解析到 esptool 的 `Hash of data verified.` 才算成功；否则 `ok=false` 并回传尾部输出。
+- ESP32 复位后 `/dev/ttyACM* ` 会重枚举，桥每秒重连自动跟上（实测烧录 56s，桥全程存活）。
+- 只有桥不可用时才退回 `--via ssh`（老流程，需要串口空闲；必要时先 `deploy.py --stop`）。
+
+### 部署
 
 ```bash
 python deploy.py                 # 推送 + 注册桌面应用 + 启动（设备 IP 自动探测）
@@ -97,3 +122,8 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 - **MaixVision 连接会停掉 launcher 当前 app**（实测收到 SIGINT），要桥常驻就别在运行时连 MaixVision；
   验证界面用 `deploy.py --shot`，不需要连 IDE。
 - 命令被 `_cmd_lock` 串行化：同一时刻只有一条命令在等 ACK，避免 `/move` 与 `/turn` 并发互抢应答。
+- **锁序红线**：`_lock → _ser_lock` 合法，`_ser_lock → _lock` 会与 reader 成环死锁。
+  串口关闭动作只走 `_close_ser()`（只碰 `_ser_lock`），任何"持 `_ser_lock` 再等 `_lock`"
+  的写法都会让桥卡死（`tests/test_bridge_maintenance.py` 专测这条）。
+- 烧录后 ESP32 回到默认标定 `(2250,150) 180°` 且 `calibrated=true`，是"看似已标定"的
+  默认值，**重新标定前不要发运动命令**；也不要拿 `POST /move` 当探活（已标定时会真开动）。

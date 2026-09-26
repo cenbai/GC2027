@@ -1,7 +1,7 @@
 id: chassis_bridge
 name: Chassis Debug Bridge
 name[zh]: 底盘调试桥
-version: 2.0.0
+version: 2.1.0
 author: GC2027
-desc: On-screen debug panel + HTTP :8080 API <-> ESP32 USB serial bridge
-desc[zh]: 屏幕调试面板 + HTTP API ↔ ESP32 USB 串口桥
+desc: Debug panel + HTTP :8080 API <-> ESP32 serial bridge, with in-bridge esptool flashing
+desc[zh]: 屏幕调试面板 + HTTP API ↔ ESP32 串口桥（含桥内 esptool 烧录）

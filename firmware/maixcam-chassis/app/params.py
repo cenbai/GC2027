@@ -6,7 +6,7 @@
 
 APP_ID = "chassis_bridge"
 APP_NAME = "底盘调试桥"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 # ── 链路参数 ───────────────────────────────────────────────
 HTTP_BIND = "0.0.0.0"
@@ -23,6 +23,23 @@ RAWLOG_LINES = 150              # ESP32 串口文字日志（printf）保留行�
 RAWLOG_LINE_MAX = 200           # 单行截断长度（防一条超长行刷屏）
 RAWLOG_TEXT_MAX = 512           # 未成行文本的暂存上限
 SHOT_TIMEOUT_S = 2.0
+
+# ── 桥内烧录 ESP32（不复用外部脚本独占串口的临时方案）─────────
+# 烧录是高频操作：桥自己让出串口、跑 esptool、再收回，全程不停桥、不重启 MaixCAM。
+FLASH_ENABLE = True             # 关掉则 /esp/* 接口直接 404（排查问题时用）
+FLASH_DIR = "/maixapp/tmp"      # 上传固件与日志落盘目录（tmpfs，重启即清）
+FLASH_BIN = "esp32-firmware.bin"
+FLASH_LOG = "esp_flash.log"
+FLASH_PY = "python3"            # 远端 esptool 是 python 模块：python3 -m esptool
+FLASH_CMD = "esptool"
+FLASH_ADDRESS = "0x10000"       # ESP32-S3 应用分区（与 partitions 表一致）
+FLASH_BAUD = 460800
+FLASH_CHIP = "esp32s3"
+FLASH_PORT_GLOB = "/dev/ttyACM*"
+FLASH_TIMEOUT_S = 300           # esptool 整体超时（392KB @460800 实测 ~55s）
+FLASH_TAIL_LINES = 8            # 屏幕/接口只回最近几行输出
+FLASH_LOG_LINES = 400           # 完整日志环形缓冲上限
+FLASH_MAX_UPLOAD = 8 << 20      # 上传固件上限 8MB（实际 ~400KB）
 
 # ── 界面刷新 ───────────────────────────────────────────────
 UI_FPS = 10

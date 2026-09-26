@@ -23,7 +23,7 @@ except Exception:      # 桌面上无 maix：桥照跑，只是没有界面
     maix_app = display = image = touchscreen = None
     HAVE_MAIX = False
 
-ROW_LABELS = ("串口", "HTTP", "ESP32", "底盘", "坐标", "航向",
+ROW_LABELS = ("串口", "烧录", "HTTP", "ESP32", "底盘", "坐标", "航向",
               "最近到位", "BOOT", "命令", "最近命令", "ESP32输出")
 
 
@@ -49,8 +49,9 @@ def _fmt_age(seconds):
 
 
 class Panel:
-    def __init__(self, bridge):
+    def __init__(self, bridge, flash=None):
         self._bridge = bridge
+        self._flash = flash
         self._disp = None
         self._ts = None
         self._W = self._H = 0
@@ -203,6 +204,31 @@ class Panel:
         img.draw_line(0, params.TOP_BAR_H, self._W - 1, params.TOP_BAR_H,
                       image.Color(90, 90, 90))
 
+    def _flash_row(self, good, bad, warn, plain):
+        """烧录状态行：烧录是高频操作，屏幕上必须一眼看到进度与结果。"""
+        if self._flash is None:
+            return ("烧录", "未启用（FLASH_ENABLE=0）", image.Color(140, 140, 140))
+        f = self._flash.snapshot()
+        phase = f["phase"]
+        if phase == "idle":
+            if f["ok"] is False:
+                return ("烧录", "上次失败：%s" % (f["error"] or "?"), bad)
+            if f["ok"] is True:
+                return ("烧录", "上次成功 · %s" % f["firmware_path"].split("/")[-1], good)
+            return ("烧录", "空闲（POST /esp/firmware 上传后 /esp/flash）",
+                    image.Color(140, 140, 140))
+        if phase in ("holding", "running"):
+            pct = f["progress"]
+            return ("烧录", "%s  %s  %.0fs"
+                    % ("让出串口" if phase == "holding" else "烧录中",
+                       ("%.0f%%" % pct) if pct is not None else "…",
+                       f["elapsed_s"] or 0.0), warn)
+        if phase == "done":
+            return ("烧录", "成功 · Hash verified · %.0fs" % (f["elapsed_s"] or 0.0), good)
+        if phase == "aborted":
+            return ("烧录", "已中止", warn)
+        return ("烧录", "失败：%s" % (f["error"] or "?"), bad)
+
     def _rows(self, s):
         link, cmds, http = s["serial"], s["cmds"], s["http"]
         good, bad, warn, plain = (image.COLOR_GREEN, image.COLOR_RED,
@@ -210,6 +236,8 @@ class Panel:
         rows = []
         if not link["driver"]:
             rows.append(("串口", "pyserial 缺失，串口不可用", bad))
+        elif link.get("maintenance") and not link["open"]:
+            rows.append(("串口", "已让出给烧录（维护中，烧完自动重连）", warn))
         elif link["open"]:
             rows.append(("串口", "%s @%d  ●已连接（第%d次）"
                          % (link["port"], link["baud"], link["reopens"]), good))
@@ -217,6 +245,7 @@ class Panel:
             rows.append(("串口", "%s 打开失败" % link["hint"], bad))
         else:
             rows.append(("串口", "未发现串口（等 /dev/ttyACM* 出现）", bad))
+        rows.append(self._flash_row(good, bad, warn, plain))
         rows.append(("HTTP", "%s:%d  ●监听中  请求 %d"
                      % (self._lan_ip, http["port"], http["requests"]), good))
         if s["connected"]:

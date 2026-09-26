@@ -7,19 +7,29 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 
 ## 已确认的项目链路
 
+默认**走桥**（底盘调试桥 app 自己让出串口、跑 esptool、收回重连 —— 不停桥、不重启 MaixCAM）：
+
 ```text
 本机 PlatformIO 构建
-  → SSH/SFTP 上传 firmware.bin 至 MaixCAM
-  → MaixCAM USB Host 的 /dev/ttyACM0
-  → python3 -m esptool
-  → ESP32-S3 USB-Serial/JTAG
+  → HTTP POST http://<MaixCAM>:8080/esp/firmware   （上传 firmware.bin）
+  → HTTP POST http://<MaixCAM>:8080/esp/flash      （桥让出串口 + python3 -m esptool write-flash）
+  → 轮询 GET /esp/state                            （进度/结果：Hash of data verified）
+  → GET /status                                    （桥自动重连串口，无需干预）
 ```
+
+备用链路 `--via ssh`（仅在桥不可用时）：SSH/SFTP 上传 → 远端 esptool 直烧，
+该路径要求串口空闲（必要时先 `deploy.py --stop`）。
+
+**为什么不是"直接 SSH 跑 esptool"**：实测串口并非独占（桥持有 ttyACM0 时 esptool
+`chip-id` 仍能连上），但 `write-flash` 期间桥的 reader 线程会抢读同端口数据导致失败；
+串口必须由单一所有者让出并收回，这件事现在由桥自己做（`firmware/maixcam-chassis/app/flash.py`）。
 
 当前项目的默认设备信息：
 
 | 项目 | 值 |
 |---|---|
-| MaixCAM SSH | `root@192.168.43.28`，密码 `root` |
+| MaixCAM SSH | `root@192.168.43.8`（历史出现过 .28/.29），密码 `root` |
+| 桥 HTTP | `http://<MaixCAM>:8080`（`/esp/*` 接口，见桥 README） |
 | ESP USB 端口 | `/dev/ttyACM0` |
 | 芯片 | ESP32-S3 |
 | 默认烧录地址 | `0x10000` |
@@ -39,6 +49,10 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 - 用户只说“检查下载链路”“看能否识别 ESP”时，只检查 USB、esptool 和 chip-id，不上传或写入。
 - 只构建或只检查产物时，不触碰 MaixCAM 与 ESP。
 - 不要擅自运行烧录后的电机、CAN、UART 或机械动作测试；这需要单独授权。
+- **不要把 `POST /move` 当"接口探活"**：未标定时它被拒（403），一旦固件已标定就会**真的开动**
+  （实测代价：车被开走并在看门狗超时后停在 (1116,1174)）。探活只用 `GET /status` / `GET /ping`。
+- 烧录后 ESP32 回到默认标定 `(2250,150) 180°`（`calibrated=true` 是"看似已标定"的默认值），
+  重新标定前不要发任何运动命令。
 
 ## 执行脚本
 
@@ -48,13 +62,13 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 ./scripts/maixcam_esp_flash.py
 ```
 
-### 只检查下载链路（不上传、不烧录）
+### 只检查链路（不上传、不烧录）
 
 ```bash
-python "./scripts/maixcam_esp_flash.py" check
+python "./scripts/maixcam_esp_flash.py" --host <MaixCAM> check
 ```
 
-脚本会确认 MaixCAM SSH、`/dev/ttyACM0`、远端 `esptool` 和 ESP32-S3 `chip-id`。这是用户只要求检查链路时使用的命令。
+脚本会确认桥 HTTP（`/esp/state`）、串口 open/maintenance 状态与 ESP 连接。这是用户只要求检查链路时使用的命令。
 
 ### 抓取 ESP32 串口日志（只读，验证启动/运行输出）
 
@@ -68,16 +82,17 @@ python "./scripts/maixcam_esp_flash.py" log --duration 8
 - 适用：烧录后确认启动、看 `[X]` 手柄扫描/连接日志、排障 CAN/UART/IMU 输出
 - 只读操作：不向 ESP 发送任何命令
 
-### 构建并烧录标准底盘项目
+### 构建并烧录标准底盘项目（默认走桥）
 
 在项目根目录执行：
 
 ```bash
-python "./scripts/maixcam_esp_flash.py" flash \
+python "./scripts/maixcam_esp_flash.py" --host <MaixCAM> flash \
   --project "E:/Project/GC2027/firmware/esp32-chassis"
 ```
 
-脚本依次执行本地构建、ESP32-S3 识别、SFTP 上传、远端写入及哈希校验。只有用户明确授权烧录时才运行该命令。
+脚本依次执行本地构建、HTTP 上传固件、`POST /esp/flash`、轮询进度并校验
+`Hash of data verified`，最后确认桥已重连串口。只有用户明确授权烧录时才运行该命令。
 
 常用可选参数：
 
@@ -92,23 +107,40 @@ python "./scripts/maixcam_esp_flash.py" flash \
 
 ## 手工流程
 
-只有在脚本不适配特殊项目或排查故障时，才拆开执行以下步骤。
+### A. 主链路：走桥（桥端接口，脚本就是这么做的）
 
-### 1. 先构建本地固件
+1. 本机构建：`pio run -d firmware/esp32-chassis`（构建失败就停，不上传旧产物冒充）；
+   产物 `firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin`。
+2. 上传固件（raw body，就是 firmware.bin 本身）：
 
 ```bash
-pio run -d "工作区/firmware/esp32-chassis"
+curl -s -X POST --data-binary @firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin \
+  -H "Content-Type: application/octet-stream" http://<MaixCAM>:8080/esp/firmware
 ```
 
-构建失败时停止，不上传旧产物冒充新版本。
+3. 起烧（立即返回，桥自己让出串口）：
 
-确认产物存在：
-
-```text
-工作区/firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin
+```bash
+curl -s -X POST -H "Content-Type: application/json" \
+  -d '{"address":"0x10000","baud":460800}' http://<MaixCAM>:8080/esp/flash
 ```
 
-### 2. 检查 MaixCAM 与 ESP USB 枚举
+4. 轮询状态与进度（`phase` 走 holding → running → done/failed；`progress` 是百分比）：
+
+```bash
+curl -s http://<MaixCAM>:8080/esp/state    # 尾部输出 + ok + elapsed_s
+curl -s http://<MaixCAM>:8080/esp/log      # 完整 esptool 输出
+```
+
+5. 判定成功：`phase=done` 且 `ok=true`（等价于 esptool 报 `Hash of data verified.`）。
+   随后 `GET /status` 应看到 `serial.open=true`、`connected=true`（桥自动重连，无需重启）。
+
+### B. 备用链路：SSH 直烧（仅桥不可用时）
+
+只有在脚本不适配特殊项目或排查故障时，才拆开执行以下步骤。
+注意：这条路要求串口空闲；桥在跑时先 `python deploy.py --stop`（新版会 SIGTERM→SIGKILL 兜底）。
+
+### B1. 检查 MaixCAM 与 ESP USB 枚举
 
 通过 SSH 在 MaixCAM 上运行：
 
@@ -135,7 +167,7 @@ MAC: xx:xx:xx:xx:xx:xx
 | `esptool` 模块不存在 | 使用 `python3 -m esptool` 确认；缺失时报告，不擅自联网安装。 |
 | 芯片不是 ESP32-S3 | 停止，不能按本流程继续。 |
 
-### 3. 上传构建产物
+### B2. 上传构建产物
 
 上传到 MaixCAM 的临时目录，例如：
 
@@ -149,7 +181,7 @@ MAC: xx:xx:xx:xx:xx:xx
 ls -lh /tmp/esp32-chassis-firmware.bin
 ```
 
-### 4. 烧录并校验
+### B3. 烧录并校验
 
 执行：
 
@@ -168,7 +200,7 @@ Hard resetting via RTS pin...
 
 只有看到 `Hash of data verified.` 才能报告烧录成功。
 
-### 5. 结果汇报
+### B4. 结果汇报
 
 简洁说明：
 
