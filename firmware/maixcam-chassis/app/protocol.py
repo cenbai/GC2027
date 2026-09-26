@@ -42,7 +42,24 @@ def wrap(payload):
 
 
 def pack_calibrate(x, y, heading_c=None):
-    """0x06 CALIBRATE：标定位置（可选航向 0.01°），不触发移动。"""
+    """0x06 CALIBRATE：标定当前位置，不触发移动。
+
+    两种形态语义完全不同（固件 map.cpp:69 / map.cpp:88，别混）：
+
+    带 heading_c（3 参数，主用）→ map_calibrate_heading()：
+      位置锚点 + heading_origin_deg/world_heading_deg = heading_c
+      + mecanum_reset_world_yaw_reference()（世界系 +X = 当前车头）。
+      即"把车此刻的朝向定义为 heading 对应的场地方向"——航向零点就地重定义。
+
+    不带 heading_c（2 参数）→ map_calibrate()：
+      只播位置坐标 + 重置显示基准，【不重置 world_yaw0】。
+      设计理由：航向零点的默认来源是"ESP32 复位瞬间车头朝向"，2 参数形态
+      把该默认基准保留给 boot 语义，因此搬车/复位后只发 2 参数会留下固定航向偏差。
+
+    ⚠️ 运动前自检：标定后必须读 /status，确认 yaw ≈ 期望朝向，再发 TURN_TO/MOVE_TO。
+    实测翻车（2026-09-26）：ESP32 单独复位时车头朝东，只发了 2 参数标定，
+    固件仍按"boot 车头=180°"换算 → TURN_TO(90/180/270/0) 整体偏 ~90° → 车乱转。
+    """
     if heading_c is None:
         return struct.pack(">BBii", STREAM, CMD_CALIBRATE, int(x), int(y))
     return struct.pack(">BBiii", STREAM, CMD_CALIBRATE, int(x), int(y), int(heading_c))

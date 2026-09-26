@@ -54,7 +54,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
-| POST | `/calibrate` | `{"x":mm,"y":mm[,"heading_deg":deg]}` → 0x06 |
+| POST | `/calibrate` | `{"x":mm,"y":mm,"heading_deg":deg}` → 0x06 带航向：位置 + **就地重定义航向零点**。缺 `heading_deg` 时只播位置，响应里会带 `warning`（见下"标定契约"） |
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
@@ -122,6 +122,20 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 - **MaixVision 连接会停掉 launcher 当前 app**（实测收到 SIGINT），要桥常驻就别在运行时连 MaixVision；
   验证界面用 `deploy.py --shot`，不需要连 IDE。
 - 命令被 `_cmd_lock` 串行化：同一时刻只有一条命令在等 ACK，避免 `/move` 与 `/turn` 并发互抢应答。
+
+## 标定契约（改行为/写脚本前必读）
+
+**"重置标定"= 把小车【当前朝向】定义为指定场地朝向，这是一条软件命令，不需要复位 ESP32。**
+
+| 形态 | 固件路径 | 位置 | 航向零点 | 用途 |
+|---|---|---|---|---|
+| `{"x","y","heading_deg"}` | `map_calibrate_heading()`（map.cpp:88） | 重播种 | **就地重定义**（`heading_origin_deg`/`world_heading_deg` 锚定 + 世界系旋转基准重置） | 主用：摆好车后一次到位 |
+| `{"x","y"}`（缺 heading） | `map_calibrate()`（map.cpp:69） | 重播种 | 只重置显示基准，**不改"当前朝向=哪个方向"** | 仅位置修正；搬车/复位后单独用会留固定航向偏差 |
+
+- 航向零点的**默认**来源是"ESP32 复位瞬间车头朝向"（boot 基准），带航向标定是**在任意时刻就地覆盖**它——所以赛时"车摆进启停区→按键重标定"成立。
+- 车头目标朝向与场地系的对应由 `MAP_HEADING_DEG`（底盘固件 `chassis_config.h`）定义：启停区1 上电即标定到 `(2250,150) 180°`。
+- **运动前自检（必须）**：`GET /status` 的 `yaw` 必须 ≈ 期望朝向；对不上就再发带 `heading_deg` 的标定，**不要**先发 `/turn` 或 `/move` 去"试"。
+- **实测翻车（2026-09-26）**：ESP32 单独复位时车头朝东，只发了两参数标定，固件仍按"boot 车头 = 180°"换算 → `TURN_TO(90/180/270/0)` 整体偏 ~90° → 车乱转（位置没跑远，航向乱了）。根因是漏 `heading_deg`，不是"标定没做"。
 - **锁序红线**：`_lock → _ser_lock` 合法，`_ser_lock → _lock` 会与 reader 成环死锁。
   串口关闭动作只走 `_close_ser()`（只碰 `_ser_lock`），任何"持 `_ser_lock` 再等 `_lock`"
   的写法都会让桥卡死（`tests/test_bridge_maintenance.py` 专测这条）。

@@ -39,7 +39,7 @@
 - 场地系：**x 右为正、y 下为正**，原点=场地左上角 (0,0)，中心 (1200,1200)。启停区1 中心 (2250,150)、启停区2 中心 (2250,2250)。
 - 航向角单位 **0.01°**（场地系 y 下视觉角：朝右 0°、朝下 +90°、朝左 180°、朝上 -90°）；目标航向一律四态 0/90/180/270°。
 - `MAP_HEADING_DEG=180`（`chassis_config.h`）：上电车头朝西（朝向暂存区）的场地系角；换发车区须重标定符号。
-- 启动定位不找中心：直接 `CALIBRATE(启停区中心坐标)` 初始化。
+- 启动定位不找中心：直接 `CALIBRATE(启停区中心坐标)` 初始化；**"重置标定"是软件操作，不需要复位 ESP32**——车头朝向零点由带航向的 `0x06 CALIBRATE(x,y,θ)` 在任意时刻就地重定义（boot 朝向只是默认零点）。
 
 ## 航向与定位（已实测定案，勿回退）
 
@@ -56,11 +56,13 @@
 - 命令：`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（清队列不回 ARRIVED）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
 - 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）。
 - 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。
+- **标定红线（勿混）**：`0x06` 两参数（`map_calibrate`）= 只播位置 + 重置显示基准，**不重定义"当前朝向=哪个场地方向"**；带航向三参数（`map_calibrate_heading`）= 把车当前朝向定义为 θ。搬车/ESP32 单独复位后只发两参数 → 固定航向偏差（实测整体偏 ~90°、车乱转）。**运动前必须读 `/status` 确认 yaw ≈ 期望朝向。**
 
 ## 构建 / 烧录 / 运行 / 验证
 
 - **ESP32 固件构建**：`firmware/esp32-chassis/` 下 `pio run`（PlatformIO，env `esp32-s3-devkitc-1`）。
 - **烧录**：通过技能 `maixcam-esp-flash`（脚本 `.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py`）。**烧录走桥**（`POST /esp/firmware` + `POST /esp/flash`）：桥自己让出串口 → 跑 `python3 -m esptool` → 收回并自动重连，**不停桥、不重启 MaixCAM**（实测 56s 完成，桥全程存活）。备用 `--via ssh` 仅在桥不可用时用。烧录是对硬件的更改，未获明确授权只检查不烧录。
+- **实机跑图前标定顺序**：车摆进启停区、车头朝西（朝向暂存区）→ `POST /calibrate {"x":2250,"y":150,"heading_deg":180}` → 读 `/status` 确认 `yaw≈180.00` 且 `calibrated=true` → 才发运动命令。
 - **MaixCAM**：SSH `root / root`（技能 `maixcam-ssh`；地址随热点漂移，用 `--host` 或 `MAIXCAM_IP` 指定）；桥 = `/maixapp/apps/chassis_bridge` app（HTTP `:8080` ↔ `/dev/ttyACM*`，屏上是调试信息 + 左上角退出按钮，拉屏截图 `deploy.py --shot`）；`index.html` 本地浏览器打开、`?host=IP:8080` 指向桥。
 - **没有单元测试/CI**；"验证" = 实机跑。改完行为必须实机回归（先直线、再口字形逐步验证），不要只靠静态分析下结论。
 - 固件 `platformio.ini` 默认 `CAN_RX_VERBOSE`/`ZDT_EVENT_VERBOSE` 关闭（防 printf 风暴把 MaixCAM 打崩），**日常构建不要打开**。

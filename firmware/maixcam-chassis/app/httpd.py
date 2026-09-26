@@ -6,7 +6,7 @@
   GET  /ping                        → {"ok": true}
   GET  /                            → 接口清单
   GET  /screenshot                  → 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用）
-  POST /calibrate {x,y[,heading_deg]}
+  POST /calibrate {x,y,heading_deg}      标定位置 + 重定义航向零点（软件操作，无需复位）
   POST /move      {tx,ty[,speed]}
   POST /turn      {heading_deg}
   POST /stop                        → 0x02 停机（清队列，不发 ARRIVED）
@@ -208,8 +208,20 @@ def make_server(bridge, panel, flash=None):
                         return
                 payload = protocol.pack_calibrate(x, y, heading_c)
                 written, acked, status = bridge.send("CALIBRATE(%d,%d)" % (x, y), payload)
+                detail = {"calibrated": True}
+                if heading_c is None:
+                    # 2 参数形态不重定义"当前朝向=哪个场地方向"：搬车/ESP32 单独复位后
+                    # 留着固定航向偏差，此时发 TURN_TO/MOVE_TO 会整体偏（实测翻车）。
+                    detail["warning"] = (
+                        "未带 heading_deg：只播位置，未重定义航向零点。"
+                        "运动前必须 GET /status 确认 yaw ≈ 期望朝向（期望 %d° 就再发带 "
+                        "heading_deg 的标定，或确认 boot 时车头已朝向该方向）"
+                        % int(body.get("expect_deg", 180)))
+                    bridge.log("标定未带 heading_deg：航向零点未重定义（运动前需自检 yaw）")
+                else:
+                    detail["heading_deg"] = heading_c / 100.0
                 self._reply_cmd("calibrate", written, acked, status,
-                                {"calibrated": True}, "ESP32 拒绝标定（帧格式错误？）")
+                                detail, "ESP32 拒绝标定（帧格式错误？）")
                 return
 
             if self.path.startswith("/move"):
