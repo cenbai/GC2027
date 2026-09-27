@@ -223,6 +223,30 @@
         <div id="gsHist" style="font-size:12px;color:#d7dade"></div>
         <div class="row" id="gsSuggest" style="color:#e9b922">--</div>
       </div>
+      <div class="panel toolbar" id="planPanel">
+        <div class="row"><b>路径规划 / 联合跑</b>
+          <label class="toggle" style="margin-left:auto"><input id="planToggle" type="checkbox" checked>显示规划层</label>
+        </div>
+        <div class="row">
+          <button id="startZoneBtn" type="button" title="切换发车启停区（决定下发时重置到哪个中心）">发车区：启停区1</button>
+          <button id="placeBtn" type="button" title="按数量随机摆放障碍并重规划">随机障碍</button>
+        </div>
+        <label class="toggle">障碍数量 <input id="obsCount" type="range" min="0" max="4" step="1" value="2"><b id="obsCountText">2</b></label>
+        <div class="row" id="obsInfo" style="font-size:12px;color:#aeb3b8">--</div>
+        <div class="row" id="routeInfo" style="font-size:12px;color:#d7dade">--</div>
+        <div class="row">
+          <button id="simBtn" type="button" title="本地预演：按执行路径纯平移，不动实车">模拟运行</button>
+        </div>
+        <div class="row" style="font-size:12px;color:#e9b922">
+          下面按钮会<strong>真的驱动实车</strong>（策略 A：全程车头 180° 纯平移）。发车区要和车实际所在区一致、车头朝西。
+        </div>
+        <div class="row">
+          <button id="dispWholeBtn" type="button" title="一次 POST /run 跑完整趟（首步重置到启停区中心）">下发整条</button>
+          <button id="dispLegBtn" type="button" title="逐段下发：第 1 段重置，后续段不重置续跑">下发下一段</button>
+          <button id="dispStopBtn" type="button" title="POST /stop 停机 + 清队列">停止</button>
+        </div>
+        <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
+      </div>
       <div class="panel legend" aria-label="地图图例">
         <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
         <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
@@ -612,6 +636,408 @@ function drawCar() {
   ctx.restore();
 }
 
+// ═══════════════ 路径规划 + 联合跑（融合自 path-planning.html）═══════════════
+// 位点/障碍/BFS 与离线规划器一致；执行策略 A：全程车头 180°（朝暂存区）纯平移，
+// 不插转向 —— 麦轮可平移，实车与本地"模拟运行"预演都按 180° 平移，二者一致。
+const CAR_CLEAR = { halfX: 150, halfY: 150 };
+const RAW_ZONE = { x: GEOMETRY.raw.x - 150, y: 0, w: 300, h: 150 };
+const QR_ZONE = { x: FIELD - 150, y: GEOMETRY.qr.y - GEOMETRY.qr.h / 2, w: 150, h: GEOMETRY.qr.h };
+const PLAN_OBSTACLES = [...GEOMETRY.blocks, GEOMETRY.temporary, GEOMETRY.rough, RAW_ZONE, QR_ZONE];
+const GRID = {
+  n: 5,
+  x: [350, 775, 1200, 1625, 2050],
+  y: [350, 775, 1200, 1625, 2050],
+  xy(i, j) { return { x: this.x[i], y: this.y[j] }; },
+  blocked(i, j) {
+    const p = this.xy(i, j);
+    return PLAN_OBSTACLES.some((b) =>
+      p.x - CAR_CLEAR.halfX < b.x + b.w && p.x + CAR_CLEAR.halfX > b.x &&
+      p.y - CAR_CLEAR.halfY < b.y + b.h && p.y + CAR_CLEAR.halfY > b.y);
+  },
+  safePoints: [[0, 2], [2, 4], [4, 0], [4, 4], [2, 0], [4, 2]],
+  safe(i, j) { return this.safePoints.some(([a, b]) => a === i && b === j); },
+};
+const GRID_COLOR = "#e02020";
+const SAFE_COLOR = "#9b30ff";
+const CUT_COLOR = "#585858";
+const OBSTACLE_RADIUS = 25;
+const GRID_EDGES = (() => {
+  const out = [];
+  for (let j = 0; j < GRID.n; j++) {
+    for (let i = 0; i < GRID.n; i++) {
+      if (GRID.blocked(i, j)) continue;
+      for (const [di, dj] of [[1, 0], [0, 1]]) {
+        const i2 = i + di, j2 = j + dj;
+        if (i2 >= GRID.n || j2 >= GRID.n || GRID.blocked(i2, j2)) continue;
+        out.push({ i1: i, j1: j, i2, j2, a: GRID.xy(i, j), b: GRID.xy(i2, j2) });
+      }
+    }
+  }
+  return out;
+})();
+const GRID_ADJ = new Map();
+for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) GRID_ADJ.set(i + "," + j, []);
+GRID_EDGES.forEach((e, idx) => {
+  GRID_ADJ.get(e.i1 + "," + e.j1).push([e.i2 + "," + e.j2, idx]);
+  GRID_ADJ.get(e.i2 + "," + e.j2).push([e.i1 + "," + e.j1, idx]);
+});
+const OBSTACLE_FORBIDDEN = [
+  ...GEOMETRY.blocks, GEOMETRY.temporary, GEOMETRY.rough, ...GEOMETRY.starts, RAW_ZONE, QR_ZONE,
+];
+const TASK_NEED = ["4,2", "2,0", "2,4", "0,2"];
+const TASK_SEQUENCE = ["4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2"];
+const NODE_NAME = {
+  "4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
+  "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区",
+};
+const EDGE_MM = 425;
+const DOCK = {
+  "4,0": { x: 2250, y: 150, heading: 180 },
+  "4,4": { x: 2250, y: 2250, heading: 180 },
+};
+const SIM_SPEED = 500; // 模拟平移速度 mm/s（仅本地预演）
+
+let obstacles = [];
+let blockedNodes = new Set();
+let cutEdges = new Set();
+let startChoice = "4,0";
+let route = [];
+let routeStart = null;
+let routeMarks = new Map();   // 路线下标 → 任务点名（前 7 个任务点，不含"回起点"）
+let exec = null;              // buildExec() 结果（points/legs/whole/dock）
+let execCursor = 0;           // 逐段下发进度
+let dispatching = false;      // 实车下发进行中（禁重复点）
+let ghost = null;             // 本地模拟预演车 {x,y,heading,active,seg,p,last}
+let showPlan = true;
+
+function nodeXY(key) { const [i, j] = key.split(",").map(Number); return GRID.xy(i, j); }
+function zoneOf(startKey) { return startKey === "4,4" ? 2 : 1; }
+
+function randomObstaclePosition() {
+  for (let guard = 0; guard < 2000; guard++) {
+    const x = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
+    const y = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
+    const bad = OBSTACLE_FORBIDDEN.some((r) =>
+      x > r.x - OBSTACLE_RADIUS && x < r.x + r.w + OBSTACLE_RADIUS &&
+      y > r.y - OBSTACLE_RADIUS && y < r.y + r.h + OBSTACLE_RADIUS) || blocksSafePoint(x, y);
+    if (!bad) return { x, y };
+  }
+  return { x: 1200, y: 1200 };
+}
+function blocksSafePoint(x, y) {
+  const hx = CAR_CLEAR.halfX, hy = CAR_CLEAR.halfY, r = OBSTACLE_RADIUS;
+  for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) {
+    if (!GRID.safe(i, j)) continue;
+    const p = GRID.xy(i, j);
+    const dx = Math.max(Math.abs(x - p.x) - hx, 0), dy = Math.max(Math.abs(y - p.y) - hy, 0);
+    if (dx * dx + dy * dy <= r * r) return true;
+  }
+  return false;
+}
+function taskFeasible() {
+  if (blockedNodes.has(startChoice)) return false;
+  const seen = new Set([startChoice]), queue = [startChoice];
+  while (queue.length) {
+    const u = queue.pop();
+    for (const [v, idx] of GRID_ADJ.get(u)) {
+      if (blockedNodes.has(v) || cutEdges.has(idx) || seen.has(v)) continue;
+      seen.add(v); queue.push(v);
+    }
+  }
+  return TASK_NEED.every((n) => seen.has(n));
+}
+function computeObstacleEffect() {
+  blockedNodes = new Set(); cutEdges = new Set();
+  const hx = CAR_CLEAR.halfX, hy = CAR_CLEAR.halfY, r = OBSTACLE_RADIUS;
+  for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) {
+    if (GRID.blocked(i, j)) continue;
+    const p = GRID.xy(i, j);
+    for (const o of obstacles) {
+      const dx = Math.max(Math.abs(o.x - p.x) - hx, 0), dy = Math.max(Math.abs(o.y - p.y) - hy, 0);
+      if (dx * dx + dy * dy <= r * r) { blockedNodes.add(i + "," + j); break; }
+    }
+  }
+  GRID_EDGES.forEach((e, idx) => {
+    const horiz = e.a.y === e.b.y;
+    const lo = horiz ? Math.min(e.a.x, e.b.x) : Math.min(e.a.y, e.b.y);
+    const hi = horiz ? Math.max(e.a.x, e.b.x) : Math.max(e.a.y, e.b.y);
+    const line = horiz ? e.a.y : e.a.x;
+    for (const o of obstacles) {
+      const along = horiz ? o.x : o.y;
+      const perp = Math.abs((horiz ? o.y : o.x) - line);
+      if (perp <= hy + r && along >= lo - hx - r && along <= hi + hx + r) { cutEdges.add(idx); break; }
+    }
+  });
+}
+function shortestPath(from, to) {
+  const prev = new Map([[from, null]]), queue = [from];
+  while (queue.length) {
+    const u = queue.shift();
+    if (u === to) break;
+    for (const [v, idx] of GRID_ADJ.get(u)) {
+      if (prev.has(v) || blockedNodes.has(v) || cutEdges.has(idx)) continue;
+      prev.set(v, u); queue.push(v);
+    }
+  }
+  if (!prev.has(to)) return null;
+  const path = [];
+  for (let cur = to; cur !== null; cur = prev.get(cur)) path.unshift(cur);
+  return path;
+}
+function planRoute() {
+  route = []; routeStart = null; routeMarks = new Map();
+  if (blockedNodes.has(startChoice)) return;
+  const targets = [startChoice, ...TASK_SEQUENCE, startChoice];
+  const full = [startChoice];
+  for (let k = 1; k < targets.length; k++) {
+    const leg = shortestPath(full[full.length - 1], targets[k]);
+    if (!leg) return;
+    for (let m = 1; m < leg.length; m++) full.push(leg[m]);
+    if (k < targets.length - 1) routeMarks.set(full.length - 1, NODE_NAME[targets[k]]);
+  }
+  route = full; routeStart = startChoice;
+}
+function routeText() {
+  if (!route.length) return "路径：无可行路径（必达点被切断）";
+  const seq = [routeStart, ...TASK_SEQUENCE, routeStart].map((k) => NODE_NAME[k] || k);
+  const steps = route.length - 1;
+  return "路径：" + seq.join("→") + "　" + steps + " 步 ≈ " + (steps * EDGE_MM / 1000).toFixed(2) + " m";
+}
+// 执行/预演点：起点 dock → L 形入位角 → 各位点 → L 形出位角 → dock。
+// 每个任务点标 mark，据此切成 8 段（7 个任务点 + 回启停区）。
+function buildExec() {
+  if (!route.length || !routeStart) return null;
+  const dock = DOCK[routeStart];
+  const inner = route.map(nodeXY);
+  const raw = [{ x: dock.x, y: dock.y, mark: null }];
+  raw.push({ x: inner[0].x, y: dock.y, mark: null });
+  inner.forEach((p, r) => raw.push({ x: p.x, y: p.y, mark: routeMarks.get(r) || null }));
+  raw.push({ x: inner[inner.length - 1].x, y: dock.y, mark: null });
+  raw.push({ x: dock.x, y: dock.y, mark: "回启停区" });
+  const clean = [];
+  for (const p of raw) {
+    const last = clean[clean.length - 1];
+    if (last && last.x === p.x && last.y === p.y) { if (p.mark) last.mark = p.mark; continue; }
+    clean.push({ ...p });
+  }
+  const legs = [];
+  let cur = [];
+  for (let i = 1; i < clean.length; i++) {
+    cur.push({ x: clean[i].x, y: clean[i].y });
+    if (clean[i].mark) { legs.push({ label: clean[i].mark, steps: cur }); cur = []; }
+  }
+  if (cur.length) legs.push({ label: "补余", steps: cur });
+  const whole = clean.slice(1).map((p) => ({ x: p.x, y: p.y }));
+  return { points: clean, legs, whole, dock };
+}
+
+function drawGridNodes() {
+  if (!showPlan) return;
+  const n = GRID.n;
+  ctx.save();
+  ctx.setLineDash([8, 6]);
+  for (const cut of [false, true]) {
+    ctx.beginPath();
+    GRID_EDGES.forEach((e, idx) => {
+      if (cutEdges.has(idx) !== cut) return;
+      ctx.moveTo(mapX(e.a.x), mapY(e.a.y)); ctx.lineTo(mapX(e.b.x), mapY(e.b.y));
+    });
+    ctx.strokeStyle = cut ? CUT_COLOR : GRID_COLOR;
+    ctx.lineWidth = cut ? 3 : 1.5;
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    if (GRID.blocked(i, j)) continue;
+    const p = GRID.xy(i, j), px = mapX(p.x), py = mapY(p.y);
+    const dead = blockedNodes.has(i + "," + j), safe = GRID.safe(i, j);
+    ctx.fillStyle = dead ? CUT_COLOR : GRID_COLOR;
+    ctx.beginPath(); ctx.arc(px, py, safe ? 9.5 : 7, 0, Math.PI * 2); ctx.fill();
+    if (safe) { ctx.strokeStyle = dead ? CUT_COLOR : SAFE_COLOR; ctx.lineWidth = 3; ctx.stroke(); }
+  }
+  ctx.lineWidth = 3;
+  const arm = 11;
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    if (!GRID.blocked(i, j)) continue;
+    const p = GRID.xy(i, j), px = mapX(p.x), py = mapY(p.y);
+    ctx.strokeStyle = CUT_COLOR;
+    ctx.beginPath();
+    ctx.moveTo(px - arm, py - arm); ctx.lineTo(px + arm, py + arm);
+    ctx.moveTo(px + arm, py - arm); ctx.lineTo(px - arm, py + arm);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawObstacles() {
+  if (!showPlan) return;
+  ctx.save();
+  ctx.fillStyle = "#000";
+  for (const o of obstacles) {
+    ctx.beginPath(); ctx.arc(mapX(o.x), mapY(o.y), mmSize(OBSTACLE_RADIUS), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawRoute() {
+  if (!showPlan || route.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = "#0aa2ff";
+  ctx.lineWidth = 5; ctx.lineJoin = "round"; ctx.lineCap = "round";
+  ctx.beginPath();
+  route.forEach((key, k) => {
+    const p = nodeXY(key);
+    if (k === 0) ctx.moveTo(mapX(p.x), mapY(p.y)); else ctx.lineTo(mapX(p.x), mapY(p.y));
+  });
+  ctx.stroke();
+  ctx.fillStyle = "#0aa2ff";
+  for (const key of new Set(TASK_SEQUENCE)) {
+    const p = nodeXY(key);
+    ctx.beginPath(); ctx.arc(mapX(p.x), mapY(p.y), 5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawGhost() {
+  if (!ghost || !ghost.active) return;
+  const px = mapX(ghost.x), py = mapY(ghost.y);
+  const length = mmSize(ROBOT.length), width = mmSize(ROBOT.width);
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(ghost.heading * Math.PI / 180);
+  ctx.fillStyle = "rgba(10, 162, 255, 0.28)";
+  ctx.strokeStyle = "#0aa2ff";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 4]);
+  ctx.fillRect(-length / 2, -width / 2, length, width);
+  ctx.strokeRect(-length / 2, -width / 2, length, width);
+  ctx.restore();
+}
+
+// 本地模拟预演：沿执行点纯平移（车头恒 180°，与实车策略 A 一致）
+let simPts = [];
+function startSim() {
+  exec = buildExec(); execCursor = 0;
+  if (!exec || exec.points.length < 2) { document.getElementById("planMsg").textContent = "无可行路径，先摆障碍/换发车区"; return; }
+  simPts = exec.points;
+  ghost = { x: exec.dock.x, y: exec.dock.y, heading: 180, active: true, seg: 0, p: 0, last: performance.now() };
+  document.getElementById("simBtn").textContent = "停止模拟";
+  document.getElementById("planMsg").textContent = "模拟运行中（本地预演，不动实车）…";
+}
+function stopSim() {
+  ghost = null;
+  document.getElementById("simBtn").textContent = "模拟运行";
+}
+function advanceSim(now) {
+  if (!ghost || !ghost.active) return;
+  let budget = Math.min((now - ghost.last) / 1000, 0.1) * SIM_SPEED;
+  ghost.last = now;
+  while (budget > 0 && ghost.seg + 1 < simPts.length) {
+    const a = simPts[ghost.seg], b = simPts[ghost.seg + 1];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len <= 0) { ghost.seg++; ghost.p = 0; continue; }
+    const remain = len - ghost.p;
+    if (budget >= remain) { ghost.x = b.x; ghost.y = b.y; ghost.seg++; ghost.p = 0; budget -= remain; }
+    else { ghost.p += budget; const t = ghost.p / len; ghost.x = a.x + (b.x - a.x) * t; ghost.y = a.y + (b.y - a.y) * t; budget = 0; }
+  }
+  if (ghost.seg + 1 >= simPts.length) { stopSim(); document.getElementById("planMsg").textContent = "模拟运行结束"; }
+}
+
+// 障碍/发车区变化 → 重算 → 重规划 → 重建执行 → 刷读数
+function planRefresh() {
+  stopSim();
+  computeObstacleEffect();
+  planRoute();
+  exec = buildExec();
+  execCursor = 0;
+  document.getElementById("obsInfo").textContent =
+    "障碍 " + obstacles.length + " · 封点 " + blockedNodes.size + " · 断路 " + cutEdges.size;
+  document.getElementById("routeInfo").textContent = routeText();
+}
+function placeObstacles() {
+  const n = Number(document.getElementById("obsCount").value);
+  obstacles = [];
+  if (n > 0) {
+    for (let attempt = 0; attempt < 400; attempt++) {
+      obstacles = [];
+      for (let i = 0; i < n; i++) obstacles.push(randomObstaclePosition());
+      computeObstacleEffect();
+      if (taskFeasible()) break;
+    }
+  }
+  planRefresh();
+}
+
+// ── 下发到实车（会真的动）：策略 A 全程 180° 纯平移 → steps 只含 move ──
+async function runSteps(pts, withReset) {
+  const steps = pts.map((p) => ({ move: [Math.round(p.x), Math.round(p.y)] }));
+  const body = withReset ? { zone: zoneOf(routeStart), steps } : { reset: false, steps };
+  const r = await fetch(API + "/run", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  return { status: r.status, result: await r.json() };
+}
+function planMsg(t) { document.getElementById("planMsg").textContent = t; }
+async function dispatchWhole() {
+  if (dispatching) return;
+  exec = buildExec();
+  if (!exec || !exec.whole.length) { planMsg("无可行路径"); return; }
+  const zone = zoneOf(routeStart);
+  if (!confirm("整条下发：实车会从启停区" + zone + "（车头须朝西 180°）沿规划路径纯平移跑完整趟（" +
+    exec.whole.length + " 个平移点）。确认车已摆正、周围无人？")) return;
+  dispatching = true; planMsg("整条下发中…（一次 /run，实车运动，可点停止打断）");
+  try {
+    const { status, result } = await runSteps(exec.whole, true);
+    planMsg(result.ok ? "整条完成：" + result.steps.length + " 步，用时 " + result.elapsed_s + "s"
+      : "中止：" + (result.error || ("HTTP " + status)));
+    execCursor = exec.legs.length;
+  } catch (e) { planMsg("下发失败：" + e); }
+  dispatching = false;
+}
+async function dispatchNextLeg() {
+  if (dispatching) return;
+  exec = buildExec();
+  if (!exec || !exec.legs.length) { planMsg("无可行路径"); return; }
+  if (execCursor >= exec.legs.length) { planMsg("已到最后一段（回启停区）。重规划后可重新开始"); return; }
+  const leg = exec.legs[execCursor];
+  const withReset = execCursor === 0;
+  const zone = zoneOf(routeStart);
+  const tip = withReset
+    ? "第 1 段会先重置标定到启停区" + zone + "（车头须朝西 180°）再走到【" + leg.label + "】。"
+    : "续跑到【" + leg.label + "】（不重置，从当前位姿继续）。";
+  if (!confirm(tip + "共 " + leg.steps.length + " 个平移点。确认？")) return;
+  dispatching = true; planMsg("下发第 " + (execCursor + 1) + "/" + exec.legs.length + " 段【" + leg.label + "】…");
+  try {
+    const { status, result } = await runSteps(leg.steps, withReset);
+    if (result.ok) { execCursor++; planMsg("到达【" + leg.label + "】（" + execCursor + "/" + exec.legs.length + " 段），用时 " + result.elapsed_s + "s"); }
+    else planMsg("第 " + (execCursor + 1) + " 段中止：" + (result.error || ("HTTP " + status)));
+  } catch (e) { planMsg("下发失败：" + e); }
+  dispatching = false;
+}
+async function dispatchStop() {
+  try {
+    await fetch(API + "/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    planMsg("已发送停止（POST /stop）");
+  } catch (e) { planMsg("停止失败：" + e); }
+}
+
+function planInit() {
+  document.getElementById("startZoneBtn").addEventListener("click", () => {
+    startChoice = startChoice === "4,0" ? "4,4" : "4,0";
+    document.getElementById("startZoneBtn").textContent = "发车区：" + NODE_NAME[startChoice];
+    if (obstacles.length && !taskFeasible()) { placeObstacles(); return; }
+    planRefresh();
+  });
+  document.getElementById("placeBtn").addEventListener("click", placeObstacles);
+  document.getElementById("obsCount").addEventListener("input", (e) => {
+    document.getElementById("obsCountText").textContent = e.target.value;
+    placeObstacles();
+  });
+  document.getElementById("simBtn").addEventListener("click", () => { if (ghost) stopSim(); else startSim(); });
+  document.getElementById("dispWholeBtn").addEventListener("click", dispatchWhole);
+  document.getElementById("dispLegBtn").addEventListener("click", dispatchNextLeg);
+  document.getElementById("dispStopBtn").addEventListener("click", dispatchStop);
+  document.getElementById("planToggle").addEventListener("change", (e) => { showPlan = e.target.checked; });
+  planRefresh();
+}
+
 function drawTarget() {
   if (!target) return;
   const px = mapX(target.x);
@@ -681,9 +1107,14 @@ function updateStatusText() {
   conn.className = "badge" + (car.connected ? " ok" : " err");
 }
 
-function draw() {
+function draw(now) {
   drawField();
+  drawGridNodes();
+  drawObstacles();
+  drawRoute();
+  if (ghost) advanceSim(now || performance.now());
   drawTarget();
+  drawGhost();
   drawCar();
   drawPointer();
   updateStatusText();
@@ -1041,6 +1472,7 @@ document.getElementById("gsClr").addEventListener("click", () => {
 gsRenderHist();
 gsRenderLive();
 gsSyncZoneLabel();
+planInit();
 
 setInterval(pollStatus, 500);
 requestAnimationFrame(draw);

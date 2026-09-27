@@ -56,18 +56,28 @@ def _wait_arrival(bridge, since, timeout):
     return None
 
 
-def run_sequence(bridge, zone, steps, heading_deg=None, speed=None):
-    """执行一次"重置 + 序列"。返回结果 dict（含 ok/每步记录）；参数错抛 SeqError。"""
-    try:
-        zone = int(zone)
-    except Exception:
-        raise SeqError("zone 必须是 1 或 2（启停区），得到 %r" % (zone,))
-    if zone not in params.ZONES:
-        raise SeqError("未知启停区 %r（支持 %s）" % (zone, sorted(params.ZONES)))
+def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True):
+    """执行"（可选）重置 + 序列"。返回结果 dict（含 ok/每步记录）；参数错抛 SeqError。
+
+    reset=True（默认，整条 / 逐段的第一段）：入口做 0x06 带航向重置（航向+odom），
+      把"车当前朝向"定义为 heading、位置定义为启停区中心，再逐条执行。
+    reset=False（逐段的后续段）：**不重置**，从车当前已标定的位姿续跑。用于"下一段"
+      分段下发——若每段都重置会把位姿错误地拉回启停区中心（车已经不在那儿了）。
+      前置：必须先跑过一次带重置的段（否则 MOVE_TO 会被固件"未标定"拒绝，如实回报）。
+    """
     if not isinstance(steps, (list, tuple)) or not steps:
         raise SeqError('steps 必须是非空数组，如 [{"turn":90},{"move":[2250,550]}]')
 
-    base = params.ZONES[zone]
+    base = None
+    if reset:
+        try:
+            zone = int(zone)
+        except Exception:
+            raise SeqError("zone 必须是 1 或 2（启停区），得到 %r" % (zone,))
+        if zone not in params.ZONES:
+            raise SeqError("未知启停区 %r（支持 %s）" % (zone, sorted(params.ZONES)))
+        base = params.ZONES[zone]
+
     heading = (params.RUN_DEFAULT_HEADING_DEG if heading_deg is None
                else float(heading_deg))
     default_speed = (params.DEFAULT_SPEED_MM_S if speed is None else int(speed))
@@ -77,24 +87,34 @@ def run_sequence(bridge, zone, steps, heading_deg=None, speed=None):
     t_all = time.time()
 
     try:
-        # ── 1) 入口重置：航向 + odom（这是本接口存在的理由）──
-        _send(bridge, "CALIBRATE(zone%d)" % zone,
-              protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))))
-        time.sleep(params.SEQ_RESET_WAIT_S)
-        snap = bridge.snapshot()
-        herr = _norm180(snap["heading_deg"] - heading)
-        res["reset"] = {
-            "zone_x": base["x"], "zone_y": base["y"], "heading_deg": heading,
-            "readback": {"x": snap["x"], "y": snap["y"],
-                         "heading_deg": snap["heading_deg"], "calibrated": snap["calibrated"]},
-            "heading_err_deg": round(herr, 3),
-        }
-        if abs(herr) > params.SEQ_RESET_TOL_DEG:
-            res["error"] = ("重置后航向回读 %.2f° 与期望 %.2f° 相差 %.2f°（容差 %.1f°），"
-                            "中止序列" % (snap["heading_deg"], heading, herr,
-                                        params.SEQ_RESET_TOL_DEG))
-            res["elapsed_s"] = round(time.time() - t_all, 2)
-            return res
+        # ── 1) 入口重置：航向 + odom（这是本接口存在的理由；reset=False 时跳过）──
+        if reset:
+            _send(bridge, "CALIBRATE(zone%d)" % zone,
+                  protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))))
+            time.sleep(params.SEQ_RESET_WAIT_S)
+            snap = bridge.snapshot()
+            herr = _norm180(snap["heading_deg"] - heading)
+            res["reset"] = {
+                "zone_x": base["x"], "zone_y": base["y"], "heading_deg": heading,
+                "readback": {"x": snap["x"], "y": snap["y"],
+                             "heading_deg": snap["heading_deg"], "calibrated": snap["calibrated"]},
+                "heading_err_deg": round(herr, 3),
+            }
+            if abs(herr) > params.SEQ_RESET_TOL_DEG:
+                res["error"] = ("重置后航向回读 %.2f° 与期望 %.2f° 相差 %.2f°（容差 %.1f°），"
+                                "中止序列" % (snap["heading_deg"], heading, herr,
+                                            params.SEQ_RESET_TOL_DEG))
+                res["elapsed_s"] = round(time.time() - t_all, 2)
+                return res
+        else:
+            snap = bridge.snapshot()
+            res["reset"] = {"skipped": True, "readback": {
+                "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
+                "calibrated": snap["calibrated"]}}
+            if not snap.get("calibrated"):
+                res["error"] = "reset=False 但底盘未标定：先跑一次带重置的段再续跑"
+                res["elapsed_s"] = round(time.time() - t_all, 2)
+                return res
 
         # ── 2) 逐条执行（原样下发，等 ARRIVED）──
         for i, st in enumerate(steps, 1):

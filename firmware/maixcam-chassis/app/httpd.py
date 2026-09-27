@@ -202,18 +202,22 @@ def make_server(bridge, panel, flash=None):
                 # 标定序列：入口重置 + 顺序执行（内核见 app/sequence.py）。
                 # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
                 # 调用方请给足超时；中途可用 POST /stop 打断（序列会因等不到到位而中止）。
+                # reset=False（默认 True）：不重置、从当前已标定位姿续跑——逐段下发用
+                # （分段规划路径时每段单独下发，不能每段都把位姿拉回启停区中心）。
+                reset = bool(body.get("reset", True))
                 try:
-                    zone = body["zone"]
                     steps = body["steps"]
+                    zone = body["zone"] if reset else body.get("zone")
                 except Exception:
                     self._json({"ok": False,
                                 "error": 'bad body: {"zone":1|2,"steps":[{"turn":90},'
-                                         '{"move":[tx,ty]}]}'}, 400)
+                                         '{"move":[tx,ty]}],"reset":true}'}, 400)
                     return
                 try:
                     result = sequence.run_sequence(
                         bridge, zone, steps,
-                        heading_deg=body.get("heading_deg"), speed=body.get("speed"))
+                        heading_deg=body.get("heading_deg"), speed=body.get("speed"),
+                        reset=reset)
                 except sequence.SeqError as exc:
                     self._json({"ok": False, "error": str(exc)}, 400)
                     return
