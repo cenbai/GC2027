@@ -9,11 +9,16 @@
 
 跑圈前后位姿状态不变 —— 由三层保证：
   1) /run 入口自动重置（航向+odom）：起点被明确定义为"启停区中心 + 发车朝向 180°"；
-  2) 路径闭环：4 条等长边首尾相接 + 末步恢复到初始朝向 → 终点 = 起点；
+  2) 路径闭环：4 条等长边首尾相接 + 4 个 90° 转角（第 4 个转角把航向带回 180°）
+     → 终点 = 起点（位置 + 航向）；
   3) 脚本跑完做闭合校验（位置/航向），超阈值判 FAIL 并如实报告。
 
-方向自动选：两个候选（先转 270 走 -y / 先转 90 走 +y）中，挑"四条边全部落在场地内
-（留 MARGIN 余量）"的那一个，防止跑出场外。
+步序固定为 [走, 转] × 4 = 4 走 + 4 转，且每个转角都是 90°：起点就在方框顶点上、
+车头朝向本身就是首边方向（西），所以第一步是"走"而不是"转"——不需要多余的
+摆正动作，也不需要末步回正动作。
+
+方向自动选：首边固定朝西，两个候选是"4 个转角都 -90°（方框朝南铺开）"与
+"4 个转角都 +90°（方框朝北铺开）"，挑"四条边全部落在场地内（留 MARGIN 余量）"的那个。
 """
 import argparse
 import json
@@ -39,38 +44,50 @@ def norm180(a):
     return (a + 180.0) % 360.0 - 180.0
 
 
+def norm360(a):
+    return a % 360.0
+
+
 def in_field(p):
     return MARGIN <= p[0] <= FIELD - MARGIN and MARGIN <= p[1] <= FIELD - MARGIN
 
 
 def build_square(zone, side):
-    """返回 (steps, waypoints, 选中说明, 被否候选)。steps 即 POST /run 的 steps。"""
+    """返回 (steps, waypoints, 选中说明, 被否候选)。steps 即 POST /run 的 steps。
+
+    口字形 = 4 条边（move）+ 4 个 90° 转角（turn），步序 [走, 转] × 4：
+      首边 = 发车朝向（180°，朝西）→ 第一步直接走，先不转；
+      每到一个顶点转 dstep(±90°)，第 4 个转角把航向带回 180° → 终点 = 起点。
+    """
     x0, y0 = ZONES[zone]
     start = (float(x0), float(y0))
     cands = []
-    for first, dstep, name in ((270.0, -90.0, "先转270(边朝-y)"),
-                               (90.0, 90.0, "先转90(边朝+y)")):
-        heads = [first + dstep * i for i in range(4)]
+    for dstep, name in ((-90.0, "转角-90°(方框朝南铺开)"),
+                        (90.0, "转角+90°(方框朝北铺开)")):
+        heads = [norm360(HEADING0 + dstep * i) for i in range(4)]
         pts = [start]
         cur = start
         for h in heads:
             cur = (cur[0] + math.cos(math.radians(h)) * side,
                    cur[1] + math.sin(math.radians(h)) * side)
             pts.append((round(cur[0], 3), round(cur[1], 3)))
-        cands.append({"first": first, "name": name, "heads": heads,
+        # 自检：四条边朝向必须两两相差 ±90°（口字形的定义，防以后改坏）
+        for a, b in zip(heads, heads[1:] + heads[:1]):
+            d = norm180(b - a)
+            if abs(abs(d) - 90.0) > 1e-9:
+                raise SystemExit("内部错误：转角不是 90°（%r -> %r）" % (a, b))
+        cands.append({"dstep": dstep, "name": name, "heads": heads,
                       "waypoints": pts, "in_field": all(in_field(p) for p in pts)})
     valid = [c for c in cands if c["in_field"]]
     if not valid:
         raise SystemExit("两个方向都会出界，拒绝生成路径："
                          + repr([(c["name"], c["waypoints"]) for c in cands]))
     c = valid[0]
-    steps = [{"turn": c["first"]}]
-    for i, h in enumerate(c["heads"]):
+    steps = []
+    for i in range(4):
         wp = c["waypoints"][i + 1]
-        steps.append({"move": [int(round(wp[0])), int(round(wp[1]))]})
-        if i < 3:
-            steps.append({"turn": c["heads"][i + 1]})
-    steps.append({"turn": HEADING0})        # 末步恢复初始朝向
+        steps.append({"move": [int(round(wp[0])), int(round(wp[1]))]})   # 第 i+1 条边
+        steps.append({"turn": c["heads"][(i + 1) % 4]})                  # 该顶点转角
     return steps, c["waypoints"], c["name"], [x for x in cands if not x["in_field"]]
 
 
@@ -92,7 +109,8 @@ def main():
     global API
     ap = argparse.ArgumentParser(description="口字形单圈（走 POST /run 标定接口）")
     ap.add_argument("zone", type=int, help="小车当前所在启停区：1 或 2（必填）")
-    ap.add_argument("--side", type=int, default=400, help="方框边长 mm（默认 400）")
+    ap.add_argument("--side", type=int, default=400,
+                    help="方框边长 mm（默认 400；全场地口字形约 2100）")
     ap.add_argument("--host", default=DEFAULT_HOST, help="桥地址（默认 %s）" % DEFAULT_HOST)
     ap.add_argument("--dry", action="store_true", help="只自检，不发命令")
     a = ap.parse_args()
@@ -100,11 +118,16 @@ def main():
 
     if a.zone not in ZONES:
         raise SystemExit("启停区只能是 1 或 2，得到 %r" % a.zone)
-    if a.side <= 0 or a.side > 800:
-        raise SystemExit("边长需在 1~800mm（默认 400）")
+    if a.side <= 0 or a.side > 2200:
+        raise SystemExit("边长需在 1~2200mm（默认 400；全场地口字形约 2100）")
 
     steps, wps, name, rejected = build_square(a.zone, a.side)
     x0, y0 = ZONES[a.zone]
+    n_move = sum(1 for s in steps if "move" in s)
+    n_turn = sum(1 for s in steps if "turn" in s)
+    if n_move != 4 or n_turn != 4:
+        raise SystemExit("步序不是 4 走 4 转（得到 %d 走 %d 转），拒绝执行"
+                         % (n_move, n_turn))
     print("口字形: 启停区%d 起点=(%d,%d) 发车朝向=%.0f° 边长=%dmm" % (
         a.zone, x0, y0, HEADING0, a.side))
     print("方向: %s   （被否: %s）" % (name, [r["name"] + repr(r["waypoints"]) for r in rejected]))
@@ -116,6 +139,7 @@ def main():
         wps[-1][0] - wps[0][0], wps[-1][1] - wps[0][1], "闭合" if closed else "不闭合!"))
     print("边界自检: 全部余量>=%.0fmm %s" % (
         MARGIN, "通过" if all(in_field(p) for p in wps) else "失败"))
+    print("步序: %d 走 + %d 转（口字形 = 4 条边 + 4 个 90° 转角）" % (n_move, n_turn))
     print("steps(%d): %s" % (len(steps), steps))
     if not closed:
         raise SystemExit("路径不自闭环，拒绝执行")
