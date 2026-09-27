@@ -270,7 +270,7 @@ def make_server(bridge, panel, flash=None):
                             raise ValueError("缺 %s（固件还没回读过当前值）" % key)
                 except Exception as exc:
                     self._json({"ok": False,
-                                "error": 'bad body: {"cw":1.0073,"ccw":0.9984,"coarse":2.62}：%s' % exc}, 400)
+                                "error": 'bad body: {"cw":0.9904,"ccw":0.9600,"coarse":2.62}：%s' % exc}, 400)
                     return
                 payload = protocol.pack_set_gyro_scale(vals["cw"], vals["ccw"], vals["coarse"])
                 name = "SET_GYRO_SCALE(%.4f/%.4f/%.4f)" % (vals["cw"], vals["ccw"], vals["coarse"])
