@@ -19,7 +19,7 @@
 | `firmware/maixcam-chassis/` | **底盘调试桥 app**（标准 MaixCAM app：`app.yaml`+`main.py`+`app/`＝屏幕调试面板 + HTTP :8080 ↔ ESP32 串口 + `app/flash.py` 桥内 esptool 烧录）+ `web/index.html`（地图 UI，本地打开）+ `deploy.py` + `tests/`（维护态回归测试） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`（SSH 推码/跑码）、`maixcam-esp-flash`（烧录 ESP32）、`zdt-motor`、`can-nalyst-ii` | |
-| `script/` | 实机测试脚本（已定案，随仓库交付） | `rotate_complex.py` 复杂转向回归（CW2+CCW2+CW1）、`rotate_cw.py` 纯顺时针 N 圈（标度验证） |
+| `script/` | 实机测试脚本（已定案，随仓库交付） | `square_lap.py` 口字形单圈（**走 `POST /run` 标定接口**，启停区为必填参数，自动校验路径闭环/场内）、`rotate_complex.py` 复杂转向回归（CW2+CCW2+CW1）、`rotate_cw.py` 纯顺时针 N 圈（标度验证） |
 | `temp/` | 项目缓存：临时脚本/测试/截图（git 忽略，不入库） | |
 
 ## 核心架构事实（红线，别搞错）
