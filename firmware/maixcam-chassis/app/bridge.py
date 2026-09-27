@@ -319,6 +319,11 @@ class Bridge:
                     self.log("命令 %s 被 ESP32 拒绝（ACK=0）" % name)
             return True, status is not None, status
 
+    def last_arrived(self):
+        """最近一次 ARRIVED 事件的副本（标定序列用它判"是否出现新的到位"）。"""
+        with self._lock:
+            return dict(self.arrived) if self.arrived else None
+
     # ── 快照 ──────────────────────────────────────────────
     def snapshot(self):
         """一次性读走当前状态（含派生字段：帧龄、connected、运行时长）。"""

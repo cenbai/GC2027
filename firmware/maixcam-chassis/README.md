@@ -54,6 +54,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
+| POST | `/run` | **标定序列（推荐入口）**：`{"zone":1\|2, "steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}], "heading_deg"?:deg}`。入口先发一次**带航向 0x06 重置【航向 + odom】**，再逐条原样执行 steps、每条等到位；任一步失败即中止。见下"标定序列" |
 | POST | `/calibrate` | `{"x":mm,"y":mm,"heading_deg":deg}` → 0x06 带航向：位置 + **就地重定义航向零点**。缺 `heading_deg` 时只播位置，响应里会带 `warning`（见下"标定契约"） |
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
@@ -122,6 +123,50 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 - **MaixVision 连接会停掉 launcher 当前 app**（实测收到 SIGINT），要桥常驻就别在运行时连 MaixVision；
   验证界面用 `deploy.py --shot`，不需要连 IDE。
 - 命令被 `_cmd_lock` 串行化：同一时刻只有一条命令在等 ACK，避免 `/move` 与 `/turn` 并发互抢应答。
+
+## 标定序列 `POST /run`（做移动/转向试验的唯一正确入口）
+
+**为什么有它**：绝对航向命令（`/turn` `/move`）的正确性完全依赖"标定基准 = 车的物理位姿"。
+实测反复出问题（首次转向 94°、绝对角整体偏 3~4°、看着"到位"却对不上），根因都是
+**没重置 / 基准陈旧**——开机锚定后，静止约 20 分钟基准可自行漂 8°。把"重置"收进接口
+本身，调用方就不需要记得做。
+
+语义（只做这些，不做多余的事）：
+
+1. 入口先发 **一次** 带航向的 `0x06 CALIBRATE(启停区中心, heading)` —— 航向 + odom 一起重定义；
+2. 回读 `/status` 校验航向 ≈ 期望（超容差就中止，**绝不带着坏基准跑**）；
+3. 逐条执行 `steps`：**原样下发**，不量化、不改向、不插值、不加动作；每条等 ESP32 的
+   `ARRIVED` 再发下一条；
+4. 任一步失败或看门狗（`reason=2`）→ **立即中止**并如实回报（不继续跑剩下的）。
+
+请求：
+
+```json
+POST /run
+{
+  "zone": 1,                                  // 必填：1=启停区1(2250,150)  2=启停区2(2250,2250)
+  "heading_deg": 180,                         // 可选：默认 180（车头朝西）。按车的实际摆放传
+  "speed": 250,                               // 可选：move 默认速度
+  "steps": [ {"turn": 90}, {"move": [2250, 550]}, {"turn": 180} ]
+}
+```
+
+响应（失败时 HTTP 409，参数错 400）：
+
+```json
+{"ok": true, "zone": 1,
+ "reset": {"zone_x":2250,"zone_y":150,"heading_deg":180.0,
+           "readback": {...}, "heading_err_deg": 0.0},
+ "steps": [{"i":1,"kind":"turn","target":90.0,"heading_deg":90.02,"err_deg":0.02,
+            "reason":1,"dt_s":4.9}, ...],
+ "elapsed_s": 45.2}
+```
+
+- `zone` 只决定**坐标**；`heading_deg` 是"车怎么摆"的属性、与哪个区无关（默认 180=朝西）。
+- **边界（软件无法自查）**：车的**物理摆放**。重置的语义是"把车当前朝向定义为 heading"——
+  摆错了就是定义错了。放车前先确认车在区内、车头朝西（或用 `heading_deg` 传真实朝向）。
+- 长序列会占用该 HTTP 请求（`ThreadingHTTPServer`，其它接口不受影响）：调用方给足超时；
+  中途 `POST /stop` 可打断（序列会因等不到到位而中止）。
 
 ## 标定契约（改行为/写脚本前必读）
 

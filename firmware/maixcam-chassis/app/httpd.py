@@ -10,6 +10,10 @@
   POST /move      {tx,ty[,speed]}
   POST /turn      {heading_deg}
   POST /stop                        → 0x02 停机（清队列，不发 ARRIVED）
+  POST /run       {zone, steps[]}   → 标定序列：入口先重置【航向+odom】(带航向 0x06)，
+                                      再按序原样执行 steps 里的 turn/move，每条等到位；
+                                      任一步失败即中止。zone=1|2 必填（坐标见 params.ZONES），
+                                      heading_deg 可选（默认 180=车头朝西，按实际摆放传）
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
   POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
@@ -26,7 +30,7 @@ import json
 import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import params, protocol
+from . import params, protocol, sequence
 
 
 def make_server(bridge, panel, flash=None):
@@ -126,6 +130,7 @@ def make_server(bridge, panel, flash=None):
                             "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
+                                          "POST /run",
                                           "POST /calibrate", "POST /move",
                                           "POST /turn", "POST /stop",
                                           "POST /imu_calib",
@@ -191,6 +196,28 @@ def make_server(bridge, panel, flash=None):
             body = self._body()
             if body is None:
                 self._json({"error": "bad JSON body"}, 400)
+                return
+
+            if self.path.startswith("/run"):
+                # 标定序列：入口重置 + 顺序执行（内核见 app/sequence.py）。
+                # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
+                # 调用方请给足超时；中途可用 POST /stop 打断（序列会因等不到到位而中止）。
+                try:
+                    zone = body["zone"]
+                    steps = body["steps"]
+                except Exception:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"zone":1|2,"steps":[{"turn":90},'
+                                         '{"move":[tx,ty]}]}'}, 400)
+                    return
+                try:
+                    result = sequence.run_sequence(
+                        bridge, zone, steps,
+                        heading_deg=body.get("heading_deg"), speed=body.get("speed"))
+                except sequence.SeqError as exc:
+                    self._json({"ok": False, "error": str(exc)}, 400)
+                    return
+                self._json(result, 200 if result.get("ok") else 409)
                 return
 
             if self.path.startswith("/calibrate"):

@@ -51,6 +51,7 @@ PRODUCTION_FILES = (
     "app/params.py",
     "app/protocol.py",
     "app/bridge.py",
+    "app/sequence.py",
     "app/flash.py",
     "app/httpd.py",
     "app/ui.py",
