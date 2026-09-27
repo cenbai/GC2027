@@ -200,8 +200,12 @@
           <button id="gsLapCw" type="button" title="走 POST /run {zone,steps}，4×90° 顺时针一整圈">顺时针一圈</button>
           <button id="gsLapCcw" type="button" title="走 POST /run {zone,steps}，4×90° 逆时针一整圈">逆时针一圈</button>
         </div>
+        <div class="row">
+          <button id="gsCalib" type="button" title="POST /calibrate {x,y,heading_deg:180}：把当前位置定义为启停区中心、车头定义为朝西 180°，并就地重置航向+odom 基准">重置标定→启停区2</button>
+        </div>
         <div class="row" style="font-size:12px;color:#aeb3b8">
           车在哪就选哪个区：ESP32 复位后 /status 会假绿到启停区1(2250,150)，别按地图上的小车位置判区。
+          重置标定要车头<strong>确实朝西</strong>（它把当下朝向定义成 180°），否则留固定偏角。
         </div>
         <div class="row">
           <button id="gsApply" type="button">应用标度</button>
@@ -931,11 +935,68 @@ document.getElementById("gsApply").addEventListener("click", async () => {
   }
 });
 
+function gsZone() {
+  return Number(document.getElementById("gsZone").value) || 2;
+}
+
+function gsSyncZoneLabel() {
+  document.getElementById("gsCalib").textContent = "重置标定→启停区" + gsZone();
+}
+
+// 快速重置标定：把"车此刻位置/朝向"定义成启停区中心 + 朝西 180°（0x06 三参数，
+// 同时重置航向零点与 odom 世界系基准 = POST /run 入口那次重置的等价动作）。
+async function gsCalibrateZone() {
+  const zone = gsZone();
+  const cx = 2250, cy = zone === 2 ? 2250 : 150;
+  const msg = document.getElementById("gsMsg");
+  const btn = document.getElementById("gsCalib");
+  btn.disabled = true;
+  msg.textContent = "重置中：启停区" + zone + " 中心 (" + cx + "," + cy + ")，车头=西 180°…";
+  try {
+    const response = await fetch(API + "/calibrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ x: cx, y: cy, heading_deg: 180 }),
+    });
+    const result = await response.json();
+    if (!result.ok) {
+      msg.textContent = "重置失败：" + (result.error || ("HTTP " + response.status));
+      btn.disabled = false;
+      return;
+    }
+    // 复核：运动前必须读回 yaw ≈ 180（实测翻车过的红线），读不到就说读不到
+    let yaw = null;
+    for (let i = 0; i < 6; i++) {
+      await new Promise((done) => setTimeout(done, 250));
+      try {
+        const status = await (await fetch(API + "/status")).json();
+        yaw = status.heading_deg;
+      } catch (error) { /* 桥抖一下继续试 */ }
+      if (yaw !== null && Math.abs(((yaw - 180 + 540) % 360) - 180) < 0.5) break;
+    }
+    if (yaw === null) {
+      msg.textContent = "已下发标定，但读不到 /status 复核——先别发运动命令";
+    } else {
+      const diff = ((yaw - 180 + 540) % 360) - 180;
+      msg.textContent = Math.abs(diff) < 5
+        ? "已重置到启停区" + zone + "：yaw=" + yaw.toFixed(2) + "° ✓"
+        : "已重置，但 yaw=" + yaw.toFixed(2) + "°（偏 180° 有 " + diff.toFixed(1)
+          + "°）——车头当时没正对西，这次标定会带固定偏角";
+    }
+  } catch (error) {
+    msg.textContent = "重置标定请求失败：" + error;
+  }
+  btn.disabled = false;
+}
+
+document.getElementById("gsCalib").addEventListener("click", gsCalibrateZone);
+document.getElementById("gsZone").addEventListener("change", gsSyncZoneLabel);
+
 async function gsLap(direction) {
   const msg = document.getElementById("gsMsg");
   // 走 POST /run：入口做带航向重置（航向+odom），裸 /turn 拼序列会整体偏。
   // 区必须人工选：ESP32 复位后 map 会假绿到启停区1，按 /status 的 y 判区会选错。
-  const zone = Number(document.getElementById("gsZone").value) || 2;
+  const zone = gsZone();
   const steps = direction === "cw"
     ? [{ turn: 270 }, { turn: 0 }, { turn: 90 }, { turn: 180 }]
     : [{ turn: 90 }, { turn: 0 }, { turn: 270 }, { turn: 180 }];
@@ -979,6 +1040,7 @@ document.getElementById("gsClr").addEventListener("click", () => {
 
 gsRenderHist();
 gsRenderLive();
+gsSyncZoneLabel();
 
 setInterval(pollStatus, 500);
 requestAnimationFrame(draw);
