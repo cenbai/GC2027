@@ -329,6 +329,12 @@ static void on_zdt_event(const zdt_event_t *event) {
         Serial.printf("[Z] A%u PROTOCOL_ERR=%d func=0x%02X\n",
                       event->addr, (int)event->value.protocol_error, event->function);
         break;
+    case ZDT_EVENT_U32:
+        if (event->function == 0x16) {   // 心跳保护时间回读（0=关闭）
+            Serial.printf("[Z] A%u HEARTBEAT=%lu ms\n",
+                          (unsigned)event->addr, (unsigned long)event->value.u32);
+        }
+        break;
     case ZDT_EVENT_MOTOR_STATUS:
         Serial.printf("[Z] A%u STATUS=0x%02X 使能=%d 到位=%d 堵转=%d 堵转保护=%d 过流/过温=%d\n",
                       event->addr, event->value.flags,
@@ -477,6 +483,12 @@ void loop() {
                 Serial.printf("[Z] A%u read TX FAIL\n", a);
             }
         }
+        // 心跳保护时间回读（0x16，见 [Z] A%u HEARTBEAT=%lu ms）：确认 L1 兜底
+        // 一直在位（掉电/换电机/参数丢失都会表现为 0）。
+        for (zdt_addr_t a = 1; a <= 4; a++) {
+            zdt_read_heartbeat_timeout(a);
+        }
+        mecanum_log_safety_stats();
     }
 
     mecanum_tick();  // IMU 轮询 + 航向保持 + 里程计（IMU 归 mecanum 私有）

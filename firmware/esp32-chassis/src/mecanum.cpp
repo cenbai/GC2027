@@ -10,7 +10,8 @@
 // 轮数属结构常量，机械/运动学参数在 chassis_config.h（可 -D 覆盖）。
 #define MECANUM_WHEEL_COUNT 4
 
-// ── 轮序与安装极性（2026-08-20 前后翻转修正，实机验证后勿随意改动）──
+// ── 轮序与安装极性（2026-08-20 前后翻转修正；2026-09-27 重装后又反 180°，
+//    改由 mecanum_wheel_speeds/odom_integrate 车体系取反修正，见那两处说明）──
 // 数组下标与车轮位置一一对应，全文件所有 wheel_mm[] 都按此顺序：
 //
 //   下标  车位   CAN 地址
@@ -63,16 +64,51 @@ static void mecanum_wheel_speeds(float vx, float vy, float omega_deg_s,
                                  float out[MECANUM_WHEEL_COUNT]) {
     const float rot_mm_s = omega_deg_s / 360.0f * 2.0f * (float)M_PI *
                            MECANUM_TURN_RADIUS_MM;
-    out[0] = vx + vy - rot_mm_s;  // LF
-    out[1] = vx - vy + rot_mm_s;  // RF
-    out[2] = vx - vy - rot_mm_s;  // LR
-    out[3] = vx + vy + rot_mm_s;  // RR
+    // 【2026-09-27 车体系 180° 修正】麦轮手工重装后，实机（巡检相机三向观测）
+    // 确认：命令场地系向西→车physically向东、命令 −y→physically +y，即 (vx,vy)
+    // 整体反向，而旋转方向正确（x、y 双反 ⇒ 纯 180° 旋转，行列式+1 保持转向）。
+    // 根因：重装改变滚子朝向，2026-08-20 标定的前后向失效。修法=车体系平移
+    // 向量取反（−vx,−vy），rot_mm_s 不动（旋转本就正确）；odom_integrate 同步
+    // 取反 dx/dy 保持闭环一致。注意：odom 闭环自洽会掩盖此错（口字形"闭合
+    // 2.2mm"是假象），唯一判据是外部相机/肉眼实测方向。
+    out[0] = -vx - vy - rot_mm_s;  // LF
+    out[1] = -vx + vy + rot_mm_s;  // RF
+    out[2] = -vx + vy - rot_mm_s;  // LR
+    out[3] = -vx - vy + rot_mm_s;  // RR
 }
 
-static void stop_all_motors(void) {
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        zdt_stop(motor_addrs[i], false);
+// 停止一台电机：重发 ZDT_STOP_RETRY 次。ZDT 速度模式会保持最后速度直到收到
+// 停止帧，而 can_send 在 TX 超时(50ms)时丢帧不重传 —— 丢一条停止帧 = 该轮永久
+// 巡航（2026-09-27 实测：A3 因此自己慢慢转，软件却以为已停）。停止必须重试并
+// 如实记录失败，不许静默。
+static bool stop_wheel_retry(int idx) {
+    for (int attempt = 1; attempt <= ZDT_STOP_RETRY; attempt++) {
+        if (zdt_stop(motor_addrs[idx], false)) return true;
+        if (attempt < ZDT_STOP_RETRY) delay(1);
     }
+    Serial.printf("[M] A%u stop FAIL x%d（残留风险！）\n",
+                  (unsigned)motor_addrs[idx], ZDT_STOP_RETRY);
+    return false;
+}
+
+// 残留防护统计（诊断用，经 [M] 日志暴露，不改变协议帧格式）
+static uint32_t stop_fail_cnt = 0;       // 停止帧重试后仍失败次数
+static uint32_t residual_rescues = 0;    // 空闲残留速度自动补停次数
+static uint8_t  residual_streak[MECANUM_WHEEL_COUNT] = {0};  // 空闲连续在动周期数
+static uint32_t last_stop_ms = 0;        // 最近一次停车命令时刻（残留判定宽限）
+
+// 停全部四轮（带重试）。返回是否四轮全部确认收到停止帧。
+static bool stop_all_motors(void) {
+    bool ok = true;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        if (!stop_wheel_retry(i)) {
+            ok = false;
+            if (stop_fail_cnt < 0x7FFFFFFF) stop_fail_cnt++;
+        }
+    }
+    last_stop_ms = millis();
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) residual_streak[i] = 0;
+    return ok;
 }
 
 // ── 航向保持（速度方向保持）状态 ────────────────────────────
@@ -106,7 +142,36 @@ static bool    odom_wheel_valid[MECANUM_WHEEL_COUNT] = {false};
 static bool    odom_wheel_pending[MECANUM_WHEEL_COUNT] = {false};
 static uint32_t odom_last_ms = 0;
 static uint32_t odom_degrade_cnt = 0;   // odom 降级次数（单轮断链时累计，诊断用）
+static float    enc_rot_arc_mm = 0.0f;  // 编码器反推的旋转弧长（mm，累计带符号，诊断用）
 static bool    chassis_moving = false;                   // 状态帧 moving 标志
+
+// ── L3 空闲残留速度自愈 ─────────────────────────────────────
+// 判定窗口用里程计那一拍的四轮编码器增量（ODOM_PERIOD_MS=100ms）。
+// 空闲（未下发运动命令）期间某轮连续 ZDT_RESIDUAL_CYCLES 拍都在动，就判为
+// 残留速度（速度模式保持最后速度 + 停止帧丢失的组合症状）→ 补发停止帧并
+// 如实打印。宽限 ZDT_RESIDUAL_GRACE_MS 避开正常减速尾段与人为推车。
+static void check_idle_residual(uint32_t now) {
+    if (chassis_moving) return;
+    if (now - last_stop_ms < ZDT_RESIDUAL_GRACE_MS) return;
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        const int32_t d = odom_wheel_delta[i];
+        const int32_t ad = d < 0 ? -d : d;
+        if (ad > ZDT_RESIDUAL_COUNT_TH) {
+            if (residual_streak[i] < 0xFF) residual_streak[i]++;
+        } else {
+            residual_streak[i] = 0;
+        }
+    }
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        if (residual_streak[i] < ZDT_RESIDUAL_CYCLES) continue;
+        Serial.printf("[M] A%u 空闲仍有速度(delta=%ld) → 补停 (第%lu次)\n",
+                      (unsigned)motor_addrs[i], (long)odom_wheel_delta[i],
+                      (unsigned long)(residual_rescues + 1));
+        stop_wheel_retry(i);
+        residual_streak[i] = 0;
+        if (residual_rescues < 0x7FFFFFFF) residual_rescues++;
+    }
+}
 
 // 相对启动航向：用纯陀螺仪 Z 轴积分（imu_yaw_gyro_rad），弃用 E56 融合
 // 欧拉角——融合混入磁力计，电机磁场干扰下假漂（实测移动假漂 -28°、
@@ -194,8 +259,12 @@ static void odom_integrate(void) {
         w[i] = (float)odom_wheel_delta[i] * ODOM_MM_PER_COUNT *
                (float)motor_polarity[i];
     }
-    const float dx = (w[0] + w[1] + w[2] + w[3]) / 4.0f * ODOM_SCALE_KX;  // 车体系 +X 增量（纵向标定系数）
-    const float dy = (w[0] - w[1] - w[2] + w[3]) / 4.0f * ODOM_SCALE_KY;  // 车体系 +Y 增量（横向标定系数，车体左）
+    // 车体系 +X/+Y 增量：与逆解同步做 180° 取反（见 mecanum_wheel_speeds
+    // 2026-09-27 修正说明）——命令与 odom 同源同号，闭环一致且都对齐物理。
+    // 旋转弧长（纯旋转时四轮 = [−rot,+rot,−rot,+rot] → 该组合 = rot）：与陀螺对照
+    enc_rot_arc_mm += (-w[0] + w[1] - w[2] + w[3]) / 4.0f;
+    const float dx = -(w[0] + w[1] + w[2] + w[3]) / 4.0f * ODOM_SCALE_KX;  // 车体系 +X 增量（纵向标定系数）
+    const float dy = -(w[0] - w[1] - w[2] + w[3]) / 4.0f * ODOM_SCALE_KY;  // 车体系 +Y 增量（横向标定系数，车体左）
     const float yaw = odom_world_yaw_rad();               // 世界系航向（标定可重置基准）
     const float c = cosf(yaw), s = sinf(yaw);
     // 车体系 → 世界系：dx_w = dx*cos - dy*sin；dy_w = dx*sin + dy*cos
@@ -297,6 +366,7 @@ bool mecanum_tick(void) {
                                   missing);
                 }
             }
+            check_idle_residual(now);
             odom_integrate();
         }
         // 发下一轮读命令
@@ -316,8 +386,18 @@ bool mecanum_init(void) {
     heading_last_frame_ms = millis();
     odom_last_ms = millis();
     bool ok = mecanum_enable();
+    // L1：写电机心跳保护时间（存储，掉电保持）。速度模式丢停止帧时，这是
+    // 唯一能兜住"电机自己在转"的机制；回读结果经 [Z] HEARTBEAT 打印核对。
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        if (!zdt_set_heartbeat_timeout(motor_addrs[i], ZDT_HEARTBEAT_MS, true)) {
+            Serial.printf("[M] A%u 心跳保护写入失败\n", (unsigned)motor_addrs[i]);
+            ok = false;
+        }
+    }
+    delay(50);
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         zdt_read_motor_status(motor_addrs[i]);
+        zdt_read_heartbeat_timeout(motor_addrs[i]);
     }
     return ok;
 }
@@ -331,11 +411,20 @@ bool mecanum_enable(void) {
 }
 
 bool mecanum_stop(void) {
-    bool ok = true;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        ok = zdt_stop(motor_addrs[i], false) && ok;
-    }
-    return ok;
+    chassis_moving = false;
+    return stop_all_motors();
+}
+
+float mecanum_enc_rot_arc_mm(void) { return enc_rot_arc_mm; }
+
+// 残留防护统计打印：无异常时静默，避免刷屏。
+void mecanum_log_safety_stats(void) {
+    static uint32_t last_fail = 0, last_rescue = 0;
+    if (stop_fail_cnt == last_fail && residual_rescues == last_rescue) return;
+    Serial.printf("[M] stop-fail=%lu residual-rescue=%lu\n",
+                  (unsigned long)stop_fail_cnt, (unsigned long)residual_rescues);
+    last_fail = stop_fail_cnt;
+    last_rescue = residual_rescues;
 }
 
 static bool submit_position(const int32_t pulses[MECANUM_WHEEL_COUNT],
@@ -434,11 +523,8 @@ bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
 bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
     if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0.0f) {
         chassis_moving = false;
-        bool ok = true;
-        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-            ok = zdt_stop(motor_addrs[i], false) && ok;
-        }
-        return ok;
+        stop_all_motors();   // 带重试与失败日志（丢一条停止帧 = 该轮永久巡航）
+        return true;
     }
     chassis_moving = true;
 
@@ -484,14 +570,12 @@ bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
 // 速度模式没有"走完一段就停"的固有顿挫，电机持续匀速旋转，适合摇杆连续控制。
 bool mecanum_drive_velocity(int32_t vx_mm_s, int32_t vy_mm_s,
                             int32_t omega_deg_s) {
-    // 全归零：平滑停止。用 sync=false 逐轮停，避免残留缓存。
+    // 全归零：平滑停止。用 sync=false 逐轮停，避免残留缓存；
+    // 走带重试的 stop_all_motors()（丢停止帧 = 该轮永久巡航）。
     if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0) {
         chassis_moving = false;
-        bool ok = true;
-        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-            ok = zdt_stop(motor_addrs[i], false) && ok;
-        }
-        return ok;
+        stop_all_motors();
+        return true;
     }
     chassis_moving = true;
 

@@ -80,6 +80,37 @@ int IMU_I2C_SendCommand(uint8_t function, uint16_t value)
     return write_register(function, register_data, 2);
 }
 
+/* ---------- 算法类型（6 轴无磁 / 9 轴） ---------- */
+// 寄存器 0x61 ALGO_TYPE（见《IMU通信协议》I2C 表）：6=六轴算法、9=九轴算法。
+// 本车磁场固连车体，9 轴会把 yaw 锁死（实测命令原地 360°、9 轴 euler yaw 只动 <0.5°），
+// 故上电切 6 轴，让 euler 成为"陀螺+加速度"的融合航向。
+int IMU_I2C_SetAlgoType(uint8_t algo_type)
+{
+    // 手册（串口协议 0x61）：参数1=算法类型(6=六轴/9=九轴)、参数2 固定 0x5F。
+    // 【2026-09-27 教训】原先只写 1 字节（丢了 0x5F），写下去之后模块量程配置疑似
+    // 被改坏 → 陀螺标度少了 2.6 倍。现按手册补上 0x5F。
+    uint8_t data[2] = {algo_type, 0x5F};
+    return write_register(IMU_FUNC_ALGO_TYPE, data, 2);
+}
+
+// 重置用户数据（手册：0xA0，参数1=0x01、参数2=0x5F）。用于把模块内部被写坏的
+// 校准/参考状态清回出厂默认（2026-09-27：0x70 校准把 acc/姿态参考清零，导致
+// acc.z 判定反装失效、航向符号反转，必须清掉恢复）。
+int IMU_I2C_ResetUserData(void)
+{
+    uint8_t data[2] = {0x01, 0x5F};
+    return write_register(IMU_FUNC_RESET_FLASH, data, 2);
+}
+
+int IMU_I2C_GetAlgoType(void)
+{
+    uint8_t v = 0;
+    if (read_register(IMU_FUNC_ALGO_TYPE, &v, 1) != 0) {
+        return -1;
+    }
+    return (int)v;
+}
+
 /* ---------- 校准指令 / Calibration helpers ---------- */
 int IMU_I2C_CalibrationImu(void)
 {
@@ -220,10 +251,12 @@ int IMU_I2C_ReadEuler(float out[3])
         return -1;
     }
     if (out != NULL) {
-        const float RAD2DEG = 57.2957795f;
-        out[0] = to_float(&register_data[0]) * RAD2DEG;
-        out[1] = to_float(&register_data[4]) * RAD2DEG;
-        out[2] = to_float(&register_data[8]) * RAD2DEG;
+        // 修正（2026-09-27）：原实现乘了 RAD2DEG，返回的是"度"，与头文件/注释
+        // 声明的"弧度"不符 → 下游按弧度用的地方（摇杆航向保持 wrap_pi 等）单位错乱。
+        // 这里按声明返回弧度。
+        out[0] = to_float(&register_data[0]);
+        out[1] = to_float(&register_data[4]);
+        out[2] = to_float(&register_data[8]);
     }
     return 0;
 }

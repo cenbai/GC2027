@@ -265,6 +265,8 @@ bool zdt_write_dmx_config(zdt_addr_t addr, const zdt_dmx_config_t *config, bool 
 bool zdt_set_position_window(zdt_addr_t addr, uint16_t tenths_deg, bool save);
 bool zdt_set_protection_thresholds(zdt_addr_t addr,
                                    const zdt_protection_thresholds_t *thresholds, bool save);
+// 心跳保护时间（ms=0 关闭）；读取用 zdt_read_heartbeat_timeout()。
+// 回读触发 ZDT_EVENT_U32 + function==0x16（见 main.cpp 的 [Z] HEARTBEAT 打印）。
 bool zdt_set_heartbeat_timeout(zdt_addr_t addr, uint32_t timeout_ms, bool save);
 bool zdt_set_integral_limit(zdt_addr_t addr, uint32_t limit, bool save);
 bool zdt_set_home_retreat(zdt_addr_t addr, uint16_t tenths_deg, bool save);

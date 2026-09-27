@@ -53,6 +53,15 @@ bool mecanum_enable(void);
 // 立即停止全部四轮电机。急停和正常停机均使用此接口。
 bool mecanum_stop(void);
 
+// 编码器反推的旋转弧长（mm，累计、带符号）：把四轮增量的"旋转分量"
+// (−w0+w1−w2+w3)/4 累加。与陀螺积分角对照，可反解真实旋转半径
+// R_true = |弧长| / |转角(rad)|（用于分辨"陀螺少算"还是"半径/轮子几何不对"）。
+float mecanum_enc_rot_arc_mm(void);
+
+// 打印残留速度防护统计（停止帧失败次数 / 空闲补停次数）。
+// 由 main 的健康巡检周期调用；只在有异常时才有输出。
+void mecanum_log_safety_stats(void);
+
 // 沿底盘坐标系中的 (x_mm, y_mm) 完成相对平移。
 // speed_mm_s 为平移速度上限，单位 mm/s。
 bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);

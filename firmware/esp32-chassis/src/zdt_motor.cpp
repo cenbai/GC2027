@@ -302,6 +302,8 @@ bool zdt_set_protection_thresholds(zdt_addr_t addr, const zdt_protection_thresho
     write_u16(&body[2], thresholds->overtemperature_c); write_u16(&body[4], thresholds->overcurrent_ma); write_u16(&body[6], thresholds->detection_ms);
     return zdt_send_command(addr, 0xD3, body, sizeof(body));
 }
+// 心跳保护时间（手册 3.8 / 5.6.25：Addr 68 38 [存储] [时间u32] 6B）——ms=0 关闭。
+// 电机级兜底：设定时间内没收到正确命令就急停，防"丢停止帧 → 永久巡航"。
 bool zdt_set_heartbeat_timeout(zdt_addr_t addr, uint32_t timeout_ms, bool save) { return write_save_u32(addr, 0x68, 0x38, save, timeout_ms); }
 bool zdt_set_integral_limit(zdt_addr_t addr, uint32_t limit, bool save) { return write_save_u32(addr, 0x4B, 0x57, save, limit); }
 bool zdt_set_home_retreat(zdt_addr_t addr, uint16_t tenths_deg, bool save) { return write_save_u16(addr, 0x5C, 0xAC, save, tenths_deg); }

@@ -45,10 +45,19 @@ static uint32_t nav_stall_ms = 0;         // 停滞检测：最近一次位置/�
 static int32_t  nav_last_pos_x = 0, nav_last_pos_y = 0;  // 停滞检测用
 static float    nav_stall_yaw_deg = 0.0f;  // 停滞检测：最近一次航向基准（度）
 static uint32_t nav_settle_ms = 0;
+static bool     nav_settle_turn = false;  // 本次 SETTLING 来自 TURN(true) 还是 MOVE(false)
 static int32_t  nav_target_x = 0, nav_target_y = 0;  // MOVE_TO 目标（场地系）
 static uint16_t nav_speed_limit = 250;   // MOVE_TO 速度上限
 static int32_t  nav_yaw_target_c = 0;    // 航向目标（0.01°，四点量化）
 static uint32_t nav_ctrl_last_ms = 0;    // 控制周期计时
+// 转向诊断：起始编码器旋转弧长 / 起始场地航向（对照陀螺积分角，反解真实半径）
+// 转向标度自检用（常开）：转向起点的编码器旋转弧长与场地航向。
+// 【2026-09-27 事故】陀螺量程被写坏 → 陀螺少报 2.6 倍 → 车物理多转 2.6 倍而 odom
+// 完全看不出来。故每次转向完成都用"编码器反解半径"交叉校验陀螺标度，超差即报警。
+static float    turn_arc0_mm = 0.0f;
+static float    turn_head0_deg = 0.0f;
+// 临时诊断开关（默认关）：[TN] 转向环频率/指令vs实测、[IR] 每次转向的陀螺vs编码器
+#define MAP_DIAG 0
 static map_arrived_cb_t arrived_cb = NULL;
 
 // ── 命令队列：nav 忙时排队，当前命令完成后自动执行下一条 ──────
@@ -64,6 +73,13 @@ static float wrap_pi(float angle) {
     while (angle > (float)M_PI) angle -= 2.0f * (float)M_PI;
     while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
     return angle;
+}
+
+// 角度归一化到 (-180, 180]（度）：航向误差短程化，多处共用。
+static float norm180_deg(float a) {
+    while (a > 180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    return a;
 }
 
 void map_calibrate(int32_t map_x, int32_t map_y) {
@@ -168,7 +184,13 @@ bool map_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     nav_target_x = tx;
     nav_target_y = ty;
     nav_speed_limit = (speed_mm_s == 0) ? 250 : speed_mm_s;
-    nav_yaw_target_c = quantize_heading_c(hc); // 移动中保持起始航向（四态）
+    // 移动中保持【提交时刻的真实航向】——不取整到四态。
+    // 取整会让 MOVE 的航向环把车头"拽回最近的四态"：上一段转向留下的任何残差
+    // （<45°）都被下一段 MOVE 悄悄抹平，口字形因此看起来准，却掩盖了转向本身
+    // 的误差（实测 2026-09-27：连续原地转向没有 MOVE 兜底，误差就暴露）。取整
+    // 还有隐患：航向偏差 >45° 时会把车转错象限。此处只锁不修——转向的正确性
+    // 由转向自己负责（NAV_SETTLING 的到位复核）。
+    nav_yaw_target_c = hc;
     // 看门狗按距离缩放：期望 = 距离/速度下限 ×3 + 3s，封顶 MAP_NAV_WATCHDOG_MS。
     // 例：200mm → (200/20)×3+3 = 33s 封顶 15s；实际用 dist/期望速度更准：
     // 期望 = dist/(限速或 max) + 6s。避免 15s 固定窗口下小距离堵转也等满 15s。
@@ -223,6 +245,8 @@ bool map_turn_to(int32_t target_c) {
         return true;
     }
     nav_yaw_target_c = q;
+    turn_arc0_mm = mecanum_enc_rot_arc_mm();      // 转向起点（标度自检用）
+    turn_head0_deg = map_heading_deg(&o);
     nav_state = NAV_TURN;
     nav_reason = 1;
     nav_armed_ms = millis();
@@ -253,21 +277,86 @@ static void map_nav_emit(uint8_t reason) {
 
 void map_nav_report(uint8_t reason) { map_nav_emit(reason); }
 
+// 转向标度自检：同一物理转角的两个独立测量——陀螺积分角 vs 编码器旋转弧长。
+// 二者反解出的半径若严重偏离 MECANUM_TURN_RADIUS_MM，说明陀螺标度/量程不对
+// （车会物理多转/少转而 odom 看不出来）。超差时按秒节流报警。
+static void map_turn_scale_selfcheck(float gyro_delta_deg, float enc_arc_mm) {
+    const float rad = fabsf(gyro_delta_deg) * (float)M_PI / 180.0f;
+    if (rad < 0.05f) return;                       // 转角太小，不做判据
+    const float r_true = fabsf(enc_arc_mm) / rad;
+    const float err = (r_true - (float)MECANUM_TURN_RADIUS_MM) /
+                      (float)MECANUM_TURN_RADIUS_MM;
+    if (fabsf(err) <= 0.40f) return;               // 容差 40%（含打滑/标定差）
+    static uint32_t last_warn_ms = 0;
+    const uint32_t now = millis();
+    if (now - last_warn_ms < 1000) return;
+    last_warn_ms = now;
+    Serial.printf("[M!] 航向标度自检异常：编码器反解 R=%.0fmm（应≈%.0f）→ 陀螺量程/标度可疑\n",
+                  r_true, (float)MECANUM_TURN_RADIUS_MM);
+}
+
 static void map_nav_tick(void) {
     const uint32_t now = millis();
 
-    // 静止确认：位置/航向已进死区并停车，稳定计时后上报到位
+    // 静止确认：位置/航向进死区 → 停车 → 稳定计时 → 【复核】→ 上报到位。
+    // 【为什么必须复核 2026-09-27】原先只按时间到点就 ARRIVED：转向/移动的
+    // 余速、轮子滑移在 settle 窗口内把姿态带出死区，也被照样放行。口字形每
+    // 一步后紧跟 MOVE，MOVE 的航向环会把车头拉回四态、掩盖了这个洞；连续
+    // 原地转向没有 MOVE 兜底，误差就一路累积暴露（原地转 360° 物理偏差明显
+    // 大于口字形）。复核不通过 → 退回控制环继续修，停滞窗口重新起算。
     if (nav_state == NAV_SETTLING) {
         if (now - nav_settle_ms >= NAV_ARRIVE_SETTLE_MS) {
-            map_nav_emit(nav_reason);
-            nav_state = NAV_IDLE;
-            // 取出队列中的下一条命令自动执行（连续下发不丢命令）
-            if (pending_cmd == CMD_MOVE) {
-                pending_cmd = CMD_NONE;
-                map_move_to(pend_x, pend_y, pend_speed);
-            } else if (pending_cmd == CMD_TURN) {
-                pending_cmd = CMD_NONE;
-                map_turn_to(pend_target_c);
+            mecanum_odom_t o;
+            mecanum_get_odom(&o);
+            const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
+            const float yaw_err = norm180_deg(map_heading_deg(&o) -
+                                              (float)nav_yaw_target_c / 100.0f);
+            bool in_tol = fabsf(yaw_err) <= yaw_dead_deg;
+            int32_t mx = 0, my = 0;
+            if (!nav_settle_turn) {
+                int16_t hc;
+                map_get(&mx, &my, &hc);
+                const float ex = (float)nav_target_x - (float)mx;
+                const float ey = (float)nav_target_y - (float)my;
+                in_tol = in_tol &&
+                         (sqrtf(ex * ex + ey * ey) <= (float)NAV_POS_DEAD_MM);
+            }
+            if (in_tol) {
+                if (nav_settle_turn) {
+                    // 常开：转向标度自检（陀螺 vs 编码器）
+                    const float d_head = norm180_deg(map_heading_deg(&o) - turn_head0_deg);
+                    const float d_arc = mecanum_enc_rot_arc_mm() - turn_arc0_mm;
+                    map_turn_scale_selfcheck(d_head, d_arc);
+#if MAP_DIAG
+                    const float d_rad = fabsf(d_head) * (float)M_PI / 180.0f;
+                    if (d_rad > 0.02f) {
+                        Serial.printf("[IR] turn: 陀螺Δ=%+.2f°  编码器弧长=%+.1fmm  -> R_true=%.1fmm\n",
+                                      d_head, d_arc, fabsf(d_arc) / d_rad);
+                    }
+#endif
+                }
+                map_nav_emit(nav_reason);
+                nav_state = NAV_IDLE;
+                // 取出队列中的下一条命令自动执行（连续下发不丢命令）
+                if (pending_cmd == CMD_MOVE) {
+                    pending_cmd = CMD_NONE;
+                    map_move_to(pend_x, pend_y, pend_speed);
+                } else if (pending_cmd == CMD_TURN) {
+                    pending_cmd = CMD_NONE;
+                    map_turn_to(pend_target_c);
+                }
+            } else {
+                // 带病不过关：退回控制环继续修正
+                Serial.printf("[N] settle 复核未过（%s）：yaw_err=%+.2f° 回环重修\n",
+                              nav_settle_turn ? "转向" : "平移", yaw_err);
+                nav_state = nav_settle_turn ? NAV_TURN : NAV_MOVE;
+                nav_ctrl_last_ms = 0;              // 下一 tick 立即控制
+                nav_stall_ms = now;                // 停滞窗口重新起算
+                nav_stall_yaw_deg = map_heading_deg(&o);
+                if (!nav_settle_turn) {
+                    nav_last_pos_x = mx;
+                    nav_last_pos_y = my;
+                }
             }
         }
         return;
@@ -323,9 +412,7 @@ static void map_nav_tick(void) {
     // 航向逆时针时递减（heading=origin−yaw_rel，陀螺正=物理逆时针），故误差
     // 取 heading−target 才能让 omega>0 对应"需要逆时针"——负反馈。
     // 翻转前（旧轮序正 omega 物理=顺时针）此式是 target−heading，勿改回。
-    float yaw_err = heading - (float)nav_yaw_target_c / 100.0f;
-    while (yaw_err > 180.0f) yaw_err -= 360.0f;         // 短程化
-    while (yaw_err < -180.0f) yaw_err += 360.0f;
+    float yaw_err = norm180_deg(heading - (float)nav_yaw_target_c / 100.0f);  // 短程化
     const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
 
     // ── NAV_TURN：航向环（ω = KP×误差，限幅）──────────────
@@ -335,6 +422,7 @@ static void map_nav_tick(void) {
             // 锚定制造假航向导致位置环投影错、轨迹弧线、跑圈偏 15°）。
             // 显示角 = 标定角 − 真实陀螺仪累积转角，即真实物理航向。
             mecanum_nav_speed(0, 0, 0.0f);
+            nav_settle_turn = true;
             nav_state = NAV_SETTLING;
             nav_settle_ms = now;
             return;
@@ -342,6 +430,21 @@ static void map_nav_tick(void) {
         float omega = NAV_YAW_KP * yaw_err;
         if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
         else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+#if MAP_DIAG
+        // ── 临时诊断：转向环每秒统计（控制频率 / 误差 / 指令与实测转速）──
+        {
+            static uint32_t tn_ms = 0; static uint32_t tn = 0; static double tw = 0.0;
+            static float th0 = 0.0f; static bool th0_ok = false;
+            tn++; tw += omega;
+            if (!th0_ok) { th0 = heading; th0_ok = true; tn_ms = now; }
+            if (now - tn_ms >= 1000) {
+                Serial.printf("[TN] ctrl=%u/s err=%+.2f° cmdavg=%+.2f°/s meas=%+.2f°/s\n",
+                              (unsigned)tn, yaw_err, (float)(tw / tn),
+                              norm180_deg(heading - th0));
+                tn_ms = now; tn = 0; tw = 0.0; th0 = heading;
+            }
+        }
+#endif
         mecanum_nav_speed(0, 0, omega);
         return;
     }
@@ -357,6 +460,7 @@ static void map_nav_tick(void) {
     // 位置与航向同时进死区 → 停车确认
     if (dist <= (float)NAV_POS_DEAD_MM && fabsf(yaw_err) <= yaw_dead_deg) {
         mecanum_nav_speed(0, 0, 0.0f);
+        nav_settle_turn = false;
         nav_state = NAV_SETTLING;
         nav_settle_ms = now;
         return;
@@ -441,8 +545,15 @@ static void map_nav_tick(void) {
 
 // 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]
 void map_tick(void) {
-    static uint32_t last_ms = 0;
     const uint32_t now = millis();
+
+    // 到位状态机（NAV 控制环 + ARRIVED 上报）必须每圈都进来：它自己按
+    // NAV_CTRL_PERIOD_MS(50ms=20Hz) 节流。【2026-09-27 修复】此前它被下面的
+    // 状态帧门控 ODOM_PERIOD_MS(100ms) 一起挡住 → 控制环实际只有 10Hz，
+    // NAV_CTRL_PERIOD_MS 形同虚设（实测 [TN] ctrl=10/s）。
+    map_nav_tick();
+
+    static uint32_t last_ms = 0;
     if (now - last_ms < ODOM_PERIOD_MS) return;
     last_ms = now;
 
@@ -472,6 +583,4 @@ void map_tick(void) {
     // flags: bit0=moving, bit1=calibrated（标定真相，web 标定状态显示）
     f[14] = (o.moving ? 0x01 : 0x00) | (calib_done ? 0x02 : 0x00);
     Serial.write(f, sizeof f);
-
-    map_nav_tick();  // 到位状态机（ARRIVED 上报）
 }

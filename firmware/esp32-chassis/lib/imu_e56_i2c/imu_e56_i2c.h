@@ -13,13 +13,14 @@
 #define IMU_FUNC_QUAT           0x16
 #define IMU_FUNC_EULER          0x26
 #define IMU_FUNC_BARO           0x32
+#define IMU_FUNC_ALGO_TYPE      0x61   /* 算法类型（读/写, uint8）：6=六轴(无磁) 9=九轴 */
 #define IMU_FUNC_CALIB_IMU      0x70
 #define IMU_FUNC_CALIB_MAG      0x71
 #define IMU_FUNC_CALIB_BARO     0x72
 #define IMU_FUNC_CALIB_TEMP     0x73
 #define IMU_FUNC_REQUEST_DATA   0x80
 #define IMU_FUNC_RETURN_STATE   0x81
-#define IMU_FUNC_RESET_FLASH    0xA0
+#define IMU_FUNC_RESET_FLASH    0xA0   /* 重置用户数据（清校准，回出厂默认） */
 #define IMU_FUNC_REBOOT_DEVICE  0xA1
 
 /* IMU 测量数据结构 / IMU measurement data structure */
@@ -54,6 +55,13 @@ int  IMU_I2C_ReadBarometer(float out[4]);
 int  IMU_I2C_ReadVersion();
 /** 一次性读取全部数据 / Read all available data in one call */
 int  IMU_I2C_ReadAll(imu_measurement_t *out);
+
+/** 设置算法类型 (6=六轴无磁, 9=九轴) / Set algorithm type; returns 0 on success */
+int  IMU_I2C_SetAlgoType(uint8_t algo_type);
+/** 重置用户数据（清掉模块内部校准，回出厂默认） / Reset user data */
+int  IMU_I2C_ResetUserData(void);
+/** 读回算法类型；失败返回 -1 */
+int  IMU_I2C_GetAlgoType(void);
 
 /* 校准命令 / Calibration helpers */
 int  IMU_I2C_CalibrationImu(void);
