@@ -280,10 +280,40 @@ void map_nav_report(uint8_t reason) { map_nav_emit(reason); }
 // 转向标度自检：同一物理转角的两个独立测量——陀螺积分角 vs 编码器旋转弧长。
 // 二者反解出的半径若严重偏离 MECANUM_TURN_RADIUS_MM，说明陀螺标度/量程不对
 // （车会物理多转/少转而 odom 看不出来）。超差时按秒节流报警。
+//
+// 累计正交核对（常开）：odom、闭环残差、单次转向偏差全都和陀螺同源，证明不了
+// 标度；唯一判据就是这里的【编码器弧长 ÷ 陀螺转角】。单次转向的打滑/回摆噪声
+// 可达 ±2%，远大于要量的 1% 级标度误差，所以按方向把多次转向的 Σ弧长/Σ陀螺角
+// 累加，随机噪声按 √n 收敛。打印的"建议 x" = R ÷ MECANUM_TURN_RADIUS_MM，
+// 直接乘到该方向的 GYRO_SCALE_CW/CCW 上（R 偏小 = 陀螺多报 = 物理少转 = 标度调小）。
+static double   sck_cw_arc = 0.0,  sck_cw_head = 0.0;   // 物理顺时针（航向递增 → GYRO_SCALE_CW）
+static double   sck_ccw_arc = 0.0, sck_ccw_head = 0.0;  // 物理逆时针（→ GYRO_SCALE_CCW）
+static uint32_t sck_cw_n = 0, sck_ccw_n = 0;
+
+static float sck_r_of(double arc, double head_deg) {
+    const double rad = fabs(head_deg) * (double)M_PI / 180.0;
+    return (rad > 1e-6) ? (float)(fabs(arc) / rad) : 0.0f;
+}
+
 static void map_turn_scale_selfcheck(float gyro_delta_deg, float enc_arc_mm) {
     const float rad = fabsf(gyro_delta_deg) * (float)M_PI / 180.0f;
     if (rad < 0.05f) return;                       // 转角太小，不做判据
     const float r_true = fabsf(enc_arc_mm) / rad;
+
+    // 累计（d_head>0 = 航向递增 = 物理顺时针 = GYRO_SCALE_CW 那一路）
+    double   *p_arc, *p_head;
+    uint32_t *p_n;
+    const char *dir;
+    if (gyro_delta_deg > 0.0f) { p_arc = &sck_cw_arc;  p_head = &sck_cw_head;  p_n = &sck_cw_n;  dir = "CW "; }
+    else                       { p_arc = &sck_ccw_arc; p_head = &sck_ccw_head; p_n = &sck_ccw_n; dir = "CCW"; }
+    *p_arc  += enc_arc_mm;
+    *p_head += gyro_delta_deg;
+    (*p_n)++;
+    const float r_cum = sck_r_of(*p_arc, *p_head);
+    Serial.printf("[R] %s 本转 R=%.1fmm | 累计 n=%u R=%.1fmm (Σ陀螺=%+.1f° Σ弧长=%+.1fmm) -> 建议标度 x%.4f\n",
+                  dir, r_true, (unsigned)*p_n, r_cum, (float)*p_head, (float)*p_arc,
+                  r_cum / (float)MECANUM_TURN_RADIUS_MM);
+
     const float err = (r_true - (float)MECANUM_TURN_RADIUS_MM) /
                       (float)MECANUM_TURN_RADIUS_MM;
     if (fabsf(err) <= 0.40f) return;               // 容差 40%（含打滑/标定差）

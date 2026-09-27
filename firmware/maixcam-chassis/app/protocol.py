@@ -8,6 +8,7 @@
   0x05 状态帧  [x_i32][y_i32][yaw_i16 0.01°][flags]  flags bit0=moving bit1=calibrated
   0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向 2=看门狗
   0x0A BOOT    [reason][seq_i32]
+  0x0B 陀螺标度[cw_i16][ccw_i16][coarse_i16]  各 ×10000（改完/BOOT 时上报真值）
 ACK（4 字节，独立于定长帧）：0xAA 0x02 0x01 [status]  status 1=执行 0=拒绝
 """
 
@@ -22,6 +23,7 @@ RPT_ACK = 0x01
 RPT_STATUS = 0x05
 RPT_ARRIVED = 0x09
 RPT_BOOT = 0x0A
+RPT_GYRO_SCALE = 0x0B
 
 CMD_MOVE = 0x01
 CMD_STOP = 0x02
@@ -31,6 +33,7 @@ CMD_CALIBRATE = 0x06
 CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_IMU_GYRO_CALIB = 0x11
+CMD_SET_GYRO_SCALE = 0x12
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -90,6 +93,19 @@ def pack_imu_calib():
     return struct.pack(">BB", STREAM, CMD_IMU_GYRO_CALIB)
 
 
+def pack_set_gyro_scale(cw, ccw, coarse):
+    """0x12 SET_GYRO_SCALE：运行时改陀螺标度（调试台/页面微调用）。
+
+    只写 RAM：ESP32 复位即回到编译期宏值，因此改完必须看 0x0B 回读
+    （桥 /status 里的 gyro_scale 就是固件报回来的真值，不是本地缓存）。
+    固件侧逐项带范围校验（cw/ccw ∈ [0.5,1.5]，coarse ∈ [1.0,4.0]），超界忽略。
+    """
+    def q(v):
+        return max(-32768, min(32767, int(round(float(v) * 10000))))
+    return struct.pack(">BBhhh", STREAM, CMD_SET_GYRO_SCALE,
+                       q(cw), q(ccw), q(coarse))
+
+
 def extract_ack(buf):
     """提取第一个 ACK 帧，返回 (status|None, 剩余缓冲)。"""
     tag = bytes([HEAD, 0x02, RPT_ACK])
@@ -116,7 +132,8 @@ def split_reports_ex(buf):
     """
     frames = []
     junk = b""
-    tags = [bytes([HEAD, 0x0D, STREAM, c]) for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT)]
+    tags = [bytes([HEAD, 0x0D, STREAM, c])
+            for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE)]
     while True:
         i = -1
         for tag in tags:
@@ -155,6 +172,10 @@ def parse_report(frame):
     if cmd == RPT_BOOT:
         return {"kind": "boot", "reason": frame[4],
                 "seq": struct.unpack(">i", frame[5:9])[0]}
+    if cmd == RPT_GYRO_SCALE:
+        cw_i, ccw_i, coarse_i = struct.unpack(">hhh", frame[4:10])
+        return {"kind": "gyro_scale", "cw": cw_i / 10000.0,
+                "ccw": ccw_i / 10000.0, "coarse": coarse_i / 10000.0}
     reason = frame[4]
     x, y = struct.unpack(">ii", frame[5:13])
     yaw_c = struct.unpack(">h", frame[13:15])[0]

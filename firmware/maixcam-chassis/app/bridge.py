@@ -52,6 +52,7 @@ class Bridge:
                      "reopens": 0, "last_error": None, "maintenance": False,
                      "driver": (serial is not None)}
         self.boot = None
+        self.gyro_scale = None   # 陀螺标度真值（固件 0x0B 回读，不是本地缓存）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -253,9 +254,15 @@ class Bridge:
             if r["kind"] == "status":
                 self.status.update(x=r["x"], y=r["y"], heading_deg=r["yaw_deg"],
                                    moving=r["moving"], calibrated=r["calibrated"])
+            elif r["kind"] == "gyro_scale":
+                self.gyro_scale = {"cw": r["cw"], "ccw": r["ccw"],
+                                   "coarse": r["coarse"], "at": now}
+                self.log("陀螺标度（固件真值）cw=%.4f ccw=%.4f coarse=%.4f"
+                         % (r["cw"], r["ccw"], r["coarse"]))
             elif r["kind"] == "boot":
                 self.boot = {"reason": r["reason"], "seq": r["seq"], "at": now}
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
+                self.gyro_scale = None   # 复位后标度回编译期宏值：等 0x0B 回读再显示
                 self.log("ESP32 BOOT 事件 reason=%d seq=%d（需重新标定）"
                          % (r["reason"], r["seq"]))
             else:
@@ -335,6 +342,7 @@ class Bridge:
             cmds = dict(self.cmds)
             boot = dict(self.boot) if self.boot else None
             arrived = dict(self.arrived) if self.arrived else None
+            gyro = dict(self.gyro_scale) if self.gyro_scale else None
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
             raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
             raw_bytes = self.raw_bytes
@@ -350,6 +358,7 @@ class Bridge:
                         "requests": requests}
         snap["boot"] = boot
         snap["last_arrived"] = arrived
+        snap["gyro_scale"] = gyro
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

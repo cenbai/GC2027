@@ -60,6 +60,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
 | POST | `/imu_calib` | 0x11 E56 官方陀螺校准（**车必须完全静止**）；ACK 只表示帧已下发，IMU 是否在线看 `/rawlog` 里的 `[I] calib resp cmd=0x70 status=1 OK` |
+| POST | `/gyro_scale` | `{"cw":f,"ccw":f,"coarse":f}`（键都可选，缺省沿用固件此刻的值）→ 0x12 运行时改陀螺标度，**只存 RAM**，ESP32 复位回固件宏值。真值一律看 `/status` 的 `gyro_scale`（固件 0x0B 周期回读），**不要信本地缓存** |
 | GET | `/esp/state` | 桥内烧录状态：`phase`(idle/holding/running/done/failed/aborted)、进度、输出尾部、耗时 |
 | GET | `/esp/log` | 完整 esptool 输出（同时落盘 `/maixapp/tmp/esp_flash.log`） |
 | POST | `/esp/firmware` | 上传固件（raw 二进制 body，校验 ESP32 镜像魔数 + 原子落盘） |
@@ -75,6 +76,20 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | 串口未连接 | 503 |
 | 写成功但无 ACK | 504 |
 
+### 陀螺标度在线微调（0x12 写 / 0x0B 回读）
+
+调航向标度时"改一个数烧一次固件"太慢，所以固件开了运行时通道：
+
+- 写：`POST /gyro_scale {"cw":1.0073,"ccw":0.9984,"coarse":2.62}` → 0x12，逐项范围校验
+  （cw/ccw ∈ [0.5,1.5]、coarse ∈ [1,4]，超界 HTTP 400；固件侧超界则忽略该项）。
+- 读：ESP32 **每 5s + 每次改完 + 每次 BOOT** 主动上报 0x0B，桥解析后放进
+  `/status.gyro_scale`。为什么必须回读：运行时值只存 RAM，ESP32 一复位就回
+  编译期宏值，页面若只信本地缓存就会拿错值调参（这个坑踩过）。
+- 页面：`web/index.html` 侧栏"陀螺标度微调"面板（± 步进、应用、填入固件当前值、
+  二分助手）＋"顺时针/逆时针一圈"按钮（走 `POST /run`，不裸发 `/turn`）。
+- 定稿后把值写回 `imu.cpp` 的 `GYRO_SCALE_CW/CCW`、`GYRO_COARSE_SCALE` 宏再烧一版：
+  运行时值不持久化是**故意的**，避免"哪一版在跑"说不清。
+
 ## 部署 / 使用
 
 ### 桥内烧录 ESP32（烧录是高频操作，不停桥、不重启 MaixCAM）
@@ -87,7 +102,7 @@ python ../../.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py \
 链路：本机构建 → `POST /esp/firmware` 上传 → `POST /esp/flash`（桥自己让出串口）
 → 桥内 `python3 -m esptool write-flash` → 桥收回串口并自动重连。
 
-- 维护期（让出串口期间）`/move` `/turn` `/calibrate` `/stop` `/imu_calib` 一律 503，
+- 维护期（让出串口期间）`/move` `/turn` `/calibrate` `/stop` `/imu_calib` `/gyro_scale` 一律 503，
   不允许静默写失败；屏幕"烧录"行与"串口"行会显示进度/已让出。
 - 只有解析到 esptool 的 `Hash of data verified.` 才算成功；否则 `ok=false` 并回传尾部输出。
 - ESP32 复位后 `/dev/ttyACM* ` 会重枚举，桥每秒重连自动跟上（实测烧录 56s，桥全程存活）。

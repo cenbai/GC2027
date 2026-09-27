@@ -103,6 +103,24 @@ static void uart_ack(uint8_t status, bool to_usb) {
     }
 }
 
+// 陀螺标度回读帧：0xAA 0x0D 0xFE 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）
+// 为什么要有回读：web 改标度是写进 RAM 的，ESP32 一复位就回到编译期宏值。
+// 只信"桥里缓存的值"会踩这个坑，所以固件每次改完 + 每次 BOOT 都主动上报真值。
+static void send_gyro_scale_report(void) {
+    float cw = 0.0f, ccw = 0.0f, coarse = 0.0f;
+    imu_get_gyro_scale(&cw, &ccw, &coarse);
+    const int16_t cw_i     = (int16_t)(cw * 10000.0f + 0.5f);
+    const int16_t ccw_i    = (int16_t)(ccw * 10000.0f + 0.5f);
+    const int16_t coarse_i = (int16_t)(coarse * 10000.0f + 0.5f);
+    uint8_t f[13] = {0xFE, 0x0B,
+                     (uint8_t)(cw_i >> 8),     (uint8_t)cw_i,
+                     (uint8_t)(ccw_i >> 8),    (uint8_t)ccw_i,
+                     (uint8_t)(coarse_i >> 8), (uint8_t)coarse_i, 0, 0, 0, 0, 0};
+    Serial.write(0xAA);
+    Serial.write(sizeof f);
+    Serial.write(f, sizeof f);
+}
+
 // ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
 // reason：0=平移到位 1=转向到位 2=看门狗超时。双通道：USB（MaixCAM 调试台）
 // + UART1（MaixCAM 决策核备用链路，跑图不轮询；主链路 USB CDC）。
@@ -153,6 +171,7 @@ static int32_t read_i32(const uint8_t *p) {
     return (int32_t)value;
 }
 static uint16_t read_u16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
+static int16_t read_i16(const uint8_t *p) { return (int16_t)read_u16(p); }
 
 // ── CAN 接收回调 ──────────────────────────────────────────
 // 注：不逐帧打印 [C←]——高频打印会灌满 USB-Serial/JTAG 缓冲：
@@ -280,6 +299,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             uart_ack(map_turn_to(target_c) ? 1 : 0, from_usb);
         } else uart_ack(0, from_usb);
         break;
+
+    case 0x12: { // SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]（×10000）—— 运行时微调标度
+        if (len != 8) { uart_ack(0, from_usb); break; }
+        imu_set_gyro_scale((float)read_i16(&d[2]) / 10000.0f,
+                           (float)read_i16(&d[4]) / 10000.0f,
+                           (float)read_i16(&d[6]) / 10000.0f);
+        float cw = 0.0f, ccw = 0.0f, coarse = 0.0f;
+        imu_get_gyro_scale(&cw, &ccw, &coarse);
+        Serial.printf("[I] GYRO SCALE cw=%.5f ccw=%.5f coarse=%.5f（运行时，复位回宏值）\n",
+                      cw, ccw, coarse);
+        send_gyro_scale_report();
+        uart_ack(1, from_usb);
+        break;
+    }
 
     case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
         uart_ack(imu_calibrate_gyro() ? 1 : 0, from_usb);
@@ -434,11 +467,21 @@ void setup() {
         Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
                       (unsigned)reason, (unsigned long)seq);
         uart_tx(boot_f, sizeof boot_f);
+        send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值，别让页面显示旧值
     }
 }
 
 // ── Loop ───────────────────────────────────────────────────
 void loop() {
+    // 陀螺标度周期上报（0x0B 真值回读）：开机那一帧常常丢——烧录/复位后桥要等
+    // 一二十秒才抢回串口，页面就会一直显示"未回读"而拿错值调参。周期补发兜底，
+    // 帧是二进制、不进文字日志，5s 一次几乎零成本。
+    static uint32_t gs_rep_ms = 0;
+    if (millis() - gs_rep_ms >= 5000) {
+        gs_rep_ms = millis();
+        send_gyro_scale_report();
+    }
+
     // 开机 2.5s 后切到状态页（每秒刷新）
     static bool boot_done = false;
     if (!boot_done && millis() > BOOT_STATUS_DELAY_MS) {

@@ -251,6 +251,35 @@ def make_server(bridge, panel, flash=None):
                                 detail, "ESP32 拒绝标定（帧格式错误？）")
                 return
 
+            if self.path.startswith("/gyro_scale"):
+                # 运行时改陀螺标度（页面微调用，不用烧录）。只写 RAM，复位回宏值；
+                # 三个键都可选，缺省沿用固件此刻的真值（bridge.gyro_scale 是 0x0B 回读）。
+                cur = bridge.gyro_scale or {}
+                vals = {}
+                try:
+                    for key, lo, hi in (("cw", 0.5, 1.5), ("ccw", 0.5, 1.5),
+                                        ("coarse", 1.0, 4.0)):
+                        if key in body:
+                            v = float(body[key])
+                            if not (lo <= v <= hi):
+                                raise ValueError("%s 越界（%.2f~%.2f）" % (key, lo, hi))
+                            vals[key] = v
+                        elif key in cur:
+                            vals[key] = float(cur[key])
+                        else:
+                            raise ValueError("缺 %s（固件还没回读过当前值）" % key)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"cw":1.0073,"ccw":0.9984,"coarse":2.62}：%s' % exc}, 400)
+                    return
+                payload = protocol.pack_set_gyro_scale(vals["cw"], vals["ccw"], vals["coarse"])
+                name = "SET_GYRO_SCALE(%.4f/%.4f/%.4f)" % (vals["cw"], vals["ccw"], vals["coarse"])
+                written, acked, status = bridge.send(name, payload)
+                self._reply_cmd("gyro_scale", written, acked, status,
+                                {"requested": vals, "applied": bridge.gyro_scale},
+                                "ESP32 拒绝设置标度（旧固件不支持 0x12）")
+                return
+
             if self.path.startswith("/move"):
                 try:
                     tx, ty = int(body["tx"]), int(body["ty"])

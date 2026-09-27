@@ -171,6 +171,54 @@
         <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
         <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
       </div>
+      <div class="panel">
+        <div class="row"><b>陀螺标度微调</b> <span id="gsLive" class="badge">--</span></div>
+        <div class="row" style="font-size:12px;color:#aeb3b8">
+          走 0x12 改的是 ESP32 运行时值（只存 RAM，复位回固件宏值）；高亮的"固件当前"是 0x0B 回读的真值，不是本地缓存。
+        </div>
+        <div class="row"><span style="width:52px">CW</span>
+          <button type="button" data-gs="cw:-0.0005" title="顺时针标度 −0.0005">−</button>
+          <input id="gsCw" type="number" step="0.0001" value="1.0073" aria-label="顺时针标度 CW" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <button type="button" data-gs="cw:0.0005" title="顺时针标度 +0.0005">+</button>
+        </div>
+        <div class="row"><span style="width:52px">CCW</span>
+          <button type="button" data-gs="ccw:-0.0002" title="逆时针标度 −0.0002">−</button>
+          <input id="gsCcw" type="number" step="0.0001" value="0.9984" aria-label="逆时针标度 CCW" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <button type="button" data-gs="ccw:0.0002" title="逆时针标度 +0.0002">+</button>
+        </div>
+        <div class="row"><span style="width:52px">量程</span>
+          <button type="button" data-gs="coarse:-0.01" title="全局量程补偿 −0.01">−</button>
+          <input id="gsCoarse" type="number" step="0.01" value="2.62" aria-label="全局量程补偿 coarse" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <button type="button" data-gs="coarse:0.01" title="全局量程补偿 +0.01">+</button>
+        </div>
+        <div class="row">
+          <span style="width:52px">发车区</span>
+          <select id="gsZone" aria-label="启停区" style="min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+            <option value="2">启停区 2</option>
+            <option value="1">启停区 1</option>
+          </select>
+          <button id="gsLapCw" type="button" title="走 POST /run {zone,steps}，4×90° 顺时针一整圈">顺时针一圈</button>
+          <button id="gsLapCcw" type="button" title="走 POST /run {zone,steps}，4×90° 逆时针一整圈">逆时针一圈</button>
+        </div>
+        <div class="row" style="font-size:12px;color:#aeb3b8">
+          车在哪就选哪个区：ESP32 复位后 /status 会假绿到启停区1(2250,150)，别按地图上的小车位置判区。
+        </div>
+        <div class="row">
+          <button id="gsApply" type="button">应用标度</button>
+          <button id="gsFill" type="button" title="把固件此刻回读的真值填进上面三个框">填入固件当前值</button>
+        </div>
+        <div class="row" id="gsMsg" style="color:#aeb3b8">--</div>
+        <div class="row" style="font-size:12px;color:#aeb3b8">
+          二分助手：误差 = 物理转向量 − 指令量（超转填正、欠转填负）
+        </div>
+        <div class="row">实测误差
+          <input id="gsErr" type="number" step="0.5" value="0" aria-label="实测误差 度" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit"> °
+          <button id="gsRec" type="button" title="记录当前 CW 与这次实测误差">记录</button>
+          <button id="gsClr" type="button">清空</button>
+        </div>
+        <div id="gsHist" style="font-size:12px;color:#d7dade"></div>
+        <div class="row" id="gsSuggest" style="color:#e9b922">--</div>
+      </div>
       <div class="panel legend" aria-label="地图图例">
         <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
         <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
@@ -645,6 +693,8 @@ async function pollStatus() {
     car.connected = status.connected;
     car.moving = status.moving;
     car.lastArrived = status.last_arrived;
+    GS.live = status.gyro_scale || null;   // 固件 0x0B 回读真值
+    gsRenderLive();
     if (overridePos) return; // 标定拖动中：位置/方向以本地为准
     car.x = status.x;
     car.y = status.y;
@@ -787,6 +837,148 @@ canvas.addEventListener("click", (event) => {
   target = point;
   moveTo(point.x, point.y);
 });
+
+// ── 陀螺标度微调（0x12 写入 / 0x0B 回读真值）──────────────────────────
+// 页面只发"要改成多少"，真值一律以固件 0x0B 回读为准：ESP32 一复位标度就回
+// 编译期宏值，本地缓存的值会骗人（写死过一次，别再来一次）。
+const GS = { live: null, hist: [] };
+try {
+  const saved = JSON.parse(localStorage.getItem("gsHist") || "[]");
+  if (Array.isArray(saved)) GS.hist = saved.filter((h) => typeof h.cw === "number");
+} catch (error) { GS.hist = []; }
+
+function gsRenderLive() {
+  const el = document.getElementById("gsLive");
+  if (!GS.live) {
+    el.textContent = "固件真值未回读";
+    el.className = "badge warn";
+    return;
+  }
+  el.textContent = "固件当前 " + GS.live.cw.toFixed(4) + " / " + GS.live.ccw.toFixed(4)
+    + " / " + GS.live.coarse.toFixed(3);
+  el.className = "badge ok";
+}
+
+function gsSuggest() {
+  for (let i = GS.hist.length - 1; i > 0; i--) {
+    const b = GS.hist[i], a = GS.hist[i - 1];
+    if (a.err === 0) return a.cw;
+    if (a.err * b.err < 0) return a.cw + (0 - a.err) * (b.cw - a.cw) / (b.err - a.err);
+  }
+  return null;
+}
+
+function gsRenderHist() {
+  document.getElementById("gsHist").innerHTML = GS.hist.map((h) =>
+    "<div>CW " + h.cw.toFixed(4) + " → " + (h.err > 0 ? "超转 " : "欠转 ")
+    + Math.abs(h.err).toFixed(1) + "°</div>").join("");
+  const s = gsSuggest();
+  const el = document.getElementById("gsSuggest");
+  if (s === null) {
+    el.textContent = GS.hist.length < 2
+      ? "再记一条：两个已知点才能内插"
+      : "最近两条同号（还没夹住根）：需要一个反号读数";
+  } else {
+    el.textContent = "二分内插建议 CW = " + s.toFixed(4) + "（点这里填入）";
+  }
+  localStorage.setItem("gsHist", JSON.stringify(GS.hist));
+}
+
+document.querySelectorAll("[data-gs]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const [key, step] = btn.dataset.gs.split(":");
+    const box = { cw: "gsCw", ccw: "gsCcw", coarse: "gsCoarse" }[key];
+    const input = document.getElementById(box);
+    input.value = (Number(input.value) + Number(step)).toFixed(key === "coarse" ? 3 : 4);
+  });
+});
+
+document.getElementById("gsFill").addEventListener("click", () => {
+  if (!GS.live) return;
+  document.getElementById("gsCw").value = GS.live.cw.toFixed(4);
+  document.getElementById("gsCcw").value = GS.live.ccw.toFixed(4);
+  document.getElementById("gsCoarse").value = GS.live.coarse.toFixed(3);
+});
+
+document.getElementById("gsSuggest").addEventListener("click", () => {
+  const s = gsSuggest();
+  if (s !== null) document.getElementById("gsCw").value = s.toFixed(4);
+});
+
+document.getElementById("gsApply").addEventListener("click", async () => {
+  const msg = document.getElementById("gsMsg");
+  const body = {
+    cw: Number(document.getElementById("gsCw").value),
+    ccw: Number(document.getElementById("gsCcw").value),
+    coarse: Number(document.getElementById("gsCoarse").value),
+  };
+  try {
+    const response = await fetch(API + "/gyro_scale", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (result.ok) {
+      const a = result.applied || {};
+      msg.textContent = "已应用（固件回读）：cw=" + (a.cw ?? "?") + " ccw=" + (a.ccw ?? "?")
+        + " coarse=" + (a.coarse ?? "?");
+    } else {
+      msg.textContent = "失败：" + (result.error || ("HTTP " + response.status));
+    }
+  } catch (error) {
+    msg.textContent = "请求失败：" + error;
+  }
+});
+
+async function gsLap(direction) {
+  const msg = document.getElementById("gsMsg");
+  // 走 POST /run：入口做带航向重置（航向+odom），裸 /turn 拼序列会整体偏。
+  // 区必须人工选：ESP32 复位后 map 会假绿到启停区1，按 /status 的 y 判区会选错。
+  const zone = Number(document.getElementById("gsZone").value) || 2;
+  const steps = direction === "cw"
+    ? [{ turn: 270 }, { turn: 0 }, { turn: 90 }, { turn: 180 }]
+    : [{ turn: 90 }, { turn: 0 }, { turn: 270 }, { turn: 180 }];
+  msg.textContent = "转圈中（zone " + zone + "，约 21s）…";
+  try {
+    const response = await fetch(API + "/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ zone, steps }),
+    });
+    const result = await response.json();
+    if (result.ok) {
+      const last = result.steps[result.steps.length - 1];
+      msg.textContent = "转完：" + result.steps.length + " 段，终点航向 "
+        + Number(last.heading_deg).toFixed(2) + "°（残差 " + Number(last.err_deg).toFixed(2) + "°）"
+        + "，此时去量物理偏了多少度";
+    } else {
+      msg.textContent = "转圈失败：" + (result.error || ("HTTP " + response.status));
+    }
+  } catch (error) {
+    msg.textContent = "转圈请求失败：" + error;
+  }
+}
+
+document.getElementById("gsLapCw").addEventListener("click", () => gsLap("cw"));
+document.getElementById("gsLapCcw").addEventListener("click", () => gsLap("ccw"));
+
+document.getElementById("gsRec").addEventListener("click", () => {
+  const err = Number(document.getElementById("gsErr").value);
+  if (!Number.isFinite(err)) return;
+  const cw = GS.live ? GS.live.cw : Number(document.getElementById("gsCw").value);
+  GS.hist.push({ cw, err });
+  if (GS.hist.length > 8) GS.hist.shift();
+  gsRenderHist();
+});
+
+document.getElementById("gsClr").addEventListener("click", () => {
+  GS.hist = [];
+  gsRenderHist();
+});
+
+gsRenderHist();
+gsRenderLive();
 
 setInterval(pollStatus, 500);
 requestAnimationFrame(draw);

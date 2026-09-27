@@ -44,6 +44,7 @@
 
 ## 航向与定位（已实测定案，勿回退）
 
+- **标度可在运行时微调**：`GYRO_COARSE_SCALE`/`GYRO_SCALE_CW`/`GYRO_SCALE_CCW` 的宏只是初值，`POST /gyro_scale`（调试地图面板）可在线改，**只存 RAM、复位回宏值**；真值只认 `/status.gyro_scale`（固件 0x0B 回读），定稿后写回宏。调标度必须一次一变量 + 物理量车头（odom/闭环残差/编码器反解都与陀螺同源，证明不了绝对标度）。
 - **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；**方向相关标度** `GYRO_SCALE_CW=1.0068` / `GYRO_SCALE_CCW=0.9984`：E56 0x70 官方校准后仍有少报，实机迭代标定，勿回 1.0；符号：物理顺时针(用户CW)→gyr[2]<0 用 CW 标度，物理逆时针(用户CCW)→gyr[2]>0 用 CCW 标度）。
 - **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用 E56 euler[2] 或尝试引入磁力计。
 - **odom = 世界系累积**（绝对陀螺角把车体系增量旋转到世界系），不是"纯车体系标量累加"——后者转向后数学失效（历史跑飞根因，见 `docs/07`）。
@@ -54,8 +55,8 @@
 
 ## 协议帧（0xAA [len] 0xFE [cmd] ...，`main.cpp` / `docs/06 §三`）
 
-- 命令：`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（清队列不回 ARRIVED）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
-- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）。
+- 命令：`0x12 SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]`（×10000，运行时改标度，见下航向红线）、`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（清队列不回 ARRIVED）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
+- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
 - 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。
 - **标定红线（勿混）**：`0x06` 两参数（`map_calibrate`）= 只播位置 + 重置显示基准，**不重定义"当前朝向=哪个场地方向"**；带航向三参数（`map_calibrate_heading`）= 把车当前朝向定义为 θ。搬车/ESP32 单独复位后只发两参数 → 固定航向偏差（实测整体偏 ~90°、车乱转）。**运动前必须读 `/status` 确认 yaw ≈ 期望朝向。**
 

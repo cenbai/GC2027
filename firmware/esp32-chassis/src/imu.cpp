@@ -115,7 +115,10 @@ static uint32_t mount_t0_ms = 0;
 //        故按角速度符号选标度。
 //  【符号】E56 gyr[2] 与视觉角相反：物理顺时针(用户CW)时 gyr[2]<0 → 用 CW 标度；
 //  物理逆时针(用户CCW)时 gyr[2]>0 → 用 CCW 标度。
-#define GYRO_SCALE_CW  1.0068f   // 用户 CW（物理顺时针，gyr[2]<0）已实测回归 ~0°
+//  【2026-09-27 实测迭代（二分）】CW 原地一整圈（360°）的物理误差：
+//   1.0068 → 超转 1° ；1.0096 → 欠转 5°（标度越大越欠转，单调）→ 根在区间内，
+//   线性内插 1.0068 + (1/6)×0.0028 = 1.00727 → 取 1.0073 再实测。
+#define GYRO_SCALE_CW  1.0073f   // 用户 CW（物理顺时针，gyr[2]<0）
 #define GYRO_SCALE_CCW 0.9984f   // 用户 CCW（物理逆时针，gyr[2]>0）
 
 // ── 【2026-09-27 根治】方向相关标度只能对"真旋转"生效 ─────────────
@@ -129,6 +132,26 @@ static uint32_t mount_t0_ms = 0;
 #define IMU_DIR_LPF_A     0.05f    // 低通系数（按 25Hz 标定，仅补偿开启时用）
 #define IMU_DIR_MIN_DPS   4.0f     // |低通转速| ≥ 该值才用方向相关标度
 #define GYRO_SCALE_MID    1.0026f  // 非旋转段中性标度 = (1.0068+0.9984)/2
+
+// ── 运行时可调标度（0x12 SET_GYRO_SCALE）──────────────────────────
+// 微调时不想每改一个数就烧一次固件：初值取上面的宏，运行时从串口改。
+// 只存 RAM（复位回宏值），且由固件主动上报 0x0B 回读——"桥里缓存的值"
+// 一定会被 ESP32 复位坑到，所以真值只认固件报回来的。
+static float gyro_scale_cw     = GYRO_SCALE_CW;
+static float gyro_scale_ccw    = GYRO_SCALE_CCW;
+static float gyro_scale_coarse = GYRO_COARSE_SCALE;
+
+void imu_set_gyro_scale(float cw, float ccw, float coarse) {
+    if (cw     >= 0.50f && cw     <= 1.50f) gyro_scale_cw     = cw;
+    if (ccw    >= 0.50f && ccw    <= 1.50f) gyro_scale_ccw    = ccw;
+    if (coarse >= 1.00f && coarse <= 4.00f) gyro_scale_coarse = coarse;
+}
+
+void imu_get_gyro_scale(float *cw, float *ccw, float *coarse) {
+    if (cw)     *cw     = gyro_scale_cw;
+    if (ccw)    *ccw    = gyro_scale_ccw;
+    if (coarse) *coarse = gyro_scale_coarse;
+}
 
 // ── 方向相关标度补偿：已关闭（2026-09-27）────────────────────────
 // 它是在旧条件下（25Hz 采样、慢速旋转、静止标定）拟合出来抵消"运动诱发零偏"的。
@@ -232,7 +255,7 @@ void imu_update(void)
         memcpy(imu.baro, m.baro,  sizeof imu.baro);
         // 陀螺单位换算：I2C 驱动给的是 rad/s，旧 UART 协议是 °/s，
         // 下游（零偏/标度/积分）全部按 °/s 标定，这里换算回来保持完全一致。
-        for (int i = 0; i < 3; i++) imu.gyr[i] = m.gyro[i] * IMU_RAD2DEG * GYRO_COARSE_SCALE;
+        for (int i = 0; i < 3; i++) imu.gyr[i] = m.gyro[i] * IMU_RAD2DEG * gyro_scale_coarse;
 
         // ── 安装方向判定（只吃全量通道的 acc.z）──────────────
         if (!mount_done) {
@@ -259,7 +282,7 @@ void imu_update(void)
 #if IMU_DIAG
         { const uint32_t d = micros() - t_fast0; if (d > read_fast_us_max) read_fast_us_max = d; }
 #endif
-        for (int i = 0; i < 3; i++) imu.gyr[i] = g[i] * IMU_RAD2DEG * GYRO_COARSE_SCALE;
+        for (int i = 0; i < 3; i++) imu.gyr[i] = g[i] * IMU_RAD2DEG * gyro_scale_coarse;
     }
 
     // 反装时仅"显示用欧拉航向"取反；陀螺改走下面的垂直轴投影（不再单纯反号）。
@@ -326,7 +349,7 @@ void imu_update(void)
 #if IMU_DIR_SCALE_COMP
                 // 原设计：按机体系 Z 的【瞬时符号】选方向相关标度。整流量 = ∫|rate|，
                 // 与采样率无关，故在 250Hz 下与当年 25Hz 标定的效果一致。
-                const float gs = (rate >= 0.0f) ? GYRO_SCALE_CCW : GYRO_SCALE_CW;
+                const float gs = (rate >= 0.0f) ? gyro_scale_ccw : gyro_scale_cw;
 #else
                 const float gs = 1.0f;   // 补偿关闭：统一标度
 #endif

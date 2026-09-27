@@ -37,3 +37,13 @@ float imu_yaw_gyro_rad(void);
 // 偏差 1.5%（实测 2026-08-16：360° 转向原始积分仅 354.68°）。
 // 返回：true=命令已发送（结果经串口打印 0x81 应答）。
 bool imu_calibrate_gyro(void);
+
+// ── 运行时可调陀螺标度（0x12 SET_GYRO_SCALE，调试台/页面微调用）──────
+// 三个标度都是【陀螺原始角速度 → 实际使用的角速度】的乘数：
+//   coarse = 全局量程补偿（模块量程被写坏后的兜底）
+//   cw/ccw = 方向相关细标度（物理顺时针/逆时针各一条）
+// 编译期宏是初值；运行时改的值只存 RAM，ESP32 复位即回到宏值——所以每次
+// 改完和每次 BOOT 都由固件主动上报 0x0B（桥/httpd 的 /status 里回读）。
+// 超界参数被逐项忽略（保持原值），不会把标度打成离谱值。
+void imu_set_gyro_scale(float cw, float ccw, float coarse);
+void imu_get_gyro_scale(float *cw, float *ccw, float *coarse);
