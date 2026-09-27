@@ -235,10 +235,10 @@
         <div class="row" id="obsInfo" style="font-size:12px;color:#aeb3b8">--</div>
         <div class="row" id="routeInfo" style="font-size:12px;color:#d7dade">--</div>
         <div class="row">
-          <button id="simBtn" type="button" title="本地预演：按执行路径纯平移，不动实车">模拟运行</button>
+          <button id="simBtn" type="button" title="本地预演：转向对准行进方向+直行到拐角，不动实车">模拟运行</button>
         </div>
         <div class="row" style="font-size:12px;color:#e9b922">
-          下面按钮会<strong>真的驱动实车</strong>（策略 A：全程车头 180° 纯平移）。发车区要和车实际所在区一致、车头朝西。
+          下面按钮会<strong>真的驱动实车</strong>：转向对准行进方向 + 直行到拐角（共线合并、一步到位），平移 500mm/s（2×）。发车区要和车实际所在区一致、车头朝西。
         </div>
         <div class="row">
           <button id="dispWholeBtn" type="button" title="一次 POST /run 跑完整趟（首步重置到启停区中心）">下发整条</button>
@@ -637,8 +637,8 @@ function drawCar() {
 }
 
 // ═══════════════ 路径规划 + 联合跑（融合自 path-planning.html）═══════════════
-// 位点/障碍/BFS 与离线规划器一致；执行策略 A：全程车头 180°（朝暂存区）纯平移，
-// 不插转向 —— 麦轮可平移，实车与本地"模拟运行"预演都按 180° 平移，二者一致。
+// 位点/障碍/BFS 与离线规划器一致；执行策略 B：转向对准行进方向 + 直行到拐角
+// （共线段合并、一步位移到拐角），本地"模拟运行"与实车按同一序列，二者一致。
 const CAR_CLEAR = { halfX: 150, halfY: 150 };
 const RAW_ZONE = { x: GEOMETRY.raw.x - 150, y: 0, w: 300, h: 150 };
 const QR_ZONE = { x: FIELD - 150, y: GEOMETRY.qr.y - GEOMETRY.qr.h / 2, w: 150, h: GEOMETRY.qr.h };
@@ -695,7 +695,19 @@ const DOCK = {
   "4,0": { x: 2250, y: 150, heading: 180 },
   "4,4": { x: 2250, y: 2250, heading: 180 },
 };
-const SIM_SPEED = 500; // 模拟平移速度 mm/s（仅本地预演）
+const ROUTE_SPEED = 500;   // 平移速度 mm/s（=桥默认 250 的 2×；实车 move 带此 speed，预演同速）
+const TURN_SPEED_SIM = 180; // 预演转向速度 °/s（仅本地动画，不影响实车）
+// 行进朝向（场地系视觉角：0 右/东、90 下/南、180 左/西、270 上/北）——走短边到达。
+function headingOf(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 0 : 180;
+  return dy >= 0 ? 90 : 270;
+}
+function turnPlan(from, to) {
+  const diff = ((to - from) % 360 + 360) % 360;
+  const cw = diff <= 180;
+  return { total: cw ? diff : 360 - diff, dir: cw ? 1 : -1 };
+}
 
 let obstacles = [];
 let blockedNodes = new Set();
@@ -809,26 +821,46 @@ function buildExec() {
   if (!route.length || !routeStart) return null;
   const dock = DOCK[routeStart];
   const inner = route.map(nodeXY);
+  // 原始点：dock → L 形入位角 → 各位点(带任务标记) → L 形出位角 → dock(回启停区)
   const raw = [{ x: dock.x, y: dock.y, mark: null }];
   raw.push({ x: inner[0].x, y: dock.y, mark: null });
   inner.forEach((p, r) => raw.push({ x: p.x, y: p.y, mark: routeMarks.get(r) || null }));
   raw.push({ x: inner[inner.length - 1].x, y: dock.y, mark: null });
   raw.push({ x: dock.x, y: dock.y, mark: "回启停区" });
+  // 去重相邻重复点
   const clean = [];
   for (const p of raw) {
     const last = clean[clean.length - 1];
     if (last && last.x === p.x && last.y === p.y) { if (p.mark) last.mark = p.mark; continue; }
     clean.push({ ...p });
   }
+  // 合并共线段：只保留【拐角 + 任务点】，直线中途的位点丢掉 → 一步位移到拐角
+  const merged = [clean[0]];
+  for (let i = 1; i < clean.length - 1; i++) {
+    const prev = merged[merged.length - 1], b = clean[i], c = clean[i + 1];
+    if (!b.mark && headingOf(prev, b) === headingOf(b, c)) continue; // 共线且非任务点 → 略过
+    merged.push(b);
+  }
+  merged.push(clean[clean.length - 1]);
+  // 展开成动作：每改一次朝向插一个 turn，再 move 到拐角；最后转回停车朝向
+  const steps = [];
+  let heading = dock.heading;
+  for (let i = 1; i < merged.length; i++) {
+    const a = merged[i - 1], b = merged[i];
+    const h = headingOf(a, b);
+    if (h !== heading) { steps.push({ type: "turn", to: h }); heading = h; }
+    steps.push({ type: "move", x: b.x, y: b.y, mark: b.mark || null });
+  }
+  if (heading !== dock.heading) steps.push({ type: "turn", to: dock.heading });
+  // 按"到达任务点的 move"切段；末尾的收尾转向并入最后一段
   const legs = [];
   let cur = [];
-  for (let i = 1; i < clean.length; i++) {
-    cur.push({ x: clean[i].x, y: clean[i].y });
-    if (clean[i].mark) { legs.push({ label: clean[i].mark, steps: cur }); cur = []; }
+  for (const s of steps) {
+    cur.push(s);
+    if (s.type === "move" && s.mark) { legs.push({ label: s.mark, steps: cur }); cur = []; }
   }
-  if (cur.length) legs.push({ label: "补余", steps: cur });
-  const whole = clean.slice(1).map((p) => ({ x: p.x, y: p.y }));
-  return { points: clean, legs, whole, dock };
+  if (cur.length) { if (legs.length) legs[legs.length - 1].steps.push(...cur); else legs.push({ label: "?", steps: cur }); }
+  return { steps, legs, dock };
 }
 
 function drawGridNodes() {
@@ -911,13 +943,12 @@ function drawGhost() {
   ctx.restore();
 }
 
-// 本地模拟预演：沿执行点纯平移（车头恒 180°，与实车策略 A 一致）
-let simPts = [];
+// 本地预演：消费 turn/move 动作序列（转向对准行进方向 → 直行到拐角），与实车一致
 function startSim() {
   exec = buildExec(); execCursor = 0;
-  if (!exec || exec.points.length < 2) { document.getElementById("planMsg").textContent = "无可行路径，先摆障碍/换发车区"; return; }
-  simPts = exec.points;
-  ghost = { x: exec.dock.x, y: exec.dock.y, heading: 180, active: true, seg: 0, p: 0, last: performance.now() };
+  if (!exec || !exec.steps.length) { document.getElementById("planMsg").textContent = "无可行路径，先摆障碍/换发车区"; return; }
+  ghost = { x: exec.dock.x, y: exec.dock.y, heading: exec.dock.heading,
+            active: true, i: 0, p: 0, last: performance.now(), steps: exec.steps };
   document.getElementById("simBtn").textContent = "停止模拟";
   document.getElementById("planMsg").textContent = "模拟运行中（本地预演，不动实车）…";
 }
@@ -927,17 +958,28 @@ function stopSim() {
 }
 function advanceSim(now) {
   if (!ghost || !ghost.active) return;
-  let budget = Math.min((now - ghost.last) / 1000, 0.1) * SIM_SPEED;
+  let budget = Math.min((now - ghost.last) / 1000, 0.1);
   ghost.last = now;
-  while (budget > 0 && ghost.seg + 1 < simPts.length) {
-    const a = simPts[ghost.seg], b = simPts[ghost.seg + 1];
-    const len = Math.hypot(b.x - a.x, b.y - a.y);
-    if (len <= 0) { ghost.seg++; ghost.p = 0; continue; }
-    const remain = len - ghost.p;
-    if (budget >= remain) { ghost.x = b.x; ghost.y = b.y; ghost.seg++; ghost.p = 0; budget -= remain; }
-    else { ghost.p += budget; const t = ghost.p / len; ghost.x = a.x + (b.x - a.x) * t; ghost.y = a.y + (b.y - a.y) * t; budget = 0; }
+  while (budget > 0 && ghost.i < ghost.steps.length) {
+    const s = ghost.steps[ghost.i];
+    if (ghost.p === 0) {
+      ghost.fromX = ghost.x; ghost.fromY = ghost.y; ghost.fromH = ghost.heading;
+      if (s.type === "turn") { const tp = turnPlan(ghost.heading, s.to); ghost.total = tp.total; ghost.dir = tp.dir; }
+      else ghost.total = Math.hypot(s.x - ghost.x, s.y - ghost.y);
+    }
+    if (s.type === "turn") {
+      const remain = ghost.total - ghost.p, step = TURN_SPEED_SIM * budget;
+      if (step >= remain) { ghost.heading = s.to; ghost.i++; ghost.p = 0; budget -= remain / TURN_SPEED_SIM; }
+      else { ghost.p += step; ghost.heading = ((ghost.fromH + ghost.dir * ghost.p) % 360 + 360) % 360; budget = 0; }
+    } else if (ghost.total <= 0) {
+      ghost.x = s.x; ghost.y = s.y; ghost.i++; ghost.p = 0;
+    } else {
+      const remain = ghost.total - ghost.p, step = ROUTE_SPEED * budget;
+      if (step >= remain) { ghost.x = s.x; ghost.y = s.y; ghost.i++; ghost.p = 0; budget -= remain / ROUTE_SPEED; }
+      else { ghost.p += step; const t = ghost.p / ghost.total; ghost.x = ghost.fromX + (s.x - ghost.fromX) * t; ghost.y = ghost.fromY + (s.y - ghost.fromY) * t; budget = 0; }
+    }
   }
-  if (ghost.seg + 1 >= simPts.length) { stopSim(); document.getElementById("planMsg").textContent = "模拟运行结束"; }
+  if (ghost.i >= ghost.steps.length) { stopSim(); document.getElementById("planMsg").textContent = "模拟运行结束"; }
 }
 
 // 障碍/发车区变化 → 重算 → 重规划 → 重建执行 → 刷读数
@@ -965,9 +1007,14 @@ function placeObstacles() {
   planRefresh();
 }
 
-// ── 下发到实车（会真的动）：策略 A 全程 180° 纯平移 → steps 只含 move ──
-async function runSteps(pts, withReset) {
-  const steps = pts.map((p) => ({ move: [Math.round(p.x), Math.round(p.y)] }));
+// ── 下发到实车（会真的动）：策略 B turn(对准行进)+move(到拐角)，move 带 2× speed ──
+function toRunSteps(acts) {
+  return acts.map((s) => s.type === "turn"
+    ? { turn: s.to }
+    : { move: [Math.round(s.x), Math.round(s.y)], speed: ROUTE_SPEED });
+}
+async function runSteps(acts, withReset) {
+  const steps = toRunSteps(acts);
   const body = withReset ? { zone: zoneOf(routeStart), steps } : { reset: false, steps };
   const r = await fetch(API + "/run", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -978,13 +1025,13 @@ function planMsg(t) { document.getElementById("planMsg").textContent = t; }
 async function dispatchWhole() {
   if (dispatching) return;
   exec = buildExec();
-  if (!exec || !exec.whole.length) { planMsg("无可行路径"); return; }
+  if (!exec || !exec.steps.length) { planMsg("无可行路径"); return; }
   const zone = zoneOf(routeStart);
-  if (!confirm("整条下发：实车会从启停区" + zone + "（车头须朝西 180°）沿规划路径纯平移跑完整趟（" +
-    exec.whole.length + " 个平移点）。确认车已摆正、周围无人？")) return;
+  if (!confirm("整条下发：实车从启停区" + zone + "（车头须朝西 180°）沿规划路径跑完整趟（转向对准行进方向，共 " +
+    exec.steps.length + " 步）。确认车已摆正、周围无人？")) return;
   dispatching = true; planMsg("整条下发中…（一次 /run，实车运动，可点停止打断）");
   try {
-    const { status, result } = await runSteps(exec.whole, true);
+    const { status, result } = await runSteps(exec.steps, true);
     planMsg(result.ok ? "整条完成：" + result.steps.length + " 步，用时 " + result.elapsed_s + "s"
       : "中止：" + (result.error || ("HTTP " + status)));
     execCursor = exec.legs.length;
@@ -1002,7 +1049,7 @@ async function dispatchNextLeg() {
   const tip = withReset
     ? "第 1 段会先重置标定到启停区" + zone + "（车头须朝西 180°）再走到【" + leg.label + "】。"
     : "续跑到【" + leg.label + "】（不重置，从当前位姿继续）。";
-  if (!confirm(tip + "共 " + leg.steps.length + " 个平移点。确认？")) return;
+  if (!confirm(tip + "共 " + leg.steps.length + " 步（含转向）。确认？")) return;
   dispatching = true; planMsg("下发第 " + (execCursor + 1) + "/" + exec.legs.length + " 段【" + leg.label + "】…");
   try {
     const { status, result } = await runSteps(leg.steps, withReset);

@@ -64,7 +64,7 @@
 
 - **ESP32 固件构建**：`firmware/esp32-chassis/` 下 `pio run`（PlatformIO，env `esp32-s3-devkitc-1`）。
 - **烧录**：通过技能 `maixcam-esp-flash`（脚本 `.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py`）。**烧录走桥**（`POST /esp/firmware` + `POST /esp/flash`）：桥自己让出串口 → 跑 `python3 -m esptool` → 收回并自动重连，**不停桥、不重启 MaixCAM**（实测 56s 完成，桥全程存活）。备用 `--via ssh` 仅在桥不可用时用。烧录是对硬件的更改，未获明确授权只检查不烧录。
-- **移动/转向试验统一走 `POST /run`**（桥入口，见桥 README「标定序列」）：`{"zone":1|2,"steps":[...],"reset"?:true}` —— 入口自动做带航向重置（航向+odom），只对基础命令做包装、不加多余动作。`reset:false`=不重置、从当前已标定位姿续跑（逐段下发用）。调试地图 `web/index.html` 已融合路径规划+联合跑（规划→整条/逐段下发实车，策略 A 全程 180° 纯平移；`web/path-planning.html` 仍为离线规划器）。**不要再用裸 `/turn` `/move` 拼序列试验**：锚定基准会随时间漂移（实测静止约 20 分钟漂 8°），绝对航向命令会整体偏且遥测看不出来。
+- **移动/转向试验统一走 `POST /run`**（桥入口，见桥 README「标定序列」）：`{"zone":1|2,"steps":[...],"reset"?:true}` —— 入口自动做带航向重置（航向+odom），只对基础命令做包装、不加多余动作。`reset:false`=不重置、从当前已标定位姿续跑（逐段下发用）。调试地图 `web/index.html` 已融合路径规划+联合跑（规划→整条/逐段下发实车，执行策略 B：转向对准行进方向+直行到拐角、共线合并一步到位、平移 500mm/s；`web/path-planning.html` 仍为离线规划器）。**不要再用裸 `/turn` `/move` 拼序列试验**：锚定基准会随时间漂移（实测静止约 20 分钟漂 8°），绝对航向命令会整体偏且遥测看不出来。
 - **实机跑图前标定顺序**：车摆进启停区、车头朝西（朝向暂存区）→ `POST /run {"zone":1,...}`（或用 `/calibrate {"x","y","heading_deg"}`）→ 读 `/status` 确认 `yaw≈180.00` 且 `calibrated=true` → 才发运动命令。
 - **MaixCAM**：SSH `root / root`（技能 `maixcam-ssh`；地址随热点漂移，用 `--host` 或 `MAIXCAM_IP` 指定）；桥 = `/maixapp/apps/chassis_bridge` app（HTTP `:8080` ↔ `/dev/ttyACM*`，屏上是调试信息 + 左上角退出按钮，拉屏截图 `deploy.py --shot`）；`index.html` 本地浏览器打开、`?host=IP:8080` 指向桥。
 - **没有单元测试/CI**；"验证" = 实机跑。改完行为必须实机回归（先直线、再口字形逐步验证），不要只靠静态分析下结论。
