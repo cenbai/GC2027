@@ -136,7 +136,7 @@ static uint32_t mount_t0_ms = 0;
 // 实测导致转向【极度过冲】（原地 360° 用时从 20.5s 涨到 50.6s、且位置漂 26mm）。
 // 现改为统一标度 1.0（模块自身已做过官方 0x70 零偏/标度校准），补偿整体关闭；
 // 需要复现旧行为时把下面的开关改回 1。
-#define IMU_DIR_SCALE_COMP 0
+#define IMU_DIR_SCALE_COMP 1
 
 // ── 内部：读一次全部数据 ─────────────────────────────────────
 static bool imu_read_once(imu_measurement_t *m)
@@ -324,10 +324,9 @@ void imu_update(void)
 #endif
                 const float rate = vert_rate_dps - gyr_bias;
 #if IMU_DIR_SCALE_COMP
-                rate_lpf_dps += IMU_DIR_LPF_A * (rate - rate_lpf_dps);
-                const float gs = (fabsf(rate_lpf_dps) >= IMU_DIR_MIN_DPS)
-                                 ? ((rate_lpf_dps >= 0.0f) ? GYRO_SCALE_CCW : GYRO_SCALE_CW)
-                                 : GYRO_SCALE_MID;
+                // 原设计：按机体系 Z 的【瞬时符号】选方向相关标度。整流量 = ∫|rate|，
+                // 与采样率无关，故在 250Hz 下与当年 25Hz 标定的效果一致。
+                const float gs = (rate >= 0.0f) ? GYRO_SCALE_CCW : GYRO_SCALE_CW;
 #else
                 const float gs = 1.0f;   // 补偿关闭：统一标度
 #endif
