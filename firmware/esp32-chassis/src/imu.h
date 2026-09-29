@@ -1,10 +1,15 @@
 #pragma once
 
-// yahboom E56 高精度 IMU 姿态传感器（串口 TTL，115200 8N1，内置姿态解算）
-// 接线：GPIO6(TX)→IMU RX，GPIO7(RX)←IMU TX，共地
-// 协议：0x7E 0x23 LENGTH FUNCTION DATA... SUM（SUM=帧头到校验位前累加低8位）
-// 功能码：0x04 原始数据 / 0x16 四元数 / 0x26 欧拉角(弧度) / 0x32 气压，默认 25Hz 自动上报
-// 协议来源：yahboom 官网 IMU_Sensor 资料包 Communication Protocol.xlsx + ESP32 官方源码
+// IMU 对外契约（移植缝）：两个后端实现同一组语义，platformio.ini 选 env 切换——
+//   默认 env            → src/imu.cpp（Yahboom E56，I2C，见 devices/imu_e56_i2c/）
+//   env:*-iwt603        → src/imu_iwt603.cpp（维特智能 IWT603，UART/WIT 私有协议，
+//                          见 devices/imu_iwt603/ 与 temp/wit_iwt603/PROTOCOL_NOTES.md）
+// 契约要点（两后端一致）：
+//   · imu_data_t 字段与单位：acc g、gyr °/s、mag 相对值、quat、euler 弧度、frame_cnt
+//   · imu_yaw_gyro_rad()：纯陀螺 Z 轴积分（连续无回绕，开机永不重置）
+//   · imu_set/get_gyro_scale()：运行时标度（0x12 命令依赖，cw/ccw/coarse 语义见下）
+//   · imu_calibrate_gyro()：官方零偏校准（0x11 命令依赖，车必须完全静止）
+//   · frame_cnt 25Hz 语义（mecanum 新鲜度检测 frame_cnt>50≈2s 按此标定）
 
 #include <stdint.h>
 

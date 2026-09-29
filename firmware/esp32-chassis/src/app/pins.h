@@ -26,6 +26,8 @@
 //   机械臂 SIG  GPIO11   舵机信号
 //   RX-机械臂   GPIO7    臂端 MaixCAM 串口（对端发、本机收）
 //   TX-机械臂   GPIO6    臂端 MaixCAM 串口（本机发、对端收）
+//   IWT603 新 IMU（规划中，待实机验证）：模块 TX→GPIO5（UART0 重映射，旧 SCL-IMU 焊盘）、
+//           模块 RX←GPIO4（旧 SDA-IMU 焊盘）。E56 已损坏拆除，IWT603 无 I2C 引脚。
 //   TX-雷达/RX-雷达      原理图另处标注，脚位待核实
 //   LCD SCL/SDA          原理图走线密集、读图不确定，待 LCD 插上实测
 //
