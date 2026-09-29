@@ -28,6 +28,9 @@
 //   TX-机械臂   GPIO6    臂端 MaixCAM 串口（本机发、对端收）
 //   IWT603 新 IMU（规划中，待实机验证）：模块 TX→GPIO5（UART0 重映射，旧 SCL-IMU 焊盘）、
 //           模块 RX←GPIO4（旧 SDA-IMU 焊盘）。E56 已损坏拆除，IWT603 无 I2C 引脚。
+//   串口资源盘点（2026-09-29，决策暂缓）：S3 共 3 个硬件 UART，USB 烧录/MaixCAM 主链路
+//   走原生 USB 不占 UART。UART2=雷达、UART1=MaixCAM 备用链路、UART0=空闲（IMU 用）。
+//   若 UART0 不可用再议让 UART1（权宜之计，见 devices/imu_iwt603/imu_iwt603.h 注释）。
 //   TX-雷达/RX-雷达      原理图另处标注，脚位待核实
 //   LCD SCL/SDA          原理图走线密集、读图不确定，待 LCD 插上实测
 //

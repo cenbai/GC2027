@@ -20,6 +20,11 @@ static uint16_t s_readback[4];
 static volatile bool s_readback_ready = false;
 static uint32_t s_gyro_frame_cnt = 0;   // 收到的 0x52 帧数（pump 增量检测用）
 
+// 命令发送（定义在文件后部，begin 的波特率升级序列先用）
+static void cmd_unlock(void);
+static void cmd_write(uint8_t addr, uint16_t val);
+static void cmd_save(void);
+
 static void rx_reset(void) { rx_n = 0; }
 
 // 处理一帧完整数据（rx_buf 已收满 11 字节）
@@ -79,36 +84,41 @@ bool iwt603_begin(void)
     rx_reset();
     s_readback_ready = false;
 
-    // 第一档：直接按目标波特率开（模块可能已被上位机软件配过 115200）
-    iwt_uart->begin(IWT603_BAUD, SERIAL_8N1, IWT603_RX_PIN, IWT603_TX_PIN);
-    if (wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) {
-        Serial.printf("[I] IWT603 online @%d\n", IWT603_BAUD);
-        return true;
-    }
+    // 波特率自适应：规格书"模组参数"表默认档填 921600（旧系列惯例 9600），
+    // 目标 115200 优先（可能已被上位机配过），逐档探测。
+    static const uint32_t try_bauds[] = { IWT603_BAUD, 921600, 9600 };
+    for (unsigned i = 0; i < sizeof try_bauds / sizeof try_bauds[0]; i++) {
+        const uint32_t baud = try_bauds[i];
+        iwt_uart->end();
+        delay(50);
+        iwt_uart->begin(baud, SERIAL_8N1, IWT603_RX_PIN, IWT603_TX_PIN);
+        if (!wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) continue;
 
-    // 第二档：按出厂 9600 开，升级波特率后重开
-    Serial.println("[I] IWT603 no frame @115200, trying factory 9600...");
-    iwt_uart->end();
-    delay(50);
-    iwt_uart->begin(IWT603_FACTORY_BAUD, SERIAL_8N1, IWT603_RX_PIN, IWT603_TX_PIN);
-    if (!wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) {
-        Serial.printf("[I!] IWT603 no response (RX=%d TX=%d) -> check wiring/power\n",
-                      IWT603_RX_PIN, IWT603_TX_PIN);
-        return false;
-    }
-    // 解锁 → 写 BAUD → 保存；模块重启进新波特率
-    iwt603_write_reg(IWT_REG_BAUD, IWT_BAUD_VAL_115200);
-    Serial.println("[I] IWT603 baud -> 115200 (saved), reopening...");
-    delay(300);
-    iwt_uart->end();
-    delay(50);
-    iwt_uart->begin(IWT603_BAUD, SERIAL_8N1, IWT603_RX_PIN, IWT603_TX_PIN);
-    if (!wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) {
+        if (baud == IWT603_BAUD) {
+            Serial.printf("[I] IWT603 online @%d\n", (int)baud);
+            return true;
+        }
+        // 非目标波特率：按官方流程升级——解锁 → 写 BAUD → 【切到目标波特率】
+        // → 再解锁 → 保存。保存必须在新的波特率下发（旧波特率下保存不落盘）。
+        Serial.printf("[I] IWT603 online @%d, upgrading to %d...\n", (int)baud, IWT603_BAUD);
+        cmd_unlock(); delay(200);
+        cmd_write(IWT_REG_BAUD, IWT_BAUD_VAL_115200);
+        delay(200);
+        iwt_uart->end();
+        delay(50);
+        iwt_uart->begin(IWT603_BAUD, SERIAL_8N1, IWT603_RX_PIN, IWT603_TX_PIN);
+        cmd_unlock(); delay(200);
+        cmd_save();
+        if (wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) {
+            Serial.printf("[I] IWT603 upgraded to %d\n", IWT603_BAUD);
+            return true;
+        }
         Serial.println("[I!] IWT603 no frame after baud switch -> check manual baud table");
         return false;
     }
-    Serial.printf("[I] IWT603 online, upgraded to %d\n", IWT603_BAUD);
-    return true;
+    Serial.printf("[I!] IWT603 no response @115200/921600/9600 (RX=%d TX=%d) -> check wiring/power\n",
+                  IWT603_RX_PIN, IWT603_TX_PIN);
+    return false;
 }
 
 bool iwt603_pump(void)

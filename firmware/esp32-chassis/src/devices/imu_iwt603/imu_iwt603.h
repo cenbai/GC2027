@@ -6,6 +6,13 @@
 // 接线：模块 TX → ESP32 RX（IWT603_RX_PIN），模块 RX ← ESP32 TX（IWT603_TX_PIN），共地。
 // 默认提案复用旧 E56 I2C 焊盘 GPIO4/5（IWT603 无 I2C，旧焊盘改接 UART），到货核对。
 //
+// ── 串口资源分配（2026-09-29 盘点，决策暂缓，用户定方案后再动）──────────────
+// ESP32-S3 共 3 个硬件 UART，USB 烧录/调试/MaixCAM 主链路走的是原生 USB（USB CDC），
+// 不占 UART。当前占用：UART2=雷达（x3_lidar）、UART1=MaixCAM 备用链路（GPIO15/16）、
+// UART0=空闲 ← 本驱动使用（Serial0 重映射，引脚任意空闲 GPIO）。
+// 权宜 fallback：若 UART0 实测不可用，换 UART1（让出 MaixCAM 备用链路，需用户确认），
+// 只需把 iwt_uart 换成 &Serial1 并把引脚宏改成 15/16。
+//
 // 协议要点（WIT Standard Communication Protocol）：
 //   上报帧：0x55 TYPE + 8 数据字节 + SUM（低 8 位累加和），固定 11 字节，
 //           小端有符号 short。我们用 0x51(acc)/0x52(gyro)/0x53(angle)/0x5F(读回)。
@@ -27,7 +34,6 @@
 #ifndef IWT603_BAUD
 #define IWT603_BAUD 115200            // 目标工作波特率
 #endif
-#define IWT603_FACTORY_BAUD 9600      // 出厂默认（维特官网六轴模组页）
 #define IWT603_ONLINE_TIMEOUT_MS 1500 // 等首帧超时
 
 // 模块输出配置（上电写入，保存到模块 Flash）
@@ -67,7 +73,8 @@ typedef struct {
     bool     angle_fresh;
 } iwt603_data_t;
 
-// UART 初始化 + 等首帧（含"115200 直开 → 无帧则回退 9600 升级波特率"序列）。
+// UART 初始化 + 等首帧（波特率自适应：115200 → 921600 → 9600 逐档探测，
+// 非目标档按官方流程 解锁→写BAUD→切换→再解锁→保存 升级，保存必须在新波特率下发）。
 // 返回 false = 模块无响应（检查接线/供电/波特率）。
 bool iwt603_begin(void);
 
