@@ -1,10 +1,11 @@
 // ── IMU 策略层（唯一一份）：后端无关的航向算法 ─────────────────────────
 // 分层（见 imu_backend.h）：本文件只含"策略"——零偏采样、安装方向、垂直轴投影、
 // 航向积分、运行时可调标度、frame_cnt 语义、诊断；总线/协议/模块行为补偿在
-// 后端（src/imu_e56.cpp 或 src/imu_iwt603.cpp，由 platformio.ini 的
-// build_src_filter 二选一）。mecanum/map 只依赖本文件的 imu.h 契约，对后端零感知。
+// 后端（src/imu_iwt603.cpp，换模块时由 platformio.ini src_filter 更换）。
+// mecanum/map 只依赖本文件的 imu.h 契约，对后端零感知。
 //
-// 算法原样搬移自已实机标定的 E56 版（git 历史可查），**零逻辑改动**：
+// 算法谱系：原样继承自 E56 时代实机标定的版本（2026-08~09 多轮物理整定，
+// E56 硬件已移除、算法留用，git 历史可查）：
 //   · 开机静止零偏采样 2s + 非静止重采（span/jump 双判据，2026-09-28 定案）
 //   · 安装方向自适应：acc.z 判正/反装，只影响显示航向取反（2026-09-28）
 //   · 垂直轴投影 ω_v = −gx·sinθ + gy·sinφ·cosθ + gz·cosφ·cosθ（2026-09-27 根治，
@@ -14,8 +15,8 @@
 //     振动整流成航向漂（2026-09-28 实证关闭，见 docs/07 7.3）
 //   · 异常大 dt（≥0.5s）丢弃（掉帧/阻塞段不积分）
 //
-// ⚠️ 帧率语义：后端的 gyr_new 节拍就是本层积分/采样节拍（E56 ~77Hz 快通道、
-//    IWT603 100Hz 推送），dt 用 micros 实测间隔；frame_cnt 仍按 40ms 节流递增，
+// ⚠️ 帧率语义：后端的 gyr_new 节拍就是本层积分/采样节拍（IWT603 100Hz 推送），
+//    dt 用 micros 实测间隔；frame_cnt 仍按 40ms 节流递增，
 //    保持 mecanum "frame_cnt>50≈2s" 的契约不变。
 
 #include <Arduino.h>
@@ -32,11 +33,10 @@
 #define IMU_DEG2RAD 0.01745329252f
 
 // ── 垂直轴符号【按所用模块实测显式定死，勿信 euler/acc 判方向】──────────
-// -1 = E56 最终定案值（该模块经上位机重置+重装后实测符号相反，2026-09-28）；
-// +1 = 模块原始坐标即符合场地约定。IWT603 初值 +1（新模块假设未翻转），
-// 到货首测已知方向手转验证后在此（或 build_flags -DIMU_VERT_SIGN=）定稿。
+// IWT603 初值 +1（新模块假设原始坐标未翻转）；IMU 到货首测：已知方向手转验证，
+// 若 heading 变化方向与物理相反则改 -1 并重新实机转向标定。build_flags 可覆盖。
 #ifndef IMU_VERT_SIGN
-#define IMU_VERT_SIGN (-1)
+#define IMU_VERT_SIGN (+1)
 #endif
 
 // ── 开机零偏采样 ─────────────────────────────────────────────
@@ -53,14 +53,15 @@
 #define IMU_FRAME_TICK_MS 40    // frame_cnt 节流节拍（保持 25Hz 语义）
 
 // 标度初值（宏只是初值，运行时 0x12 可改、复位回宏；真值以 /status.gyro_scale 为准）
+// IWT603 尚无实测标度，从 1.0 起步；实机转向标定（0x12 在线通道）收敛后写回此处。
 #ifndef GYRO_COARSE_SCALE
-#define GYRO_COARSE_SCALE 1.0f   // 【2026-09-28 定案】E56 标度本就对，2.62 是采样遮羞布，已回 1.0
+#define GYRO_COARSE_SCALE 1.0f   // 全局量程补偿：IWT603 量程固定 ±2000°/s 不可设，预期恒 1.0
 #endif
 #ifndef GYRO_SCALE_CW
-#define GYRO_SCALE_CW  0.9904f   // E56 2026-09-27 在线微调定稿；IWT603 须重新整定
+#define GYRO_SCALE_CW  1.0f
 #endif
 #ifndef GYRO_SCALE_CCW
-#define GYRO_SCALE_CCW 0.9600f   // 同上
+#define GYRO_SCALE_CCW 1.0f
 #endif
 
 static imu_data_t imu;

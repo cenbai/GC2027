@@ -14,10 +14,11 @@
 // 已实现（均已实机验证）：
 //   TX-底盘   GPIO15   UART_RX_PIN    底盘 MaixCAM 串口（UART1 备用链路）
 //   RX-底盘   GPIO16   UART_TX_PIN
-//   TX-CAN    GPIO17   CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps）
+//   TX-CAN    GPIO17   CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps，TWAI 专用外设）
 //   RX-CAN    GPIO18   CAN_RX_PIN
-//   SCL-IMU   GPIO5    （见 src/devices/imu_e56_i2c）  E56 IMU，I2C 400kHz，7 位地址 0x23
-//   SDA-IMU   GPIO4
+//   IWT603 IMU GPIO5   UART0 重映射 RX ← 模块 TX（旧 SCL-IMU 焊盘改接，E56 已移除）
+//           GPIO4      UART0 重映射 TX → 模块 RX（旧 SDA-IMU 焊盘；焊盘带 I2C 上拉，
+//                      UART 推挽可容忍）。WIT 私有协议，见 devices/imu_iwt603/
 //
 // 新板新增、尚未实现（仅按原理图登记，模块未插、未经实机验证）：
 //   夹爪 SIG    GPIO14   舵机信号
@@ -26,16 +27,15 @@
 //   机械臂 SIG  GPIO11   舵机信号
 //   RX-机械臂   GPIO7    臂端 MaixCAM 串口（对端发、本机收）
 //   TX-机械臂   GPIO6    臂端 MaixCAM 串口（本机发、对端收）
-//   IWT603 新 IMU（规划中，待实机验证）：模块 TX→GPIO5（UART0 重映射，旧 SCL-IMU 焊盘）、
-//           模块 RX←GPIO4（旧 SDA-IMU 焊盘）。E56 已损坏拆除，IWT603 无 I2C 引脚。
-//   串口资源盘点（2026-09-29，决策暂缓）：S3 共 3 个硬件 UART，USB 烧录/MaixCAM 主链路
-//   走原生 USB 不占 UART。UART2=雷达、UART1=MaixCAM 备用链路、UART0=空闲（IMU 用）。
-//   若 UART0 不可用再议让 UART1（权宜之计，见 devices/imu_iwt603/imu_iwt603.h 注释）。
 //   TX-雷达/RX-雷达      原理图另处标注，脚位待核实
 //   LCD SCL/SDA          原理图走线密集、读图不确定，待 LCD 插上实测
 //
+// 串口资源盘点（2026-09-29，决策暂缓）：S3 共 3 个硬件 UART，USB 烧录/MaixCAM
+// 主链路走原生 USB 不占 UART。UART2=雷达、UART1=MaixCAM 备用链路、UART0=IMU。
+// 若 UART0 不可用再议让 UART1（权宜之计，见 devices/imu_iwt603/imu_iwt603.h 注释）。
+//
 // 实机探测（2026-09-26，板上只插 IMU+CAN；内部上拉/下拉回读）：
-//   GPIO4/5 = 有外部上拉（IMU 的 I2C 上拉）→ 确认 SDA/SCL
+//   GPIO4/5 = 有外部上拉（当时 IMU 的 I2C 上拉；IWT603 改 UART 后上拉仍在，可容忍）
 //   GPIO17/18 = 有外部上拉（CAN 收发器）  → 确认 TX/RX-CAN
 //   GPIO1/2/3/6~16/21 = 悬空（对应模块未插）；GPIO38~42、45~48 = 待查
 //

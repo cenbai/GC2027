@@ -1,11 +1,12 @@
 #pragma once
 
-// IMU 对外契约（移植缝，后端由 build_src_filter 选择，见 imu_backend.h）：
+// IMU 对外契约 + 分层（后端接口见 imu_backend.h）：
 //   src/imu.cpp          策略层（唯一）：零偏采样/安装方向/垂直轴投影/航向积分/
 //                        运行时可调标度/frame_cnt 语义——后端无关，勿在后端复制
-//   src/imu_e56.cpp      E56 后端（默认 env，I2C，devices/imu_e56_i2c/）
-//   src/imu_iwt603.cpp   IWT603 后端（env:*-iwt603，UART，devices/imu_iwt603/，
-//                        资料 temp/wit_iwt603/PROTOCOL_NOTES.md）
+//   src/imu_iwt603.cpp   IWT603 后端（维特智能，UART0/WIT 私有协议，协议层在
+//                        devices/imu_iwt603/，资料 temp/wit_iwt603/PROTOCOL_NOTES.md）
+// 换 IMU 型号 = 新增后端 .cpp 实现 imu_backend_t + platformio.ini src_filter 更换，
+// 策略层/mecanum/map 零改动。（E56 已于 2026-09-29 移除，勿回退引用。）
 // 契约要点（任意后端一致）：
 //   · imu_data_t 字段与单位：acc g、gyr °/s、mag 相对值、quat、euler 弧度、frame_cnt
 //   · imu_yaw_gyro_rad()：纯陀螺 Z 轴积分（连续无回绕，开机永不重置）

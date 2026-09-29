@@ -6,10 +6,9 @@
 //         欧拉间歇回零过滤等）、官方校准命令的发送。
 //   策略层（src/imu.cpp，唯一一份）：零偏采样、安装方向判定、垂直轴投影、
 //         航向积分、运行时可调标度、frame_cnt 25Hz 语义、诊断。
-// 后端选择 = platformio.ini 的 build_src_filter：
-//   默认 env            → src/imu_e56.cpp（+ devices/imu_e56_i2c/）
-//   env:*-iwt603        → src/imu_iwt603.cpp（+ devices/imu_iwt603/）
-// 两后端产出的样本语义一致，策略层与 mecanum/map 对后端零感知。
+// 后端选择 = platformio.ini 的 build_src_filter（当前唯一后端 = IWT603：
+// src/imu_iwt603.cpp + devices/imu_iwt603/；换模块时新增后端并更换 src_filter，
+// 策略层与 mecanum/map 零感知）。
 
 #include <stdint.h>
 #include <stdbool.h>

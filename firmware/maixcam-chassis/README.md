@@ -59,7 +59,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
-| POST | `/imu_calib` | 0x11 E56 官方陀螺校准（**车必须完全静止**）；ACK 只表示帧已下发，IMU 是否在线看 `/rawlog` 里的 `[I] calib resp cmd=0x70 status=1 OK` |
+| POST | `/imu_calib` | 0x11 IMU 官方陀螺校准（IWT603 写 GZOFFSET，**车必须完全静止**）；ACK 只表示帧已下发，校准是否生效看 `/rawlog` 里的 `[I] IWT603 GZOFFSET <- ...` |
 | POST | `/gyro_scale` | `{"cw":f,"ccw":f,"coarse":f}`（键都可选，缺省沿用固件此刻的值）→ 0x12 运行时改陀螺标度，**只存 RAM**，ESP32 复位回固件宏值。真值一律看 `/status` 的 `gyro_scale`（固件 0x0B 周期回读），**不要信本地缓存** |
 | GET | `/esp/state` | 桥内烧录状态：`phase`(idle/holding/running/done/failed/aborted)、进度、输出尾部、耗时 |
 | GET | `/esp/log` | 完整 esptool 输出（同时落盘 `/maixapp/tmp/esp_flash.log`） |

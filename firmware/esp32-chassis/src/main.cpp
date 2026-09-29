@@ -4,7 +4,7 @@
 #include "zdt_motor.h"
 #include "mecanum.h"
 #include "map.h"
-#include "imu.h"               // imu_calibrate_gyro（E56 官方校准）
+#include "imu.h"               // imu_calibrate_gyro（IWT603 官方校准，0x11）
 #include "display_task.h"
 #include "link/link.h"
 #include "app/pins.h"

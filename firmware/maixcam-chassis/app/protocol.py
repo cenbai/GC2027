@@ -84,11 +84,11 @@ def pack_stop():
 
 
 def pack_imu_calib():
-    """0x11 IMU_GYRO_CALIB：E56 官方陀螺校准（0x70），车必须完全静止。
+    """0x11 IMU_GYRO_CALIB：IMU 官方陀螺校准（IWT603 写 GZOFFSET），车必须完全静止。
 
-    注意：固件对该命令恒回 ACK=1（只表示帧已写入 IMU 串口），
-    "IMU 是否在线"要看 IMU 回的 0x81 应答 —— 固件会打印
-    `[I] calib resp cmd=0x70 status=1 OK`，用 GET /rawlog 取。
+    注意：固件对该命令的 ACK 表示"后端校准命令已执行"（后端离线则回 0），
+    写寄存器是否生效看 IMU 侧日志——固件会打印
+    `[I] IWT603 GZOFFSET <- ...`，用 GET /rawlog 取。
     """
     return struct.pack(">BB", STREAM, CMD_IMU_GYRO_CALIB)
 

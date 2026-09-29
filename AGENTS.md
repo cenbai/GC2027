@@ -15,7 +15,7 @@
 | 路径 | 是什么 | 关键文件 |
 |---|---|---|
 | `docs/` | 方案与设计文档（中文） | `01-总览` `02-硬件` `03-软件` `04-计划` `06-跑图方案` `07-架构梳理与技术债` |
-| `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏 |
+| `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向策略层 + `src/imu_iwt603.cpp` IMU 后端（维特 IWT603，UART/WIT 协议）、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏 |
 | `firmware/maixcam-chassis/` | **底盘调试桥 app**（标准 MaixCAM app：`app.yaml`+`main.py`+`app/`＝屏幕调试面板 + HTTP :8080 ↔ ESP32 串口 + `app/flash.py` 桥内 esptool 烧录）+ `web/index.html`（地图 UI，本地打开）+ `deploy.py` + `tests/`（维护态回归测试） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`（SSH 推码/跑码）、`maixcam-esp-flash`（烧录 ESP32）、`zdt-motor`、`can-nalyst-ii` | |
@@ -45,8 +45,8 @@
 ## 航向与定位（已实测定案，勿回退）
 
 - **标度可在运行时微调**：`GYRO_COARSE_SCALE`/`GYRO_SCALE_CW`/`GYRO_SCALE_CCW` 的宏只是初值，`POST /gyro_scale`（调试地图面板）可在线改，**只存 RAM、复位回宏值**；真值只认 `/status.gyro_scale`（固件 0x0B 回读），定稿后写回宏。调标度必须一次一变量 + 物理量车头（odom/闭环残差/编码器反解都与陀螺同源，证明不了绝对标度）。
-- **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；**方向相关标度** `GYRO_SCALE_CW=0.9904` / `GYRO_SCALE_CCW=0.9600`（2026-09-27 用在线微调通道逐轮物理整定定稿）：E56 0x70 官方校准后仍有少报，实机迭代标定，勿回 1.0；符号：物理顺时针(用户CW)→gyr[2]<0 用 CW 标度，物理逆时针(用户CCW)→gyr[2]>0 用 CCW 标度）。
-- **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用 E56 euler[2] 或尝试引入磁力计。
+- **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；方向相关标度 `GYRO_SCALE_CW`/`GYRO_SCALE_CCW` 宏初值 1.0，**IWT603 尚未实机标定**，到货后走 0x12 在线通道逐轮物理整定写回宏；积分当前用统一标度 1.0，cw/ccw 只存不用——非对称逐样本标度会把振动整流成航向漂，docs/07 7.3 实证）。
+- **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用模块融合 euler yaw 或尝试引入磁力计。
 - **odom = 世界系累积**（绝对陀螺角把车体系增量旋转到世界系），不是"纯车体系标量累加"——后者转向后数学失效（历史跑飞根因，见 `docs/07`）。
 - **执行链 = NAV 速度闭环**（位置环 `NAV_POS_KP=1.2` + 航向环 `NAV_YAW_KP=1.5`，20Hz；位置死区 5mm、航向死区 **0.2°**=NAV_YAW_DEAD_CDEG 20、到位稳定 200ms、看门狗动态超时+停滞检测）。旧 ZDT 位置模式执行链已废弃（0x01/0x04 已改走 NAV），不要再切回位置模式。
 - **NAV_YAW_DEAD_CDEG=20（0.2°）是跑圈偏航根治值**：0.5° 死区曾致每次 90° 欠转 0.64°、5 圈偏 15°。勿改回。
@@ -86,7 +86,7 @@
 |---|---|
 | 软件行为 / 协议 / 状态机 | `docs/03-软件系统设计.md`、`docs/06-跑图方案.md`、`docs/07` |
 | 机械 / 电气假设 | `docs/02-硬件系统设计.md` |
-| 航向 / 定位 / 里程计 | `src/imu.cpp`、`src/mecanum.cpp`、`src/map.cpp`、`docs/07` |
+| 航向 / 定位 / 里程计 | `src/imu.cpp`（策略）、`src/imu_backend.h`+`src/imu_iwt603.cpp`（后端）、`src/mecanum.cpp`、`src/map.cpp`、`docs/07` |
 | 导航参数 / 常量 | `src/chassis_config.h`（所有 NAV_*/MAP_* 都在此） |
 | 桥 / 调试台 | `firmware/maixcam-chassis/app/`（protocol/bridge/httpd/ui）、`deploy.py`、`web/index.html` |
 | 电机 / CAN 协议 | 技能 `zdt-motor`（协议细节在 `temp/ZDT_XS系列.../用户手册`） |
@@ -101,10 +101,10 @@
 ## 安全与风险（实机）
 
 - **供电脆弱**：撞墙堵转大电流曾损坏供电线；接线松动会致轮子失联/角度异常。异常先让用户查硬件。
-- **IMU 陷阱**：`0x70` 陀螺校准要求车完全静止；**绝对不要擅自发 0x71 磁力计校准**（需三维 8 字旋转，麦轮底盘做不到，中途中断会卡死 IMU 直到断电）。
+- **IMU 陷阱**：`0x11` 陀螺校准（WIT GZOFFSET 写入）要求车完全静止；**绝对不要擅自发磁场校准**（WIT CALSW 0x07/0x09，需三维 8 字旋转，麦轮底盘做不到）。模块写配置必须按 WIT 协议三步：**解锁 `FF AA 69 88 B5` → 写 → 保存 `FF AA 00 00 00`**，10 秒内完成否则自动锁；改波特率的保存必须在**新波特率**下发，否则不落盘。
 - **USB 重枚举**：桥死/大电流时 ttyACM0↔ttyACM1 循环出现；重启 MaixCAM 通常恢复，别当成固件崩溃。
 - **A3 残留速度（丢停止帧 → 永久巡航）**：ZDT 速度模式保持最后速度直到收到停止帧，而 `can_send` TX 超时即丢帧不重传 → 丢一条停止帧 = 该轮一直转，软件侧 `moving=false` 看不出来。三层防护（`chassis_config.h`）：L1 心跳保护 `ZDT_HEARTBEAT_MS=500`（开机写入四轮，`[Z] A%u HEARTBEAT=…ms` 周期回读核对；只兜固件崩溃/总线失联——读命令也算喂狗）、L2 停止帧重发 `ZDT_STOP_RETRY=3`+失败必打印、L3 空闲编码器自愈 `check_idle_residual()`（未下发运动命令时连续 5 拍增量超阈值 → 补停并打印）。**该故障随机复现，出现"软件说停了但车/航向在动"先看 `[M]` 日志与 `[Z] A3` 状态，别当成陀螺漂移。**
-- **IMU 模块配置别乱写（血泪）**：给模块写配置帧必须用**手册 I2C 表的完整格式**（如 `0x61` 算法类型 = `[类型, 0x5F]` 两个字节）；2026-09-27 用 1 字节写坏了**陀螺量程** → 陀螺少报 2.6 倍 → 车物理多转 2.6 倍而 odom 完全看不出来。`0x70` 官方校准会**清零加速度计/姿态参考**（`acc.z` −1g→+1g），会让"判反装"和姿态投影一起失效（误跑过一次，靠 `0xA0` 重置 + 冷启动才恢复）。`GYRO_COARSE_SCALE=2.62` 是针对被写坏模块的临时补偿，恢复/换模块后必须置 1.0 重标。
+- **IMU 模块配置别乱写（血泪，E56 时代教训）**：IMU 已换维特 IWT603（量程固定 ±2000°/s 不可设，无写坏量程通道），但教训通用——**给模块写任何配置前先读官方协议的完整帧格式，少一个字节都可能写坏模块状态**；官方校准会清模块内部零偏/参考，校准后软件零偏要重采。E56 量程被写坏、0x70 清姿态参考的完整事故链见 `docs/07` 四·十（历史，E56 已移除）。另：IWT603 的 **WZSTATIC 静默归零**（角速度 <0.3°/s 持续 500ms 输出强清 0 且停积分）已由后端上电配 0，勿恢复默认。
 - **航向标度只能正交验证**：odom、闭环残差、转向偏差**全和陀螺同源，证明不了标度**。唯一判据是每次转向的 `map_turn_scale_selfcheck()`（编码器弧长 ÷ 陀螺转角 ≈ 216mm），异常会打 `[M!]`。看到它就先怀疑 IMU 量程/标定。
 - **已知遗留**（勿当新 bug 反复排查）：CAN ERR_PASSIVE 偶发 0x36 丢包→odom 降级（查总线终端电阻）；陀螺长期漂移 ~2°/min（单程 <2min 可接受，靠视觉标定兜底）。
 
