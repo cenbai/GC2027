@@ -1,5 +1,4 @@
 #include "mecanum.h"
-#include "mecanum_internal.h"
 #include "chassis_config.h"
 #include "imu.h"  // IMU 私有依赖：仅 mecanum 使用（架构约束）
 #include "zdt_motor.h"
@@ -111,15 +110,10 @@ static bool stop_all_motors(void) {
     return ok;
 }
 
-// ── 航向保持（速度方向保持）状态 ────────────────────────────
-// 速度模式下行驶时，用 IMU yaw 几何旋转 vx/vy 速度向量，
-// 让底盘全局移动方向保持起始航向（轨迹直线）。
-static bool   heading_active = false;
-static float  heading_yaw_target = 0.0f;  // 期望全局方向（锁存的起始 yaw）
-static float  heading_err_smooth = 0.0f;  // 低通后的航向误差（弧度）
-static uint32_t heading_last_frame_cnt = 0;  // IMU 新鲜度检测
-static uint32_t heading_last_frame_ms = 0;
-static bool   heading_imu_ok = true;
+// ── IMU 数据新鲜度检测（frame_cnt 不增长视为掉线）────────────
+static uint32_t imu_last_frame_cnt = 0;
+static uint32_t imu_last_frame_ms = 0;
+static bool   imu_fresh = true;
 
 // 角度回绕到 [-π, π]。
 static float wrap_pi(float angle) {
@@ -276,15 +270,7 @@ static void odom_integrate(void) {
     }
 }
 
-// 速度方向保持：把 (vx, vy) 旋转 α 弧度（大小不变），输出修正后的速度。
-static void heading_rotate(float vx, float vy, float alpha,
-                           float *out_vx, float *out_vy) {
-    const float c = cosf(alpha), s = sinf(alpha);
-    *out_vx = vx * c - vy * s;
-    *out_vy = vx * s + vy * c;
-}
-
-// 主循环周期入口：轮询 IMU + 维护航向状态 + 调试打印。
+// 主循环周期入口：轮询 IMU + IMU 新鲜度检测 + 里程计积分。
 // 替代原先 main.cpp 直接调用 imu_update/imu_get 的职责。
 bool mecanum_tick(void) {
     imu_update();
@@ -292,32 +278,15 @@ bool mecanum_tick(void) {
     const imu_data_t *im = imu_get();
     const uint32_t now = millis();
 
-    // IMU 新鲜度检测：frame_cnt 不增长视为掉线，冻结修正。
-    if (im->frame_cnt != heading_last_frame_cnt) {
-        heading_last_frame_cnt = im->frame_cnt;
-        heading_last_frame_ms = now;
-        heading_imu_ok = true;
-    } else if (now - heading_last_frame_ms > HEADING_IMU_TIMEOUT_MS) {
-        if (heading_imu_ok) {
-            Serial.printf("[M] IMU timeout: heading hold frozen\n");
-            heading_imu_ok = false;
-        }
-    }
-
-    // 航向保持激活期间持续更新误差平滑（激活/解锁由 drive_velocity 管理）。
-    if (heading_active && heading_imu_ok) {
-        const float err_raw = wrap_pi(heading_yaw_target - im->euler[2]);
-        heading_err_smooth += HEADING_SMOOTH * (err_raw - heading_err_smooth);
-    }
-
-    static uint32_t last_log_ms = 0;
-    if (now - last_log_ms >= HEADING_LOG_MS) {
-        last_log_ms = now;
-        if (heading_active) {
-            Serial.printf("[M] HOLD yaw=%+.1f err=%+.1f comp=%+.1f\n",
-                   im->euler[2] * 180.0f / (float)M_PI,
-                   heading_err_smooth * 180.0f / (float)M_PI,
-                   heading_err_smooth * HEADING_KP * 180.0f / (float)M_PI);
+    // IMU 新鲜度检测：frame_cnt 不增长视为掉线（打印一次，供现场诊断）。
+    if (im->frame_cnt != imu_last_frame_cnt) {
+        imu_last_frame_cnt = im->frame_cnt;
+        imu_last_frame_ms = now;
+        imu_fresh = true;
+    } else if (now - imu_last_frame_ms > IMU_DATA_STALE_MS) {
+        if (imu_fresh) {
+            Serial.printf("[M] IMU data stale\n");
+            imu_fresh = false;
         }
     }
 
@@ -383,7 +352,7 @@ bool mecanum_tick(void) {
 // 统一在开机时使能，自检结果经 [Z] 事件回调打印（使能=0 或堵转保护=1 即故障轮）。
 bool mecanum_init(void) {
     imu_init();
-    heading_last_frame_ms = millis();
+    imu_last_frame_ms = millis();
     odom_last_ms = millis();
     bool ok = mecanum_enable();
     // L1：写电机心跳保护时间（存储，掉电保持）。速度模式丢停止帧时，这是
@@ -496,25 +465,6 @@ bool mecanum_turn(int32_t omega_deg) {
 // 到位上报现由 NAV 状态机驱动（map_nav_tick：误差死区 + 静止确认），
 // 不再依赖电机 REACHED/3A 到位标志；mecanum_nav_speed 自行维护 moving。
 
-bool mecanum_move_combined(int32_t x_mm, int32_t y_mm, int32_t omega_deg,
-                           uint32_t duration_ms) {
-    if (x_mm == 0 && y_mm == 0 && omega_deg == 0) return true;
-    if (duration_ms == 0) return false;
-
-    float wheel_mm[MECANUM_WHEEL_COUNT];
-    mecanum_wheel_speeds((float)x_mm, (float)y_mm, (float)omega_deg, wheel_mm);
-
-    float max_mm = 0.0f;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        const float abs_mm = fabsf(wheel_mm[i]);
-        if (abs_mm > max_mm) max_mm = abs_mm;
-    }
-    if (max_mm == 0.0f) return true;
-
-    const float max_speed_mm_s = max_mm * 1000.0f / (float)duration_ms;
-    return submit_wheel_distance(wheel_mm, max_speed_mm_s);
-}
-
 // ── 导航速度闭环执行（map 层控制器的执行器）────────────────
 // 纯速度合成：车体系 (vx, vy) mm/s + 旋转 omega deg/s → 四轮 RPM 下发。
 // 不做 IMU 航向保持（map 层 yaw 环已把修正量算进 omega）。
@@ -565,86 +515,5 @@ bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
     return true;
 }
 
-// ── 速度模式（摇杆连续控制）──────────────────────────────────
-// 与位置模式共用同一套麦轮逆解，只是把"位移"换成"速度"。
-// 速度模式没有"走完一段就停"的固有顿挫，电机持续匀速旋转，适合摇杆连续控制。
-bool mecanum_drive_velocity(int32_t vx_mm_s, int32_t vy_mm_s,
-                            int32_t omega_deg_s) {
-    // 全归零：平滑停止。用 sync=false 逐轮停，避免残留缓存；
-    // 走带重试的 stop_all_motors()（丢停止帧 = 该轮永久巡航）。
-    if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0) {
-        chassis_moving = false;
-        stop_all_motors();
-        return true;
-    }
-    chassis_moving = true;
-
-    // ── 航向保持（速度方向保持）──────────────────────────────
-    // 平移非零且用户无旋转意图时：锁存起始航向，行驶中几何旋转 vx/vy
-    // 速度向量，让底盘全局移动方向保持起始方向（轨迹直线）。
-    // 旋转方向：err = yaw_target - yaw，α = err×Kp——若实机发现偏航加剧，
-    // 说明 IMU yaw 正方向与预期相反，把 α 取反（或互换 R 矩阵符号）。
-    const float mag = sqrtf((float)vx_mm_s * vx_mm_s +
-                            (float)vy_mm_s * vy_mm_s);
-    const bool translating = mag > 10.0f;  // 低于 10mm/s 视为停车
-    const bool user_turning = abs(omega_deg_s) >= HEADING_ACTIVE_VTHETA_DEG_S;
-    if (translating && !user_turning && heading_imu_ok) {
-        if (!heading_active) {
-            heading_active = true;
-            heading_yaw_target = imu_get()->euler[2];
-            heading_err_smooth = 0.0f;
-        }
-        const float max_alpha = HEADING_MAX_COMP_DEG * (float)M_PI / 180.0f;
-        float comp = heading_err_smooth * HEADING_KP;
-        if (comp > max_alpha) comp = max_alpha;
-        else if (comp < -max_alpha) comp = -max_alpha;
-        float vx_f = 0.0f, vy_f = 0.0f;
-        heading_rotate((float)vx_mm_s, (float)vy_mm_s, comp, &vx_f, &vy_f);
-        vx_mm_s = (int32_t)lroundf(vx_f);
-        vy_mm_s = (int32_t)lroundf(vy_f);
-    } else {
-        heading_active = false;  // 停车 / 用户旋转 / IMU 失效 → 解锁
-    }
-
-    float wheel_mm_s[MECANUM_WHEEL_COUNT];
-    mecanum_wheel_speeds((float)vx_mm_s, (float)vy_mm_s, (float)omega_deg_s,
-                         wheel_mm_s);
-
-    // 车体速度 → 带极性的四轮 RPM，同时记录最大绝对值。
-    float signed_rpm[MECANUM_WHEEL_COUNT];
-    float max_abs_rpm = 0.0f;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        signed_rpm[i] = wheel_mm_s[i] / ((float)M_PI * MECANUM_WHEEL_DIAMETER_MM) *
-                        60.0f * (float)motor_polarity[i];
-        const float abs_rpm = fabsf(signed_rpm[i]);
-        if (abs_rpm > max_abs_rpm) max_abs_rpm = abs_rpm;
-    }
-
-    // 超过单轮上限时按比例整体缩放，保留车体运动方向。
-    // 逐轮独立 clamp 会破坏四轮比例，大速度平移+旋转合成时实际方向偏离指令。
-    if (max_abs_rpm > MECANUM_MAX_RPM) {
-        const float scale = MECANUM_MAX_RPM / max_abs_rpm;
-        for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) signed_rpm[i] *= scale;
-    }
-
-    // 全部先缓存（sync=true），最后统一触发，保证四轮同步起转。
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        const float abs_rpm = fabsf(signed_rpm[i]);
-        // 速度模式下，单轮低速不再下发电机停止（停止会造成四轮不同步抖动）。
-        // 改为以最低可用转速维持方向，让四轮始终在转。
-        const uint16_t rpm = abs_rpm < (float)MECANUM_MIN_RPM
-                             ? (uint16_t)MECANUM_MIN_RPM
-                             : (uint16_t)lroundf(abs_rpm);
-        // 速度为 0 时方向无意义，按正方向处理（rpm 已为最低，实际近似不动）。
-        const zdt_direction_t dir = signed_rpm[i] >= 0.0f ? ZDT_CW : ZDT_CCW;
-        // 速度命令用 sync=false 立即执行，不用 FF 广播同步触发。
-        // 实测：FF(0x000 最高优先级) 会抢占电机 ACK，导致电机端 tx_err 累积
-        // BUS-OFF，级联到 ESP32 也 BUS-OFF（现象：速度模式反复 Chassis command failed）。
-        // 速度命令每周期都在更新，同步触发无必要。
-        if (!zdt_set_speed(motor_addrs[i], dir, rpm, MECANUM_ACCELERATION, false)) {
-            stop_all_motors();
-            return false;
-        }
-    }
-    return true;
-}
+// （速度模式摇杆连续控制 mecanum_drive_velocity 已随 Xbox 手柄子系统一并移除，
+//   纯速度合成下发现由 mecanum_nav_speed 独家承担。）

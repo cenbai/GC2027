@@ -15,8 +15,8 @@
 //   · 零偏采样窗口由"50 帧"改为 2 秒（帧率变了，按时间更稳）
 
 extern "C" {
-#include "i2c_module.h"
-#include "imu_e56_i2c.h"
+#include "devices/imu_e56_i2c/i2c_module.h"
+#include "devices/imu_e56_i2c/imu_e56_i2c.h"
 }
 
 // 低频诊断输出（默认关；排障时 -DIMU_DEBUG=1 打开，1Hz 打印陀螺Z/积分航向）
@@ -24,23 +24,36 @@ extern "C" {
 #define IMU_DEBUG 0
 #endif
 
-// 轮询周期：原 40ms=25Hz（对齐旧 UART 自动上报率）。【2026-09-27】提到 10ms=100Hz：
-// 陀螺噪声底 ~0.1°/s、运动时含振动高频分量，25Hz 采样会把高频混叠成假慢漂
-// （实测摇车/行车时航向持续漂）。I2C 400kHz 下一次全量读 ~3ms，100Hz 可行。
-// 双通道轮询：航向积分只依赖"陀螺 + 欧拉"，让它跑满速率；acc/mag/quat/baro 用不到
-// 那么快，走慢通道，避免主循环的 I2C 时间被吃光。I2C 400kHz 下快通道 2 次事务 ≈1.2ms。
-#define IMU_GYRO_POLL_MS 4      // 快通道：陀螺（≈250Hz，跑满）
+// 轮询周期 = 4ms(250Hz)。快通道只读陀螺、慢通道读全量。
+// 【2026-09-28 双读对照实验定案 + 采样保持修复】本模块 I2C 陀螺寄存器按内部 ~100Hz
+// 更新，**两次更新之间读它返回 0（不是保持上一值）**。同一颗 IMU 同时接 I2C 与 UART 实测：
+//   250Hz 直接积分 → 转动期仅 ~40% 读到非零 → 只积到真实角度的 36%（旧固件实机手转
+//     90° 只出 35°；GYRO_COARSE_SCALE=2.62 当年就是补这个——采样的遮羞布，随工况漂）；
+//   100Hz 轮询 → 与 UART 逐样本相同，但等于模块更新率，相位漂移会偶发读 0
+//     （车机实测 90°手转只积 75.9°）。
+// 【正解】读取率保持高频（航向反馈不掉速、不拖慢控制环致振荡），把"读到的 0"按上面
+//   euler 同一套处理：**视为"无新样本"，保持上一有效样本**；连续 IMU_HOLD_TIMEOUT_MS
+//   无新样本才判静止归零。实现在 imu_update 的陀螺采样保持段。
+#define IMU_GYRO_POLL_MS 13     // 快通道：陀螺 ~77Hz（必须 < 模块 100Hz 更新率，否则读到 0）
+#define IMU_HOLD_TIMEOUT_MS 30  // 陀螺采样保持超时(ms)：超过则判静止归零
+// 【2026-09-28 车机实测】采样保持会放大漂移：全速率积分 裸-2.20° vs 保持-8.95°（×4）。
+// 根因：250Hz 轮询 100Hz 模块 → 2/3 读数是 0，只能靠"保持"填，填法不保真。
+// 正解=轮询降到 <100Hz（每读皆新样本），保持整段停用。
+#define IMU_HOLD_EN 0           // 采样保持开关（0=停用，配合 IMU_GYRO_POLL_MS<10ms 时勿开）
+// 【2026-09-28】振动整流抑制：平移/晃动时陀螺有 ~-0.08dps(≈-5°/min) 的净直流（同号=整流签名，
+// AGENTS.md 亦记过）。低通后仍是直流、而真转向是几十 dps → 用低通幅度门控：低于门限判"无净旋转"、
+// 冻结航向积分。纯软件、只用陀螺（不依赖 euler/acc）。
+#define IMU_RATE_LPF_A    0.02f  // 低通系数（250Hz 采样 ≈0.2s 时间常数）
+#define IMU_RATE_GATE_DPS 1.0f   // 低通转速门限(dps)：低于此冻结积分
 #define IMU_POLL_MS     40      // 慢通道：全量 acc/mag/quat/baro（25Hz）
 #define IMU_RAD2DEG     57.2957795f
 
-// ── 陀螺粗标度修正（2026-09-27）──────────────────────────────
-// 实测：手转 90°，积分只出 ~35.1°；编码器交叉验证（弧长/陀螺 = 584mm vs 几何 223mm）
-// 同量级 → 模块输出角速度比手册假定的 ±2000°/s 量程小约 2.56 倍（实际量程似 ±750~800）。
-// 驱动换算按手册不动，这里补粗标定系数（±3%，需实机精标）。
-// 实测（恢复态、编码器交叉验证）：[IR] R_true≈580~585mm，而配置/历史标定值 ≈216mm
-// → 陀螺少报 580/216 ≈ 2.69 倍。取 2.62 使 R_true 落回 ~216。符号已由姿态投影负责，
-// 这里只补幅值。**根因是模块量程配置被写坏（我的 0x61 操作），硬件恢复后需重标此值。**
-#define GYRO_COARSE_SCALE 2.62f
+// ── 陀螺标度 = 1.0（标度本就正确，勿再加大）──────────────────
+// 【2026-09-28 双读对照实验定案】I2C 与 UART 同一时刻读到**逐样本完全相同**的陀螺值；
+// 100Hz 轮询下两路积分一致(手转90°：i2c 89.4° vs uart 90.9°，比值 0.98)。
+// → 标度本来就对；2.62 从来不是标度修正，而是补偿 250Hz 轮询丢掉的 60% 样本。
+// 采样修好后必须回 1.0；残余 ~1% 交实机转向标定(0x12 在线通道)精修。
+#define GYRO_COARSE_SCALE 1.0f
 // 一次性：上电清掉模块用户数据（清坏掉的校准）。确认恢复后改回 0。
 #define IMU_RESET_USER_DATA_ONCE 0
 // 临时诊断开关（默认关；排查"摇车/运动航向漂、积分间隔异常"时置 1）：
@@ -98,6 +111,16 @@ static uint32_t gyro_dt_max_ms = 0;    // 最大积分间隔
 static uint32_t gyro_gap_cnt = 0;      // dt > 1.5×轮询周期 的次数
 static uint32_t gyro_drop_cnt = 0;     // dt >= 500ms 被丢弃的次数
 static uint32_t gyro_drop_ms = 0;      // 被丢弃的总时长
+static float    gyr_hold[3] = {0.0f, 0.0f, 0.0f};  // 陀螺采样保持（0 视为无新样本）
+static uint32_t gyr_hold_ms = 0;
+static float    gyr_raw_pre[3] = {0.0f,0.0f,0.0f};  // 【临时诊断】保持前的裸陀螺(dps)
+static double   acc_raw_gz = 0.0, acc_held_gz = 0.0;  // 【临时诊断】全速率累加积分(dps*s)
+static uint32_t acc_last_us = 0;
+static uint32_t gz_reads = 0, gz_zero = 0;            // 【临时诊断】陀螺读次数 / 读到全 0 次数
+static float    rate_lpf = 0.0f;       // 垂直轴转速低通（门控用）
+// 【临时诊断 2026-09-28】晃动漂移成分累计（1s 窗口）
+static double   shk_gx=0, shk_gy=0, shk_gz=0, shk_vr=0, shk_agx=0, shk_agy=0, shk_agz=0;
+static uint32_t shk_n=0;
 static bool     imu_ok = false;        // I2C 通信是否正常
 static bool     mount_upside_down = false;  // true=反装（Z 轴朝下）
 static bool     mount_done = false;         // 方向是否已判定
@@ -157,9 +180,12 @@ void imu_get_gyro_scale(float *cw, float *ccw, float *coarse) {
 // 它是在旧条件下（25Hz 采样、慢速旋转、静止标定）拟合出来抵消"运动诱发零偏"的。
 // 采样率提到 250Hz、双通道轮询后，这套按瞬时符号选标度的补偿匹配不上当前时序，
 // 实测导致转向【极度过冲】（原地 360° 用时从 20.5s 涨到 50.6s、且位置漂 26mm）。
-// 现改为统一标度 1.0（模块自身已做过官方 0x70 零偏/标度校准），补偿整体关闭；
-// 需要复现旧行为时把下面的开关改回 1。
-#define IMU_DIR_SCALE_COMP 1
+// 现改为统一标度 1.0（模块自身已做过官方 0x70 零偏/标度校准），补偿整体关闭。
+// 【2026-09-28 实证关闭】PC 直连实测：净转角≈0 的晃动 50s，此补偿开(逐样本按符号
+// 选 0.96/0.9904 非对称标度)把整流成 −4.4°；关闭(统一 1.0)只 −0.3°(≈裸陀螺)。
+// 晃动整流的病灶就是这套非对称标度，故关闭。真旋转标度残差(~1%)由实机转向标定处理，
+// 不在此逐样本乘方向标度(会把振动整流成航向漂)。需复现旧行为再改回 1。
+#define IMU_DIR_SCALE_COMP 0
 
 // ── 内部：读一次全部数据 ─────────────────────────────────────
 static bool imu_read_once(imu_measurement_t *m)
@@ -282,12 +308,42 @@ void imu_update(void)
 #if IMU_DIAG
         { const uint32_t d = micros() - t_fast0; if (d > read_fast_us_max) read_fast_us_max = d; }
 #endif
+        gz_reads++;
+        if (g[0] == 0.0f && g[1] == 0.0f && g[2] == 0.0f) gz_zero++;   // 【诊断】无新样本
         for (int i = 0; i < 3; i++) imu.gyr[i] = g[i] * IMU_RAD2DEG * gyro_scale_coarse;
     }
 
     // 反装时仅"显示用欧拉航向"取反；陀螺改走下面的垂直轴投影（不再单纯反号）。
     if (mount_upside_down) {
         imu.euler[2] = -imu.euler[2];
+    }
+
+    gyr_raw_pre[0]=imu.gyr[0]; gyr_raw_pre[1]=imu.gyr[1]; gyr_raw_pre[2]=imu.gyr[2];
+    // ── 陀螺采样保持【2026-09-28 根治】────────────────────────────────
+    // 模块 I2C 在两次内部更新(~100Hz)之间读陀螺返回 0，**那 0 是"无新样本"不是"速度为 0"**。
+    // 直接积分会把 ~60% 转角当 0 丢掉。这里全零→保持上一有效样本；持续超时→判静止归零。
+    // 与上面 euler 的"非全零才接受更新"是同一套对模块行为的处理。
+#if IMU_HOLD_EN
+    if (imu.gyr[0] != 0.0f || imu.gyr[1] != 0.0f || imu.gyr[2] != 0.0f) {
+        gyr_hold[0] = imu.gyr[0]; gyr_hold[1] = imu.gyr[1]; gyr_hold[2] = imu.gyr[2];
+        gyr_hold_ms = now;
+    } else if ((now - gyr_hold_ms) > IMU_HOLD_TIMEOUT_MS) {
+        gyr_hold[0] = gyr_hold[1] = gyr_hold[2] = 0.0f;
+    }
+    imu.gyr[0] = gyr_hold[0]; imu.gyr[1] = gyr_hold[1]; imu.gyr[2] = gyr_hold[2];
+#endif
+
+    // 【临时诊断】全速率累加：裸(保持前) gz 与 保持后 gz 各自积分，定量"保持放大"
+    {
+        const uint32_t us = micros();
+        if (acc_last_us) {
+            const float dt = (float)(us - acc_last_us) * 1e-6f;
+            if (dt > 0.0f && dt < 0.5f) {
+                acc_raw_gz  += (double)gyr_raw_pre[2] * dt;
+                acc_held_gz += (double)imu.gyr[2]     * dt;
+            }
+        }
+        acc_last_us = us;
     }
 
     // ── 垂直轴角速度：用姿态投影（取代直接用 gyr[2]）【2026-09-27 根治】──
@@ -311,6 +367,14 @@ void imu_update(void)
         vert_rate_dps = -imu.gyr[0] * sp + imu.gyr[1] * sr * cp
                         + imu.gyr[2] * cr * cp;
     }
+
+    // ── 陀螺垂直轴符号修正【2026-09-28 实测定案】──────────────────────
+    // 约定：物理顺时针(用户CW)应使 heading **增大**（heading=origin−∫vert_rate，故需 vert_rate<0）。
+    // 本模块经上位机重置 + 重装后实测符号相反：已知方向手转(物理CW→heading 减小)，
+    // 且 TURN 90° 原地跑飞(正反馈)。A/B 证明**原版固件同样跑飞**→与采样修复无关，纯符号问题。
+    // 取反以恢复与场地系/控制环一致的符号。根因很可能同 AGENTS.md 所记：重置清零了姿态参考、
+    // 使"判反装 + 投影定符号"失效；故此处按实测显式修正，不依赖 euler/acc。
+    vert_rate_dps = -vert_rate_dps;
 
     // 陀螺仪航向积分：开机静止采样 2 秒做零偏，之后按实测间隔积分 Z 轴角速度
     if (!gyr_bias_done) {
@@ -353,7 +417,12 @@ void imu_update(void)
 #else
                 const float gs = 1.0f;   // 补偿关闭：统一标度
 #endif
+                // 【2026-09-28 用户要求】速率门控已删除：直接积分，不再冻结任何转角
                 yaw_gyro_rad += rate * dt * 0.01745329252f * gs;
+                shk_gx += imu.gyr[0]; shk_gy += imu.gyr[1]; shk_gz += imu.gyr[2];
+                shk_vr += vert_rate_dps;
+                shk_agx += fabsf(imu.gyr[0]); shk_agy += fabsf(imu.gyr[1]); shk_agz += fabsf(imu.gyr[2]);
+                shk_n++;
             } else if (dt >= 0.5f) {
                 gyro_drop_cnt++;            // 这段旋转被丢掉了（旧行为，先不动）
                 gyro_drop_ms += dt_ms;
@@ -362,12 +431,38 @@ void imu_update(void)
         last_gyro_ms = now;
     }
 
+    // 【临时诊断 2026-09-28】50Hz 原始数据 dump（车机真实数据，回桌面重放用）
+    {
+        static uint32_t rd_ms = 0;
+        if ((now - rd_ms) >= 20) {
+            rd_ms = now;
+            Serial.printf("[RAW] %u %.2f %.2f %.2f | %.2f %.2f %.2f | %.3f %.3f %.3f | %.1f %.1f\n",
+                (unsigned)now,
+                gyr_raw_pre[0], gyr_raw_pre[1], gyr_raw_pre[2],
+                imu.gyr[0], imu.gyr[1], imu.gyr[2],
+                imu.acc[0], imu.acc[1], imu.acc[2],
+                imu.euler[0]*IMU_RAD2DEG, imu.euler[1]*IMU_RAD2DEG);
+        }
+    }
+
     // 1Hz 积分诊断：只在统计发生变化时打印（无异常=不刷屏）
     {
         static uint32_t idbg_ms = 0;
         static uint32_t p_gap = 0, p_drop = 0, p_bad = 0;
         if ((now - idbg_ms) >= 1000) {
             idbg_ms = now;
+            Serial.printf("[ACC] raw=%.2f held=%.2f (deg) ratio=%.2f | reads=%u zero=%u (%.1f%% zero)\n",
+                          acc_raw_gz, acc_held_gz,
+                          (fabs(acc_raw_gz)>1e-6)?(acc_held_gz/acc_raw_gz):0.0,
+                          (unsigned)gz_reads, (unsigned)gz_zero,
+                          gz_reads?100.0*(double)gz_zero/(double)gz_reads:0.0);
+            gz_reads = 0; gz_zero = 0;
+            if (shk_n) {   // 【临时诊断】晃动漂移成分：均值(=真角速度/漏) + 绝对均值(=振动强度)
+                Serial.printf("[SHK] n=%u gxM=%+.2f gyM=%+.2f gzM=%+.3f vrM=%+.3f | gxA=%.2f gyA=%.2f gzA=%.2f\n",
+                    (unsigned)shk_n, (float)(shk_gx/shk_n), (float)(shk_gy/shk_n), (float)(shk_gz/shk_n),
+                    (float)(shk_vr/shk_n), (float)(shk_agx/shk_n), (float)(shk_agy/shk_n), (float)(shk_agz/shk_n));
+                shk_gx=shk_gy=shk_gz=shk_vr=shk_agx=shk_agy=shk_agz=0; shk_n=0;
+            }
             if (gyro_gap_cnt != p_gap || gyro_drop_cnt != p_drop || imu.bad_cnt != p_bad) {
                 p_gap = gyro_gap_cnt; p_drop = gyro_drop_cnt; p_bad = imu.bad_cnt;
                 Serial.printf("[ID] gyro dt: max=%ums gap=%u drop=%u(%ums) i2c_bad=%u yaw=%.2f\n",

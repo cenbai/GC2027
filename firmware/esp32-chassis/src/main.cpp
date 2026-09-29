@@ -7,7 +7,6 @@
 #include "mecanum.h"
 #include "map.h"
 #include "imu.h"               // imu_calibrate_gyro（E56 官方校准）
-#include "xbox_controller.h"
 #include "display_task.h"
 
 // ── 引脚表：GC2027PCB-v260921 原理图 ─────────────────────────────
@@ -25,7 +24,7 @@
 //   RX-底盘   GPIO16   UART_TX_PIN
 //   TX-CAN    GPIO17   CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps）
 //   RX-CAN    GPIO18   CAN_RX_PIN
-//   SCL-IMU   GPIO5    （见 lib/imu_e56_i2c）  E56 IMU，I2C 400kHz，7 位地址 0x23
+//   SCL-IMU   GPIO5    （见 src/devices/imu_e56_i2c）  E56 IMU，I2C 400kHz，7 位地址 0x23
 //   SDA-IMU   GPIO4
 //
 // 新板新增、尚未实现（仅按原理图登记，模块未插、未经实机验证）：
@@ -423,16 +422,6 @@ void setup() {
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
 
-#if XBOX_ENABLE
-    if (xbox_controller_init()) {
-        Serial.println("[X] Xbox controller ready");
-    } else {
-        Serial.println("[X] Xbox controller init FAIL");
-    }
-#else
-    Serial.println("[X] Xbox disabled (XBOX_ENABLE=0)");
-#endif
-
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
     Serial.println("[D] Display task started");
@@ -501,10 +490,6 @@ void loop() {
 
     while (Serial1.available()) feed_parser(&uart1_p, Serial1.read(), false);
     while (Serial.available()) feed_parser(&usb_p, Serial.read(), true);
-
-#if XBOX_ENABLE
-    xbox_controller_update();
-#endif
 
     // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
     // 实测 FF 广播触发过级联 BUS-OFF，恢复越快越好。

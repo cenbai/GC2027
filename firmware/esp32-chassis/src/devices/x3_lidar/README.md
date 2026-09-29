@@ -1,6 +1,6 @@
 # X3 雷达模块（x3_lidar）—— 接口与迁移说明
 
-> 位置：`firmware/esp32-chassis/lib/x3_lidar/`（已入库；台架工程逐字节复用同一份）
+> 位置：`firmware/esp32-chassis/src/devices/x3_lidar/`（已入库；台架工程逐字节复用同一份）
 > 配置宏都在 `x3_lidar.h` 内（`#ifndef` 保护，可用 build_flags -D 覆盖），不并入 `chassis_config.h`
 
 ## 1. 分层

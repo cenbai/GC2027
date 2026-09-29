@@ -69,35 +69,6 @@
 #define MECANUM_TURN_SPEED_DEG_S 60.0f  // 位置模式原地旋转角速度上限
 #endif
 
-// ── Xbox 手柄（蓝牙）────────────────────────────────────────
-// 总开关：比赛不选手柄，默认禁用（禁用后不初始化 BLE，避免扫描日志风暴
-// 灌 USB + 连接失败触发整机重启，实测拖垮 odom 反馈链路）。调试时
-// -DXBOX_ENABLE=1 打开。
-#ifndef XBOX_ENABLE
-#define XBOX_ENABLE 0
-#endif
-#ifndef XBOX_CONTROLLER_MAC
-#define XBOX_CONTROLLER_MAC "3c:fa:06:22:4a:00"
-#endif
-#ifndef STICK_DEADZONE
-#define STICK_DEADZONE 4096  // 摇杆死区（raw 值，中心 ±4096）
-#endif
-#ifndef MAX_VELOCITY_MM_S
-#define MAX_VELOCITY_MM_S 500  // RT 速度模式平移上限 mm/s
-#endif
-#ifndef COMMAND_PERIOD_MS
-#define COMMAND_PERIOD_MS 50
-#endif
-#ifndef MAX_INTEGRATION_MS
-#define MAX_INTEGRATION_MS 100
-#endif
-#ifndef XBOX_SCAN_STATUS_MS
-#define XBOX_SCAN_STATUS_MS 2000  // 未连接时扫描状态打印周期
-#endif
-#ifndef XBOX_FAIL_RESTART_THRESHOLD
-#define XBOX_FAIL_RESTART_THRESHOLD 3  // 连续连接失败次数，超过则整机重启重建 BLE 栈
-#endif
-
 // ── CAN 帧转发 UART1（备用链路镜像）───────────────────────────
 // 默认关闭：每帧应答都转发 UART1 + Serial1.flush() 会在 UART1 无接收者时
 // FIFO 满阻塞 can_rx_task，0x36/3A 应答丢失 → odom 永不积分 → 位置环开环
@@ -106,61 +77,9 @@
 #define UART_CAN_FWD 0
 #endif
 
-// 速度斜坡；单位 mm/s²、deg/s²。
-#ifndef TRANSLATION_ACCEL
-#define TRANSLATION_ACCEL 600
-#endif
-#ifndef TRANSLATION_DECEL
-#define TRANSLATION_DECEL 1000
-#endif
-#ifndef TURN_ACCEL
-#define TURN_ACCEL 3000  // 旋转斜坡，对应 MECANUM_MAX_TURN_DEG_S（≈6032°/s）上限
-#endif
-#ifndef TURN_DECEL
-#define TURN_DECEL 4000
-#endif
-
-// ── 扳机键 / LT 位置模式 ────────────────────────────────────
-#ifndef TRIG_MAX
-#define TRIG_MAX 1023  // 扳机键满量程
-#endif
-#ifndef TRIG_THRESHOLD
-#define TRIG_THRESHOLD 100  // 扳机按下阈值（静止也有微小读数）
-#endif
-#ifndef LT_CHARGE_RATE_MM_S
-#define LT_CHARGE_RATE_MM_S 250  // LT 平移充能速率 mm/s（上限 1000mm，4 秒充满）
-#endif
-#ifndef LT_CHARGE_MAX_MM
-#define LT_CHARGE_MAX_MM 1000  // LT 平移充能上限 mm
-#endif
-#ifndef MAX_LT_TURN_DEG
-#define MAX_LT_TURN_DEG 180  // LT 旋转最大角度（右摇杆推满）
-#endif
-#ifndef LT_MOVE_SPEED_MM_S
-#define LT_MOVE_SPEED_MM_S 300  // LT 触发的位置移动速度上限 mm/s
-#endif
-
-// ── IMU 航向保持（速度方向保持，mecanum 私有使用）────────────
-// 速度模式下行驶时，几何旋转 vx/vy 速度向量让底盘全局移动方向
-// 保持起始航向（轨迹直线）。视觉标定实测不可靠（光照/反光），
-// IMU 为长期主力，漂移由场地/任务容忍度决定。
-#ifndef HEADING_KP
-#define HEADING_KP 1.0f  // 修正增益：1.0=全几何修正，<1 渐进修正（实机标定）
-#endif
-#ifndef HEADING_MAX_COMP_DEG
-#define HEADING_MAX_COMP_DEG 15.0f  // 修正角限幅（防暴走）
-#endif
-#ifndef HEADING_SMOOTH
-#define HEADING_SMOOTH 0.3f  // 航向误差低通系数（0-1，防抖动）
-#endif
-#ifndef HEADING_ACTIVE_VTHETA_DEG_S
-#define HEADING_ACTIVE_VTHETA_DEG_S 5  // 用户旋转意图阈值：|vtheta| 低于此值才修正
-#endif
-#ifndef HEADING_LOG_MS
-#define HEADING_LOG_MS 1000  // 航向保持调试打印周期
-#endif
-#ifndef HEADING_IMU_TIMEOUT_MS
-#define HEADING_IMU_TIMEOUT_MS 200  // IMU 数据超时阈值：超时冻结修正
+// ── IMU 数据新鲜度 ─────────────────────────────────────────
+#ifndef IMU_DATA_STALE_MS
+#define IMU_DATA_STALE_MS 200  // frame_cnt 不增长超过此时长判掉线（mecanum_tick 打印一次）
 #endif
 
 // ── 跑图到位确认（map 导航状态机，见 docs/06-跑图方案.md §4.3）─
@@ -194,7 +113,7 @@
 #define NAV_POS_DEAD_MM 5           // 到位死区（mm）：误差进入后停车确认（定量精度核心，实机标定）
 #endif
 #ifndef NAV_MAX_SPEED_MM_S
-#define NAV_MAX_SPEED_MM_S 400      // 移动速度上限（mm/s）
+#define NAV_MAX_SPEED_MM_S 1200     // 移动速度上限（mm/s）【2026-09-28 试 3× 位移速度】
 #endif
 #ifndef NAV_MIN_SPEED_MM_S
 #define NAV_MIN_SPEED_MM_S 20       // 接近段最低速度（防 PID 输出过小爬行/失步）
