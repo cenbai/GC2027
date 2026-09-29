@@ -17,8 +17,8 @@ extern "C" {
 // 自检结果经 zdt 事件回调打印（使能=0 或堵转保护=1 即故障轮）。
 bool mecanum_init(void);
 
-// 主循环周期入口：轮询 IMU 并维护航向保持状态（IMU 为 mecanum 私有依赖，
-// 外部一律通过本函数获取 IMU 数据流，不得直接 include imu.h）。
+// 主循环周期入口：轮询 IMU + IMU 新鲜度检测 + 里程计积分（IMU 为 mecanum
+// 私有依赖，外部一律通过本函数获取 IMU 数据流，不得直接 include imu.h）。
 bool mecanum_tick(void);
 
 // ZDT 事件转发入口：main 的事件回调把电机事件转给本函数，
@@ -61,13 +61,6 @@ float mecanum_enc_rot_arc_mm(void);
 // 打印残留速度防护统计（停止帧失败次数 / 空闲补停次数）。
 // 由 main 的健康巡检周期调用；只在有异常时才有输出。
 void mecanum_log_safety_stats(void);
-
-// 沿底盘坐标系中的 (x_mm, y_mm) 完成相对平移。
-// speed_mm_s 为平移速度上限，单位 mm/s。
-bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
-
-// 原地完成相对转角。正值逆时针，负值顺时针，单位为度。
-bool mecanum_turn(int32_t omega_deg);
 
 // ── 导航速度闭环（map 层控制器的执行器）──────────────────
 // map 层每控制周期计算车体系速度 (vx, vy) mm/s 与修正角速度 omega_deg_s，

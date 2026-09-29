@@ -36,26 +36,6 @@
 static const uint8_t motor_addrs[MECANUM_WHEEL_COUNT] = {3, 4, 1, 2};   // LF, RF, LR, RR
 static const int8_t motor_polarity[MECANUM_WHEEL_COUNT] = {-1, -1, 1, -1}; // LF, RF, LR, RR
 
-// 轮位移补偿系数（实机标定）：LR 角（下标2，左后轮位）慢 ~1%
-// （500mm 直线四轮编码器增量：LR -494.8mm vs 其他 -500mm）。
-// 曾误判为随机波动回退，后确认是"测试撞墙导致数据失真"——补偿方向有效，
-// 重新启用并实测验证（补偿属该角车轮/机械特性，更换车轮后需重新标定）。
-static const float wheel_comp_mm[4] = {1.0f, 1.0f, 1.0104f, 1.0f};
-
-static int32_t mm_to_pulses(float mm) {
-    const float wheel_circumference = (float)M_PI * MECANUM_WHEEL_DIAMETER_MM;
-    return (int32_t)lroundf(mm / wheel_circumference * MECANUM_PULSES_PER_REV);
-}
-
-static uint16_t mm_s_to_rpm(float speed_mm_s) {
-    const float wheel_circumference = (float)M_PI * MECANUM_WHEEL_DIAMETER_MM;
-    const float rpm = speed_mm_s / wheel_circumference * 60.0f;
-
-    if (rpm < MECANUM_MIN_RPM) return (uint16_t)MECANUM_MIN_RPM;
-    if (rpm > MECANUM_MAX_RPM) return (uint16_t)MECANUM_MAX_RPM;
-    return (uint16_t)lroundf(rpm);
-}
-
 // 麦轮逆解（全文件唯一实现）：车体速度 (vx, vy) mm/s 与旋转 omega deg/s
 // → 四轮线速度 mm/s。顺序固定 LF, RF, LR, RR（见上方轮序说明）。
 // 正 omega = 逆时针（左侧后退、右侧前进）。
@@ -396,80 +376,16 @@ void mecanum_log_safety_stats(void) {
     last_rescue = residual_rescues;
 }
 
-static bool submit_position(const int32_t pulses[MECANUM_WHEEL_COUNT],
-                            const uint16_t rpms[MECANUM_WHEEL_COUNT]) {
-    bool any_motion = false;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        if (pulses[i] != 0) any_motion = true;
-    }
-    if (any_motion) chassis_moving = true;
-
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        if (!zdt_set_position(motor_addrs[i], pulses[i], rpms[i],
-                              MECANUM_ACCELERATION,
-                              ZDT_POSITION_RELATIVE_TARGET, any_motion)) {
-            stop_all_motors();
-            return false;
-        }
-    }
-
-    if (any_motion && !zdt_sync_trigger()) {
-        stop_all_motors();
-        return false;
-    }
-    return true;
-}
-
-static bool submit_wheel_distance(const float wheel_mm[MECANUM_WHEEL_COUNT],
-                                  float max_speed_mm_s) {
-    float max_mm = 0.0f;
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        const float abs_mm = fabsf(wheel_mm[i]);
-        if (abs_mm > max_mm) max_mm = abs_mm;
-    }
-    if (max_mm == 0.0f) return true;
-
-    const uint16_t max_rpm = mm_s_to_rpm(max_speed_mm_s);
-    int32_t pulses[MECANUM_WHEEL_COUNT];
-    uint16_t rpms[MECANUM_WHEEL_COUNT];
-    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
-        const float comp_mm = wheel_mm[i] * wheel_comp_mm[i];  // 轮补偿（LR 慢 1%）
-        pulses[i] = mm_to_pulses(comp_mm) * motor_polarity[i];
-        rpms[i] = (uint16_t)lroundf((float)max_rpm * fabsf(comp_mm) / max_mm);
-        if (rpms[i] == 0) rpms[i] = MECANUM_MIN_RPM;
-    }
-
-    return submit_position(pulses, rpms);
-}
-
-bool mecanum_move(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s) {
-    if (x_mm == 0 && y_mm == 0) return true;
-    if (speed_mm_s == 0) return false;
-
-    float wheel_mm[MECANUM_WHEEL_COUNT];
-    mecanum_wheel_speeds((float)x_mm, (float)y_mm, 0.0f, wheel_mm);
-    return submit_wheel_distance(wheel_mm, (float)speed_mm_s);
-}
-
-bool mecanum_turn(int32_t omega_deg) {
-    if (omega_deg == 0) return true;
-
-    const float turn_speed_mm_s = MECANUM_TURN_SPEED_DEG_S / 360.0f *
-                                  2.0f * (float)M_PI * MECANUM_TURN_RADIUS_MM;
-    float wheel_mm[MECANUM_WHEEL_COUNT];
-    mecanum_wheel_speeds(0.0f, 0.0f, (float)omega_deg, wheel_mm);
-    return submit_wheel_distance(wheel_mm, turn_speed_mm_s);
-}
-
-// 到位跟踪机制已随位置模式执行链一并废弃（2026-08-16 阶段2）：
-// 到位上报现由 NAV 状态机驱动（map_nav_tick：误差死区 + 静止确认），
-// 不再依赖电机 REACHED/3A 到位标志；mecanum_nav_speed 自行维护 moving。
+// 位置模式执行链（submit_position/submit_wheel_distance/mecanum_move/
+// mecanum_turn）已随 P4 移除：0x01/0x04 命令 2026-09 起统一走 NAV 速度闭环
+// （map_move_to/map_turn_to），全库无位置模式调用方。到位上报由 NAV 状态机
+// 驱动（map_nav_tick：误差死区 + 静止确认），不依赖电机 REACHED/3A 到位标志。
 
 // ── 导航速度闭环执行（map 层控制器的执行器）────────────────
 // 纯速度合成：车体系 (vx, vy) mm/s + 旋转 omega deg/s → 四轮 RPM 下发。
 // 不做 IMU 航向保持（map 层 yaw 环已把修正量算进 omega）。
-// 与 drive_velocity 区别：无 heading_rotate、无用户意图判定、无最低速钳制
-// （0 速度 = 精确停车；map 层负责加减速曲线）。
+// 低于电机最低可用转速的分量以 MECANUM_MIN_RPM 保持方向（近似不动）；
+// 0 速度 = 精确停车（map 层负责加减速曲线）。
 bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
     if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0.0f) {
         chassis_moving = false;

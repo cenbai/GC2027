@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 // ── 地图定位层（场地坐标系：x 右、y 下，原点=场地左上角 (0,0)，2400×2400）─
-// 依赖 mecanum 的里程计数据（mecanum_get_odom）与运动执行（mecanum_move）。
+// 依赖 mecanum 的里程计数据（mecanum_get_odom）与运动执行（mecanum_nav_speed）。
 // 职责：里程计 → 场地系换算、位置标定、目标点移动换算、周期状态帧。
 
 // 标定：地图系 (map_x, map_y) = 小车当前位置（不触发移动）。

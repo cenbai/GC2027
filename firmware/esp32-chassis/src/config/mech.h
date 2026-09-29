@@ -11,9 +11,6 @@
 #ifndef MECANUM_WHEELBASE_MM
 #define MECANUM_WHEELBASE_MM 185.0f  // 实测量得前后轮中心距 18.5cm
 #endif
-#ifndef MECANUM_PULSES_PER_REV
-#define MECANUM_PULSES_PER_REV 3200.0f
-#endif
 #ifndef MECANUM_MAX_RPM
 #define MECANUM_MAX_RPM 3000.0f
 #endif
@@ -39,9 +36,6 @@
 #endif
 #ifndef MECANUM_MIN_RPM
 #define MECANUM_MIN_RPM 1  // 最低可用转速：速度模式低速时维持方向，避免四轮停止不同步
-#endif
-#ifndef MECANUM_TURN_SPEED_DEG_S
-#define MECANUM_TURN_SPEED_DEG_S 60.0f  // 位置模式原地旋转角速度上限
 #endif
 
 #endif // CONFIG_MECH_H
