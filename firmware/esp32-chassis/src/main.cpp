@@ -10,6 +10,7 @@
 #include "app/pins.h"
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
+#include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/操纵子系统设计.md）
 
 // ── 通信与周期参数 ─────────────────────────────────────────
 #define UART_BAUD_RATE 115200
@@ -173,6 +174,15 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         link_ack(imu_calibrate_gyro() ? 1 : 0, from_usb);
         break;
 
+    case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
+        // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
+        // 组合动作（取放序列）由后续 manip 模块以同一驱动编排。
+        if (len == 5 && d[2] < SERVO_COUNT) {
+            const float deg = (float)link_read_i16(&d[3]) / 10.0f;
+            link_ack(servo_set_deg((servo_id_t)d[2], deg) ? 1 : 0, from_usb);
+        } else link_ack(0, from_usb);
+        break;
+
     case 0x10: { // RAW_TO_ADDR [addr][data...]
         const uint8_t can_len = len >= 3 ? len - 3 : 0;
         if (can_len >= 1 && can_len <= 8 && d[2] != 0) {
@@ -215,6 +225,11 @@ void setup() {
     // 此前固件只在收到上位机 ENABLE 命令时使能，上电后电机可能一直松轴。
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
+
+    // 舵机 4 路（LEDC 50Hz）：初始化不输出脉冲、舵机松轴；
+    // 首条 0x21 命令才出脉冲（直写跳变，无位置反馈不可避免）。
+    Serial.println(servo_init() ? "[S] Servo x4 OK（待首令）"
+                   : "[S] Servo init FAIL");
 
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
@@ -288,6 +303,7 @@ void loop() {
 
     mecanum_tick();  // IMU 轮询 + 新鲜度检测 + 里程计（IMU 归 mecanum 私有）
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
+    servo_tick();    // 舵机斜坡推进（SERVO_TICK_MS 节流）
 
     delay(1);
 }

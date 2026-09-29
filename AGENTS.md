@@ -14,8 +14,8 @@
 
 | 路径 | 是什么 | 关键文件 |
 |---|---|---|
-| `docs/` | 方案与设计文档（中文） | `01-总览` `02-硬件` `03-软件` `04-计划` `06-跑图方案` `07-架构梳理与技术债` |
-| `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向策略层 + `src/imu_iwt603.cpp` IMU 后端（维特 IWT603，UART/WIT 协议）、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏 |
+| `docs/` | 方案与设计文档（中文） | `01-总览` `02-硬件` `03-软件` `04-计划` `06-跑图方案` `07-架构梳理与技术债` `操纵子系统设计` |
+| `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向策略层 + `src/imu_iwt603.cpp` IMU 后端（维特 IWT603，UART/WIT 协议）、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏（含 `config/manip.h` 操纵分片）、`src/devices/servo/` 舵机驱动（操纵子系统见 `docs/操纵子系统设计.md`） |
 | `firmware/maixcam-chassis/` | **底盘调试桥 app**（标准 MaixCAM app：`app.yaml`+`main.py`+`app/`＝屏幕调试面板 + HTTP :8080 ↔ ESP32 串口 + `app/flash.py` 桥内 esptool 烧录）+ `web/index.html`（地图 UI，本地打开）+ `deploy.py` + `tests/`（维护态回归测试） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`（SSH 推码/跑码）、`maixcam-esp-flash`（烧录 ESP32）、`zdt-motor`、`can-nalyst-ii` | |
@@ -88,6 +88,7 @@
 | 机械 / 电气假设 | `docs/02-硬件系统设计.md` |
 | 航向 / 定位 / 里程计 | `src/imu.cpp`（策略）、`src/imu_backend.h`+`src/imu_iwt603.cpp`（后端）、`src/mecanum.cpp`、`src/map.cpp`、`docs/07` |
 | 导航参数 / 常量 | `src/chassis_config.h`（所有 NAV_*/MAP_* 都在此） |
+| 机械臂 / 舵机 / 取放 | `docs/操纵子系统设计.md`、`src/config/manip.h`、`src/devices/servo/` |
 | 桥 / 调试台 | `firmware/maixcam-chassis/app/`（protocol/bridge/httpd/ui）、`deploy.py`、`web/index.html` |
 | 电机 / CAN 协议 | 技能 `zdt-motor`（协议细节在 `temp/ZDT_XS系列.../用户手册`） |
 

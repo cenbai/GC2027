@@ -9,6 +9,7 @@
   POST /calibrate {x,y,heading_deg}      标定位置 + 重定义航向零点（软件操作，无需复位）
   POST /move      {tx,ty[,speed]}
   POST /turn      {heading_deg}
+  POST /servo     {id, angle_deg}     → 0x21 舵机直控（0=转臂 1=雷达 2=物料盘 3=夹爪）
   POST /stop                        → 0x02 停机（清队列，不发 ARRIVED）
   POST /run       {zone, steps[]}   → 标定序列：入口先重置【航向+odom】(带航向 0x06)，
                                       再按序原样执行 steps 里的 turn/move，每条等到位；
@@ -133,7 +134,7 @@ def make_server(bridge, panel, flash=None):
                                           "POST /run",
                                           "POST /calibrate", "POST /move",
                                           "POST /turn", "POST /stop",
-                                          "POST /imu_calib",
+                                          "POST /imu_calib", "POST /servo",
                                           "POST /esp/firmware", "POST /esp/flash",
                                           "POST /esp/abort"]})
             else:
@@ -282,6 +283,26 @@ def make_server(bridge, panel, flash=None):
                 self._reply_cmd("gyro_scale", written, acked, status,
                                 {"requested": vals, "applied": bridge.gyro_scale},
                                 "ESP32 拒绝设置标度（旧固件不支持 0x12）")
+                return
+
+            if self.path.startswith("/servo"):
+                # 0x21 舵机直控（操纵子系统 P1 调试通道）：逐路点名动作。
+                # 首令跳变提醒：ESP32 上电后该路首条命令全速跳到目标，
+                # 调试时首条命令先给中间位（90°）。
+                try:
+                    sid = int(body["id"])
+                    ang = float(body["angle_deg"])
+                    payload = protocol.pack_servo_set(sid, ang)  # 越界在此抛错
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"id":0~3,"angle_deg":0~180}：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "SERVO_SET(%d,%.1f)" % (sid, ang), payload)
+                self._reply_cmd("servo", written, acked, status,
+                                {"id": sid, "angle_deg": ang},
+                                "ESP32 拒绝舵机命令（旧固件不支持 0x21？）")
                 return
 
             if self.path.startswith("/move"):

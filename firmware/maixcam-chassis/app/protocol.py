@@ -34,6 +34,7 @@ CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
+CMD_SERVO_SET = 0x21
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -104,6 +105,21 @@ def pack_set_gyro_scale(cw, ccw, coarse):
         return max(-32768, min(32767, int(round(float(v) * 10000))))
     return struct.pack(">BBhhh", STREAM, CMD_SET_GYRO_SCALE,
                        q(cw), q(ccw), q(coarse))
+
+
+def pack_servo_set(servo_id, angle_deg):
+    """0x21 SERVO_SET：舵机直控（0.1°，调试通道，操纵子系统 P1）。
+
+    id：0=转臂 1=雷达收放 2=物料盘 3=夹爪（GPIO11/12/13/14）。
+    舵机无位置反馈：ESP32 上电后首条命令全速跳到目标（固件直写），
+    之后走斜坡限速（SERVO_SLEW_DPS，默认 180°/s）——调试首令先给中间位。
+    """
+    ddeg = int(round(float(angle_deg) * 10))
+    if not 0 <= int(servo_id) <= 3:
+        raise ValueError("servo_id 越界（0~3）")
+    if not 0 <= ddeg <= 1800:
+        raise ValueError("angle_deg 越界（0~180）")
+    return struct.pack(">BBh", STREAM, CMD_SERVO_SET, int(servo_id), ddeg)
 
 
 def extract_ack(buf):
