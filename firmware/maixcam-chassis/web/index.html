@@ -11,7 +11,7 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; padding: 14px; background: #1c1e21; color: #f3f4f5; }
-  .page { width: min(100%, 980px); }
+  .page { width: min(100%, 1200px); margin: 0 auto; }
   .topbar {
     display: flex;
     align-items: center;
@@ -59,27 +59,30 @@
   }
   .map-shell {
     width: 688px;
-    max-width: calc(100vw - 330px);
+    max-width: calc(100vw - 360px);
     aspect-ratio: 1;
     background: #f7f7f7;
   }
+  @media (min-width: 861px) {
+    .map-shell { max-width: min(calc(100vw - 360px), calc(100vh - 104px)); }
+  }
   .sidepanel {
-    flex: 1 1 260px;
-    min-width: 230px;
+    flex: 1 1 280px;
+    min-width: 240px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
   }
   .panel {
     background: #26292e;
     border: 1px solid #3a3f46;
     border-radius: 6px;
-    padding: 10px 12px;
+    padding: 9px 11px;
   }
   .statusbar {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 5px;
   }
   .statusbar .row {
     display: flex;
@@ -96,13 +99,45 @@
   .toolbar {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
   }
   .dir-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
     gap: 6px;
   }
+  .head-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .lbl {
+    display: inline-block;
+    width: 34px;
+    color: #aeb3b8;
+    font-size: 12px;
+    vertical-align: middle;
+  }
+  details.panel > summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-weight: 700;
+    font-size: 14px;
+    list-style: none;
+    user-select: none;
+  }
+  details.panel > summary::-webkit-details-marker { display: none; }
+  details.panel > summary::before {
+    content: "▸";
+    width: 1em;
+    color: #9aa0a6;
+    font-size: 11px;
+  }
+  details.panel[open] > summary::before { content: "▾"; }
+  details.panel > summary:hover { color: #fff; }
   .legend {
     flex-direction: column;
     align-items: flex-start;
@@ -110,7 +145,7 @@
   }
   @media (max-width: 860px) {
     .layout { flex-direction: column; }
-    .map-shell { width: 100%; }
+    .map-shell { width: 100%; max-width: 100%; }
   }
   canvas {
     display: block;
@@ -150,12 +185,16 @@
         <div class="row">小车 <b id="cx">--</b>, <b id="cy">--</b> mm</div>
         <div class="row">航向 <b id="ch">--</b>°</div>
         <div class="row"><span id="movebadge" class="badge">静止</span> <span id="arrivedbadge" class="badge">--</span></div>
-        <div class="row">目标 <b id="tx">--</b>, <b id="ty">--</b> mm</div>
-        <div class="row">光标 <b id="mx">--</b>, <b id="my">--</b> mm</div>
+        <div class="row" style="gap:14px">
+          <span>目标 <b id="tx">--</b>, <b id="ty">--</b> mm</span>
+          <span>光标 <b id="mx">--</b>, <b id="my">--</b> mm</span>
+        </div>
         <div id="calibhint" style="display:none;color:#e9b922">标定中：拖动=移动小车，滚轮=旋转方向，松手=确认</div>
       </div>
       <div class="panel toolbar">
-        <button id="calibBtn" type="button" aria-pressed="false" title="点击后在地图上选择小车当前位置">标定位置</button>
+        <div class="head-row"><b>运动控制</b>
+          <button id="calibBtn" type="button" aria-pressed="false" style="margin-left:auto" title="点击后在地图上选择小车当前位置">标定位置</button>
+        </div>
         <div class="dir-grid">
           <button type="button" data-heading="0" title="原地转到朝右（0°）">→ 0°</button>
           <button type="button" data-heading="90" title="原地转到朝下（90°）">↓ 90°</button>
@@ -163,16 +202,53 @@
           <button type="button" data-heading="270" title="原地转到朝上（270°）">↑ 270°</button>
         </div>
         <div class="row">
+          <span class="lbl">航向</span>
           <input id="headingInput" type="number" min="-180" max="360" step="1" value="0"
-            aria-label="转向目标角度" title="任意角度（取整到四态）"
-            style="width:64px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+            aria-label="转向目标角度" title="绝对航向（场地系，场地系 0=朝右 90=朝下）"
+            style="width:64px;min-height:28px;padding:3px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <span style="color:#aeb3b8;font-size:12px">°</span>
           <button id="turnBtn" type="button" title="发送 TURN_TO（场地系绝对航向）">转向</button>
         </div>
-        <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
-        <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
+        <div class="row">
+          <span class="lbl">距离</span>
+          <input id="fwdInput" type="number" min="10" max="2400" step="10" value="500"
+            aria-label="点动距离 毫米" title="点动距离（mm）：沿当前航向平移，方向由前进/后退按钮决定"
+            style="width:72px;min-height:28px;padding:3px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <span style="color:#aeb3b8;font-size:12px">mm</span>
+          <button id="fwdBtn" type="button" title="发送 MOVE_TO（当前位置 + 距离×当前航向，只平移不转向）">前进</button>
+          <button id="backBtn" type="button" title="发送 MOVE_TO（当前位置 − 距离×当前航向，只平移不转向）">后退</button>
+        </div>
+        <div class="row">
+          <span class="lbl"></span>
+          <button type="button" data-fwd="100">100</button>
+          <button type="button" data-fwd="300">300</button>
+          <button type="button" data-fwd="500">500</button>
+          <button type="button" data-fwd="1000">1000</button>
+        </div>
+        <div class="row">
+          <span class="lbl">角度</span>
+          <button type="button" data-rel="-1" title="相对当前航向逆时针转（车头看左转）">← 左转</button>
+          <input id="turnRelInput" type="number" min="1" max="360" step="5" value="90"
+            aria-label="相对转向角度 度" title="相对当前航向转多少度（正数，方向由左右按钮决定）"
+            style="width:64px;min-height:28px;padding:3px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <span style="color:#aeb3b8;font-size:12px">°</span>
+          <button type="button" data-rel="1" title="相对当前航向顺时针转（车头看右转）">右转 →</button>
+        </div>
+        <div class="row">
+          <span id="fwdMsg" class="badge" style="display:none">--</span>
+          <span id="turnRelMsg" class="badge" style="display:none">--</span>
+        </div>
+        <div class="row" style="font-size:12px;color:#aeb3b8">
+          前进/后退 = 沿当前航向 ± 距离平移（250mm/s）；相对转向 = 以当前航向为基准换算成绝对航向后走 POST /turn。均以<strong>固件上报航向</strong>为准；坐标不做场地边界拦截，超出 2400×2400 也能下发。
+        </div>
+        <div class="row">
+          <label class="toggle"><input id="dimensionToggle" type="checkbox" checked>尺寸标注</label>
+          <label class="toggle"><input id="gridToggle" type="checkbox">坐标网格</label>
+        </div>
       </div>
-      <div class="panel">
-        <div class="row"><b>陀螺标度微调</b> <span id="gsLive" class="badge">--</span></div>
+      <details class="panel" id="gyroPanel" data-persist>
+        <summary>陀螺标度微调 <span id="gsLive" class="badge" style="margin-left:auto">--</span></summary>
+        <div class="toolbar" style="margin-top:8px">
         <div class="row" style="font-size:12px;color:#aeb3b8">
           走 0x12 改的是 ESP32 运行时值（只存 RAM，复位回固件宏值）；高亮的"固件当前"是 0x0B 回读的真值，不是本地缓存。
         </div>
@@ -222,11 +298,12 @@
         </div>
         <div id="gsHist" style="font-size:12px;color:#d7dade"></div>
         <div class="row" id="gsSuggest" style="color:#e9b922">--</div>
-      </div>
-      <div class="panel toolbar" id="planPanel">
-        <div class="row"><b>路径规划 / 联合跑</b>
-          <label class="toggle" style="margin-left:auto"><input id="planToggle" type="checkbox" checked>显示规划层</label>
         </div>
+      </details>
+      <details class="panel" id="planPanel" data-persist>
+        <summary>路径规划 / 联合跑</summary>
+        <div class="toolbar" style="margin-top:8px">
+        <label class="toggle"><input id="planToggle" type="checkbox" checked>显示规划层</label>
         <div class="row">
           <button id="startZoneBtn" type="button" title="切换发车启停区（决定下发时重置到哪个中心）">发车区：启停区1</button>
           <button id="placeBtn" type="button" title="按数量随机摆放障碍并重规划">随机障碍</button>
@@ -246,14 +323,18 @@
           <button id="dispStopBtn" type="button" title="POST /stop 停机 + 清队列">停止</button>
         </div>
         <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
-      </div>
-      <div class="panel legend" aria-label="地图图例">
-        <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
-        <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
-        <span class="legend-item"><span class="swatch start"></span>启停区</span>
-        <span class="legend-item"><span class="swatch station"></span>作业工位</span>
-        <span>左上角坐标 (0, 0)，单位 mm</span>
-      </div>
+        </div>
+      </details>
+      <details class="panel" id="legendPanel" data-persist>
+        <summary>图例</summary>
+        <div class="legend" aria-label="地图图例" style="margin-top:6px">
+          <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
+          <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
+          <span class="legend-item"><span class="swatch start"></span>启停区</span>
+          <span class="legend-item"><span class="swatch station"></span>作业工位</span>
+          <span>左上角坐标 (0, 0)，单位 mm</span>
+        </div>
+      </details>
     </aside>
   </div>
 </main>
@@ -304,19 +385,6 @@ const ROBOT = {
   width: 285,
 };
 
-// 位置指令（MOVE_TO）不改变航向：目标点处机器人占用 = 中心在目标点、
-// 姿态为当前航向的矩形外接框。围栏按当前航向实时计算，而不是固定
-// 半对角线——否则贴边工位（暂存区 x<203、粗加工 y>2197、启停区、
-// 二维码板，见 docs/06 §2.2 停靠点表）全部点不了，也无法标定。
-function fenceMarginAt() {
-  const th = car.rawHeading * Math.PI / 180;
-  const c = Math.abs(Math.cos(th)), s = Math.abs(Math.sin(th));
-  return {
-    x: c * ROBOT.length / 2 + s * ROBOT.width / 2,
-    y: s * ROBOT.length / 2 + c * ROBOT.width / 2,
-  };
-}
-
 const canvas = document.getElementById("map");
 const ctx = canvas.getContext("2d");
 const calibBtn = document.getElementById("calibBtn");
@@ -346,13 +414,6 @@ let lastCalibUpMs = -1e9;
 function mapX(mm) { return PADDING + mm * SCALE; }
 function mapY(mm) { return PADDING + mm * SCALE; }
 function mmSize(mm) { return mm * SCALE; }
-
-function isInsideFence(x, y) {
-  const m = fenceMarginAt();
-  return Number.isFinite(x) && Number.isFinite(y)
-    && x >= m.x && x <= FIELD - m.x
-    && y >= m.y && y <= FIELD - m.y;
-}
 
 function setCalibMode(enabled) {
   calibMode = enabled;
@@ -1197,8 +1258,10 @@ async function turnTo(headingDeg) {
     });
     const result = await response.json();
     if (!result.ok && result.error) console.error("turn error:", result.error);
+    return result;
   } catch (error) {
     console.error("turn failed:", error);
+    return { ok: false, error: String(error) };
   }
 }
 
@@ -1209,25 +1272,104 @@ document.getElementById("turnBtn").addEventListener("click", () => {
   turnTo(document.getElementById("headingInput").value);
 });
 
-async function moveTo(tx, ty) {
-  if (!isInsideFence(tx, ty)) return;
+async function moveTo(tx, ty, speed) {
   document.getElementById("tx").textContent = Math.round(tx);
   document.getElementById("ty").textContent = Math.round(ty);
+  const body = { tx, ty };
+  if (speed) body.speed = speed;
   try {
     const response = await fetch(API + "/move", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tx, ty }),
+      body: JSON.stringify(body),
     });
     const result = await response.json();
     if (!result.ok && result.error) console.error("move error:", result.error);
+    return result;
   } catch (error) {
     console.error("move failed:", error);
+    return { ok: false, error: String(error) };
   }
 }
 
+// ── 点动平移：按"当前位姿 + 距离 × 当前航向"算目标点，走 /move 平移到点 ──────
+// 距离带符号：正 = 前进，负 = 后退（同一套算法，只是方向相反）。
+// 方向用 car.rawHeading（固件 0x05 上报的 yaw），不是显示航向 car.heading：
+// MOVE_TO 的目标点是在固件地图系里解释的，平移方向必须和固件自己认的朝向一致；
+// headingOffset 只是网页显示补偿，混进来会让实车走偏一个固定角。
+const FWD_SPEED = 250;   // 点动/直线回归慢速（路径联跑用 ROUTE_SPEED=500）
+
+function fwdMsg(text, cls) {
+  const el = document.getElementById("fwdMsg");
+  el.textContent = text;
+  el.className = "badge" + (cls ? " " + cls : "");
+  el.style.display = "";
+}
+
+async function moveByDist(mm) {
+  const d = Number(mm);
+  if (!Number.isFinite(d) || d === 0) { fwdMsg("距离无效", "err"); return; }
+  const label = d > 0 ? "前进" : "后退";
+  const dist = Math.round(Math.abs(d));
+  const rad = car.rawHeading * Math.PI / 180;
+  const tx = Math.round(car.x + Math.cos(rad) * d);
+  const ty = Math.round(car.y + Math.sin(rad) * d);
+  target = { x: tx, y: ty };   // 地图上画红圈标出落点
+  fwdMsg(label + " " + dist + "mm → (" + tx + "," + ty + ") …", "warn");
+  const result = await moveTo(tx, ty, FWD_SPEED);
+  if (result && result.ok) {
+    fwdMsg("已发" + label + " " + dist + "mm → (" + tx + "," + ty + ")", "ok");
+  } else {
+    fwdMsg("失败：" + ((result && result.error) || "无应答"), "err");
+  }
+}
+
+document.getElementById("fwdBtn").addEventListener("click", () => {
+  moveByDist(document.getElementById("fwdInput").value);
+});
+document.getElementById("backBtn").addEventListener("click", () => {
+  moveByDist(-Number(document.getElementById("fwdInput").value));
+});
+document.querySelectorAll("[data-fwd]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.getElementById("fwdInput").value = btn.dataset.fwd;
+    fwdMsg("已选 " + btn.dataset.fwd + " mm，点“前进”下发", "");
+  });
+});
+
+// ── 点动转向：相对当前航向转 Δ，换算成绝对目标航向后走 /turn ─────────────
+// /turn 对应固件 TURN_TO（场地系绝对航向），没有相对接口，所以这里在网页侧
+// 用 car.rawHeading 做基准（同点动前进，不含 headingOffset 显示补偿）。
+// Δ>0 = 场地系角增大 = 地图上顺时针 = 车头看右转（y 向下的场地系约定）。
+function turnRelMsg(text, cls) {
+  const el = document.getElementById("turnRelMsg");
+  el.textContent = text;
+  el.className = "badge" + (cls ? " " + cls : "");
+  el.style.display = "";
+}
+
+async function turnByRel(sign, degText) {
+  const mag = Number(degText);
+  if (!Number.isFinite(mag) || mag <= 0) { turnRelMsg("角度须为正数", "err"); return; }
+  const delta = (Number(sign) < 0 ? -1 : 1) * mag;
+  const to = ((car.rawHeading + delta) % 360 + 360) % 360;
+  const label = delta > 0 ? "右转" : "左转";
+  turnRelMsg(label + " " + mag + "° → 绝对 " + to.toFixed(1) + "° …", "warn");
+  const result = await turnTo(to);
+  if (result && result.ok) {
+    turnRelMsg(label + " " + mag + "° → 绝对 " + to.toFixed(1) + "°", "ok");
+  } else {
+    turnRelMsg("失败：" + ((result && result.error) || "无应答"), "err");
+  }
+}
+
+document.querySelectorAll("[data-rel]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    turnByRel(btn.dataset.rel, document.getElementById("turnRelInput").value);
+  });
+});
+
 async function calibrate(x, y) {
-  if (!isInsideFence(x, y)) return;
   try {
     const response = await fetch(API + "/calibrate", {
       method: "POST",
@@ -1252,15 +1394,14 @@ function eventToFieldPoint(event) {
   const canvasY = (event.clientY - rect.top) / rect.height * canvas.height;
   const x = (canvasX - PADDING) / SCALE;
   const y = (canvasY - PADDING) / SCALE;
-  if (!isInsideFence(x, y)) return null;
   return { x, y };
 }
 
 canvas.addEventListener("pointermove", (event) => {
   pointer = eventToFieldPoint(event);
-  document.getElementById("mx").textContent = pointer ? Math.round(pointer.x) : "--";
-  document.getElementById("my").textContent = pointer ? Math.round(pointer.y) : "--";
-  if (calibMode && dragging && pointer) {
+  document.getElementById("mx").textContent = Math.round(pointer.x);
+  document.getElementById("my").textContent = Math.round(pointer.y);
+  if (calibMode && dragging) {
     car.x = pointer.x;
     car.y = pointer.y;
   }
@@ -1276,7 +1417,6 @@ canvas.addEventListener("pointerleave", () => {
 canvas.addEventListener("pointerdown", (event) => {
   if (!calibMode) return;
   const point = eventToFieldPoint(event);
-  if (!point) return;
   dragging = true;
   overridePos = true;
   car.x = point.x;
@@ -1315,7 +1455,6 @@ canvas.addEventListener("click", (event) => {
   if (performance.now() - lastCalibUpMs < 300) return; // 标定松手派生的 click，吞掉
   if (calibMode) return; // 标定交互由 pointerdown/up 处理
   const point = eventToFieldPoint(event);
-  if (!point) return;
   target = point;
   moveTo(point.x, point.y);
 });
@@ -1514,6 +1653,15 @@ document.getElementById("gsRec").addEventListener("click", () => {
 document.getElementById("gsClr").addEventListener("click", () => {
   GS.hist = [];
   gsRenderHist();
+});
+
+// 折叠面板：状态+运动控制常驻，陀螺/规划/图例默认收起；开合状态记 localStorage
+document.querySelectorAll("details[data-persist]").forEach((d) => {
+  const key = "dsh.open." + d.id;
+  const saved = localStorage.getItem(key);
+  if (saved === "1") d.open = true;
+  else if (saved === "0") d.open = false;
+  d.addEventListener("toggle", () => localStorage.setItem(key, d.open ? "1" : "0"));
 });
 
 gsRenderHist();
