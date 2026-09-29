@@ -1,0 +1,66 @@
+#include "chassis_events.h"
+
+#include <Arduino.h>
+#include "esp_system.h"
+
+#include "imu.h"   // imu_get_gyro_scale
+#include "../link/link.h"
+
+// 陀螺标度回读帧：0xAA 0x0D 0xFE 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）
+// 为什么要有回读：web 改标度是写进 RAM 的，ESP32 一复位就回到编译期宏值。
+// 只信"桥里缓存的值"会踩这个坑，所以固件每次改完 + 每次 BOOT 都主动上报真值。
+void app_send_gyro_scale_report(void) {
+    float cw = 0.0f, ccw = 0.0f, coarse = 0.0f;
+    imu_get_gyro_scale(&cw, &ccw, &coarse);
+    const int16_t cw_i     = (int16_t)(cw * 10000.0f + 0.5f);
+    const int16_t ccw_i    = (int16_t)(ccw * 10000.0f + 0.5f);
+    const int16_t coarse_i = (int16_t)(coarse * 10000.0f + 0.5f);
+    uint8_t f[13] = {0xFE, 0x0B,
+                     (uint8_t)(cw_i >> 8),     (uint8_t)cw_i,
+                     (uint8_t)(ccw_i >> 8),    (uint8_t)ccw_i,
+                     (uint8_t)(coarse_i >> 8), (uint8_t)coarse_i, 0, 0, 0, 0, 0};
+    link_tx_usb(f, sizeof f);
+}
+
+// ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
+// 双通道：USB（MaixCAM 调试台）+ UART1（MaixCAM 决策核备用链路，跑图不轮询；
+// 主链路 USB CDC）。
+void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
+    uint8_t f[13] = {0xFE, 0x09, reason,
+                     (uint8_t)(x >> 24), (uint8_t)(x >> 16),
+                     (uint8_t)(x >> 8), (uint8_t)x,
+                     (uint8_t)(y >> 24), (uint8_t)(y >> 16),
+                     (uint8_t)(y >> 8), (uint8_t)y,
+                     (uint8_t)(yaw_c >> 8), (uint8_t)yaw_c};
+    link_tx_usb(f, sizeof f);
+    link_tx_uart1(f, sizeof f);
+}
+
+// ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
+// 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"。此前复位
+// 静默，上位机继续按旧坐标发命令导致跑飞撞墙（实测 2026-08-16：复位后
+// calib=False 车反方向全速跑 1m+）。此后坐标系由启动默认标定重建
+// （MAP_DEFAULT_CALIB_EN=1：上电 3s 后自动标定启停区1，见 map_tick），
+// 自动标定前发来的命令仍会被"未标定拒绝"安全网挡下。
+// reason: 0=正常上电 1=软件重启 2=看门狗 3=掉电复位 4=其他
+// 帧结构与 0x05/0x09 一致（15 字节），server.py 解析后置 boot 标志。
+void app_send_boot_report(void) {
+    uint8_t boot_f[15] = {0xAA, 0x0D, 0xFE, 0x0A, 0x00};
+    const esp_reset_reason_t rr = esp_reset_reason();
+    uint8_t reason = 4;  // 其他
+    if (rr == ESP_RST_POWERON) reason = 0;
+    else if (rr == ESP_RST_SW) reason = 1;
+    else if (rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) reason = 2;
+    else if (rr == ESP_RST_POWERON) reason = 3;
+    boot_f[4] = reason;
+    static uint32_t boot_seq = 0;
+    const uint32_t seq = ++boot_seq;
+    boot_f[5] = (uint8_t)(seq >> 24); boot_f[6] = (uint8_t)(seq >> 16);
+    boot_f[7] = (uint8_t)(seq >> 8);  boot_f[8] = (uint8_t)seq;
+    memset(&boot_f[9], 0, 6);
+    Serial.write(boot_f, sizeof boot_f);
+    Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
+                  (unsigned)reason, (unsigned long)seq);
+    link_tx_uart1(boot_f, sizeof boot_f);
+    app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值，别让页面显示旧值
+}

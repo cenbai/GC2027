@@ -1,0 +1,32 @@
+#ifndef CHASSIS_EVENTS_H
+#define CHASSIS_EVENTS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ── 底盘 → 上位机事件帧（0xAA 0x0D 0xFE ...，双通道 USB + UART1）────
+// 帧打包集中在此，main 只调语义化入口。
+
+// ARRIVED 事件帧 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]。
+// reason：0=平移到位 1=转向到位 2=看门狗超时。
+// 注册给 map 层（map_set_arrived_cb）。
+void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
+
+// 陀螺标度回读帧 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）。
+// 每次改完标度 / 每次 BOOT / 周期 5s 补发（开机帧常丢，见 main loop 注释）。
+void app_send_gyro_scale_report(void);
+
+// BOOT 事件帧 0x0A [reason][seq_i32]（15 字节，结构与 0x05/0x09 一致）。
+// 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"（reason 见 .cpp）。
+// setup() 末尾调用一次，随后立即补发一帧陀螺标度真值。
+void app_send_boot_report(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // CHASSIS_EVENTS_H
