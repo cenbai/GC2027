@@ -35,6 +35,10 @@ void nav_disarm(void);
 // 直接确认到位，避免宿主干等看门狗。
 void nav_report(uint8_t reason);
 
+// NAV 忙查询（additive）：供 exec 互锁用——NAV_SETTLING（到位静止确认中）
+// 也算忙。只新增查询，不改变既有状态机行为。
+bool nav_is_busy(void);
+
 // ARRIVED 上报回调（main 注册，负责把帧发到 USB 与 UART1）。
 // yaw_c 单位 0.01°。签名与 map_arrived_cb_t 一致。
 typedef void (*nav_arrived_cb_t)(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);

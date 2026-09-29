@@ -16,6 +16,11 @@ extern "C" {
 // 注册给 map 层（map_set_arrived_cb）。
 void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
 
+// ACTION_RESULT 事件帧 0x29 [action][result] —— 与 0x09 ARRIVED 平行。
+// action/result 语义见 manip/manip.h（manip_action_t / manip_result_t）。
+// 由 main 注册为 manip 结果回调（manip_set_result_cb）。
+void app_send_action_result(uint8_t action, uint8_t result);
+
 // 陀螺标度回读帧 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）。
 // 每次改完标度 / 每次 BOOT / 周期 5s 补发（开机帧常丢，见 main loop 注释）。
 void app_send_gyro_scale_report(void);

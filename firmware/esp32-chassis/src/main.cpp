@@ -1,5 +1,6 @@
 #include <Arduino.h>
 
+#include "chassis_config.h"      // 全部参数宏统一入口（config/manip.h 的 ARM_* 等）
 #include "can.h"
 #include "zdt_motor.h"
 #include "mecanum.h"
@@ -11,6 +12,11 @@
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
 #include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/操纵子系统设计.md）
+#include "manip/arm.h"           // 臂机构：ZDT #5 抬臂 + #6 伸缩（位置模式）
+#include "manip/tray.h"          // 物料盘槽位
+#include "manip/mast.h"          // 雷达收放
+#include "manip/manip.h"         // 取放序列状态机（0x20 原子动作 → 0x29 结果）
+#include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
 
 // ── 通信与周期参数 ─────────────────────────────────────────
 #define UART_BAUD_RATE 115200
@@ -53,6 +59,16 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 #endif
 }
 
+// ── 移动⇔操纵互锁（exec 层硬规则，docs/操纵子系统设计.md §三）────
+// 运动命令统一门：manip 忙 或 臂未收拢 → 拒绝（ACK=0，桥层转 403）。
+// MANIP_INTERLOCK_EN=0 可整体旁路（纯底盘调试编参用，默认开启）。
+static bool nav_gate(const char *what, bool from_usb) {
+    if (exec_nav_allowed()) return true;
+    Serial.printf("[X] 互锁拒绝 %s：操纵域忙或臂未收拢\n", what);
+    link_ack(0, from_usb);
+    return false;
+}
+
 // ── 命令分发（链路层完整帧回调，语义层）────────────────────
 static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
     if (len < 2 || d[0] != 0xFE) {
@@ -67,6 +83,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         // 统一走 NAV 速度闭环（map_move_to 场地系目标）：车体系 (x,y) 用
         // 当前场地系航向 h 旋转成场地系增量 → 目标 = 当前位置 + 增量。
         // 旧位置模式执行链（mecanum_move → ZDT 位置命令）已废弃。
+        if (!nav_gate("MOVE", from_usb)) break;
         if (len == 12) {
             const int32_t x = link_read_i32(&d[2]);
             const int32_t y = link_read_i32(&d[6]);
@@ -88,9 +105,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         } else link_ack(0, from_usb);
         break;
 
-    case 0x02: // STOP
-        map_nav_disarm();  // 主动中断：不再期待 ARRIVED
-        link_ack(len == 2 && mecanum_stop() ? 1 : 0, from_usb);
+    case 0x02: // STOP —— 全机急停（设计 §三）：停轮 + 停臂电机 + 冻结 manip 序列
+        link_ack(len == 2 && exec_estop() ? 1 : 0, from_usb);
         break;
 
     case 0x03: // ENABLE [1]
@@ -101,6 +117,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
     case 0x04: // TURN [omega_deg_4B] —— 车体系相对转角
         // 统一走 NAV 速度闭环（map_turn_to 场地系绝对航向）：
         // 目标航向 = 当前显示航向 + omega（相对转角语义保留）。
+        if (!nav_gate("TURN", from_usb)) break;
         if (len == 6) {
             const int32_t omega = link_read_i32(&d[2]);
             if (omega == 0) {
@@ -133,6 +150,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         break;
 
     case 0x07: // MOVE_TO [tx_4B][ty_4B][speed_2B] —— 移动到地图目标点
+        if (!nav_gate("MOVE_TO", from_usb)) break;
         if (len == 12) {
             const int32_t tx = link_read_i32(&d[2]);
             const int32_t ty = link_read_i32(&d[6]);
@@ -150,6 +168,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         break;
 
     case 0x08: // TURN_TO [target_deg_c_4B] —— 场地系绝对航向（0.01°），四点量化
+        if (!nav_gate("TURN_TO", from_usb)) break;
         if (len == 6) {
             const int32_t target_c = link_read_i32(&d[2]);
             link_ack(map_turn_to(target_c) ? 1 : 0, from_usb);
@@ -176,10 +195,58 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
 
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
         // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
-        // 组合动作（取放序列）由后续 manip 模块以同一驱动编排。
+        // 组合动作（取放序列）由 manip 模块以同一驱动编排。
+        // 直控转臂（id=0）使收拢态未知 → 互锁失效标记（下次运动前须 STOW/HOME）。
         if (len == 5 && d[2] < SERVO_COUNT) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
-            link_ack(servo_set_deg((servo_id_t)d[2], deg) ? 1 : 0, from_usb);
+            const bool ok = servo_set_deg((servo_id_t)d[2], deg);
+            if (ok && d[2] == SERVO_ARM_ROTATE) manip_notify_direct_move();
+            link_ack(ok ? 1 : 0, from_usb);
+        } else link_ack(0, from_usb);
+        break;
+
+    case 0x20: // MANIP_ACTION [action][param] —— 原子动作（PICK/PLACE/STACK/STOW/HOME）
+        // exec 互锁（§三）：nav 忙（车在动）→ 拒绝一切操纵动作。
+        if (len == 4) {
+            if (!exec_manip_allowed()) {
+                Serial.printf("[X] 互锁拒绝 %s：nav 忙（车在动）\n",
+                              manip_action_name(d[2]));
+                link_ack(0, from_usb);
+                break;
+            }
+            const bool ok = manip_start(d[2], d[3]);
+            if (!ok) {
+                Serial.printf("[X] %s(param=%u) 启动失败：动作/参数非法\n",
+                              manip_action_name(d[2]), (unsigned)d[3]);
+            }
+            link_ack(ok ? 1 : 0, from_usb);
+        } else link_ack(0, from_usb);
+        break;
+
+    case 0x22: // ARM_MOVE [z_i32][ext_i32][rot_ddeg_i16] —— 臂半自动直控（调试/标定）
+        // 三参数直发：抬臂/伸缩走位置模式绝对脉冲，转臂走舵机（0.1°）。
+        // 直控后收拢态未知（互锁失效标记，下次运动前须 STOW/HOME）。
+        if (len == 12 && exec_manip_allowed()) {
+            const int32_t z = link_read_i32(&d[2]);
+            const int32_t ext = link_read_i32(&d[6]);
+            const float rot = (float)link_read_i16(&d[10]) / 10.0f;
+            bool ok = arm_move(ARM_AXIS_LIFT, z, ARM_MOVE_RPM);
+            ok &= arm_move(ARM_AXIS_EXTEND, ext, ARM_MOVE_RPM);
+            ok &= servo_set_deg(SERVO_ARM_ROTATE, rot);
+            if (ok) manip_notify_direct_move();
+            link_ack(ok ? 1 : 0, from_usb);
+        } else link_ack(0, from_usb);
+        break;
+
+    case 0x23: // TRAY_SET [slot] —— 物料盘到槽位（1..3）
+        if (len == 3 && exec_manip_allowed()) {
+            link_ack(tray_set_slot(d[2]) ? 1 : 0, from_usb);
+        } else link_ack(0, from_usb);
+        break;
+
+    case 0x24: // MAST_SET [up|down] —— 雷达收放（0=放 1=收）
+        if (len == 3 && exec_manip_allowed()) {
+            link_ack(mast_set(d[2] != 0) ? 1 : 0, from_usb);
         } else link_ack(0, from_usb);
         break;
 
@@ -230,6 +297,14 @@ void setup() {
     // 首条 0x21 命令才出脉冲（直写跳变，无位置反馈不可避免）。
     Serial.println(servo_init() ? "[S] Servo x4 OK（待首令）"
                    : "[S] Servo init FAIL");
+
+    // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
+    // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
+    Serial.println(arm_init() ? "[A] Arm(5/6) 心跳写入 OK"
+                   : "[A] Arm(5/6) 心跳写入 FAIL（臂电机未上总线？）");
+
+    // 操纵序列结果经 0x29 上报（与 0x09 ARRIVED 平行，app 层打包）。
+    manip_set_result_cb(app_send_action_result);
 
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
@@ -304,6 +379,8 @@ void loop() {
     mecanum_tick();  // IMU 轮询 + 新鲜度检测 + 里程计（IMU 归 mecanum 私有）
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
     servo_tick();    // 舵机斜坡推进（SERVO_TICK_MS 节流）
+    arm_tick();      // 臂 200ms 位置/状态回读（喂心跳 + 到位跟踪 + 离线判定）
+    manip_tick();    // 取放序列状态机推进（非阻塞）
 
     delay(1);
 }

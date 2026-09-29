@@ -3,10 +3,12 @@
 #include <Arduino.h>
 
 #include "mecanum.h"  // mecanum_handle_zdt_event（0x36 → 里程计积分）
+#include "manip/arm.h"  // arm_handle_zdt_event（地址 5/6：REACHED/位置/状态）
 
 void app_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
     mecanum_handle_zdt_event(event);  // 里程计：0x36 位置应答积分
+    arm_handle_zdt_event(event);      // 臂机构：到位/位置跟踪/故障标志
     switch (event->type) {
     case ZDT_EVENT_ACK:
 #ifdef ZDT_EVENT_VERBOSE

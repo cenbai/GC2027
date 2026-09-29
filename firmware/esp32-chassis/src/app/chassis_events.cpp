@@ -36,6 +36,15 @@ void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
     link_tx_uart1(f, sizeof f);
 }
 
+// ACTION_RESULT 事件帧：0xAA 0x0D 0xFE 0x29 [action][result]
+// 操纵域动作完成/失败上报（0x20 MANIP_ACTION 的对应事件），双通道同 0x09。
+// result 码定义见 manip/manip.h（manip_result_t）。
+void app_send_action_result(uint8_t action, uint8_t result) {
+    uint8_t f[4] = {0xFE, 0x29, action, result};
+    link_tx_usb(f, sizeof f);
+    link_tx_uart1(f, sizeof f);
+}
+
 // ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
 // 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"。此前复位
 // 静默，上位机继续按旧坐标发命令导致跑飞撞墙（实测 2026-08-16：复位后
