@@ -57,6 +57,14 @@
 #ifndef NAV_END_KP
 #define NAV_END_KP 4.0f   // 近端线性逼近增益（1/s）：crossing 速度 ≤2mm/拍
 #endif
+#ifndef NAV_LAG_COMP_MM
+// 里程计滞后前馈补偿（mm）：0x36 轮询 50ms + CAN 应答 + 运动后积压泄放，
+// 实测末端"odom 视图"落后真实位置 ~15-25mm（2026-10-01：触发停车后物理
+// 还多滑 25mm）。剖面/近端逼近统一用 dist_eff = max(dist−L, 0)，让命令
+// 速度对齐"真实距离"的减速曲线，而不是滞后视图。低估 → 残留部分过冲
+// （安全方向）；高估 → 末端稍慢（保守方向）。
+#define NAV_LAG_COMP_MM 15.0f
+#endif
 #ifndef NAV_SLOW_DIST_MM
 #define NAV_SLOW_DIST_MM 120        // 减速距离：误差小于此值按比例降速
 #endif
@@ -116,7 +124,13 @@
 
 // ── 里程计与状态回报（USB CDC 0xAA 帧）──────────────────────
 #ifndef ODOM_PERIOD_MS
-#define ODOM_PERIOD_MS 100  // 编码器读数 + 状态帧发送周期
+#define ODOM_PERIOD_MS 100  // 状态帧发送周期（到桥/上位机）
+#endif
+#ifndef ODOM_READ_PERIOD_MS
+// 编码器 0x36 轮询周期（独立于状态帧）。100ms 时位置反馈滞后 ~100-150ms，
+// 末端 240mm/s 下隐藏行程 24-36mm → 冲过目标 ~50mm 再回摆（2026-10-01 实测
+// 晃动根因）。50ms 把滞后压到 ~50-80ms，CAN 负载 8→16 帧/100ms 无压力。
+#define ODOM_READ_PERIOD_MS 50
 #endif
 #ifndef ODOM_STATE_EN
 #define ODOM_STATE_EN 1  // 状态帧使能（0=关闭，调试时可省 USB 流量）

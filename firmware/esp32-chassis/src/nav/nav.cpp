@@ -223,14 +223,14 @@ void nav_tick(void) {
         if (now - nav_settle_ms >= NAV_ARRIVE_SETTLE_MS) {
             mecanum_odom_t o;
             mecanum_get_odom(&o);
-            const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
             const float yaw_err = norm180_deg(map_heading_deg(&o) -
                                               (float)nav_yaw_target_c / 100.0f);
-            // 转向复核用停带带宽（与 NAV_TURN 停车条件一致，否则停带内停的车
-            // 按 0.2° 死区复核永远不过 → 回环重修振荡）；平移仍用 0.2° 死区。
-            const float yaw_tol = nav_settle_turn
-                                  ? (float)NAV_YAW_HOLD_CDEG / 100.0f
-                                  : yaw_dead_deg;
+            // 复核航向容差必须与触发条件一致（统一用停带 0.35°）：曾转向用停带、
+            // 平移用 0.2° 死区——NAV_MOVE 触发按 0.35° 停住，200ms 后按 0.2° 复核
+            // 必然不过（转向残差常态 ±0.25~0.34°）→ 回环重修振荡直至看门狗误杀
+            // （2026-10-01 实测 [N] settle 复核未过 yaw_err=-0.23°，位置早已到位）。
+            // 0.35° 对位置的影响：600mm 移动横向 ≈3.7mm，在死区量级且后续段自纠。
+            const float yaw_tol = (float)NAV_YAW_HOLD_CDEG / 100.0f;
             bool in_tol = fabsf(yaw_err) <= yaw_tol;
             int32_t mx = 0, my = 0;
             if (!nav_settle_turn) {
@@ -414,19 +414,18 @@ void nav_tick(void) {
 #else
     {
         const float dist = sqrtf(ex * ex + ey * ey);
-        // 分段速度剖面（2026-10-01 定案）：
-        //  远端 dist>60mm：纯运动学减速 v=√(2·a·dist)，恒减速恰好停目标——
-        //    全速巡航不被线性逼近拖慢（旧 KP=1.2 全程主导，600mm 移动 2s 耗在
-        //    <120mm/s 指数尾巴，体感一卡一卡）。
-        //  近端 dist≤60mm：线性逼近 v=4·dist（5mm 死区 crossing ≤2mm/拍，必被
-        //    采样触发停车）——纯剖面关于目标对称，越过后对称加速成永动振荡
-        //    （实测 reason=2 看门狗误杀）；纯线性则全程太慢。防滑坡自纠：
-        //    打滑 → 剩余距离未消耗 → 剖面自动降速补回。
+        // 分段速度剖面（2026-10-01 定案）+ 里程计滞后前馈：
+        //  远端：纯运动学减速 v=√(2·a·dist_eff)（快，全速巡航）
+        //  近端：线性逼近 v=KP_end×dist_eff（准，死区 crossing ≤2mm/拍）
+        // dist_eff = max(dist − NAV_LAG_COMP_MM, 0)：odom 视图滞后真实位置
+        // ~15-25mm（0x36 轮询 + CAN 应答 + 运动后积压泄放），不补偿则命令
+        // 速度恒按"偏远的距离"给 → 末端过冲 15~50mm 回摆（实测）。
+        const float dist_eff = dist > NAV_LAG_COMP_MM ? dist - NAV_LAG_COMP_MM : 0.0f;
         float v;
-        if (dist > (float)NAV_END_DIST_MM)
-            v = sqrtf(2.0f * NAV_DECEL_MM_S2 * dist);
+        if (dist_eff > (float)NAV_END_DIST_MM)
+            v = sqrtf(2.0f * NAV_DECEL_MM_S2 * dist_eff);
         else
-            v = NAV_END_KP * dist;
+            v = NAV_END_KP * dist_eff;
         if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
         if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
         if (v < (float)NAV_MIN_SPEED_MM_S) v = (float)NAV_MIN_SPEED_MM_S;

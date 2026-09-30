@@ -122,7 +122,7 @@ static float    enc_rot_arc_mm = 0.0f;  // 编码器反推的旋转弧长（mm�
 static bool    chassis_moving = false;                   // 状态帧 moving 标志
 
 // ── L3 空闲残留速度自愈 ─────────────────────────────────────
-// 判定窗口用里程计那一拍的四轮编码器增量（ODOM_PERIOD_MS=100ms）。
+// 判定窗口用里程计那一拍的四轮编码器增量（ODOM_READ_PERIOD_MS=50ms 逐拍）。
 // 空闲（未下发运动命令）期间某轮连续 ZDT_RESIDUAL_CYCLES 拍都在动，就判为
 // 残留速度（速度模式保持最后速度 + 停止帧丢失的组合症状）→ 补发停止帧并
 // 如实打印。宽限 ZDT_RESIDUAL_GRACE_MS 避开正常减速尾段与人为推车。
@@ -273,8 +273,11 @@ bool mecanum_tick(void) {
         }
     }
 
-    // ── 里程计：周期读四轮编码器 → 积分 → 状态帧 ─────────────
-    if (now - odom_last_ms >= ODOM_PERIOD_MS) {
+    // ── 里程计：周期读四轮编码器 → 积分 ────────────────────────
+    // 轮询周期 ODOM_READ_PERIOD_MS(50ms) 独立于状态帧 ODOM_PERIOD_MS(100ms)：
+    // 位置反馈滞后直接决定末端逼近的过冲量（2026-10-01 实测 100ms 滞后致
+    // ~50mm 过冲回摆）。
+    if (now - odom_last_ms >= ODOM_READ_PERIOD_MS) {
         odom_last_ms = now;
         // 首个陀螺仪积分帧锁存航向基准（延迟 frame_cnt>50 ≈ 2s，与零偏采样
         // 对齐；标定命令也会重置该基准）
