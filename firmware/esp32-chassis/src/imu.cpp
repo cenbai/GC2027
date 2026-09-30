@@ -70,6 +70,9 @@
 static imu_data_t imu;
 static float  yaw_gyro_rad = 0.0f;
 static float  gyr_bias = 0.0f;
+static double drift_sum = 0, drift_sq = 0;      // 静止漂移诊断窗（10s）
+static float  drift_min = 0, drift_max = 0, drift_roll_sum = 0, drift_pitch_sum = 0;
+static uint32_t drift_n = 0, drift_win_ms = 0;
 static double bias_sum = 0.0;
 static float  bias_min = 0.0f, bias_max = 0.0f, bias_last = 0.0f, bias_jump = 0.0f;
 static bool   bias_last_valid = false;
@@ -225,11 +228,36 @@ void imu_update(void)
             if (dt > 0.0f && dt < 0.5f) {
                 const float rate = vert - gyr_bias;
                 yaw_gyro_rad += rate * dt * IMU_DEG2RAD;   // 统一标度 1.0（防振动整流）
+                // ── 静止漂移诊断窗：对【实际积分的速率】做 10s 统计 ──
+                // mean×窗长=航向漂移量；rms/min/max 看量化与投影泄漏形态。
+                drift_sum += rate; drift_sq += (double)rate * rate;
+                if (drift_n == 0 || rate < drift_min) drift_min = rate;
+                if (drift_n == 0 || rate > drift_max) drift_max = rate;
+                drift_n++;
+                drift_roll_sum += imu.euler[0];
+                drift_pitch_sum += imu.euler[1];
             } else if (dt >= 0.5f) {
                 gyro_drop_cnt++; gyro_drop_ms += (uint32_t)(dt * 1000.0f);
             }
         }
         last_gyro_us = us;
+    }
+
+    // 10s 打印一次诊断行（定位静止漂移：零偏残差/量化/投影泄漏）
+    if (gyr_bias_done && (drift_win_ms == 0 || now - drift_win_ms >= 10000)) {
+        if (drift_win_ms != 0 && drift_n > 0) {
+            const float mean = (float)(drift_sum / drift_n);
+            const float rms = (float)sqrtf(drift_sq / drift_n);
+            Serial.printf("[I] resid10s: mean=%+0.4f rms=%0.4f min=%+0.3f max=%+0.3f dps"
+                          " n=%lu | pitch=%+0.2f roll=%+0.2f deg\n",
+                          mean, rms, drift_min, drift_max,
+                          (unsigned long)drift_n,
+                          drift_pitch_sum / drift_n * IMU_RAD2DEG,
+                          drift_roll_sum / drift_n * IMU_RAD2DEG);
+        }
+        drift_win_ms = now;
+        drift_sum = 0; drift_sq = 0; drift_n = 0;
+        drift_min = drift_max = 0; drift_roll_sum = drift_pitch_sum = 0;
     }
 
     // frame_cnt 按 40ms 节流递增（保持 25Hz 语义；mecanum frame_cnt>50≈2s 契约不变）

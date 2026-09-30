@@ -114,6 +114,8 @@ static int32_t odom_wheel_prev[MECANUM_WHEEL_COUNT] = {0};
 static int32_t odom_wheel_delta[MECANUM_WHEEL_COUNT] = {0};
 static bool    odom_wheel_valid[MECANUM_WHEEL_COUNT] = {false};
 static bool    odom_wheel_pending[MECANUM_WHEEL_COUNT] = {false};
+static uint32_t odom_wheel_replies[MECANUM_WHEEL_COUNT] = {0};   // 0x36 应答计数（5s 诊断窗）
+static uint32_t odom_wheel_misses[MECANUM_WHEEL_COUNT] = {0};    // 0x36 未决计数（同窗）
 static uint32_t odom_last_ms = 0;
 static uint32_t odom_degrade_cnt = 0;   // odom 降级次数（单轮断链时累计，诊断用）
 static float    enc_rot_arc_mm = 0.0f;  // 编码器反推的旋转弧长（mm，累计带符号，诊断用）
@@ -206,6 +208,7 @@ void mecanum_handle_zdt_event(const zdt_event_t *event) {
         event->function != 0x36) return;
     const int idx = wheel_index_of(event->addr);
     if (idx < 0) return;
+    odom_wheel_replies[idx]++;
     const int32_t counts = event->value.signed_u32.negative
                            ? -(int32_t)event->value.signed_u32.magnitude
                            : (int32_t)event->value.signed_u32.magnitude;
@@ -297,6 +300,7 @@ bool mecanum_tick(void) {
                 count_ok++;
             } else {
                 missing++;
+                odom_wheel_misses[i]++;   // 诊断：0x36 未按期应答
             }
         }
         if (count_ok > 0) {
@@ -367,13 +371,29 @@ bool mecanum_stop(void) {
 float mecanum_enc_rot_arc_mm(void) { return enc_rot_arc_mm; }
 
 // 残留防护统计打印：无异常时静默，避免刷屏。
+// 附 0x36 逐轮应答健康行（每 5s 一条，ok/miss = 该窗内应答/未决），
+// 定位"某轮静默 / FORMAT_ERR 顶替 0x36 应答"类总线问题。
 void mecanum_log_safety_stats(void) {
     static uint32_t last_fail = 0, last_rescue = 0;
-    if (stop_fail_cnt == last_fail && residual_rescues == last_rescue) return;
-    Serial.printf("[M] stop-fail=%lu residual-rescue=%lu\n",
-                  (unsigned long)stop_fail_cnt, (unsigned long)residual_rescues);
-    last_fail = stop_fail_cnt;
-    last_rescue = residual_rescues;
+    if (stop_fail_cnt != last_fail || residual_rescues != last_rescue) {
+        Serial.printf("[M] stop-fail=%lu residual-rescue=%lu\n",
+                      (unsigned long)stop_fail_cnt, (unsigned long)residual_rescues);
+        last_fail = stop_fail_cnt;
+        last_rescue = residual_rescues;
+    }
+    Serial.printf("[M] odom0x36: A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu\n",
+                  (unsigned long)motor_addrs[0],
+                  (unsigned long)odom_wheel_replies[0], (unsigned long)odom_wheel_replies[0] + odom_wheel_misses[0],
+                  (unsigned long)motor_addrs[1],
+                  (unsigned long)odom_wheel_replies[1], (unsigned long)odom_wheel_replies[1] + odom_wheel_misses[1],
+                  (unsigned long)motor_addrs[2],
+                  (unsigned long)odom_wheel_replies[2], (unsigned long)odom_wheel_replies[2] + odom_wheel_misses[2],
+                  (unsigned long)motor_addrs[3],
+                  (unsigned long)odom_wheel_replies[3], (unsigned long)odom_wheel_replies[3] + odom_wheel_misses[3]);
+    for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+        odom_wheel_replies[i] = 0;
+        odom_wheel_misses[i] = 0;
+    }
 }
 
 // 位置模式执行链（submit_position/submit_wheel_distance/mecanum_move/

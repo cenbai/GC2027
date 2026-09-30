@@ -36,12 +36,21 @@ static bool iwt_init(void)
         iwt603_write_regs(cfg, sizeof cfg / 3);
         delay(120);   // 保存生效 + 新输出率稳定
         uint16_t rb[4];
-        if (iwt603_read_reg(IWT_REG_WZSTATIC, rb, 300)) {
+        // 读回带重试：boot 期 CAN/显示并发时单次 300ms 窗易无应答（实测误报 FAILED）。
+        bool wz_ok = false;
+        for (int tries = 0; tries < 3 && !wz_ok; tries++) {
+            if (iwt603_read_reg(IWT_REG_WZSTATIC, rb, 300)) {
+                wz_ok = true;
+                break;
+            }
+            delay(200);
+        }
+        if (wz_ok) {
             Serial.printf("[I] IWT603 WZSTATIC readback=%u (0=zero-gate OFF, 期望 0)\n", rb[0]);
             if (rb[0] != 0)
                 Serial.println("[I!] WZSTATIC 写 0 被拒收（退路：改 0.05°/s=50，待实机验证）");
         } else {
-            Serial.println("[I!] WZSTATIC readback FAILED（读命令无应答，检查协议兼容性）");
+            Serial.println("[I!] WZSTATIC readback FAILED x3（读命令持续无应答，检查协议兼容性）");
         }
         if (iwt603_read_reg(IWT_REG_VERSION, rb, 300))
             Serial.printf("[I] IWT603 version reg = 0x%04X\n", rb[0]);
