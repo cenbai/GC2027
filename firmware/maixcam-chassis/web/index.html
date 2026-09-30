@@ -756,7 +756,7 @@ const DOCK = {
   "4,0": { x: 2250, y: 150, heading: 180 },
   "4,4": { x: 2250, y: 2250, heading: 180 },
 };
-const ROUTE_SPEED = 500;   // 平移速度 mm/s（=桥默认 250 的 2×；实车 move 带此 speed，预演同速）
+const ROUTE_SPEED = 1000;  // 平移速度 mm/s（2026-09-30 提速 2×，原 500；实车 move 带此 speed，预演同速）
 const TURN_SPEED_SIM = 180; // 预演转向速度 °/s（仅本地动画，不影响实车）
 // 行进朝向（场地系视觉角：0 右/东、90 下/南、180 左/西、270 上/北）——走短边到达。
 function headingOf(a, b) {

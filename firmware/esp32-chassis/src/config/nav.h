@@ -32,12 +32,14 @@
 #endif
 #ifndef NAV_POS_KP
 #define NAV_POS_KP 1.2f             // 位置环比例：速度 = KP × 距离误差（mm/s per mm）
+                                    // 【2026-09-30 实测：2.0 在 600mm 腿触发看门狗
+                                    // （ZDT 缓加速爬坡慢，平均速度上不来），退回 1.2】
 #endif
 #ifndef NAV_POS_DEAD_MM
 #define NAV_POS_DEAD_MM 5           // 到位死区（mm）：误差进入后停车确认（定量精度核心，实机标定）
 #endif
 #ifndef NAV_MAX_SPEED_MM_S
-#define NAV_MAX_SPEED_MM_S 1200     // 移动速度上限（mm/s）【2026-09-28 试 3× 位移速度】
+#define NAV_MAX_SPEED_MM_S 1800     // 移动速度上限（mm/s）【2026-09-30 提速后实测 2400 过冲出地图，收敛到 1800】
 #endif
 #ifndef NAV_MIN_SPEED_MM_S
 #define NAV_MIN_SPEED_MM_S 20       // 接近段最低速度（防 PID 输出过小爬行/失步）
@@ -45,8 +47,25 @@
 #ifndef NAV_SLOW_DIST_MM
 #define NAV_SLOW_DIST_MM 120        // 减速距离：误差小于此值按比例降速
 #endif
+#ifndef NAV_DECEL_MM_S2
+// 减速剖面减速度（mm/s²，2026-09-30 过冲修复新增）：速度上限 = sqrt(2·a·距离)，
+// 与 KP×距离 取小。纯 KP 指数收敛假设速度瞬时跟踪；实测电机减速有斜坡 +
+// odom 100ms 滞后（1000mm/s ≈ 100mm），高速接近时命令已小而实际仍快 → 过冲
+// （提速后实测冲出地图）。a 的取值 = 电机+地面实测减速能力，迭代标定；
+// 仍过冲 → 调大；到位前明显爬行/漂移 → 调小。
+#define NAV_DECEL_MM_S2 800.0f
+#endif
 #ifndef NAV_YAW_KP
-#define NAV_YAW_KP 1.5f             // 航向环比例：ω = KP × yaw误差（deg/s per deg）
+#define NAV_YAW_KP 3.0f             // 航向环比例：ω = KP × yaw误差（deg/s per deg）
+                                    // 【2026-09-30 提速：1.5→2.5→3.0，转向尾部指数收敛 τ=1/KP】
+#endif
+#ifndef NAV_YAW_HOLD_CDEG
+// 转向停带进带宽（0.01°）【2026-09-30 新增，转向收敛慢根因修复】：
+// 电机最低转速 1 RPM = 轮缘 5.24mm/s = 转向 ~1.39°/s，控制环 ω<1.39°/s 的段
+// 被钳到最低速 → 车在目标旁以 1.39°/s 转圈停不下来（极限环），到位要等振荡
+// 随机进 0.2° 死区（实测 90° 转向 ~5s）。|err|≤本带宽 → 精确停车 + settle 复核
+// 同带宽。代价：转向静止误差 ≤0.35°（原 0.2°）——用精度换收敛速度。
+#define NAV_YAW_HOLD_CDEG 35        // 0.35°
 #endif
 #ifndef NAV_YAW_DEAD_CDEG
 // 航向到位死区（0.01°）：0.5°(50) 时每次 90° 转向欠转 ~0.65° 停在死区边，
@@ -56,9 +75,10 @@
 #define NAV_YAW_DEAD_CDEG 20        // 航向到位死区（0.01°，即 0.2°）
 #endif
 #ifndef NAV_YAW_MAX_DEG_S
-#define NAV_YAW_MAX_DEG_S 40        // 转向角速度上限（deg/s）
+#define NAV_YAW_MAX_DEG_S 120       // 转向角速度上限（deg/s）【2026-09-30 提速 3×（原 40），完赛导向】
 // 2026-08-16 实测：90°/s 转向时麦轮打滑 ~1.8°/次（编码器 vs 陀螺仪交叉验证），
-// 多次转向累积 15°。降到 40°/s 减少打滑（打滑与角速度正相关）。待实测验证。
+// 多次转向累积 15°。40°/s 是为减打滑降过的；120°/s 打滑会回升，
+// 属用精度换速度的取舍——重标定/回归时若转向残差恶化，先怀疑这里。
 #endif
 #ifndef NAV_YAW_POS_KP
 // 航向环→位置环耦合增益（mm/s per 度航向误差，2026-08-21 走不直修复）：
@@ -91,18 +111,18 @@
 #ifndef ODOM_MM_PER_COUNT
 #define ODOM_MM_PER_COUNT (3.14159265358979f * MECANUM_WHEEL_DIAMETER_MM / 65536.0f)  // 65536 counts/rev
 #endif
-// ── 里程计方向标定系数（2026-08-21 四向 2000mm 卷尺实测标定）──────
+// ── 里程计方向标定系数（2026-09-30 清零归 1，待干净重标）──────────
 // 编码器读数系统性短报/超报为纯比例误差：物理距离 = 编码器读数 × 系数。
 // 纵向（车体系 +X 前后）与横向（车体系 +Y 左右）必须分开标定——麦轮侧向
-// 由滚筒滚动实现，等效半径与轮径不同（实测横向短报 ~5.5% vs 纵向 ~2%）。
-// 标定样本（指令 2000mm）：前进 1997/1997→卷尺 1950/1960，后退 1996/1996
-// →卷尺 1960/1965，左移 1997→1895，右移 1996→1885（2026-08-21）。
+// 由滚筒滚动实现，等效半径与轮径不同。
+// 旧值（2026-08-21 E56 时代卷尺标定：KX=0.9802 / KY=0.9450）随 IMU 换代
+// 硬件状态变化作废， git 历史可查；重标方法：四向 2000mm 卷尺实测取比例。
 // 换轮子/换地面/换麦轮滚筒后必须重新标定。
 #ifndef ODOM_SCALE_KX
-#define ODOM_SCALE_KX 0.9802f  // 纵向系数 = 卷尺实测/编码器读数
+#define ODOM_SCALE_KX 1.0f  // 纵向系数 = 卷尺实测/编码器读数（重标前 = 1）
 #endif
 #ifndef ODOM_SCALE_KY
-#define ODOM_SCALE_KY 0.9450f  // 横向系数 = 卷尺实测/编码器读数
+#define ODOM_SCALE_KY 1.0f  // 横向系数 = 卷尺实测/编码器读数（重标前 = 1）
 #endif
 #ifndef MAP_HEADING_DEG
 #define MAP_HEADING_DEG 180  // 启动时车头在场地系（x 右 y 下）的朝向角

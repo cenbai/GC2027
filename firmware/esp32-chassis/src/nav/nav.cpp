@@ -80,7 +80,9 @@ bool nav_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     const float dist_ = sqrtf((float)dx_ * dx_ + (float)dy_ * dy_);
     const float spd = (nav_speed_limit > 0) ? (float)nav_speed_limit
                                             : (float)NAV_MAX_SPEED_MM_S;
-    uint32_t wd = (uint32_t)(dist_ / spd * 1000.0f * 3.0f) + 3000;
+    // 系数 3.0 曾致 600mm@1000 被误杀（2026-09-30：加速度档爬坡 + 速度下限的混合
+    // 窗口太紧），安全余量放宽到 4.5——这只是兜底超时，不是控制参数。
+    uint32_t wd = (uint32_t)(dist_ / spd * 1000.0f * 4.5f) + 3000;
     nav_watchdog_ms = (wd > MAP_NAV_WATCHDOG_MS) ? MAP_NAV_WATCHDOG_MS : wd;
     nav_state = NAV_MOVE;
     nav_reason = 0;
@@ -224,7 +226,12 @@ void nav_tick(void) {
             const float yaw_dead_deg = (float)NAV_YAW_DEAD_CDEG / 100.0f;
             const float yaw_err = norm180_deg(map_heading_deg(&o) -
                                               (float)nav_yaw_target_c / 100.0f);
-            bool in_tol = fabsf(yaw_err) <= yaw_dead_deg;
+            // 转向复核用停带带宽（与 NAV_TURN 停车条件一致，否则停带内停的车
+            // 按 0.2° 死区复核永远不过 → 回环重修振荡）；平移仍用 0.2° 死区。
+            const float yaw_tol = nav_settle_turn
+                                  ? (float)NAV_YAW_HOLD_CDEG / 100.0f
+                                  : yaw_dead_deg;
+            bool in_tol = fabsf(yaw_err) <= yaw_tol;
             int32_t mx = 0, my = 0;
             if (!nav_settle_turn) {
                 int16_t hc;
@@ -330,7 +337,9 @@ void nav_tick(void) {
 
     // ── NAV_TURN：航向环（ω = KP×误差，限幅）──────────────
     if (nav_state == NAV_TURN) {
-        if (fabsf(yaw_err) <= yaw_dead_deg) {
+        // 停带：|err|≤HOLD（0.35°）即精确停车进 settle——电机最低转速对应 ~1.39°/s，
+        // 在 0.2° 死区外用 P 环收不干净（极限环），详见 NAV_YAW_HOLD_CDEG 注释。
+        if (fabsf(yaw_err) <= (float)NAV_YAW_HOLD_CDEG / 100.0f) {
             // 到位：不再锚定/重置基准（删除锚定——见 nav_turn_to 注释：
             // 锚定制造假航向导致位置环投影错、轨迹弧线、跑圈偏 15°）。
             // 显示角 = 标定角 − 真实陀螺仪累积转角，即真实物理航向。
@@ -371,7 +380,10 @@ void nav_tick(void) {
     const float dist = sqrtf(ex * ex + ey * ey);
 
     // 位置与航向同时进死区 → 停车确认
-    if (dist <= (float)NAV_POS_DEAD_MM && fabsf(yaw_err) <= yaw_dead_deg) {
+    // 航向判据用停带（0.35°）：移动中航向环 ω 同样被最低转速 ~1.39°/s 钳底，
+    // 0.2° 死区要靠慢振荡随机命中（到位延迟的隐藏来源），同 NAV_TURN 处理。
+    if (dist <= (float)NAV_POS_DEAD_MM &&
+        fabsf(yaw_err) <= (float)NAV_YAW_HOLD_CDEG / 100.0f) {
         mecanum_nav_speed(0, 0, 0.0f);
         nav_settle_turn = false;
         nav_state = NAV_SETTLING;
@@ -402,15 +414,14 @@ void nav_tick(void) {
 #else
     {
         const float dist = sqrtf(ex * ex + ey * ey);
+        // 减速剖面：KP 指数收敛 ∩ 运动学校验上限（v² ≤ 2·a·dist），取小。
+        // 防高速接近过冲：电机减速斜坡 + odom 滞后使实际速度落后于命令。
         float v = NAV_POS_KP * dist;
+        const float v_decel = sqrtf(2.0f * NAV_DECEL_MM_S2 * dist);
+        if (v > v_decel) v = v_decel;
         if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
         if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
-        if (dist < (float)NAV_SLOW_DIST_MM) {
-            const float v_slow = (float)NAV_MAX_SPEED_MM_S * dist / (float)NAV_SLOW_DIST_MM;
-            if (v > v_slow) {
-                v = v_slow < (float)NAV_MIN_SPEED_MM_S ? (float)NAV_MIN_SPEED_MM_S : v_slow;
-            }
-        }
+        if (v < (float)NAV_MIN_SPEED_MM_S) v = (float)NAV_MIN_SPEED_MM_S;
         const float inv = dist > 0.001f ? v / dist : 0.0f;
         vx = ex_b * inv;
         vy = ey_b * inv;
