@@ -248,12 +248,20 @@ void imu_update(void)
         if (drift_win_ms != 0 && drift_n > 0) {
             const float mean = (float)(drift_sum / drift_n);
             const float rms = (float)sqrtf(drift_sq / drift_n);
+            // 静止在线精调 0 偏（2026-10-01）：开机 2s 窗只给初值，残差靠这里收敛。
+            // 判据=窗内仍（rms/极差小），行驶/转向窗必被巨大量级拒绝；k=0.05/窗
+            // （10s 窗）→ τ≈200s，静止 10min 收敛 ~95%。原始速率曲线=本行
+            // mean+bias。只改 gyr_bias（软件减），不碰模块 GZOFFSET。
+            const float span = drift_max - drift_min;
+            if (rms <= 0.15f && span <= 0.8f)
+                gyr_bias += 0.05f * mean;
             Serial.printf("[I] resid10s: mean=%+0.4f rms=%0.4f min=%+0.3f max=%+0.3f dps"
-                          " n=%lu | pitch=%+0.2f roll=%+0.2f deg\n",
+                          " n=%lu | pitch=%+0.2f roll=%+0.2f deg | bias=%+0.4f\n",
                           mean, rms, drift_min, drift_max,
                           (unsigned long)drift_n,
                           drift_pitch_sum / drift_n * IMU_RAD2DEG,
-                          drift_roll_sum / drift_n * IMU_RAD2DEG);
+                          drift_roll_sum / drift_n * IMU_RAD2DEG,
+                          gyr_bias);
         }
         drift_win_ms = now;
         drift_sum = 0; drift_sq = 0; drift_n = 0;
