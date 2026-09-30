@@ -159,11 +159,19 @@ static void cmd_write(uint8_t addr, uint16_t val)
     iwt_uart->flush();
 }
 
+// 命令帧间最小间隔（ms）。2026-09-30 IWT603 实机 bringup 定案：模块命令解析器
+// 要求帧间有间隔，反连发（unlock/write/save 背靠背 flush）会整体被吞——
+// 表现为写寄存器"成功"但读写全部无效（RRATE 写 0.5Hz 帧率不变、读无 0x5F 应答）；
+// 加 50~100ms 间隔后写立即生效、读正常应答。已固化为本层固定行为，勿回退。
+#define IWT_CMD_GAP_MS 100
+
 bool iwt603_write_reg(uint8_t addr, uint16_t val)
 {
     if (!iwt_uart) return false;
     cmd_unlock();
+    delay(IWT_CMD_GAP_MS);
     cmd_write(addr, val);
+    delay(IWT_CMD_GAP_MS);
     cmd_save();
     return true;
 }
@@ -172,10 +180,13 @@ bool iwt603_write_regs(const uint8_t *pairs, uint8_t pair_count)
 {
     if (!iwt_uart || pair_count == 0) return false;
     cmd_unlock();
+    delay(IWT_CMD_GAP_MS);
     for (uint8_t i = 0; i < pair_count; i++) {
         const uint8_t *p = pairs + i * 3;   // 每对 {addr, val_lo, val_hi}
         cmd_write(p[0], (uint16_t)p[1] | ((uint16_t)p[2] << 8));
+        delay(IWT_CMD_GAP_MS / 2);
     }
+    delay(IWT_CMD_GAP_MS);
     cmd_save();
     return true;
 }
@@ -185,6 +196,7 @@ bool iwt603_read_reg(uint8_t addr, uint16_t *out4, uint32_t timeout_ms)
     if (!iwt_uart || !out4) return false;
     s_readback_ready = false;
     cmd_unlock();                       // 读也要先解锁（10s 窗口）
+    delay(IWT_CMD_GAP_MS);
     const uint8_t r[5] = {0xFF, 0xAA, IWT_REG_READADDR, addr, 0x00};
     iwt_uart->write(r, sizeof r);
     iwt_uart->flush();

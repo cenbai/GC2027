@@ -33,10 +33,12 @@
 #define IMU_DEG2RAD 0.01745329252f
 
 // ── 垂直轴符号【按所用模块实测显式定死，勿信 euler/acc 判方向】──────────
-// IWT603 初值 +1（新模块假设原始坐标未翻转）；IMU 到货首测：已知方向手转验证，
-// 若 heading 变化方向与物理相反则改 -1 并重新实机转向标定。build_flags 可覆盖。
+// IWT603 = -1（2026-09-30 bringup 实测定案）：俯视手转车顺时针 90°，
+// 原始 gz 为负（∫gz ≈ -91°），模块 euler 航向同步减小；而场地系约定物理 CW
+// 必须使 heading 增大（朝右0°→朝下+90°），投影主项 gz·cosφ·cosθ 与 gz 同号，
+// 故 IMU_VERT_SIGN 取 -1。勿回 +1（E56 时代 +1 的旧值不适用本模块）。
 #ifndef IMU_VERT_SIGN
-#define IMU_VERT_SIGN (+1)
+#define IMU_VERT_SIGN (-1)
 #endif
 
 // ── 开机零偏采样 ─────────────────────────────────────────────
