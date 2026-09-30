@@ -1,7 +1,7 @@
 // IWT603 WIT 私有协议层实现，接口见 imu_iwt603.h。
-// 骨架状态（IMU 在途）：协议解析与命令序列按官方文档实现完毕；
-// 波特率升级序列、WZSTATIC 写 0、OFFSET 符号等标注【待实机验证】的点
-// 已留日志，到货后首测核对 temp/wit_iwt603/PROTOCOL_NOTES.md 第六节清单。
+// 2026-09-30 bringup 实测定案（temp/iwt603_bringup，见 temp/wit_iwt603/PROTOCOL_NOTES.md
+// 第六/七节）：默认波特率实为 115200；WZSTATIC=0/RRATE/RSW 写入生效；
+// 命令帧间必须 ≥50ms 间隔（IWT_CMD_GAP_MS，勿回退）。
 
 #include <Arduino.h>
 #include "imu_iwt603.h"
@@ -9,7 +9,7 @@
 #define IWT_FRAME_LEN 11  // 0x55 TYPE + 8 data + SUM
 
 static iwt603_data_t d;
-static HardwareSerial *iwt_uart = &Serial0;   // UART0 运行时重映射，UART1 留给 MaixCAM 备用链路
+static HardwareSerial *iwt_uart = &Serial1;   // UART1（GPIO15=RX/16=TX），原 MaixCAM 备用链路已让出（2026-09-30 串口分配定案）
 
 // ── 0x55 帧解析状态机 ─────────────────────────────────────────
 static uint8_t  rx_buf[IWT_FRAME_LEN];

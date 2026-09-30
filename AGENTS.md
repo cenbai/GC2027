@@ -30,7 +30,8 @@
 - **ESP32-S3 = 唯一运动执行者**：底盘 PID/里程计、SCARA+Z+夹爪、IMU、传感器、本地取放子状态。
 - **双执行域互锁（红线，`src/exec/`，规则全文 `docs/操纵子系统设计.md` §三）**：运动命令（0x01/0x04/0x07/0x08）要求 manip 空闲且臂已收拢（stowed）；操纵命令（0x20/0x22/0x23/0x24）要求 nav 空闲（NAV_SETTLING 也算）；`0x02 STOP` = 全机急停（停轮+停臂+冻结序列，无 ARRIVED/0x29）。上电 stowed=未收拢（安全侧），0x20 动作成功才置收拢，0x21 直控转臂/0x22 使其失效。**互锁默认开（MANIP_INTERLOCK_EN=1）：纯底盘调试（script/ 跑圈、`POST /run`）会被拒 → 先 0x20 STOW/HOME 或 `-DMANIP_INTERLOCK_EN=0` 构建**。臂离线看响应不看 TX（>3s 无应答 → 序列快速失败 0x29 ARM_ERR）。
 - **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**MaixCAM 只下发目标/标定值、只读状态帧，绝不持有/推算位置**。
-- 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200**（主链路，即调试桥），UART1 为备用；臂端 MaixCAM → 底盘 MaixCAM = UART/WiFi。
+- 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200 唯一链路**（2026-09-30 定案：PC 烧录与调试桥共用原生 USB，分时插拔；历史 UART1 备用通道已删除让出给 IMU）；臂端 MaixCAM → 底盘 MaixCAM = UART/WiFi。
+- **串口资源分配（2026-09-30 定案，pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=7/M_CTR PWM=6）、UART0=臂端相机（43/44，预留驱动未写）。CAN=GPIO17/18（TWAI 不占 UART）。
 - 任务核心状态：`pits[0..2]`（车载物料位）+ `temp_placed_color[1..3]`（第二趟码垛颜色与第一趟对齐）。
 - Luck Fox 已从设计移除（其职责并入 MaixCAM），不要再引入。
 

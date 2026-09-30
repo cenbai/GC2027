@@ -28,10 +28,9 @@
 #define BOOT_TASK_CODE "123456789012"  // 开机示例任务码，仅验证显示用
 
 // ── 统计（用于屏幕状态页）─────────────────────────────────
-static volatile uint32_t uart_frame_cnt = 0, can_rx_cnt = 0;
+static volatile uint32_t cmd_frame_cnt = 0, can_rx_cnt = 0;
 
-// 双通道 0xAA 帧解析器（USB CDC 主链路 + UART1 备用链路，见 link/）。
-static link_parser_t uart1_p = LINK_PARSER_INIT;
+// 0xAA 帧解析器（USB CDC 单通道，见 link/：UART1 已让给 IMU）。
 static link_parser_t usb_p = LINK_PARSER_INIT;
 static uint32_t last_dspy_ms = 0;
 
@@ -43,11 +42,6 @@ static uint32_t last_dspy_ms = 0;
 static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ext) {
     can_rx_cnt++;
     zdt_handle_can_rx(can_id, data, len, ext);
-#if UART_CAN_FWD
-    // 默认关闭：UART1 无接收者时 flush 阻塞 can_rx_task，0x36 应答丢失
-    // → odom 永不积分 → 位置环开环冲出（实测 200mm 目标冲出 2m+）。
-    link_tx_uart1(data, len);
-#endif
 #ifdef CAN_RX_VERBOSE
     // 诊断模式只打 0x36 位置应答（轮 1-4：ID 0x100/0x200/0x300/0x400，
     // data[0]=0x36 功能码），其余帧静默——避免打印风暴阻塞。
@@ -62,20 +56,20 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 // ── 移动⇔操纵互锁（exec 层硬规则，docs/操纵子系统设计.md §三）────
 // 运动命令统一门：manip 忙 或 臂未收拢 → 拒绝（ACK=0，桥层转 403）。
 // MANIP_INTERLOCK_EN=0 可整体旁路（纯底盘调试编参用，默认开启）。
-static bool nav_gate(const char *what, bool from_usb) {
+static bool nav_gate(const char *what) {
     if (exec_nav_allowed()) return true;
     Serial.printf("[X] 互锁拒绝 %s：操纵域忙或臂未收拢\n", what);
-    link_ack(0, from_usb);
+    link_ack(0);
     return false;
 }
 
 // ── 命令分发（链路层完整帧回调，语义层）────────────────────
-static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
+static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     if (len < 2 || d[0] != 0xFE) {
-        link_ack(0, from_usb);
+        link_ack(0);
         return;
     }
-    uart_frame_cnt++;
+    cmd_frame_cnt++;
 
     uint8_t sub = d[1];
     switch (sub) {
@@ -83,14 +77,14 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         // 统一走 NAV 速度闭环（map_move_to 场地系目标）：车体系 (x,y) 用
         // 当前场地系航向 h 旋转成场地系增量 → 目标 = 当前位置 + 增量。
         // 旧位置模式执行链（mecanum_move → ZDT 位置命令）已废弃。
-        if (!nav_gate("MOVE", from_usb)) break;
+        if (!nav_gate("MOVE")) break;
         if (len == 12) {
             const int32_t x = link_read_i32(&d[2]);
             const int32_t y = link_read_i32(&d[6]);
             const uint16_t speed = link_read_u16(&d[10]);
             if (x == 0 && y == 0) {
                 map_nav_report(0);  // 零位移：立即确认到位
-                link_ack(1, from_usb);
+                link_ack(1);
                 break;
             }
             int32_t mx, my;
@@ -101,28 +95,28 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             const float tx = (float)mx + (float)x * cosf(h) + (float)y * sinf(h);
             const float ty = (float)my + (float)x * sinf(h) - (float)y * cosf(h);
             const bool ok = map_move_to((int32_t)lroundf(tx), (int32_t)lroundf(ty), speed);
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x02: // STOP —— 全机急停（设计 §三）：停轮 + 停臂电机 + 冻结 manip 序列
-        link_ack(len == 2 && exec_estop() ? 1 : 0, from_usb);
+        link_ack(len == 2 && exec_estop() ? 1 : 0);
         break;
 
     case 0x03: // ENABLE [1]
-        if (len == 3 && d[2] == 1) link_ack(mecanum_enable() ? 1 : 0, from_usb);
-        else link_ack(0, from_usb);
+        if (len == 3 && d[2] == 1) link_ack(mecanum_enable() ? 1 : 0);
+        else link_ack(0);
         break;
 
     case 0x04: // TURN [omega_deg_4B] —— 车体系相对转角
         // 统一走 NAV 速度闭环（map_turn_to 场地系绝对航向）：
         // 目标航向 = 当前显示航向 + omega（相对转角语义保留）。
-        if (!nav_gate("TURN", from_usb)) break;
+        if (!nav_gate("TURN")) break;
         if (len == 6) {
             const int32_t omega = link_read_i32(&d[2]);
             if (omega == 0) {
                 map_nav_report(1);  // 零角：立即确认到位
-                link_ack(1, from_usb);
+                link_ack(1);
                 break;
             }
             int32_t mx, my;
@@ -130,8 +124,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             map_get(&mx, &my, &hc);
             const int32_t target_c = (int32_t)hc + omega * 100;
             const bool ok = map_turn_to(target_c);
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x06: // CALIBRATE [map_x_4B][map_y_4B]（可选 [heading_c_4B 0.01°]）——标定位置，不触发移动
@@ -139,18 +133,18 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             const int32_t cx = link_read_i32(&d[2]);
             const int32_t cy = link_read_i32(&d[6]);
             map_calibrate(cx, cy);
-            link_ack(1, from_usb);
+            link_ack(1);
         } else if (len == 14) {  // 带航向：web /calibrate 传 heading_deg 时
             const int32_t cx = link_read_i32(&d[2]);
             const int32_t cy = link_read_i32(&d[6]);
             const int32_t hc = link_read_i32(&d[10]);
             map_calibrate_heading(cx, cy, hc);
-            link_ack(1, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(1);
+        } else link_ack(0);
         break;
 
     case 0x07: // MOVE_TO [tx_4B][ty_4B][speed_2B] —— 移动到地图目标点
-        if (!nav_gate("MOVE_TO", from_usb)) break;
+        if (!nav_gate("MOVE_TO")) break;
         if (len == 12) {
             const int32_t tx = link_read_i32(&d[2]);
             const int32_t ty = link_read_i32(&d[6]);
@@ -163,20 +157,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
                 if (tx == mx && ty == my) map_nav_report(0);  // 已在目标点：立即确认到位
                 // 非零位移：NAV 状态机到位后由 map_nav_tick 自动上报
             }
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x08: // TURN_TO [target_deg_c_4B] —— 场地系绝对航向（0.01°），四点量化
-        if (!nav_gate("TURN_TO", from_usb)) break;
+        if (!nav_gate("TURN_TO")) break;
         if (len == 6) {
             const int32_t target_c = link_read_i32(&d[2]);
-            link_ack(map_turn_to(target_c) ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(map_turn_to(target_c) ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x12: { // SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]（×10000）—— 运行时微调标度
-        if (len != 8) { link_ack(0, from_usb); break; }
+        if (len != 8) { link_ack(0); break; }
         imu_set_gyro_scale((float)link_read_i16(&d[2]) / 10000.0f,
                            (float)link_read_i16(&d[4]) / 10000.0f,
                            (float)link_read_i16(&d[6]) / 10000.0f);
@@ -185,12 +179,12 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         Serial.printf("[I] GYRO SCALE cw=%.5f ccw=%.5f coarse=%.5f（运行时，复位回宏值）\n",
                       cw, ccw, coarse);
         app_send_gyro_scale_report();
-        link_ack(1, from_usb);
+        link_ack(1);
         break;
     }
 
     case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
-        link_ack(imu_calibrate_gyro() ? 1 : 0, from_usb);
+        link_ack(imu_calibrate_gyro() ? 1 : 0);
         break;
 
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
@@ -201,8 +195,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
             const bool ok = servo_set_deg((servo_id_t)d[2], deg);
             if (ok && d[2] == SERVO_ARM_ROTATE) manip_notify_direct_move();
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x20: // MANIP_ACTION [action][param] —— 原子动作（PICK/PLACE/STACK/STOW/HOME）
@@ -211,7 +205,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             if (!exec_manip_allowed()) {
                 Serial.printf("[X] 互锁拒绝 %s：nav 忙（车在动）\n",
                               manip_action_name(d[2]));
-                link_ack(0, from_usb);
+                link_ack(0);
                 break;
             }
             const bool ok = manip_start(d[2], d[3]);
@@ -219,8 +213,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
                 Serial.printf("[X] %s(param=%u) 启动失败：动作/参数非法\n",
                               manip_action_name(d[2]), (unsigned)d[3]);
             }
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x22: // ARM_MOVE [z_i32][ext_i32][rot_ddeg_i16] —— 臂半自动直控（调试/标定）
@@ -234,20 +228,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
             ok &= arm_move(ARM_AXIS_EXTEND, ext, ARM_MOVE_RPM);
             ok &= servo_set_deg(SERVO_ARM_ROTATE, rot);
             if (ok) manip_notify_direct_move();
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x23: // TRAY_SET [slot] —— 物料盘到槽位（1..3）
         if (len == 3 && exec_manip_allowed()) {
-            link_ack(tray_set_slot(d[2]) ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(tray_set_slot(d[2]) ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x24: // MAST_SET [up|down] —— 雷达收放（0=放 1=收）
         if (len == 3 && exec_manip_allowed()) {
-            link_ack(mast_set(d[2] != 0) ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(mast_set(d[2] != 0) ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x10: { // RAW_TO_ADDR [addr][data...]
@@ -255,13 +249,13 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len, bool from_usb) {
         if (can_len >= 1 && can_len <= 8 && d[2] != 0) {
             const bool ok = can_send(((uint32_t)d[2]) << 8,
                                      &d[3], can_len, true);
-            link_ack(ok ? 1 : 0, from_usb);
-        } else link_ack(0, from_usb);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
         break;
     }
 
     default:
-        link_ack(0, from_usb);
+        link_ack(0);
     }
 }
 
@@ -270,14 +264,14 @@ void setup() {
     Serial.begin(UART_BAUD_RATE); delay(1500);
     Serial.println("\n=== ESP32 Chassis Controller ===");
 
-    Serial1.begin(UART_BAUD_RATE, SERIAL_8N1, UART_RX_PIN, UART_TX_PIN);
-    const bool uart_ok = link_init();
-    uart1_p.last_byte_ms = usb_p.last_byte_ms = millis();
-    Serial.println(uart_ok ? "[U] UART1 OK" : "[U] UART mutex FAIL");
+    // 上位机链路 = USB CDC 单通道（PC 烧录与底盘 MaixCAM 调试桥共用原生 USB，
+    // 分时插拔）。UART1（GPIO15/16）已让给 IWT603 IMU，此处不再初始化 Serial1。
+    usb_p.last_byte_ms = millis();
+    Serial.println("[U] USB link only (UART1 -> IMU)");
 
     link_set_cmd_handler(handle_uart_cmd);
     zdt_set_event_callback(app_zdt_event);  // ACK/故障/状态打串口 + 里程计转发
-    map_set_arrived_cb(app_on_arrived);     // 跑图到位上报（USB + UART1）
+    map_set_arrived_cb(app_on_arrived);     // 跑图到位上报（USB）
 
     // CAN 初始化
     if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {
@@ -336,17 +330,15 @@ void loop() {
     if (boot_done && millis() - last_dspy_ms >= STATUS_REFRESH_MS) {
         last_dspy_ms = millis();
         char l1[12], l2[12];
-        snprintf(l1, sizeof l1, "U%lu C%lu", (unsigned long)uart_frame_cnt,
+        snprintf(l1, sizeof l1, "U%lu C%lu", (unsigned long)cmd_frame_cnt,
                  (unsigned long)can_rx_cnt);
         snprintf(l2, sizeof l2, "RUN %lus", (unsigned long)(millis() / 1000));
         display_show_status(l1, l2);
     }
 
-    link_parser_timeout(&uart1_p);
     link_parser_timeout(&usb_p);
 
-    while (Serial1.available()) link_feed(&uart1_p, Serial1.read(), false);
-    while (Serial.available()) link_feed(&usb_p, Serial.read(), true);
+    while (Serial.available()) link_feed(&usb_p, Serial.read());
 
     // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
     // 实测 FF 广播触发过级联 BUS-OFF，恢复越快越好。

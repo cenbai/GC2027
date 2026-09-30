@@ -1,23 +1,23 @@
 // ── 维特智能 IWT603 IMU —— WIT 私有协议层（UART 传输 + 帧解析 + 寄存器命令）──
-// 资料来源与坑记录见 temp/wit_iwt603/PROTOCOL_NOTES.md（WZSTATIC 静默归零等）。
-// 本层只做"硬件面"：UART 收发、0x55 帧解析、寄存器读写命令序列。
-// 零偏采样/安装方向/垂直轴投影/航向积分等"策略面"在 src/imu_iwt603.cpp。
+// 资料来源与坑记录见 temp/wit_iwt603/PROTOCOL_NOTES.md（WZSTATIC 静默归零、
+// 命令帧间隔等）。本层只做"硬件面"：UART 收发、0x55 帧解析、寄存器读写命令序列。
+// 零偏采样/安装方向/垂直轴投影/航向积分等"策略面"在 src/imu.cpp（唯一策略层）。
 //
-// 接线：模块 TX → ESP32 RX（IWT603_RX_PIN），模块 RX ← ESP32 TX（IWT603_TX_PIN），共地。
-// 默认提案复用旧 E56 I2C 焊盘 GPIO4/5（IWT603 无 I2C，旧焊盘改接 UART），到货核对。
+// 接线：模块 TX → ESP32 RX（IWT603_RX_PIN=GPIO15），模块 RX ← ESP32 TX
+// （IWT603_TX_PIN=GPIO16），VCC=5V，共地。Molex 6P 注意 TX/RX 交叉。
 //
-// ── 串口资源分配（2026-09-29 盘点，决策暂缓，用户定方案后再动）──────────────
-// ESP32-S3 共 3 个硬件 UART，USB 烧录/调试/MaixCAM 主链路走的是原生 USB（USB CDC），
-// 不占 UART。当前占用：UART2=雷达（x3_lidar）、UART1=MaixCAM 备用链路（GPIO15/16）、
-// UART0=空闲 ← 本驱动使用（Serial0 重映射，引脚任意空闲 GPIO）。
-// 权宜 fallback：若 UART0 实测不可用，换 UART1（让出 MaixCAM 备用链路，需用户确认），
-// 只需把 iwt_uart 换成 &Serial1 并把引脚宏改成 15/16。
+// ── 串口资源分配（2026-09-30 用户定案）────────────────────────────────────
+// ESP32-S3 共 3 个硬件 UART，原生 USB（USB CDC）= 唯一上位机链路（PC 烧录与
+// 底盘 MaixCAM 调试桥共用，分时插拔）。分配：UART1=IMU（本驱动，GPIO15/16，
+// 原 MaixCAM 备用链路已让出）、UART2=雷达（x3_lidar，RX=GPIO7）、
+// UART0=臂端相机（GPIO43=TX/44=RX，预留，驱动未写）。
 //
 // 协议要点（WIT Standard Communication Protocol）：
 //   上报帧：0x55 TYPE + 8 数据字节 + SUM（低 8 位累加和），固定 11 字节，
 //           小端有符号 short。我们用 0x51(acc)/0x52(gyro)/0x53(angle)/0x5F(读回)。
 //   写命令：FF AA ADDR DATAL DATAH；任何写操作必须先解锁
 //           （FF AA 69 88 B5，10s 超时自动锁）再保存（FF AA 00 00 00）。
+//   ⚠ 命令帧间必须留 ≥50ms 间隔（IWT_CMD_GAP_MS）：连发会被模块解析器整体吞掉。
 //   陀螺量程固定 ±2000°/s（不可设），gyro = raw/32768*2000 °/s。
 
 #pragma once
@@ -25,10 +25,10 @@
 #include <stdint.h>
 
 #ifndef IWT603_RX_PIN
-#define IWT603_RX_PIN 5   // ESP32 收 ← 模块 TX（旧 SCL-IMU 焊盘）
+#define IWT603_RX_PIN 15  // ESP32 收 ← 模块 TX（UART1，原 MaixCAM 备用链路 RX 脚）
 #endif
 #ifndef IWT603_TX_PIN
-#define IWT603_TX_PIN 4   // ESP32 发 → 模块 RX（旧 SDA-IMU 焊盘）
+#define IWT603_TX_PIN 16  // ESP32 发 → 模块 RX（UART1，原 MaixCAM 备用链路 TX 脚）
 #endif
 
 #ifndef IWT603_BAUD

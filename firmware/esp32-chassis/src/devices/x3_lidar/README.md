@@ -32,9 +32,9 @@ uint32_t x3_lidar_ms_since_data(void);      // 健康判据：距上次收到字
 
 | 宏 | 默认 | 说明 |
 |---|---|---|
-| `X3_UART_NUM` | 2 | UART2（新板 IMU 改 I2C：SCL=5/SDA=4，UART2 空闲） |
-| `X3_RX_PIN` | 6 | 雷达 Tx → 此脚（X3 无 Rx，所以不挂 TX） |
-| `X3_MCTR_PIN` | 7 | M_CTR ← LEDC PWM |
+| `X3_UART_NUM` | 2 | UART2（2026-09-30 定案：UART2=雷达、UART1=IMU、UART0=臂端相机预留） |
+| `X3_RX_PIN` | 7 | 雷达 Tx → 此脚（X3 无 Rx，所以不挂 TX；2026-09-30 起，原 6） |
+| `X3_MCTR_PIN` | 6 | M_CTR ← LEDC PWM（2026-09-30 起，原 7；X3 无 RX 线，6 让给 PWM） |
 | `X3_BAUD` / `X3_RX_RING` / `X3_RX_FIFO_THRESH` | 115200 / 8192 / 64 | 9.4kB/s 下环缓裕度 ≈871ms；FIFO 中断阈值 64B 换 5.5ms 溢出余量 |
 | `X3_MIN_RANGE_MM` | 50 | 丢近零垃圾读数（实测 raw=1/3，占 2.25% 点、100% 的圈都有） |
 | `X3_SCAN_MAX_POINTS` | 1200 | 单圈点上限（实测 6.5Hz≈630，12.4Hz≈325） |
@@ -47,8 +47,8 @@ uint32_t x3_lidar_ms_since_data(void);      // 健康判据：距上次收到字
 ```
 X3 VCC  -> 5V（4.8~5.2V；车上走 5V 分路，注意舵机峰值下的压降）
 X3 GND  -> GND（必须共地）
-X3 Tx   -> ESP32 GPIO6   (UART2 RX)
-X3 M_CTR<- ESP32 GPIO7   (LEDC 10kHz，3.3V 直连，无需电平转换)
+X3 Tx   -> ESP32 GPIO7   (UART2 RX)   ← 2026-09-30 起（原 GPIO6，随串口分配定案对调）
+X3 M_CTR<- ESP32 GPIO6   (LEDC 10kHz，3.3V 直连，无需电平转换)   ← 原 GPIO7
 ```
 
 ## 5. 实测数据（本模块口径）

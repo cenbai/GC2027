@@ -23,8 +23,7 @@ void app_send_gyro_scale_report(void) {
 }
 
 // ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
-// 双通道：USB（MaixCAM 调试台）+ UART1（MaixCAM 决策核备用链路，跑图不轮询；
-// 主链路 USB CDC）。
+// 单通道 USB（MaixCAM 调试桥 = 决策核主链路；UART1 已让给 IMU，2026-09-30）。
 void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
     uint8_t f[13] = {0xFE, 0x09, reason,
                      (uint8_t)(x >> 24), (uint8_t)(x >> 16),
@@ -33,16 +32,14 @@ void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
                      (uint8_t)(y >> 8), (uint8_t)y,
                      (uint8_t)(yaw_c >> 8), (uint8_t)yaw_c};
     link_tx_usb(f, sizeof f);
-    link_tx_uart1(f, sizeof f);
 }
 
 // ACTION_RESULT 事件帧：0xAA 0x0D 0xFE 0x29 [action][result]
-// 操纵域动作完成/失败上报（0x20 MANIP_ACTION 的对应事件），双通道同 0x09。
+// 操纵域动作完成/失败上报（0x20 MANIP_ACTION 的对应事件），单通道同 0x09。
 // result 码定义见 manip/manip.h（manip_result_t）。
 void app_send_action_result(uint8_t action, uint8_t result) {
     uint8_t f[4] = {0xFE, 0x29, action, result};
     link_tx_usb(f, sizeof f);
-    link_tx_uart1(f, sizeof f);
 }
 
 // ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
@@ -70,6 +67,5 @@ void app_send_boot_report(void) {
     Serial.write(boot_f, sizeof boot_f);
     Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
                   (unsigned)reason, (unsigned long)seq);
-    link_tx_uart1(boot_f, sizeof boot_f);
     app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值，别让页面显示旧值
 }

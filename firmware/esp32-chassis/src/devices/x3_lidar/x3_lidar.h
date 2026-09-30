@@ -21,13 +21,15 @@
 
 // ── 配置（实测标定值，见 temp/lidar/README.md，勿随手改）───────
 #ifndef X3_UART_NUM
-#define X3_UART_NUM        2      // UART2（新板 IMU 已改 I2C：SCL=5/SDA=4，UART2 空闲）
+#define X3_UART_NUM        2      // UART2（2026-09-30 串口分配定案：UART2=雷达、UART1=IMU、UART0=臂端相机预留）
 #endif
 #ifndef X3_RX_PIN
-#define X3_RX_PIN          6      // 雷达 Tx → 此脚（X3 只有 Tx，没有 Rx，所以不挂 TX）
+#define X3_RX_PIN          7      // 雷达 Tx → 此脚（X3 只有 Tx，没有 Rx，所以不挂 TX）
+                                 // 2026-09-30 串口分配定案：雷达占用 7/6 对（原臂端相机脚位），
+                                 // RX 收 7、M_CTR 占空比输出 6（X3 无 RX 线，6 让给 PWM）
 #endif
 #ifndef X3_MCTR_PIN
-#define X3_MCTR_PIN        7      // M_CTR ← LEDC PWM（0~3.3V，直连）
+#define X3_MCTR_PIN        6      // M_CTR ← LEDC PWM（0~3.3V，直连）
 #endif
 #ifndef X3_BAUD
 #define X3_BAUD            115200

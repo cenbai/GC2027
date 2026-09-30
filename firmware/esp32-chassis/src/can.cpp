@@ -91,6 +91,20 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     const uint32_t max_id = extended ? 0x1FFFFFFFU : 0x7FFU;
     if (!g_can_ok || data == NULL || len == 0 || len > 8 || can_id > max_id) return false;
 
+    // 总线无电/挂起时，每个 TX 都要吃满 50ms 超时——电机使能+心跳+臂轮询一轮
+    // 下来主循环被拖到 ~2Hz（2026-09-30 无电实测），IMU 零偏窗口 2s 采不满 100
+    // 样本永远完不成。对策：连续失败 N 次进 bus-down 快速失败（直接返回 false
+    // 不碰 TWAI），每 1s 放行一个探针帧真发，成功即恢复正常路径。
+    // 总线活着时行为不变：任一成功清零计数，永远不会进快速失败。
+    static uint8_t  s_tx_fail_streak = 0;
+    static bool     s_bus_down = false;
+    static uint32_t s_probe_ms = 0;
+    #define CAN_TX_DOWN_STREAK 5
+    #define CAN_TX_PROBE_MS    1000
+
+    if (s_bus_down && (millis() - s_probe_ms < CAN_TX_PROBE_MS)) return false;
+    s_probe_ms = millis();
+
     twai_message_t msg = {0};
     msg.identifier = can_id;
     msg.extd = extended ? 1 : 0;
@@ -98,14 +112,19 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     memcpy(msg.data, data, len);
 
     const esp_err_t err = twai_transmit(&msg, pdMS_TO_TICKS(50));
-    if (err != ESP_OK) {
+    if (err == ESP_OK) {
+        s_tx_fail_streak = 0;
+        s_bus_down = false;
+    } else {
+        if (++s_tx_fail_streak >= CAN_TX_DOWN_STREAK) s_bus_down = true;
         // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
         // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
         twai_status_info_t info;
         if (twai_get_status_info(&info) == ESP_OK) {
-            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u\n",
+            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
                    (unsigned long)can_id, (int)err, (int)info.state,
-                   (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter);
+                   (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
+                   s_bus_down ? " (bus-down fastpath)" : "");
         } else {
             Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
                    (unsigned long)can_id, (int)err);
