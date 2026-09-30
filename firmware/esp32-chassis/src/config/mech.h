@@ -32,9 +32,12 @@
 
 // ── 电机命令参数（ZDT X42S Emm 固件）─────────────────────────
 #ifndef MECANUM_ACCELERATION
-// ZDT 加速度档：0=直接启动, 255=最缓。50 爬坡过慢（2026-09-30 提速 1000mm/s 实测
-// 4.8s 平均仅 114mm/s 被看门狗误杀），120 为实测可用档；也影响转向制动收敛。
-#define MECANUM_ACCELERATION 120
+// ZDT 加速度档（手册 §5.3.7）：曲线加减速，每 1RPM 间隔 (256−acc)×50µs，
+// acc 越大加减速越快（旧注释"255=最缓"语义相反，勿改回）。120 → 800mm/s
+// 需 1.0s 是起步肉的主因；200 → 约 2.8ms/RPM（~1870mm/s²），跟得上 NAV
+// 剖面 a=800 且起步干脆。不用 0/255：0=无曲线直接启动（冲击/打滑），实际
+// 需求 a≈800 远低于 200 档的能力上限。
+#define MECANUM_ACCELERATION 200
 #endif
 #ifndef MECANUM_MIN_RPM
 #define MECANUM_MIN_RPM 1  // 最低可用转速：速度模式低速时维持方向，避免四轮停止不同步

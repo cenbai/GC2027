@@ -414,11 +414,19 @@ void nav_tick(void) {
 #else
     {
         const float dist = sqrtf(ex * ex + ey * ey);
-        // 减速剖面：KP 指数收敛 ∩ 运动学校验上限（v² ≤ 2·a·dist），取小。
-        // 防高速接近过冲：电机减速斜坡 + odom 滞后使实际速度落后于命令。
-        float v = NAV_POS_KP * dist;
-        const float v_decel = sqrtf(2.0f * NAV_DECEL_MM_S2 * dist);
-        if (v > v_decel) v = v_decel;
+        // 分段速度剖面（2026-10-01 定案）：
+        //  远端 dist>60mm：纯运动学减速 v=√(2·a·dist)，恒减速恰好停目标——
+        //    全速巡航不被线性逼近拖慢（旧 KP=1.2 全程主导，600mm 移动 2s 耗在
+        //    <120mm/s 指数尾巴，体感一卡一卡）。
+        //  近端 dist≤60mm：线性逼近 v=4·dist（5mm 死区 crossing ≤2mm/拍，必被
+        //    采样触发停车）——纯剖面关于目标对称，越过后对称加速成永动振荡
+        //    （实测 reason=2 看门狗误杀）；纯线性则全程太慢。防滑坡自纠：
+        //    打滑 → 剩余距离未消耗 → 剖面自动降速补回。
+        float v;
+        if (dist > (float)NAV_END_DIST_MM)
+            v = sqrtf(2.0f * NAV_DECEL_MM_S2 * dist);
+        else
+            v = NAV_END_KP * dist;
         if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
         if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
         if (v < (float)NAV_MIN_SPEED_MM_S) v = (float)NAV_MIN_SPEED_MM_S;

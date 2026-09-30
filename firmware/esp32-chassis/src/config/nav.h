@@ -42,7 +42,20 @@
 #define NAV_MAX_SPEED_MM_S 1800     // 移动速度上限（mm/s）【2026-09-30 提速后实测 2400 过冲出地图，收敛到 1800】
 #endif
 #ifndef NAV_MIN_SPEED_MM_S
-#define NAV_MIN_SPEED_MM_S 20       // 接近段最低速度（防 PID 输出过小爬行/失步）
+// 近端线性逼近段的最低速度（防 PID 输出过小爬行/失步）。该段速度 = KP_end×
+// 距离，在 5mm 死区边界约 20mm/s，会被本条抬到 40mm/s（≈2mm/拍，死区内必被
+// 采样触发停车）。
+#define NAV_MIN_SPEED_MM_S 40
+#endif
+#ifndef NAV_END_DIST_MM
+// 分段剖面切换距离：远端纯运动学减速（快），近端线性逼近（准）。纯剖面
+// v=√(2·a·d) 关于目标对称，越过后对称加速 → 永动振荡（2026-10-01 实测
+// reason=2 看门狗误杀 + 残差 40mm）；纯 KP 指数收敛则 600mm 移动 2s 耗在
+// <120mm/s 尾巴（一卡一卡）。切换点取剖面速度 √(2·800·60)≈310mm/s。
+#define NAV_END_DIST_MM 60
+#endif
+#ifndef NAV_END_KP
+#define NAV_END_KP 4.0f   // 近端线性逼近增益（1/s）：crossing 速度 ≤2mm/拍
 #endif
 #ifndef NAV_SLOW_DIST_MM
 #define NAV_SLOW_DIST_MM 120        // 减速距离：误差小于此值按比例降速
