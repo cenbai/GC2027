@@ -57,6 +57,17 @@
 #ifndef NAV_END_KP
 #define NAV_END_KP 4.0f   // 近端线性逼近增益（1/s）：crossing 速度 ≤2mm/拍
 #endif
+#ifndef NAV_MOVE_DIAG
+#define NAV_MOVE_DIAG 0   // MOVE 启动 2s 内 10Hz [MV] 排障行（构建期 -D 开启，常态关）
+#endif
+#ifndef NAV_LAT_SPEED_CAP_MM_S
+// 横向主导移动限速（2026-10-01 蟹移失稳定案）：蟹移速度超过此值时航向保持
+// 失稳——[MV] 10Hz 实锤 1000mm/s 蟹移 yaw_err 单调发散到 +25°（滚筒侧滚让渡
+// 纵向抓地，ω 通道被控对象改变，KP 环正反馈）；原地转向 vy=0 时同通道完美。
+// 比赛构图 = 转向对准行进方向 + 前进（执行策略 B），长距蟹移本不该出现；
+// 短距精定位由剖面末段低速覆盖。500 时同现象 ±3° 可收敛（实测），取 500。
+#define NAV_LAT_SPEED_CAP_MM_S 500
+#endif
 #ifndef NAV_LAG_COMP_MM
 // 里程计滞后前馈补偿（mm）：0x36 轮询 50ms + CAN 应答 + 运动后积压泄放，
 // 实测末端"odom 视图"落后真实位置 ~15-25mm（2026-10-01：触发停车后物理

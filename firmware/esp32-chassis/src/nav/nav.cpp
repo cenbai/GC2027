@@ -429,6 +429,14 @@ void nav_tick(void) {
         if (v > (float)NAV_MAX_SPEED_MM_S) v = (float)NAV_MAX_SPEED_MM_S;
         if (v > (float)nav_speed_limit) v = (float)nav_speed_limit;
         if (v < (float)NAV_MIN_SPEED_MM_S) v = (float)NAV_MIN_SPEED_MM_S;
+        // 横向主导限速：|ey_b|>|ex_b| 且合成速度超 NAV_LAT_SPEED_CAP → 压到
+        // 500。高速蟹移航向保持失稳（2026-10-01 [MV] 实锤：1000mm/s 纯蟹移
+        // yaw_err 单调发散到 +25°，ω=77°/s 修正也拉不回，轨迹扭成 S；
+        // 500mm/s 时 ±3° 可收敛）。机制：滚筒侧滚让渡纵向抓地，ω 通道被控
+        // 对象改变，KP 环正反馈。比赛构图是"转向对准+前进"（执行策略 B），
+        // 长距蟹移不该出现；短距精定位由剖面末段低速覆盖。见 nav.h 注释。
+        if (fabsf(ey_b) > fabsf(ex_b) && v > (float)NAV_LAT_SPEED_CAP_MM_S)
+            v = (float)NAV_LAT_SPEED_CAP_MM_S;
         const float inv = dist > 0.001f ? v / dist : 0.0f;
         vx = ex_b * inv;
         vy = ey_b * inv;
@@ -470,6 +478,20 @@ void nav_tick(void) {
     float omega = NAV_YAW_KP * yaw_err;
     if (omega > NAV_YAW_MAX_DEG_S) omega = NAV_YAW_MAX_DEG_S;
     else if (omega < -NAV_YAW_MAX_DEG_S) omega = -NAV_YAW_MAX_DEG_S;
+
+#if NAV_MOVE_DIAG
+    // 蟹移晃动排障：MOVE 启动后 2s 内 10Hz 打一行（约 20 行/腿，rawlog 可容）。
+    // 看 yaw_err/omega 与横向位移的相位关系，分辨晃动是牵引冲击还是控制环振荡。
+    {
+        static uint32_t mv_last_ms = 0;
+        if (now - nav_armed_ms < 2000 && now - mv_last_ms >= 100) {
+            mv_last_ms = now;
+            Serial.printf("[MV] +%lums ye=%+.2f om=%+.1f (%ld,%ld) v=(%.0f,%.0f)\n",
+                          (unsigned long)(now - nav_armed_ms), yaw_err, omega,
+                          (long)mx, (long)my, vx, vy);
+        }
+    }
+#endif
 
     mecanum_nav_speed((int32_t)lroundf(vx), (int32_t)lroundf(vy), omega);
 }
