@@ -53,12 +53,12 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 #endif
 }
 
-// ── 移动⇔操纵互锁（exec 层硬规则，docs/操纵子系统设计.md §三）────
-// 运动命令统一门：manip 忙 或 臂未收拢 → 拒绝（ACK=0，桥层转 403）。
-// MANIP_INTERLOCK_EN=0 可整体旁路（纯底盘调试编参用，默认开启）。
+// ── 运动命令统一门（exec 层互斥锁）：操纵序列执行中 → 拒绝运动（ACK=0）────
+// 只挡"序列在执行"这一真值。"臂未收拢"判据已彻底移除（2026-10-04：
+// 无实机事故背书，固件无从判断臂装没装，只会误伤无臂调试）。
 static bool nav_gate(const char *what) {
     if (exec_nav_allowed()) return true;
-    Serial.printf("[X] 互锁拒绝 %s：操纵域忙或臂未收拢\n", what);
+    Serial.printf("[X] 互锁拒绝 %s：操纵序列进行中\n", what);
     link_ack(0);
     return false;
 }
@@ -190,17 +190,14 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
         // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
         // 组合动作（取放序列）由 manip 模块以同一驱动编排。
-        // 直控转臂（id=0）使收拢态未知 → 互锁失效标记（下次运动前须 STOW/HOME）。
         if (len == 5 && d[2] < SERVO_COUNT) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
-            const bool ok = servo_set_deg((servo_id_t)d[2], deg);
-            if (ok && d[2] == SERVO_ARM_ROTATE) manip_notify_direct_move();
-            link_ack(ok ? 1 : 0);
+            link_ack(servo_set_deg((servo_id_t)d[2], deg) ? 1 : 0);
         } else link_ack(0);
         break;
 
     case 0x20: // MANIP_ACTION [action][param] —— 原子动作（PICK/PLACE/STACK/STOW/HOME）
-        // exec 互锁（§三）：nav 忙（车在动）→ 拒绝一切操纵动作。
+        // exec 互斥锁：nav 忙（车在动）→ 拒绝一切操纵动作（两状态机不并发）。
         if (len == 4) {
             if (!exec_manip_allowed()) {
                 Serial.printf("[X] 互锁拒绝 %s：nav 忙（车在动）\n",
@@ -219,7 +216,6 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
 
     case 0x22: // ARM_MOVE [z_i32][ext_i32][rot_ddeg_i16] —— 臂半自动直控（调试/标定）
         // 三参数直发：抬臂/伸缩走位置模式绝对脉冲，转臂走舵机（0.1°）。
-        // 直控后收拢态未知（互锁失效标记，下次运动前须 STOW/HOME）。
         if (len == 12 && exec_manip_allowed()) {
             const int32_t z = link_read_i32(&d[2]);
             const int32_t ext = link_read_i32(&d[6]);
@@ -227,7 +223,6 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             bool ok = arm_move(ARM_AXIS_LIFT, z, ARM_MOVE_RPM);
             ok &= arm_move(ARM_AXIS_EXTEND, ext, ARM_MOVE_RPM);
             ok &= servo_set_deg(SERVO_ARM_ROTATE, rot);
-            if (ok) manip_notify_direct_move();
             link_ack(ok ? 1 : 0);
         } else link_ack(0);
         break;

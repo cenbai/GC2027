@@ -1,29 +1,23 @@
-// ── 执行协调层实现：互锁判定 + 全机急停 ──────────────────────
-// 设计全文见 docs/操纵子系统设计.md §三。
+// ── 执行协调层实现：执行域互斥 + 全机急停 ────────────────────
+// exec_nav_allowed / exec_manip_allowed 是互斥锁不是安全网：
+// 运动状态机与操纵序列不允许并发执行（互相踩踏，机制性后果）。
+// 曾经的"臂未收拢"判据已彻底移除（2026-10-04）：固件无从得知臂装没装，
+// 该判据无任何实机事故背书，只会误伤无臂调试。
 
 #include "exec.h"
 
-#include "chassis_config.h"   // MANIP_INTERLOCK_EN 等宏（config/manip.h 统一入口）
-#include "nav/nav.h"          // nav_is_busy（ additive 查询）
-#include "manip/manip.h"      // manip_is_busy / manip_is_stowed / manip_abort_freeze
+#include "nav/nav.h"          // nav_is_busy
+#include "manip/manip.h"      // manip_is_busy / manip_abort_freeze
 #include "manip/arm.h"        // arm_stop_all
 #include "mecanum.h"          // mecanum_stop
 #include "map.h"              // map_nav_disarm
 
 bool exec_nav_allowed(void) {
-#if MANIP_INTERLOCK_EN
-    return !manip_is_busy() && manip_is_stowed();
-#else
-    return true;   // 纯底盘调试编参旁路（-DMANIP_INTERLOCK_EN=0）
-#endif
+    return !manip_is_busy();   // 操纵序列执行中 → 运动命令排队等序列结束
 }
 
 bool exec_manip_allowed(void) {
-#if MANIP_INTERLOCK_EN
-    return !nav_is_busy();
-#else
-    return true;
-#endif
+    return !nav_is_busy();     // 车在动 → 操纵命令拒绝（ACK=0）
 }
 
 bool exec_estop(void) {

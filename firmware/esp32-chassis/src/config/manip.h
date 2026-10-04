@@ -169,12 +169,4 @@
 #define MANIP_MAX_STEPS 16       // 单条原子动作的最大步数（含运行时展开的参数步）
 #endif
 
-// ── 互锁总开关（exec 层，docs/操纵子系统设计.md §三）────────────
-// 默认 1（硬规则开启）。纯底盘调试（操纵机构未装/未插）时用
-// -DMANIP_INTERLOCK_EN=0 编参旁路"臂未收拢/操纵忙"运动拒绝；
-// 正式固件必须保持开启。
-#ifndef MANIP_INTERLOCK_EN
-#define MANIP_INTERLOCK_EN 1
-#endif
-
 #endif // CONFIG_MANIP_H

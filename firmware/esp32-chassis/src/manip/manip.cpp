@@ -74,7 +74,7 @@ static const manip_step_t s_tmpl_pick[] = {
 };
 
 // PLACE_RING / STACK(level)：转臂对准 → 伸出 → 降到放料高 → 松爪 →
-// 稳定 → 升顶 → 缩回 → 转回（空臂收拢，动作完成即恢复 stowed）。
+// 稳定 → 升顶 → 缩回 → 转回（空臂收拢姿态）。
 static const manip_step_t s_tmpl_place[] = {
     ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_RING_DEG,        SERVO_STEP_TIMEOUT_ROT_MS),
     ST_EXTEND(ARM_EXTEND_PLACE_PULSES,                  ARM_STEP_TIMEOUT_MS),
@@ -99,15 +99,11 @@ static bool     s_issued = false;      // 当前步命令是否已下发
 static uint8_t  s_step_fail = MANIP_RES_OK;  // 步下发即失败（臂离线等）
 static uint32_t s_step_start_ms = 0;
 static uint32_t s_deadline_ms = 0;
-static bool     s_stowed = false;      // 上电未知 → 未收拢（安全侧）
 static manip_result_cb_t s_cb = NULL;
 
 void manip_set_result_cb(manip_result_cb_t cb) { s_cb = cb; }
 
 bool manip_is_busy(void)   { return s_running; }
-bool manip_is_stowed(void) { return s_stowed; }
-
-void manip_notify_direct_move(void) { s_stowed = false; }
 
 // 展开动作模板到 s_steps。返回步数；0 = 动作/参数非法。
 // HOME 在此重定双臂零点（机械限位方案定案前的预摆位语义）。
@@ -183,7 +179,6 @@ static void recover_safe(void) {
 
 static void finish(uint8_t result) {
     s_running = false;
-    if (result == MANIP_RES_OK) s_stowed = true;   // 全部动作成功完成 = 收拢
     Serial.printf("[P] %s → %s\n",
                   manip_action_name(s_action), manip_result_name(result));
     if (s_cb) s_cb(s_action, result);
@@ -191,7 +186,7 @@ static void finish(uint8_t result) {
 
 static void fail_sequence(uint8_t result) {
     recover_safe();
-    finish(result);   // 失败不收拢（恢复未确认，等 STOW/HOME 成功后放行）
+    finish(result);
 }
 
 // 下发当前步命令。下发即失败（臂离线/TX 失败）记到 s_step_fail。
