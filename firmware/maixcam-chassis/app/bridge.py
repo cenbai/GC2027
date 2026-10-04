@@ -124,7 +124,7 @@ class Bridge:
 
         锁序红线：_lock → _ser_lock 是允许的，_ser_lock → _lock 是死锁路径。
         reader 处理数据时要 _lock，所以任何"持 _ser_lock 再等 _lock"的写法
-        都会把桥锁死（v2.1.0 首次实测就是这么卡住的，见 docs/07）。
+        都会把桥锁死（v2.1.0 首次实测就是这么卡住的）。
         """
         with self._ser_lock:
             ser, self._ser = self._ser, None
