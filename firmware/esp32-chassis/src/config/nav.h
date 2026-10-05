@@ -174,7 +174,7 @@
 // 1=MOVE 剩余 400mm 内以 20Hz 打 [NV] 行（约 20 行/腿，rawlog 可容）；0=关。
 // 判读：d 出现台阶 ⇒ 反馈跳变；v 上升而 d 未增 ⇒ 命令侧；gap≥80ms ⇒ 主循环被阻塞。
 #ifndef NAV_ENDGAME_DIAG
-#define NAV_ENDGAME_DIAG 1
+#define NAV_ENDGAME_DIAG 0
 #endif
 // ── 场地边界保护（2026-10-05 撞墙事故后新增）────────────────────────
 // odom 位置越出 [MIN,MAX]（场地 0~2400，各留 100mm 余量）即判反馈失效/假目标：

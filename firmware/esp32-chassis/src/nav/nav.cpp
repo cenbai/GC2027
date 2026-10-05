@@ -546,7 +546,7 @@ void nav_tick(void) {
 
 #if NAV_ENDGAME_DIAG
     // 【临时诊断 2026-10-05】末端 40cm 内逐拍（本拍节流 50ms ⇒ 20Hz）打一行。
-    if (true) {   // 临时：整条腿逐拍（覆盖全程 gap 列，验证 P0-1）
+    if (dist < 400.0f) {
         static uint32_t nv_last_ms = 0;
         const uint32_t nv_gap = now - nv_last_ms;
         nv_last_ms = now;
