@@ -267,8 +267,24 @@ void nav_tick(void) {
                 }
             } else {
                 // 带病不过关：退回控制环继续修正
-                Serial.printf("[N] settle 复核未过（%s）：yaw_err=%+.2f° 回环重修\n",
-                              nav_settle_turn ? "转向" : "平移", yaw_err);
+                // 【2026-10-05 埋点】原行只打 yaw_err，看不出失败在位置还是航向：
+                // 实测 yaw_err 仅 -0.16° 却每次都判"复核未过"→ 失败在位置判据。
+                // 这里补打 pos_err 与失败项，用于把"复核窗内位置跑了多少"量出来。
+                float pos_err = -1.0f;
+                if (!nav_settle_turn) {
+                    int32_t px = 0, py = 0;
+                    int16_t ph = 0;
+                    map_get(&px, &py, &ph);
+                    const float pex = (float)nav_target_x - (float)px;
+                    const float pey = (float)nav_target_y - (float)py;
+                    pos_err = sqrtf(pex * pex + pey * pey);
+                }
+                const bool yaw_bad = fabsf(yaw_err) > (float)NAV_YAW_HOLD_CDEG / 100.0f;
+                const bool pos_bad = (!nav_settle_turn) && (pos_err > (float)NAV_POS_DEAD_MM);
+                Serial.printf("[N] settle 复核未过（%s）：yaw_err=%+.2f° pos_err=%.1fmm fail=%s 回环重修\n",
+                              nav_settle_turn ? "转向" : "平移", yaw_err, pos_err,
+                              pos_bad ? (yaw_bad ? "both" : "pos") : (yaw_bad ? "yaw" : "?"));
+
                 nav_state = nav_settle_turn ? NAV_TURN : NAV_MOVE;
                 nav_ctrl_last_ms = 0;              // 下一 tick 立即控制
                 nav_stall_ms = now;                // 停滞窗口重新起算
@@ -490,6 +506,29 @@ void nav_tick(void) {
                           (unsigned long)(now - nav_armed_ms), yaw_err, omega,
                           (long)mx, (long)my, vx, vy);
         }
+    }
+#endif
+
+    // 【2026-10-05 末端抖动修复】位置已进死区就不再平移。
+    // 机理：停车要"位置∧航向同时进带"；当位置已 ≤5mm 而航向仍在带外时，位置通道
+    // 不会关，而 NAV_MIN_SPEED_MM_S=40 是**与距离无关的整幅下限** ⇒ 以残差单位向量
+    // 整幅 40mm/s 乱推（残差只剩 mm 级噪声）。实测 [NV]：d=5.0 时 vx=+31.6/vy=−24.5，
+    // 下一拍 vx=−22.5（方向整幅翻转）⇒ 可见的"结束前窜一下"。
+    // 位置达标时只保留航向环，yaw 进带即停车；位置若被带出死区会自动重新接管平移。
+    if (dist <= (float)NAV_POS_DEAD_MM) {
+        vx = 0.0f;
+        vy = 0.0f;
+    }
+
+#if NAV_ENDGAME_DIAG
+    // 【临时诊断 2026-10-05】末端 40cm 内逐拍（本拍节流 50ms ⇒ 20Hz）打一行。
+    if (dist < 400.0f) {
+        static uint32_t nv_last_ms = 0;
+        const uint32_t nv_gap = now - nv_last_ms;
+        nv_last_ms = now;
+        Serial.printf("[NV] t=%lu gap=%lu d=%.1f v=%.1f vx=%.1f vy=%.1f om=%+.2f ye=%+.2f p=(%ld,%ld)\n",
+                      (unsigned long)now, (unsigned long)nv_gap, dist,
+                      sqrtf(vx * vx + vy * vy), vx, vy, omega, yaw_err, (long)mx, (long)my);
     }
 #endif
 

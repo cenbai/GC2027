@@ -170,6 +170,12 @@
 #ifndef ODOM_SCALE_KY
 #define ODOM_SCALE_KY 0.9627f  // 横向系数 = 实测/编码器读数（2026-10-01 双墙法定案）
 #endif
+// ── 末端逐拍诊断（临时，2026-10-05 排查"快到终点时一次大幅动作"）──────
+// 1=MOVE 剩余 400mm 内以 20Hz 打 [NV] 行（约 20 行/腿，rawlog 可容）；0=关。
+// 判读：d 出现台阶 ⇒ 反馈跳变；v 上升而 d 未增 ⇒ 命令侧；gap≥80ms ⇒ 主循环被阻塞。
+#ifndef NAV_ENDGAME_DIAG
+#define NAV_ENDGAME_DIAG 0
+#endif
 #ifndef MAP_HEADING_DEG
 #define MAP_HEADING_DEG 180  // 启动时车头在场地系（x 右 y 下）的朝向角
 // 实机标定（2026-08-15）：本车启动时刻车头恒朝西（暂存区方向，场地系 180°）。
