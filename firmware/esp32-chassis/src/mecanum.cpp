@@ -295,31 +295,52 @@ bool mecanum_tick(void) {
         // 全速超跑撞墙。麦轮运动学 3 轮即可解算，缺失轮用其余轮均值补偿：
         // 标记缺失轮，积分时该轮增量按已应答轮均值补（近似，能保住闭环）。
         int missing = 0;
-        float sum_ok = 0.0f;
+        uint32_t missing_mask = 0;
         int count_ok = 0;
         for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
             if (odom_wheel_valid[i] && odom_wheel_pending[i]) {
-                sum_ok += (float)odom_wheel_delta[i];
                 count_ok++;
             } else {
                 missing++;
+                missing_mask |= (1u << i);
                 odom_wheel_misses[i]++;   // 诊断：0x36 未按期应答
             }
         }
         if (count_ok > 0) {
             if (missing > 0) {
-                // 缺失轮用均值近似（降级：精度下降但闭环不断）
-                const float avg = sum_ok / (float)count_ok;
+                // 【2026-10-05 修：极性域求均值 + prev 同步】
+                // 原实现直接在原始 counts 域求均值，而 4 轮里只有 LR(下标2) 极性为 +1、
+                // 其余为 −1 ⇒ 补出来的值符号是反的。实机后果（撞墙事故）：CAN
+                // ERR_PASSIVE 丢一帧 0x36 就把位置信念推到 (5300,-1085)（场外 2900mm），
+                // 位置环朝假目标猛追 → 冲出场地。改为先乘极性求物理量均值、再按该轮极性
+                // 还原成 counts；并把 prev 前移同样步长，避免下一次真实应答把这段运动
+                // 重复计入（原本 counts-prev 会把错过的一拍一并带回来）。
+                float sum_p = 0.0f;
+                for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
+                    if (odom_wheel_valid[i] && odom_wheel_pending[i]) {
+                        sum_p += (float)odom_wheel_delta[i] * (float)motor_polarity[i];
+                    }
+                }
+                const float mean_p = sum_p / (float)count_ok;
                 for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
                     if (!(odom_wheel_valid[i] && odom_wheel_pending[i])) {
-                        odom_wheel_delta[i] = (int32_t)lroundf(avg);
+                        const int32_t fill =
+                            (int32_t)lroundf(mean_p / (float)motor_polarity[i]);
+                        odom_wheel_delta[i] = fill;
+                        odom_wheel_prev[i] += fill;   // 同步基准：防下拍重复计入
                         odom_wheel_pending[i] = true;
                     }
                 }
                 if (odom_degrade_cnt < 0x7FFFFFFF) odom_degrade_cnt++;
-                if (odom_degrade_cnt == 1) {
-                    Serial.printf("[O] odom degraded: %d wheel(s) no reply, using mean\n",
-                                  missing);
+                // 【2026-10-05】原来只在首次打印一次，"没看到日志"证明不了没发生（本次
+                // 事故就是这样被掩盖的）；改为每次打印缺失轮掩码与四轮增量，1s 限流。
+                static uint32_t deg_last_ms = 0;
+                if (now - deg_last_ms >= 1000) {
+                    deg_last_ms = now;
+                    Serial.printf("[O] odom degraded: miss=0x%X d=[%d,%d,%d,%d]\n",
+                                  (unsigned)missing_mask,
+                                  (int)odom_wheel_delta[0], (int)odom_wheel_delta[1],
+                                  (int)odom_wheel_delta[2], (int)odom_wheel_delta[3]);
                 }
             }
             check_idle_residual(now);

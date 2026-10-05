@@ -174,7 +174,17 @@
 // 1=MOVE 剩余 400mm 内以 20Hz 打 [NV] 行（约 20 行/腿，rawlog 可容）；0=关。
 // 判读：d 出现台阶 ⇒ 反馈跳变；v 上升而 d 未增 ⇒ 命令侧；gap≥80ms ⇒ 主循环被阻塞。
 #ifndef NAV_ENDGAME_DIAG
-#define NAV_ENDGAME_DIAG 0
+#define NAV_ENDGAME_DIAG 1
+#endif
+// ── 场地边界保护（2026-10-05 撞墙事故后新增）────────────────────────
+// odom 位置越出 [MIN,MAX]（场地 0~2400，各留 100mm 余量）即判反馈失效/假目标：
+// 立即停车并上报 reason=2，不再朝假目标追。实测触发场景：CAN ERR_PASSIVE 丢
+// 0x36 应答 → 缺轮补均值注入台阶 → 位置信念跑到场外 2900mm → 冲出场地撞墙。
+#ifndef NAV_FIELD_MIN_MM
+#define NAV_FIELD_MIN_MM (-100)
+#endif
+#ifndef NAV_FIELD_MAX_MM
+#define NAV_FIELD_MAX_MM (2500)
 #endif
 #ifndef MAP_HEADING_DEG
 #define MAP_HEADING_DEG 180  // 启动时车头在场地系（x 右 y 下）的朝向角

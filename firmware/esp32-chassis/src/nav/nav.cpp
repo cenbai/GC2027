@@ -213,6 +213,30 @@ static void map_turn_scale_selfcheck(float gyro_delta_deg, float enc_arc_mm) {
 void nav_tick(void) {
     const uint32_t now = millis();
 
+    // 【2026-10-05 场地边界保护】odom 越界 = 反馈失效/假目标（见 config/nav.h）：
+    // 立即停车上报，禁止朝假目标继续追——撞墙事故的直接防线。
+    {
+        int32_t bx = 0, by = 0;
+        int16_t bh = 0;
+        map_get(&bx, &by, &bh);
+        if (bx < (int32_t)NAV_FIELD_MIN_MM || bx > (int32_t)NAV_FIELD_MAX_MM ||
+            by < (int32_t)NAV_FIELD_MIN_MM || by > (int32_t)NAV_FIELD_MAX_MM) {
+            static uint32_t oob_last_ms = 0;
+            mecanum_nav_speed(0, 0, 0.0f);
+            if (nav_state != NAV_IDLE) {
+                nav_emit(2);
+                nav_state = NAV_IDLE;
+            }
+            if (now - oob_last_ms >= 500) {
+                oob_last_ms = now;
+                Serial.printf("[N!] odom 越界 pos=(%ld,%ld) 超出 [%d,%d] ⇒ 停车 reason=2\n",
+                              (long)bx, (long)by,
+                              (int)NAV_FIELD_MIN_MM, (int)NAV_FIELD_MAX_MM);
+            }
+            return;
+        }
+    }
+
     // 静止确认：位置/航向进死区 → 停车 → 稳定计时 → 【复核】→ 上报到位。
     // 【为什么必须复核 2026-09-27】原先只按时间到点就 ARRIVED：转向/移动的
     // 余速、轮子滑移在 settle 窗口内把姿态带出死区，也被照样放行。口字形每
@@ -522,7 +546,7 @@ void nav_tick(void) {
 
 #if NAV_ENDGAME_DIAG
     // 【临时诊断 2026-10-05】末端 40cm 内逐拍（本拍节流 50ms ⇒ 20Hz）打一行。
-    if (dist < 400.0f) {
+    if (true) {   // 临时：整条腿逐拍（覆盖全程 gap 列，验证 P0-1）
         static uint32_t nv_last_ms = 0;
         const uint32_t nv_gap = now - nv_last_ms;
         nv_last_ms = now;

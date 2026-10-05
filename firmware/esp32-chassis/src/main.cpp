@@ -348,19 +348,30 @@ void loop() {
     // 周期电机健康巡检：每 5s 重读四台 3A 状态标志，经 [Z] 回调打印。
     // 让使能/堵转/过流状态在串口随时可见，便于现场诊断。
     static uint32_t last_zdt_poll_ms = 0;
+    static uint8_t  zdt_poll_idx = 9;          // 9=本轮到齐
     if (millis() - last_zdt_poll_ms >= MOTOR_POLL_MS) {
         last_zdt_poll_ms = millis();
-        for (zdt_addr_t a = 1; a <= 8; a++) {
+        zdt_poll_idx = 0;
+    }
+    // 【2026-10-05 分拍轮转】原实现一轮连发 8×0x3A + 4×0x16：CAN TX 队列（32 深）灌满后
+    // twai_transmit 每条吃满 50ms 超时（CAN_TX_DOWN_STREAK=5 ⇒ 5×50=250ms），实测控制拍
+    // 出现 gap=251ms 停更；ZDT 速度模式在停更期间保持上一条命令 ⇒ 767mm/s 下盲走 192mm。
+    // 现在每圈只发一帧，导航拍在帧间照常运行；地址只轮 1-4（5/6 属臂、7/8 无设备，
+    // 臂侧另有 200ms 回读）。
+    if (zdt_poll_idx < 9) {
+        if (zdt_poll_idx < 4) {
+            const zdt_addr_t a = (zdt_addr_t)(1 + zdt_poll_idx);
             if (!zdt_read_motor_status(a)) {
                 Serial.printf("[Z] A%u read TX FAIL\n", a);
             }
+        } else if (zdt_poll_idx < 8) {
+            // 心跳保护时间回读（0x16，见 [Z] A%u HEARTBEAT=%lu ms）：确认 L1 兜底
+            // 一直在位（掉电/换电机/参数丢失都会表现为 0）。
+            zdt_read_heartbeat_timeout((zdt_addr_t)(1 + (zdt_poll_idx - 4)));
+        } else {
+            mecanum_log_safety_stats();
         }
-        // 心跳保护时间回读（0x16，见 [Z] A%u HEARTBEAT=%lu ms）：确认 L1 兜底
-        // 一直在位（掉电/换电机/参数丢失都会表现为 0）。
-        for (zdt_addr_t a = 1; a <= 4; a++) {
-            zdt_read_heartbeat_timeout(a);
-        }
-        mecanum_log_safety_stats();
+        zdt_poll_idx++;
     }
 
     mecanum_tick();  // IMU 轮询 + 新鲜度检测 + 里程计（IMU 归 mecanum 私有）
