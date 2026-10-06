@@ -54,7 +54,7 @@
 
 ## 协议帧（0xAA [len] 0xFE [cmd] ...，`main.cpp` / `跑图方案.md` §三）
 
-- 命令：`0x12 SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]`（×10000，运行时改标度，见下航向红线）、`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（**全机急停**：停轮+停臂+冻结取放序列，清队列不回 ARRIVED/0x29）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
+- 命令：`0x12 SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]`（×10000，运行时改标度，见下航向红线）、`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（**全机急停**：停轮+停臂+冻结取放序列，清队列不回 ARRIVED/0x29）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x13 SET_RADAR_DUTY [pct]`（雷达 M_CTR 占空比，只存 RAM；**转速与单圈轮廓密度反向**，见技术债 §9.31）、`0x10 RAW_TO_ADDR`。
 - 操纵命令（0x20 段，帧格式/result 码全文 `docs/操纵子系统设计.md` §四）：`0x20 MANIP_ACTION [action][param]`、`0x22 ARM_MOVE`、`0x23 TRAY_SET`、`0x24 MAST_SET`、`0x21 SERVO_SET`（id 0=转臂/1=雷达/2=物料盘/3=夹爪，调试通道地位等同 0x10）。
 - 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、动作结果 `0x29 ACTION_RESULT [action][result]`（STOP 冻结不发）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、雷达障碍物 `0x2C`（场地系，每条一帧）、雷达统计 `0x2D`（雷达位姿 + 点云/近场剔除/保留/簇计数；换算与聚类都在 ESP32 `radar_obst.cpp`，见技术债 §9.30）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
 - 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。

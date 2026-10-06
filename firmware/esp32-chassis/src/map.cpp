@@ -1,5 +1,6 @@
 #include "map.h"
 #include "mecanum.h"
+#include "radar_obst.h"   // radar_obst_accum_clear（标定后清多圈累积）
 #include "nav/nav.h"
 #include "chassis_config.h"
 
@@ -45,6 +46,8 @@ void map_calibrate(int32_t map_x, int32_t map_y) {
     // 标定位置时同步重置航向基准（此时 IMU 已稳定），
     // 避免启动初期锁存的漂移基准持续污染 yaw_rel。
     mecanum_reset_yaw_reference();
+    // 场地系基准变了：多圈累积栅格是按旧基准投的，必须清零（否则成幽灵障碍）
+    radar_obst_accum_clear();
 }
 
 // 带航向标定：位置同 map_calibrate，另将场地系航向基准锚定为

@@ -87,4 +87,77 @@
 #define RADAR_OBST_PERIOD_MS 200
 #endif
 
+// ── 多圈累积（2026-10-06 加；赛时障碍物不动，静止目标可反复叠加）──────────
+// 为什么需要：X3 采样率恒定 ~4050 点/s，单圈 0.66°~1.11°/点，0.7m 处 50mm 的
+// 柱子每圈只有 2~4 个点 —— 单圈轮廓"认不出形状"，duty 调参的天花板也只有 3.6 点。
+// 目标不动 ⇒ 把多圈回波投到**场地系**栅格上叠加，期望轮廓变密。
+//
+// ⚠ 2026-10-06 实测结论（60s 静态观察，v1 参数）：
+//   **凸目标（圆柱）的累积轮廓【不生长】**：稳定停在 1~2 格（10~20mm）。
+//   原因判为结构性：X3 每圈采样角靠零位包对齐、**逐圈基本固定**，同一静止物体
+//   每圈都被同样的那几束照到 ⇒ 多圈只是把同一批点写进同样的格，不产生新空间信息。
+//   旁证：束间距自适应膨胀（让相邻束连起来）开了以后靶仍是 2 格，说明打到靶上的
+//   束只有 1~2 束，不是"两束各落一格"。
+//   真收益在**场地上断续回波的结构**：它们单圈时有时无，累积后成形并稳定
+//   （实测 (1757,21) 340×40mm n=25 这类）。所以累积保留，但**不要指望它解决
+//   "障碍物轮廓太粗"**——那个只能靠换更高采样率的雷达或让车/雷达微动。
+//
+// 为什么不累积"点"而用栅格：30 圈 × 300 点 = 9000 点，存不下也没必要；栅格把
+// 空间量化后天然去重/抗噪，还能直接做连通域聚类。
+#ifndef RADAR_OBST_ACC_EN
+#define RADAR_OBST_ACC_EN 1
+#endif
+// 栅格边长（mm）：越小轮廓越细，内存 ~ (SPAN/GRID)² 字节 ×3（值表+访问表+栈）。
+//   GRID=50 →  50²=2500 格 ≈ 7.5KB，靶(≈50mm)只占 1~2 格
+//   GRID=20 → 125²=15625 格 ≈ 46KB，靶占 2 格（10×20mm）—— 实测两者都不生长，
+//             取 20mm 是为了别的目标/结构有更细的轮廓（代价 RAM 33.4%）
+#ifndef RADAR_OBST_GRID_MM
+#define RADAR_OBST_GRID_MM 20
+#endif
+// 覆盖范围：场地 0..2400（+余量），原点在 (0,0) 网格对齐
+#ifndef RADAR_OBST_GRID_SPAN_MM
+#define RADAR_OBST_GRID_SPAN_MM 2500
+#endif
+// 每次命中累加值（u8，封顶 ACC_MAX）
+#ifndef RADAR_OBST_ACC_HIT
+#define RADAR_OBST_ACC_HIT 6
+#endif
+#ifndef RADAR_OBST_ACC_MAX
+#define RADAR_OBST_ACC_MAX 255
+#endif
+// 衰减：每 RADAR_OBST_ACC_DECAY_EVERY 个处理帧对所有格减 1（下界 0）。
+// 时间常数推导：帧率 5Hz（RADAR_OBST_PERIOD_MS=200）；格每次命中 +ACC_HIT(6)、
+// 每 E 帧 -1 ⇒ 判定"该格还能活下来"的条件是 6/k ≥ 1/E（k=该格平均多少帧被命中一次）
+// ⇒ k ≤ 6E 帧。E=8 ⇒ k≤48 帧 ≈ 9.6s：**每 10s 内至少被看到一次的格保留**。
+// E=1 时只有 1.2s（首版实测：靶恒为 1~2 格、看不出"多圈累积"的价值）。
+#ifndef RADAR_OBST_ACC_DECAY_EVERY
+#define RADAR_OBST_ACC_DECAY_EVERY 8
+#endif
+// 车在动时改用"每帧衰减"（时间常数 ~1.2s）：静态长记忆对静止障碍有利，
+// 但车一动，旧位置的格必须快速淡出，否则会留下幽灵障碍（对手车/自己刚走过的地方）。
+// 阈值 = 每处理帧车位移超过该值即视为"在动"。
+#ifndef RADAR_OBST_ACC_MOVE_MM
+#define RADAR_OBST_ACC_MOVE_MM 8
+#endif
+// 报出门限：格值 ≥ 此值才参与聚类（滤掉只擦过一次的噪声）。
+// 取 2：远场结构命中稀疏（不是每格每圈都命中），门限再高会把断续结构滤没。
+#ifndef RADAR_OBST_ACC_MIN
+#define RADAR_OBST_ACC_MIN 2
+#endif
+// X3 束间距 = 距离 × 角分辨率（10% duty 时 0.66°≈0.0115 rad ⇒ 0.9m 处 10mm、
+// 2.2m 处 25mm）。当束间距 > 栅格时，相邻两束落进不同格 ⇒ 累积叠不起来、
+// 簇碎成一个个孤格（2026-10-06 实测：远场 2.2m 的簇在 340×40mm 与 10×10mm 间跳）。
+// 对策：束间距超栅格时把点"膨胀"投到 3×3 邻域，让相邻束连起来。
+#ifndef RADAR_OBST_ANG_STEP_CDEG
+#define RADAR_OBST_ANG_STEP_CDEG 66      // 0.66°（10% duty 实测角分辨率，0.01°）
+#endif
+// 累积域上报的框比单圈大，尺寸上限放宽（墙仍由 MAX_SIZE 挡）
+#ifndef RADAR_OBST_ACC_MAX_SIZE_MM
+#define RADAR_OBST_ACC_MAX_SIZE_MM 2000
+#endif
+// 标定/搬车后场地系基准变了：累积栅格必须清零（清零圈数）
+#ifndef RADAR_OBST_ACC_CLEAR_MS
+#define RADAR_OBST_ACC_CLEAR_MS 300
+#endif
+
 #endif // CONFIG_RADAR_OBST_H

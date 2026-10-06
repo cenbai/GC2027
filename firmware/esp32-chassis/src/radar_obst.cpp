@@ -56,6 +56,7 @@ typedef struct {
     uint8_t  hits;                   // 连续命中圈数
 } ro_cluster_t;
 
+static bool         s_acc_on;                                 // 本轮是否投累积栅格（供扫描函数读）
 static x3_scan_t    s_scan;                                   // 4800B：静态，勿进栈
 static ro_cluster_t s_now[RADAR_OBST_MAX_CLUSTERS];
 static ro_cluster_t s_prv[RADAR_OBST_MAX_CLUSTERS];
@@ -82,6 +83,10 @@ static bool in_self_sector(int32_t ang_cdeg) {
     if (f <= t) return (a >= f && a <= t);
     return (a >= f || a <= t);
 }
+
+#if RADAR_OBST_ACC_EN
+static void acc_deposit(int32_t fx, int32_t fy);   // 定义在下方累积块，扫描循环先用到
+#endif
 
 static uint16_t dist_to_car(int32_t fx, int32_t fy, int32_t carx, int32_t cary) {
     const float dx = (float)(fx - carx), dy = (float)(fy - cary);
@@ -142,6 +147,9 @@ static void obst_cluster_scan(int32_t carx, int32_t cary, uint16_t *pts_out, uin
             continue;
         }
         kept++;
+#if RADAR_OBST_ACC_EN
+        if (s_acc_on) acc_deposit(fx, fy);    // 多圈累积：只投通过剔除的点
+#endif
 
         if (!open) {
             cur.cx = fx; cur.cy = fy;
@@ -218,6 +226,141 @@ static void obst_persist_and_publish(void) {
     if (s_npub > RADAR_OBST_MAX_REPORT) s_npub = RADAR_OBST_MAX_REPORT;
 }
 
+// ═══ 多圈累积栅格（场地系）═══════════════════════════════════════
+// 赛时障碍物不动 ⇒ 把每圈回波投到场地系栅格反复叠加，轮廓由"多圈合并"长出来，
+// 弥补 X3 单圈 0.66°/点 的稀疏（单圈 0.7m 处柱子只有 2~4 点）。
+// 只在【车没动】时累积：车一动，同一场地格仍会被新回波命中，但旧格因持续衰减
+// 自然淡出；因此不需要额外判静止（衰减就是时间窗）。
+#if RADAR_OBST_ACC_EN
+#define RO_GW ((RADAR_OBST_GRID_SPAN_MM + RADAR_OBST_GRID_MM - 1) / RADAR_OBST_GRID_MM)
+#define RO_GN (RO_GW * RO_GW)
+static uint8_t  s_grid[RO_GN];                 // 命中累积值（u8）
+static uint32_t s_acc_frames;                  // 累积过多少圈（诊断）
+static uint32_t s_acc_cleared_ms;              // 最近一次清零时刻
+static uint16_t s_decay_ctr;                   // 衰减节流计数
+static int32_t  s_prev_carx = INT32_MIN, s_prev_cary = INT32_MIN;
+static int32_t  s_radar_ox, s_radar_oy;        // 本帧雷达场地位置（沉积算束间距用）
+
+static inline int ro_gx(int32_t fx) { return (int)(fx / RADAR_OBST_GRID_MM); }
+static inline int ro_gidx(int gx, int gy) { return gy * RO_GW + gx; }
+static inline bool ro_in(int gx, int gy) {
+    return gx >= 0 && gy >= 0 && gx < RO_GW && gy < RO_GW;
+}
+
+void radar_obst_accum_clear(void) {
+    memset(s_grid, 0, sizeof s_grid);
+    s_acc_frames = 0;
+    s_decay_ctr = 0;
+    s_prev_carx = INT32_MIN; s_prev_cary = INT32_MIN;
+    s_acc_cleared_ms = millis();
+}
+
+static void acc_bump(int gx, int gy) {
+    if (!ro_in(gx, gy)) return;
+    const uint16_t nv = (uint16_t)s_grid[ro_gidx(gx, gy)] + RADAR_OBST_ACC_HIT;
+    s_grid[ro_gidx(gx, gy)] = (uint8_t)(nv > RADAR_OBST_ACC_MAX ? RADAR_OBST_ACC_MAX : nv);
+}
+
+// 把本圈点投进栅格（只投"已通过剔除"的点，调用方保证）。
+// fx 为场地系 x；束间距用 |fx|（雷达场地 x 近 0 时距离最小，端点近似够用）。
+// 关键：束间距 > 栅格时膨胀成 3×3，让"同一物体被相邻两束打到"的两格连起来。
+static void acc_deposit(int32_t fx, int32_t fy) {
+    const int gx = ro_gx(fx), gy = ro_gx(fy);
+    // 束间距(mm) = 距离(mm) × 角步长(rad)；用场地 x 与雷达 x 之差近似距离
+    const int32_t dxr = fx - s_radar_ox, dyr = fy - s_radar_oy;
+    const int32_t r2 = dxr * dxr + dyr * dyr;
+    const int32_t spacing_mm =
+        (int32_t)(sqrtf((float)r2) * (float)RADAR_OBST_ANG_STEP_CDEG / 10000.0f * 0.0174533f);
+    if (spacing_mm > RADAR_OBST_GRID_MM) {          // 膨胀：连起相邻束
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -1; dx <= 1; dx++) acc_bump(gx + dx, gy + dy);
+    } else {
+        acc_bump(gx, gy);
+    }
+}
+
+// 每圈统一衰减（近似时间窗：ACC_HIT 圈内没再被命中就掉到门限下）
+static void acc_decay(void) {
+    for (uint32_t i = 0; i < RO_GN; i++) {
+        const uint8_t v = s_grid[i];
+        if (v == 0) continue;
+        s_grid[i] = (uint8_t)(v - 1);          // 下界 0（v=1 时减到 0）
+    }
+}
+
+// 按"车在动/静止"选择衰减节奏：
+//   静止 → 每 RADAR_OBST_ACC_DECAY_EVERY 帧减 1（长记忆 ~10s，静态障碍累积轮廓）
+//   移动 → 每帧减 1（短记忆 ~1.2s，旧位置快速淡出，不留幽灵障碍）
+static void acc_decay_step(int32_t carx, int32_t cary) {
+    bool moving = true;
+    if (s_prev_carx != INT32_MIN) {
+        const int32_t dx = carx - s_prev_carx, dy = cary - s_prev_cary;
+        moving = (dx * dx + dy * dy) > (int32_t)RADAR_OBST_ACC_MOVE_MM * RADAR_OBST_ACC_MOVE_MM;
+    }
+    s_prev_carx = carx; s_prev_cary = cary;
+    if (moving) { s_decay_ctr = 0; acc_decay(); return; }
+    if (++s_decay_ctr >= RADAR_OBST_ACC_DECAY_EVERY) { s_decay_ctr = 0; acc_decay(); }
+}
+
+// 连通域聚类（8 邻域，迭代式栈；无递归、无动态分配）
+// 输出到 s_now（复用同一结构：cx/cy 为质心，min/max 为包围盒，n 为命中格数）
+static uint8_t s_seen[RO_GN];                  // 访问标记（按帧清）
+static uint16_t s_stack[RO_GN];                // 迭代栈
+static void acc_cluster(int32_t carx, int32_t cary) {
+    s_nnow = 0;
+    memset(s_seen, 0, sizeof s_seen);
+    for (int gy = 0; gy < (int)RO_GW; gy++) {
+        for (int gx = 0; gx < (int)RO_GW; gx++) {
+            const int idx0 = ro_gidx(gx, gy);
+            if (s_seen[idx0] || s_grid[idx0] < RADAR_OBST_ACC_MIN) continue;
+            // 泛洪
+            int sp = 0;
+            s_stack[sp++] = (uint16_t)idx0;
+            s_seen[idx0] = 1;
+            int32_t sumx = 0, sumy = 0, mnx = 0, mxx = 0, mny = 0, mxy = 0, cnt = 0;
+            int32_t dmin = 0x7FFFFFFF;
+            while (sp > 0) {
+                const uint16_t ci = s_stack[--sp];
+                const int cx = ci % RO_GW, cy = ci / RO_GW;
+                const int32_t px = (int32_t)cx * RADAR_OBST_GRID_MM + RADAR_OBST_GRID_MM / 2;
+                const int32_t py = (int32_t)cy * RADAR_OBST_GRID_MM + RADAR_OBST_GRID_MM / 2;
+                if (cnt == 0) { mnx = mxx = px; mny = mxy = py; }
+                else {
+                    if (px < mnx) mnx = px; if (px > mxx) mxx = px;
+                    if (py < mny) mny = py; if (py > mxy) mxy = py;
+                }
+                sumx += px; sumy += py; cnt++;
+                const int32_t dd = (int32_t)dist_to_car(px, py, carx, cary);
+                if (dd < dmin) dmin = dd;
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        const int nx = cx + dx, ny = cy + dy;
+                        if (!ro_in(nx, ny)) continue;
+                        const int ni = ro_gidx(nx, ny);
+                        if (s_seen[ni] || s_grid[ni] < RADAR_OBST_ACC_MIN) continue;
+                        s_seen[ni] = 1;
+                        if (sp < (int)RO_GN) s_stack[sp++] = (uint16_t)ni;
+                    }
+                }
+            }
+            // 尺寸过滤（累积域放宽上限，墙仍挡）
+            if ((mxx - mnx) > RADAR_OBST_ACC_MAX_SIZE_MM) continue;
+            if ((mxy - mny) > RADAR_OBST_ACC_MAX_SIZE_MM) continue;
+            if (s_nnow >= RADAR_OBST_MAX_CLUSTERS) continue;
+            ro_cluster_t c;
+            c.cx = sumx / cnt; c.cy = sumy / cnt;
+            c.minx = mnx; c.maxx = mxx; c.miny = mny; c.maxy = mxy;
+            c.n = (uint16_t)(cnt > 65535 ? 65535 : cnt);
+            c.dmin = (uint16_t)(dmin > 65535 ? 65535 : dmin);
+            c.hits = RADAR_OBST_MIN_HITS;      // 栅格簇天然是多圈观测，标为已确认
+            s_now[s_nnow++] = c;
+        }
+    }
+}
+#else   // RADAR_OBST_ACC_EN == 0
+void radar_obst_accum_clear(void) {}
+#endif  // RADAR_OBST_ACC_EN
+
 // ── 上报 ──────────────────────────────────────────────────────
 static void send_obst_frame(uint8_t idx, const ro_cluster_t *c, bool last) {
     int32_t wmm = c->maxx - c->minx, hmm = c->maxy - c->miny;
@@ -263,14 +406,40 @@ void radar_obst_tick(void) {
     map_get(&carx, &cary, &car_yaw);
 
     uint16_t pts = 0, rej = 0, kept = 0;
+#if RADAR_OBST_ACC_EN
+    // 累积模式：本圈点先衰减+投栅格，再用栅格连通域聚类当"本圈结果"
+    s_acc_on = true;
+    map_radar_origin(&s_radar_ox, &s_radar_oy);      // 沉积算束间距用
+    acc_decay_step(carx, cary);
+    obst_cluster_scan(carx, cary, &pts, &rej, &kept);   // 内部顺带 acc_deposit
+    s_acc_on = false;
+    s_acc_frames++;
+    acc_cluster(carx, cary);                            // 用累积栅格出簇
+    s_nprv = 0;                                         // 栅格簇自带时间窗，无需跨圈匹配
+    s_npub = 0;
+    for (uint8_t c = 0; c < s_nnow && s_npub < RADAR_OBST_MAX_CLUSTERS; c++) {
+        s_pub[s_npub++] = s_now[c];
+    }
+    for (uint8_t a = 1; a < s_npub; a++) {
+        const ro_cluster_t key = s_pub[a];
+        int16_t b = (int16_t)a - 1;
+        while (b >= 0 && s_pub[b].dmin > key.dmin) { s_pub[b + 1] = s_pub[b]; b--; }
+        s_pub[b + 1] = key;
+    }
+    if (s_npub > RADAR_OBST_MAX_REPORT) s_npub = RADAR_OBST_MAX_REPORT;
+#else
     obst_cluster_scan(carx, cary, &pts, &rej, &kept);
     obst_persist_and_publish();
+#endif
 
     for (uint8_t i = 0; i < s_npub; i++) send_obst_frame(i, &s_pub[i], false);
     send_stat_frame(pts, rej, s_nnow);             // 统计帧收尾（flags bit1=本批结束）
 
 #if RADAR_MAP_DIAG_EN
     Serial.printf("[RO] pts=%u rej=%u kept=%u cls=%u rep=%u", pts, rej, kept, s_nnow, s_npub);
+#if RADAR_OBST_ACC_EN
+    Serial.printf(" acc=%lu圈/%umm格", (unsigned long)s_acc_frames, (unsigned)RADAR_OBST_GRID_MM);
+#endif
     for (uint8_t i = 0; i < s_npub; i++) {
         Serial.printf(" | #%u (%ld,%ld) %ldx%ldmm n=%u d=%umm h=%u",
                       (unsigned)i, (long)s_pub[i].cx, (long)s_pub[i].cy,
@@ -299,6 +468,7 @@ bool radar_obst_get(uint8_t idx, int32_t *fx, int32_t *fy,
 #else   // RADAR_OBST_EN == 0
 
 void radar_obst_tick(void) {}
+void radar_obst_accum_clear(void) {}     // map_calibrate 无条件调用，关闭时给空实现
 uint8_t radar_obst_count(void) { return 0; }
 bool radar_obst_get(uint8_t, int32_t *, int32_t *, uint16_t *, uint16_t *, uint16_t *, uint16_t *) { return false; }
 
