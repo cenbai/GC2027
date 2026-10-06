@@ -52,6 +52,7 @@ PRODUCTION_FILES = (
     "app/protocol.py",
     "app/bridge.py",
     "app/sequence.py",
+    "app/planner.py",     # 避障规划（决策核在桥内；docs/避障与路径规划设计.md）
     "app/flash.py",
     "app/httpd.py",
     "app/ui.py",

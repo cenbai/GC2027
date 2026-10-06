@@ -1,0 +1,917 @@
+# -*- coding: utf-8 -*-
+"""避障路径规划器（桥内决策核）——照《避障与路径规划设计.md》第三章（B 篇）实现。
+
+定位（第一章 §1 K4 裁决）：决策落在桥内本模块，直读 bridge.snapshot()、直调
+sequence.run_sequence()，不走 HTTP；前端只显示 + 播预演 + 触发。
+
+════════════════════════ 本文件实现的设计条款 ════════════════════════
+§3.1 统一 CSO（车心禁止区）：静态几何块 = 矩形外扩 150mm；点障碍 = "矩形与圆 Minkowski
+     和的**外接矩形**"（尖角口径）。封点与断路**同一口径**（修 D1：现行 L2 封点 + L∞ 断路
+     的混搭会产生"孤立自由节点"，本模块用同一套尖角 CSO 消除该结构性问题）。
+§3.3 膨胀半径 R_OBST = 75 = R_OBJ 25 + R_SIGMA 25 + R_SAFE 25（严格门槛 D_edge50+HX150 ≥ 225）。
+§3.4 障碍尺寸 w/h **不参与几何判定**（实测雷达框 10~20mm 与真实 φ50 不相关），
+     一律"点 + R_OBST"；w/h 只进 inputs/日志/显示。
+§3.6 断路判据用开区间（去掉 a 端点，t>0 起采样），与 §12 金标准向量同一模型。
+§3.7 只使用 0 ≤ x,y ≤ 2400 的障碍（固件已按 0..2450 裁剪，这里再裁一次）。
+§3.8 4 条虚拟边 DOCK_EDGES（dock→入位角→首格点，各 200mm）：只属对应发车区，
+     不并入 GRID_EDGES；任一不可通行 ⇒ 该区不可用（reason=DOCK_BLOCKED）。修 D2
+     （现行 5.19% 的"可行"计划实际会撞，100% 由出位/回位段造成）。
+§4.2 选路：逐段串行 BFS（边权全等 425mm，BFS 与 Dijkstra 等价；顺序确定、可复现）。
+§4.3 可行性判据多层：起点未封 + 任务链可通 + 4 个 TASK_NEED 全访问 + validate_steps 空
+     + 虚拟边不堵。任一为假 → feasible=false + 对应 reason。
+§4.4 validate_steps：把 build_exec 的折线（**含 dock 起点**）逐段做 CSO 相交复核，
+     返回违例段；空 = 通过。它不产生新路线，只把"图说可行但折线会撞"拉回 false。
+§4.5 无解三级降级：L1 单格绕行 = 正常 BFS（无额外代码）；L2 任务顺序重排
+     （PLANNER_REORDER_EN，默认关）；L3 拒绝 + 人处理（**不允许人工强制下发**，用户裁决 K5）。
+§5.4 plan_id：sha1 前 8 位；位姿与障碍**量化到 25mm** 再入哈希（否则每 200ms 抖动换 ID，
+     前端"真实运行"永远 409）。
+§6 / 用户裁决 K6：本次运行内障碍集**只增不减**（PLANNER_CLEAR_BATCHES=0），
+     "消失"不移除；只在"重新标定 / 重新开始一次运行"时重置（reset_planset）。
+
+════════════════════════ 与文档不一致处（照现值实现，已核对源码）════════════════════════
+1) steps 里 move 的 speed = ROUTE_SPEED = **1000 mm/s**（web/index.html:833 现值），
+   文档正文个别处写 500（web 面板文案 :325 与注释 :1402 未同步）。以**代码现值 1000** 为准。
+   依据：Lead 复核表"ROUTE_SPEED 代码与文档不一致：属实，web:833 = 1000"。
+2) PLAN_EXPIRE_S 本模块取 B §8 / A §5.2 的 **1.0s**；app/params.py 现值 3.0（另一份桥侧
+   常量）。二者需由 Lead 统一，否则"雷达过期"门限在桥内不一致。此处**不 import params**
+   （保持 planner 纯标准库、可离线单测），以设计文档为准。
+3) 本模块不 import bridge/protocol/params，也不发起任何串口/网络动作（零动作保证）。
+
+坐标/单位：场地系 x 右为正、y 下为正，原点=场地左上角；长度为 mm；航向为度
+（0 右/东、90 下/南、180 左/西、270 上/北），目标航向一律四态。
+"""
+
+import hashlib
+import math
+import time
+from collections import deque
+
+# ══════════════════ §8 参数总表（初值；集中此处，勿散落逻辑里）══════════════════
+# ── 几何 ──
+HX = 150                        # 车体外接矩形半宽（车体 300×300，命题文档上限）
+HY = 150
+CAR_CLEAR = {"halfX": HX, "halfY": HY}
+FIELD = 2400                    # 场地边长（场地系 0..2400）
+EDGE_MM = 425                   # 相邻格点间距（现状 web/index.html:781-794）
+
+# ── 膨胀（§3.3 门槛推导；R_OBST 改小会漏判贴边障碍）──
+R_OBJ = 25                      # φ50 障碍标称半径（命题文档）
+R_SIGMA = 25                    # 尺寸不可靠（框 10~20mm 与真实不相关）+ 位置残差（实测 8mm）
+R_SAFE = 25                     # 剩余安全余量（标定误差/里程计漂移/转向残差）
+R_OBST = R_OBJ + R_SIGMA + R_SAFE   # = 75mm ← 门槛 = D_edge(50) + HX(150) ≥ 225
+PLANNER_LAT_BUDGET_MM = 0       # D_LAT 横向绕行额度（§4.6，默认关；蟹移失稳风险）
+
+# ── 时效与迟滞（承接 A §5.2）──
+PLAN_TICK_MS = 200              # 规划器采样周期（与雷达批次同频）
+PLAN_FRESH_S = 0.5              # 新鲜窗：> 此值只允许"保守用途"
+PLAN_EXPIRE_S = 1.0             # 过期窗：> 此值视为没有有效障碍信息（见文件头差异 2）
+PLANNER_CLEAR_BATCHES = 0       # 【用户裁决 K6】0 = 障碍不因"消失"被移除（赛时障碍不变）
+PLANNER_MATCH_MM = 150          # 障碍身份门限（与固件 RADAR_OBST_MATCH_MM 同口径）
+PLAN_STABLE_MS = 400            # 同一 plan_id 复用窗（§5.2）
+
+# ── 触发 ──
+REPLAN_ON_DEVIATION_MM = 50     # T4 位置偏差门限
+REPLAN_ON_DEVIATION_DEG = 5     # T4 航向偏差门限
+STOP_ON_CORRIDOR_HIT = True     # T5 走廊被侵入 → 0x02 STOP（规划器只发 STOP，不重规划）
+
+# ── 开关 ──
+PLANNER_REORDER_EN = False      # L2 任务顺序重排（默认关，比赛强制物料顺序）
+PLANNER_DYNAMIC_EN = False      # 动态障碍假设（占位，不实现）
+GRAPH_VERSION = 2               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
+
+# ── plan_id ──
+PLAN_ID_QUANT_MM = 25           # 位姿/障碍量化粒度（防每 200ms 抖动换 ID）
+
+# ── 速度（web/index.html:833 现值；见文件头差异 1）──
+ROUTE_SPEED = 1000              # 平移速度 mm/s（2026-09-30 提速 2×，原 500）
+DOCK_HEADING = 180              # 上电车头朝西（朝暂存区）的场地系角
+
+# ── reason 枚举（固定 6 个常量字符串 + None，便于测试断言）──
+REASON_OK = None
+REASON_DOCK_BLOCKED = "DOCK_BLOCKED"
+REASON_TASK_NODE_BLOCKED = "TASK_NODE_BLOCKED"
+REASON_NO_PATH = "NO_PATH"
+REASON_CORRIDOR_BLOCKED = "CORRIDOR_BLOCKED"
+REASON_SENSOR_DEGRADED = "SENSOR_DEGRADED"
+REASONS = (REASON_DOCK_BLOCKED, REASON_TASK_NODE_BLOCKED, REASON_NO_PATH,
+           REASON_CORRIDOR_BLOCKED, REASON_SENSOR_DEGRADED)
+
+# ══════════════════ 场地静态几何（§3.2；与 web/index.html:778-780 逐值一致）═════════
+_RAW_ZONE = {"x": 1200 - 150, "y": 0, "w": 300, "h": 150}                 # 原料区转盘外接
+_QR_ZONE = {"x": 2400 - 150, "y": int(1200 - 180 / 2), "w": 150, "h": 180}  # 二维码板
+RAW_ZONE = _RAW_ZONE
+QR_ZONE = _QR_ZONE
+
+STATIC_BLOCKS = (
+    {"x": 550, "y": 550, "w": 450, "h": 450},        # 四角块（把 (1,1)(3,1)(1,3)(3,3) 封死）
+    {"x": 1400, "y": 550, "w": 450, "h": 450},
+    {"x": 550, "y": 1400, "w": 450, "h": 450},
+    {"x": 1400, "y": 1400, "w": 450, "h": 450},
+    {"x": 0, "y": 910, "w": 150, "h": 580},          # 暂存区外框
+    {"x": 910, "y": 2250, "w": 580, "h": 150},       # 粗加工区外框
+    RAW_ZONE,                                        # 原料区转盘外接
+    QR_ZONE,                                         # 二维码板
+)
+PLAN_OBSTACLES = list(STATIC_BLOCKS)                 # 静态场地几何（8 条），进图方式不变
+
+# ══════════════════ 节点图（§3.2；与 web/index.html:781-794 逐位一致）═════════════
+GRID_N = 5
+GRID_X = (350, 775, 1200, 1625, 2050)
+GRID_Y = (350, 775, 1200, 1625, 2050)
+GRID = {"n": GRID_N, "x": list(GRID_X), "y": list(GRID_Y)}
+
+
+def node_xy(key):
+    """节点键 "i,j" → 场地坐标 {"x","y"}。"""
+    i, j = key.split(",")
+    return {"x": GRID_X[int(i)], "y": GRID_Y[int(j)]}
+
+
+# 6 个必达安全点（web/index.html:792）
+SAFE_POINTS = ((0, 2), (2, 4), (4, 0), (4, 4), (2, 0), (4, 2))
+# 任务链（web/index.html:822-823）
+TASK_SEQUENCE = ("4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2")
+TASK_NEED = ("4,2", "2,0", "2,4", "0,2")
+NODE_NAME = {"4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
+             "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区"}
+# 发车区（web/index.html:829-832）：1 = 启停区1（起点节点 4,0），2 = 启停区2（4,4）
+DOCK = {1: {"x": 2250, "y": 150, "heading": DOCK_HEADING},
+        2: {"x": 2250, "y": 2250, "heading": DOCK_HEADING}}
+START_KEY = {1: "4,0", 2: "4,4"}
+# 4 条虚拟边（§3.8，修 D2）：dock → 入位角 → 首格点，两段各 200mm。
+# 不并入 GRID_EDGES（否则污染节点图对称性、影响两区之间的选路），只在"从该区出发/回该区"时判定。
+DOCK_EDGES = {
+    1: [((2250, 150), (2050, 150)), ((2050, 150), (2050, 350))],
+    2: [((2250, 2250), (2050, 2250)), ((2050, 2250), (2050, 2050))],
+}
+
+
+def zone_of_start(start_key):
+    """起点节点键 → 发车区号（4,4 → 2，其余 → 1，与 web zoneOf 同口径）。"""
+    return 2 if start_key == "4,4" else 1
+
+
+# ══════════════════ §3.9 几何原语 ══════════════════
+def cso_of_point(ox, oy, r=None):
+    """点障碍的车心禁止区（Minkowski 和的外接矩形，尖角口径）。
+
+    CSO(o, R) = [ox-(HX+R), ox+(HX+R)] × [oy-(HY+R), oy+(HY+R)]
+    ⚠ §3.4：R 恒为 R_OBST，**禁止**用障碍的 w/h 推导。
+    """
+    r = R_OBST if r is None else r
+    return (ox - HX - r, oy - HY - r, ox + HX + r, oy + HY + r)
+
+
+def cso_of_rect(b, r=0):
+    """轴对齐矩形障碍 → CSO（矩形直接外扩车体半宽）。静态场地几何用。"""
+    return (b["x"] - HX - r, b["y"] - HY - r,
+            b["x"] + b["w"] + HX + r, b["y"] + b["h"] + HY + r)
+
+
+def cso_contains(cso, px, py):
+    """点是否落在 CSO 内（闭集，含边界）。"""
+    x1, y1, x2, y2 = cso
+    return x1 <= px <= x2 and y1 <= py <= y2
+
+
+def cso_hits_segment(cso, ax, ay, bx, by, open_far=True):
+    """CSO 是否与线段相交（按 ≤5mm 步长离散采样；格线最长 425mm → 85 点/边）。
+
+    open_far=True：从参数 t>0 起采样（去掉 a 端点）—— §3.6 的结构性防护，
+    使"障碍只压住端点"不会切断该端点所有入射边（孤立自由节点在数学上不可能出现）。
+    """
+    x1, y1, x2, y2 = cso
+    dx, dy = bx - ax, by - ay
+    length = math.hypot(dx, dy)
+    n = max(1, int(math.ceil(length / 5.0)))
+    start = 1 if open_far else 0
+    for s in range(start, n + 1):
+        t = s / float(n)
+        px, py = ax + dx * t, ay + dy * t
+        if x1 <= px <= x2 and y1 <= py <= y2:
+            return True
+    return False
+
+
+def _ox(o):
+    """取障碍 x（兼容 dict / 二元组两种传入形态）。"""
+    return float(o["x"] if isinstance(o, dict) else o[0])
+
+
+def _oy(o):
+    """取障碍 y（兼容 dict / 二元组两种传入形态）。"""
+    return float(o["y"] if isinstance(o, dict) else o[1])
+
+
+# ══════════════════ §3.9 图构建（与现行 GRID/GRID_EDGES 逐位一致）══════════════
+def static_blocked(i, j):
+    """静态封点：格点被任一 PLAN_OBSTACLES 与车体外接矩形相交 → 封（web:786-791）。"""
+    px, py = GRID_X[i], GRID_Y[j]
+    for b in PLAN_OBSTACLES:
+        if (px - HX < b["x"] + b["w"] and px + HX > b["x"] and
+                py - HY < b["y"] + b["h"] and py + HY > b["y"]):
+            return True
+    return False
+
+
+def _build_graph():
+    """建 5×5 节点图：nodes/edges/adj。边只含相邻格点（4 邻域）且两端都非静态封点。"""
+    nodes = []
+    for j in range(GRID_N):
+        for i in range(GRID_N):
+            if not static_blocked(i, j):
+                nodes.append("%d,%d" % (i, j))
+    edges = []
+    for j in range(GRID_N):
+        for i in range(GRID_N):
+            if static_blocked(i, j):
+                continue
+            for di, dj in ((1, 0), (0, 1)):
+                i2, j2 = i + di, j + dj
+                if i2 >= GRID_N or j2 >= GRID_N or static_blocked(i2, j2):
+                    continue
+                edges.append({"i1": i, "j1": j, "i2": i2, "j2": j2,
+                              "a": (GRID_X[i], GRID_Y[j]), "b": (GRID_X[i2], GRID_Y[j2])})
+    adj = {}
+    for j in range(GRID_N):
+        for i in range(GRID_N):
+            adj["%d,%d" % (i, j)] = []
+    for idx, e in enumerate(edges):
+        k1 = "%d,%d" % (e["i1"], e["j1"])
+        k2 = "%d,%d" % (e["i2"], e["j2"])
+        adj[k1].append((k2, idx))
+        adj[k2].append((k1, idx))
+    return nodes, edges, adj
+
+
+NODES, EDGES, ADJ = _build_graph()          # 21 个自由节点 / 24 条静态边（§3.2）
+
+
+def build_graph():
+    """§3.9 签名：返回 (nodes, edges, adj)（与模块级缓存同一对象）。"""
+    return NODES, EDGES, ADJ
+
+
+def obstacle_effect(obstacles, r=None):
+    """实障碍对图的影响 → (封点集合, 断路索引集合)。
+
+    统一 CSO 尖角口径（修 D1）：
+      封点(i,j) ⟺ ∃o: cso_contains(cso(o,R), 格点)
+      断路(e)   ⟺ ∃o: cso_hits_segment(cso(o,R), e.a, e.b, open_far=True)
+    """
+    r = R_OBST if r is None else r
+    blocked, cut = set(), set()
+    if not obstacles:
+        return blocked, cut
+    csos = [cso_of_point(_ox(o), _oy(o), r) for o in obstacles]
+    for j in range(GRID_N):
+        for i in range(GRID_N):
+            if static_blocked(i, j):
+                continue
+            px, py = GRID_X[i], GRID_Y[j]
+            for c in csos:
+                if cso_contains(c, px, py):
+                    blocked.add("%d,%d" % (i, j))
+                    break
+    for idx, e in enumerate(EDGES):
+        for c in csos:
+            if cso_hits_segment(c, e["a"][0], e["a"][1], e["b"][0], e["b"][1], open_far=True):
+                cut.add(idx)
+                break
+    return blocked, cut
+
+
+def dock_edge_cut(obstacles, zone, r=None):
+    """§3.8：该发车区的虚拟边里任一不可通行 → 该区不可用（True）。
+
+    zone 可为 1/2（发车区号）或 "4,0"/"4,4"（起点节点键）。
+    """
+    r = R_OBST if r is None else r
+    if isinstance(zone, str):
+        z = zone_of_start(zone)
+    else:
+        z = int(zone) if zone in (1, 2) else 1
+    for (ax, ay), (bx, by) in DOCK_EDGES.get(z, ()):
+        for o in obstacles or ():
+            if cso_hits_segment(cso_of_point(_ox(o), _oy(o), r), ax, ay, bx, by, open_far=True):
+                return True
+    return False
+
+
+# ══════════════════ §4.2 选路 ══════════════════
+def _bfs(frm, to, blocked_nodes, cut_edges):
+    """BFS 最短路（边权全等 425mm ⇒ 与 Dijkstra 等价；队列顺序确定、可复现）。
+
+    与 web shortestPath 同构：blocked 节点不入队，cut 边不通行。
+    """
+    if frm in blocked_nodes or to in blocked_nodes:
+        return None
+    prev = {frm: None}
+    q = deque([frm])
+    while q:
+        u = q.popleft()
+        if u == to:
+            break
+        for v, idx in ADJ.get(u, ()):
+            if v in prev or v in blocked_nodes or idx in cut_edges:
+                continue
+            prev[v] = u
+            q.append(v)
+    if to not in prev:
+        return None
+    path = []
+    cur = to
+    while cur is not None:
+        path.append(cur)
+        cur = prev[cur]
+    path.reverse()
+    return path
+
+
+def plan_route(start_key, blocked_nodes, cut_edges):
+    """§4.2：逐段串行选路（首尾都是起点，回程同样绕障）。返回节点键列表或 None。
+
+    保持现状语义：上一段的终点作为下一段起点（每段可独立重规划），不是一次性最短路。
+
+    ⚠ 选路算法用 BFS（deque）而不是 heapq 的 Dijkstra：
+      §4.2 的标题写 Dijkstra，但 §4.1 明确"边权全等（425mm），所以 BFS 与 Dijkstra 结果
+      一致；实现沿用 BFS（少一个堆，且顺序确定、可复现）"。等权图上改用 heapq 会改变
+      **并列时的打破顺序**，从而破坏 M9"与现行 web 规划器逐位一致"的回归判据。
+      ⇒ 等权 BFS 与 Dijkstra 的**最短路长度与总代价完全相同**；只有将来 D_LAT>0 或引入
+      非等权代价（转角代价/拥堵代价）时才需要换成带 heap 的 Dijkstra。
+    """
+    if start_key in blocked_nodes:
+        return None
+    targets = [start_key] + list(TASK_SEQUENCE) + [start_key]
+    full = [start_key]
+    for k in range(1, len(targets)):
+        leg = _bfs(full[-1], targets[k], blocked_nodes, cut_edges)
+        if leg is None:
+            return None
+        full.extend(leg[1:])
+    return full
+
+
+def feasibility(start_key, blocked_nodes, cut_edges):
+    """§3.9：plan_route 不为 None 且 4 个 TASK_NEED 都被访问到。"""
+    route = plan_route(start_key, blocked_nodes, cut_edges)
+    if route is None:
+        return False
+    seen = set(route)
+    return all(n in seen for n in TASK_NEED)
+
+
+def _route_marks(route, start_key):
+    """任务点标记：route 下标 → 任务点名称（与 web/index.html:934-946 同构）。
+
+    plan_route 逐段追加，任务点 targets[k] 在 route 上的**到达下标** = 从上一到达点起
+    首次出现的下标（BFS 的 leg 是简单路径，目标点只出现在末尾）。
+    """
+    marks = {}
+    targets = [start_key] + list(TASK_SEQUENCE) + [start_key]
+    cur = 0
+    for k in range(1, len(targets)):
+        t = targets[k]
+        idx = None
+        for p in range(cur, len(route)):
+            if route[p] == t:
+                idx = p
+                break
+        if idx is None:
+            break
+        if k < len(targets) - 1:            # 回启停区那一段不打任务标记（web 同口径）
+            marks[idx] = NODE_NAME.get(t, t)
+        cur = idx
+    return marks
+
+
+def _heading_of(a, b):
+    """行进朝向（场地系视觉角）：0 右/东、90 下/南、180 左/西、270 上/北（走短边到达）。"""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    if abs(dx) >= abs(dy):
+        return 0 if dx >= 0 else 180
+    return 90 if dy >= 0 else 270
+
+
+def _public_step(s):
+    """去掉内部字段（_mark）后的对外 step。"""
+    if "move" in s:
+        return {"move": list(s["move"]), "speed": s.get("speed", ROUTE_SPEED)}
+    return {"turn": s["turn"]}
+
+
+def build_exec(route, start_key):
+    """§3.9 / web buildExec（:955-999）：折线 + 共线合并 + 转向对准行进方向。
+
+    返回 (steps, legs)。折线：dock → L 形入位角 → 各位点 → L 形出位角 → dock。
+    """
+    # start_key 是节点键（"4,0"/"4,4"），DOCK 以发车区号（1/2）为键 —— 两者都要接受。
+    # ⚠ 这里若写成 "start_key not in DOCK" 会**静默返回空 steps**，导致走廊复核被跳过
+    # （fail-open，正好丢掉 §4.4 的兜底闸），实现期已踩过，勿改回。
+    z = start_key if start_key in (1, 2) else zone_of_start(start_key)
+    if not route or z not in DOCK:
+        return [], []
+    dock = DOCK[z]
+    marks = _route_marks(route, start_key)
+    inner = [node_xy(k) for k in route]
+    # 原始点：dock → L 形入位角 → 各位点（带任务标记）→ L 形出位角 → dock
+    raw = [(dock["x"], dock["y"], None), (inner[0]["x"], dock["y"], None)]
+    for idx, p in enumerate(inner):
+        raw.append((p["x"], p["y"], marks.get(idx)))
+    raw.append((inner[-1]["x"], dock["y"], None))
+    raw.append((dock["x"], dock["y"], "回启停区"))
+    # 去重相邻重复点（重复点上若带标记，标记顶到前一个点上；web:966-971 同口径）
+    clean = []
+    for x, y, m in raw:
+        if clean and clean[-1][0] == x and clean[-1][1] == y:
+            if m:
+                clean[-1][2] = m
+            continue
+        clean.append([x, y, m])
+    if len(clean) <= 1:
+        return [], []
+    # 合并共线段：只保留【拐角 + 任务点】，直线中途的位点丢掉 → 一步位移到拐角
+    merged = [clean[0]]
+    for i in range(1, len(clean) - 1):
+        prev, b, c = merged[-1], clean[i], clean[i + 1]
+        if not b[2] and _heading_of(prev, b) == _heading_of(b, c):
+            continue
+        merged.append(b)
+    merged.append(clean[-1])
+    # 展开成动作：每改一次朝向插一个 turn，再 move 到拐角；最后转回停车朝向
+    steps = []
+    heading = dock["heading"]
+    for i in range(1, len(merged)):
+        a, b = merged[i - 1], merged[i]
+        h = _heading_of(a, b)
+        if h != heading:
+            steps.append({"turn": h})
+            heading = h
+        steps.append({"move": [int(round(b[0])), int(round(b[1]))],
+                      "speed": ROUTE_SPEED, "_mark": b[2]})
+    if heading != dock["heading"]:
+        steps.append({"turn": dock["heading"]})
+    # 按"到达任务点的 move"切段；末尾的收尾转向并入最后一段
+    legs = []
+    cur = []
+    for s in steps:
+        cur.append(s)
+        if "move" in s and s.get("_mark"):
+            legs.append({"label": s["_mark"], "steps": cur})
+            cur = []
+    if cur:
+        if legs:
+            legs[-1]["steps"].extend(cur)
+        else:
+            legs.append({"label": "?", "steps": cur})
+    out_steps = [_public_step(s) for s in steps]
+    out_legs = [{"label": L["label"], "steps": [_public_step(s) for s in L["steps"]]}
+                for L in legs]
+    return out_steps, out_legs
+
+
+# ══════════════════ §4.4 走廊复核 ══════════════════
+def validate_steps(steps, obstacles, r=None, start=None):
+    """把 build_exec 的折线展开，逐步做 CSO 相交测试 → 违例段列表（空 = 通过）。
+
+    start = 折线起点（**必须传 dock**，否则出位段又漏检 —— D2/§4.4 的关键）。
+    start=None 时退化为 web validateSteps 的口径（首段起点未知、不校验）。
+    plan() 内部恒传 dock，因此 5.19% 的"假可行"在该路径上被关闭。
+    """
+    r = R_OBST if r is None else r
+    csos = [(cso_of_point(_ox(o), _oy(o), r), i) for i, o in enumerate(obstacles or ())]
+    bad = []
+    if start is None:
+        cx = cy = None
+    else:
+        cx, cy = float(start[0]), float(start[1])
+    for s in steps or ():
+        if not isinstance(s, dict) or "move" not in s:
+            continue
+        mv = s["move"]
+        x, y = float(mv[0]), float(mv[1])
+        if cx is None:
+            cx, cy = x, y
+            continue
+        if (cx, cy) != (x, y):
+            hits = [i for c, i in csos
+                    if cso_hits_segment(c, cx, cy, x, y, open_far=False)]
+            if hits:
+                bad.append({"from": [int(round(cx)), int(round(cy))],
+                            "to": [int(round(x)), int(round(y))],
+                            "blocked_by": hits})
+        cx, cy = x, y
+    return bad
+
+
+def check_corridor(steps, obstacles, r=None, start=None):
+    """T5 走廊入侵监视（车在动时用）：与 validate_steps 同一份判据，语义别名。"""
+    return validate_steps(steps, obstacles, r=r, start=start)
+
+
+# ══════════════════ 计划集（K6：本次运行内只增不减）══════════════
+_PLANSET = []          # [{"x","y","source","seen","batch_seq",...}] 冻结首见质心
+_BATCH_SEQ = None      # 最近消费的完整批次序号
+_CLEARED_SEQ = 0       # 「已确认清除的批次序号」：K6 下恒为 0，只进 plan_id
+
+
+def reset_planset():
+    """重新标定 / 重新开始一次运行时重置规划集（唯一允许"减少"障碍的时机）。"""
+    global _BATCH_SEQ, _CLEARED_SEQ
+    del _PLANSET[:]
+    _BATCH_SEQ = None
+    _CLEARED_SEQ = 0
+
+
+def _in_field(x, y):
+    """§3.7：只用 0 ≤ x,y ≤ 2400 的障碍（固件已按 0..2450 裁剪，这里再裁一次）。"""
+    return 0.0 <= x <= float(FIELD) and 0.0 <= y <= float(FIELD)
+
+
+def set_obstacle_set(obstacles, batch_seq=None):
+    """把一批障碍并入"本次运行规划集"；返回规划集条数。
+
+    - 身份：与已入集障碍质心距离 < PLANNER_MATCH_MM(150mm) 视为同一个（与固件同口径）。
+    - **只增不减**（用户裁决 K6，PLANNER_CLEAR_BATCHES=0）：本函数**没有删除分支**。
+    - 命中已有障碍时**保留首见质心**（不随抖动漂移）→ plan_id 稳定，前端不会每 200ms 409；
+      位置残差实测 8mm（R_SIGMA=25 已覆盖），冻结是安全的（【待实测】N1/N2 复核）。
+    """
+    global _BATCH_SEQ
+    if batch_seq is not None:
+        _BATCH_SEQ = batch_seq
+    for o in obstacles or ():
+        x, y = _ox(o), _oy(o)
+        if not _in_field(x, y):
+            continue
+        hit = None
+        for e in _PLANSET:
+            if math.hypot(e["x"] - x, e["y"] - y) < PLANNER_MATCH_MM:
+                hit = e
+                break
+        if hit is not None:
+            hit["seen"] = hit.get("seen", 1) + 1
+            continue
+        item = {"x": x, "y": y, "source": "radar", "seen": 1, "batch_seq": _BATCH_SEQ}
+        if isinstance(o, dict):
+            for k in ("w", "h", "n", "dist", "confirmed", "age_s"):
+                if k in o:
+                    item[k] = o[k]
+        _PLANSET.append(item)
+    return len(_PLANSET)
+
+
+def planset():
+    """当前规划集（副本）。"""
+    return [dict(e) for e in _PLANSET]
+
+
+# ══════════════════ 时效/感知门（A §6、B §7.6）══════════════
+def _stat_get(stat, *names):
+    """在 stat 及其嵌套 {"stat":…}/{"radar":…} 里依次取第一个存在的键。"""
+    if not isinstance(stat, dict):
+        return None
+    for n in names:
+        if stat.get(n) is not None:
+            return stat[n]
+    for nest in ("stat", "radar"):
+        sub = stat.get(nest)
+        if isinstance(sub, dict):
+            for n in names:
+                if sub.get(n) is not None:
+                    return sub[n]
+    return None
+
+
+def _bool_or(v, default):
+    """None → default（离线单测不带该字段时不应被误判为"坏"）。"""
+    if v is None:
+        return default
+    return bool(v)
+
+
+def _sensor_state(stat):
+    """把 stat 归一成时效判定，返回 dict(age, complete, truncated, calibrated, fatal, degraded)。
+
+    fatal（任一成立 → feasible=false + SENSOR_DEGRADED）：
+      · stat 显式标 radar 缺失（radar=null / {"radar_missing":true}）
+      · calibrated == False（雷达未标定，避障不可用）
+      · age > PLAN_EXPIRE_S（视为没有有效障碍信息）
+      · points == 0 或 kept == 0（空点云/雷达离线 ⇒ 不是"无障碍"）
+    非 fatal 的降级（degraded=true，仍允许跑）：
+      · age > PLAN_FRESH_S（STALE：障碍只加不减）
+      · complete == False（半批：不消费该批）
+      · truncated == True（可能有未上报障碍，禁止"走廊清空"结论）
+      · stat 缺失（只有静态几何，无雷达信息）
+    """
+    out = {"age": None, "complete": None, "truncated": False, "calibrated": True,
+           "missing": True, "fatal": None, "degraded": True}
+    if stat is None:
+        return out                               # 离线：无雷达信息，按"仅静态几何"出计划
+    if isinstance(stat, dict) and stat.get("radar_missing"):
+        out["fatal"] = "radar=null（无雷达数据）"
+        return out
+    out["missing"] = False
+    age = _stat_get(stat, "radar_age_s", "age_s")
+    complete = _stat_get(stat, "radar_complete", "complete")
+    truncated = _stat_get(stat, "truncated", "radar_truncated")
+    calibrated = _stat_get(stat, "calibrated")
+    points = _stat_get(stat, "points")
+    kept = _stat_get(stat, "kept")
+    out["age"] = float(age) if isinstance(age, (int, float)) else None
+    out["complete"] = None if complete is None else bool(complete)
+    out["truncated"] = bool(truncated)
+    out["calibrated"] = _bool_or(calibrated, True)
+    if not out["calibrated"]:
+        out["fatal"] = "雷达未标定（stat.calibrated=false）"
+        return out
+    if out["age"] is not None and out["age"] > PLAN_EXPIRE_S:
+        out["fatal"] = "雷达数据过期（age_s=%.2f > %.2f）" % (out["age"], PLAN_EXPIRE_S)
+        return out
+    if points == 0 or kept == 0:
+        out["fatal"] = "点云为空（points/kept=0），不能当作'无障碍'"
+        return out
+    out["degraded"] = (out["age"] is None or out["age"] > PLAN_FRESH_S
+                       or out["complete"] is False or out["truncated"])
+    return out
+
+
+# ══════════════════ plan_id（B §5.4 / A §4.4.3）══════════════
+def _heading_quadrant(heading_deg):
+    """航向 → 四态（0/90/180/270），入哈希用。"""
+    if heading_deg is None:
+        return 0
+    try:
+        q = int(round(float(heading_deg) / 90.0)) % 4
+    except (TypeError, ValueError):
+        q = 0
+    return q * 90
+
+
+def _quant(v, q=PLAN_ID_QUANT_MM):
+    """量化到 q mm（向负无穷取整，负数也稳定）。"""
+    return int(math.floor(float(v) / float(q)))
+
+
+def make_plan_id(zone, completed_legs, car, obstacles_used, cleared_seq=0,
+                 graph_version=GRAPH_VERSION):
+    """plan_id = sha1("g{graph_version}|z{zone}|p{completed_legs}|car{...}|obs{...}|clr{...}")[:8]。
+
+    位姿与障碍**量化到 25mm** 再入哈希 —— 否则每 200ms 抖动一次位置就换一个新 ID，
+    前端"真实运行"永远 409（B §5.4）。只含**影响决策的量**：age_s/n/dist 不入哈希。
+    """
+    obs = sorted((_quant(_ox(o)), _quant(_oy(o)),
+                  int(round(float(o.get("r_expand", R_OBST)) if isinstance(o, dict) else R_OBST)))
+                 for o in (obstacles_used or ()))
+    car_part = "%d,%d,%d" % (_quant(car["x"]), _quant(car["y"]),
+                             _heading_quadrant(car.get("heading_deg")))
+    raw = "g%d|z%s|p%d|car%s|obs%s|clr%s" % (
+        graph_version, zone, int(completed_legs), car_part, obs, cleared_seq)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+# ══════════════════ 主入口（A §12 签名，逐字照抄）══════════════
+def _norm_car(car):
+    """车姿归一；缺字段/非法 → None（⇒ SENSOR_DEGRADED，安全侧）。"""
+    if not isinstance(car, dict):
+        return None
+    try:
+        x = float(car["x"])
+        y = float(car["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    h = car.get("heading_deg", car.get("heading"))
+    try:
+        h = float(h) if h is not None else None
+    except (TypeError, ValueError):
+        h = None
+    return {"x": x, "y": y, "heading_deg": h}
+
+
+def _resolve_zone(zone, car):
+    """zone → (发车区号, 起点节点键)。zone=None 时按车心就近取发车区。"""
+    try:
+        z = int(zone)
+        if z in (1, 2):
+            return z, START_KEY[z]
+    except (TypeError, ValueError):
+        pass
+    if car is None:
+        return 1, START_KEY[1]
+    d1 = math.hypot(car["x"] - DOCK[1]["x"], car["y"] - DOCK[1]["y"])
+    d2 = math.hypot(car["x"] - DOCK[2]["x"], car["y"] - DOCK[2]["y"])
+    z = 1 if d1 <= d2 else 2
+    return z, START_KEY[z]
+
+
+def _filter_obstacles(obstacles):
+    """§3.7 裁剪：只保留点在场内的障碍；返回 (used, ignored_count)。"""
+    used, ignored = [], 0
+    for o in obstacles or ():
+        try:
+            x, y = _ox(o), _oy(o)
+        except (KeyError, IndexError, TypeError, ValueError):
+            ignored += 1
+            continue
+        if _in_field(x, y):
+            used.append(o)
+        else:
+            ignored += 1
+    return used, ignored
+
+
+def plan(car, obstacles, stat, zone, progress):
+    """§1.3 / A §12 规划器入口（签名逐字照抄 A §12）。
+
+    plan(car:{x,y,heading_deg}, obstacles:[{x,y,w,h,n,dist,confirmed,age_s}],
+         stat:{...}, zone:int|None, progress:{completed_legs:int})
+      -> {feasible, reason, steps, legs, inputs, plan_id}
+
+    纯函数、零动作（不发任何串口/网络命令；tests 断言 bridge.cmds.sent 不变）。
+    obstacles 的 w/h **不参与几何**（§3.4）：一律点 + R_OBST=75。
+
+    ⚠ complete=False 时的口径（有意如此，勿改）：**照用传入的 obstacles**，只把 degraded 置真。
+    理由：本函数是纯函数，无法区分"调用方传的是半批原始集"还是"调用方传的是累计并集"；
+    一旦在这里丢弃，就等于"有障碍却按无障碍规划"——方向是**激进**（危险），正好违反
+    A §6 的"只加不减"。真正意义上的"半批不消费"落在**有状态**路径：
+    current_plan(bridge) 只在 radar.complete is True 时才 set_obstacle_set()，
+    而并集本身只增不减（K6），所以半批**永远不会**让已存在的障碍从规划集里消失。
+    """
+    obs_in = list(obstacles or ())
+    prog = progress if isinstance(progress, dict) else {}
+    try:
+        completed_legs = int(prog.get("completed_legs") or 0)
+    except (TypeError, ValueError):
+        completed_legs = 0
+    car_n = _norm_car(car)
+    zone_i, start_key = _resolve_zone(zone, car_n)
+    used, ignored = _filter_obstacles(obs_in)
+    sens = _sensor_state(stat)
+
+    blocked, cut = obstacle_effect(used, R_OBST)
+    dock_cut = dock_edge_cut(used, zone_i, R_OBST)
+    dock = DOCK[zone_i]
+
+    steps, legs = [], []
+    feasible, reason = False, None
+    route = None
+    corridor_bad = []
+    degraded = bool(sens["degraded"]) or (stat is None) or bool(ignored)
+
+    # ── §4.3 可行性判据（多层，缺一不可）+ §4.5 无解三级降级 ──
+    if car_n is None:
+        reason = REASON_SENSOR_DEGRADED                     # 无车姿 ⇒ 不知道从哪出发
+    elif sens["fatal"]:
+        reason = REASON_SENSOR_DEGRADED                     # §7.6-1/2/3：感知不可信
+    elif start_key in blocked:
+        reason = REASON_DOCK_BLOCKED                        # (1) 起点被封，车出不去
+    elif any(n in blocked for n in TASK_NEED):
+        reason = REASON_TASK_NODE_BLOCKED                   # 必达任务节点被封
+    elif dock_cut:
+        reason = REASON_DOCK_BLOCKED                        # (5) §3.8 虚拟边不通
+    else:
+        route = plan_route(start_key, blocked, cut)         # (2) 任务链全程可通
+        if route is not None and not all(n in set(route) for n in TASK_NEED):
+            reason = REASON_NO_PATH                         # (3) 防"能跑完但漏点"
+        elif route is None:
+            if PLANNER_REORDER_EN:                          # L2（默认关，待用户裁决 B-D2）
+                route = _plan_route_reordered(start_key, blocked, cut)
+            if route is None:
+                reason = REASON_NO_PATH
+        if route is not None:
+            steps, legs = build_exec(route, start_key)
+            # (4) 走廊复核：**含 dock 起点**（§4.4，修 D2 的兜底闸）
+            corridor_bad = validate_steps(steps, used, R_OBST,
+                                          start=(dock["x"], dock["y"]))
+            if corridor_bad:
+                reason = REASON_CORRIDOR_BLOCKED
+                steps, legs = [], []                        # 不允许下发"会撞"的折线
+            else:
+                feasible, reason = True, None
+
+    # L1.5：truncated=true 时障碍可能不完整 ⇒ 只允许保守结论（不允许"某条走廊安全"）
+    if sens["truncated"]:
+        degraded = True
+
+    inputs = {
+        "zone": zone_i,
+        "start_key": start_key,
+        "car": ({"x": car_n["x"], "y": car_n["y"], "heading_deg": car_n["heading_deg"]}
+                if car_n else None),
+        "obstacles_used": [{"x": _ox(o), "y": _oy(o), "r_expand": R_OBST, "source": "radar"}
+                           for o in used],
+        "static_blocks_used": len(STATIC_BLOCKS),
+        "graph_version": GRAPH_VERSION,
+        "completed_legs": completed_legs,
+        "radar_age_s": sens["age"],
+        "radar_complete": sens["complete"],
+        "radar_truncated": sens["truncated"],
+        "degraded": bool(degraded),
+        "cleared_obstacles": _CLEARED_SEQ,
+        "obstacles_ignored": ignored,
+        # ── 以下为便于 /plan 回显与排障的附加字段（非 A §4.4.1 必需）──
+        "r_obst": R_OBST,
+        "blocked_nodes": sorted(blocked),
+        "cut_edges": sorted(cut),
+        "dock_edge_cut": bool(dock_cut),
+        "route": route or [],
+        "sensor_fatal": sens["fatal"],
+        "generated_at": time.time(),
+    }
+    if corridor_bad:
+        inputs["corridor_violations"] = corridor_bad
+
+    plan_id = make_plan_id(zone_i, completed_legs,
+                           car_n or {"x": 0, "y": 0, "heading_deg": 0},
+                           inputs["obstacles_used"], _CLEARED_SEQ)
+    return {"feasible": bool(feasible), "reason": reason, "steps": steps,
+            "legs": legs, "inputs": inputs, "plan_id": plan_id}
+
+
+def _plan_route_reordered(start_key, blocked_nodes, cut_edges):
+    """L2 任务顺序重排（§4.5，PLANNER_REORDER_EN 默认 False）。
+
+    把"当前不可达"的任务点挪到后面，先做能做的。⚠ 比赛强制物料顺序，乱序不计分，
+    故默认关闭；开启前必须由用户裁决（B-D2）。
+    """
+    reach = set([start_key])
+    q = deque([start_key])
+    while q:
+        u = q.popleft()
+        for v, idx in ADJ.get(u, ()):
+            if v in reach or v in blocked_nodes or idx in cut_edges:
+                continue
+            reach.add(v)
+            q.append(v)
+    order = [t for t in TASK_SEQUENCE if t in reach] + \
+            [t for t in TASK_SEQUENCE if t not in reach]
+    targets = [start_key] + order + [start_key]
+    full = [start_key]
+    for k in range(1, len(targets)):
+        leg = _bfs(full[-1], targets[k], blocked_nodes, cut_edges)
+        if leg is None:
+            return None
+        full.extend(leg[1:])
+    return full
+
+
+# ══════════════════ 状态化入口（给 bridge/sequence/httpd 用）══════════════
+def _stat_from_radar(radar):
+    """bridge.snapshot()["radar"] → plan() 的 stat 形态；radar=None → 显式缺失标记。"""
+    if not isinstance(radar, dict):
+        return {"radar_missing": True}
+    st = radar.get("stat") if isinstance(radar.get("stat"), dict) else {}
+    return {
+        "radar_age_s": radar.get("age_s"),
+        "radar_complete": radar.get("complete"),
+        "truncated": radar.get("truncated"),
+        "calibrated": st.get("calibrated"),
+        "points": st.get("points"),
+        "kept": st.get("kept"),
+        "clusters": st.get("clusters"),
+        "blind_mm": st.get("blind_mm"),
+    }
+
+
+def _radar_complete(radar):
+    """该批次是否可消费（完整批次才扩充规划集；半批不消费，B §7.6-5）。"""
+    return isinstance(radar, dict) and bool(radar.get("complete"))
+
+
+def current_plan(bridge=None, *, car=None, stat=None, zone=None, completed_legs=0,
+                 obstacles=None):
+    """状态化规划入口（/plan、/plan/eval、/run 的 plan_id 守卫都用它）。
+
+    - bridge 非空：读 bridge.snapshot()（唯一真相源，A §4.2），并维护"只增不减"规划集。
+    - 显式 car/obstacles/stat：离线单测与 /plan/eval 覆盖用（不碰 bridge）。
+    - 返回 None 仅当既没有 bridge 也没有显式 car。
+    """
+    radar = None
+    if bridge is not None:
+        try:
+            snap = bridge.snapshot()
+        except Exception:
+            return None
+        if car is None:
+            car = {"x": snap.get("x"), "y": snap.get("y"),
+                   "heading_deg": snap.get("heading_deg")}
+        radar = snap.get("radar")
+        if obstacles is None:
+            if _radar_complete(radar):
+                set_obstacle_set(radar.get("obstacles"), radar.get("batch_seq"))
+            obstacles = planset()
+        if stat is None:
+            stat = _stat_from_radar(radar)
+    if car is None:
+        return None
+    if obstacles is None:
+        obstacles = []
+    if stat is None:
+        stat = {}
+    return plan(car, obstacles, stat, zone,
+                {"completed_legs": int(completed_legs or 0)})
+
+
+def static_plan(car, obstacles=None, zone=None, completed_legs=0):
+    """A §6.1 的"只回静态几何计划"路径：不带雷达 stat（degraded=true，供显示）。"""
+    return plan(car, obstacles or [], None, zone,
+                {"completed_legs": int(completed_legs or 0)})

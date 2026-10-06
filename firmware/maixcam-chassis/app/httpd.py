@@ -97,12 +97,49 @@ def make_server(bridge, panel, flash=None):
             self._cors()
             self.end_headers()
 
+        def _reply_plan(self, bridge, simulated=False):
+            """GET /plan 与 POST /plan/eval 的共用实现（同源同算法，见设计 §4.4.1/§4.4.2）。
+
+            语义分工（裁决 D 上报的 A §6.1 vs B §7.6 冲突，取折中且两边都不失真）：
+              · 本端点走 planner.current_plan()：未标定/雷达失效时回**静态几何计划**
+                并置 degraded=true（呈现层"能看见路"，但不假装传感器正常）；
+              · POST /run 仍走 planner 的严格判据（不可行/感知致命一律拒绝下发）。
+            **红线：本端点纯只读——绝不调用 bridge.send()**（测试会断言 cmds.sent 不变）。
+            """
+            try:
+                from . import planner as _planner
+            except Exception as exc:
+                self._json({"ok": False, "error": "planner 不可用：%s" % exc}, 500)
+                return
+            try:
+                plan = _planner.current_plan(bridge)
+            except Exception as exc:
+                self._json({"ok": False, "error": "规划失败：%s" % exc}, 500)
+                return
+            if plan is None:
+                self._json({"ok": False, "feasible": False, "degraded": True,
+                            "error": "无法生成计划（未标定/雷达失效/链路异常）"}, 200)
+                return
+            # 响应契约（设计 §4.4.1）：ok + plan_id/feasible/reason/inputs/steps/legs。
+            # ok 表示"本次调用成功拿到计划"，与 feasible（几何上是否可行）是两件事：
+            # 无解时 ok=true/feasible=false（如实回报），拿不到计划才 ok=false。
+            plan = dict(plan)
+            plan["ok"] = True
+            if simulated:
+                plan["simulated"] = True
+            self._json(plan, 200)
+
         def do_GET(self):
             bridge.count_http()
             if self.path.startswith("/status"):
                 self._json(bridge.snapshot())
             elif self.path.startswith("/ping"):
                 self._json({"ok": True})
+            elif self.path.startswith("/plan"):
+                # GET /plan（只读）：拿"如果现在就跑，计划是什么"。
+                # 与 POST /plan/eval 同源同算法（§4.4.1/§4.4.2）；本端点**绝不发命令**。
+                self._reply_plan(bridge, simulated=False)
+                return
             elif self.path.startswith("/rawlog"):
                 # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里
                 snap = bridge.snapshot()
@@ -199,6 +236,11 @@ def make_server(bridge, panel, flash=None):
                 self._json({"error": "bad JSON body"}, 400)
                 return
 
+            if self.path.startswith("/plan/eval"):
+                # POST /plan/eval（模拟运行）：真数据、**零动作**（内部不发任何串口命令）
+                self._reply_plan(bridge, simulated=True)
+                return
+
             if self.path.startswith("/run"):
                 # 标定序列：入口重置 + 顺序执行（内核见 app/sequence.py）。
                 # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
@@ -214,13 +256,25 @@ def make_server(bridge, panel, flash=None):
                                 "error": 'bad body: {"zone":1|2,"steps":[{"turn":90},'
                                          '{"move":[tx,ty]}],"reset":true}'}, 400)
                     return
+                # plan_id（可选）：给了就用当前快照重算校验，不符则 409 且**不发任何命令**
+                # （防"拿旧计划发实车"）。不传时行为与以前完全一致（script/*.py 兼容红线）。
+                plan_id = body.get("plan_id")
                 try:
                     result = sequence.run_sequence(
                         bridge, zone, steps,
                         heading_deg=body.get("heading_deg"), speed=body.get("speed"),
-                        reset=reset)
+                        reset=reset, plan_id=plan_id)
                 except sequence.SeqError as exc:
-                    self._json({"ok": False, "error": str(exc)}, 400)
+                    # 状态类失败 → 409（"当前状态不允许这次下发"）：plan_id 不符/不可行、
+                    # 并发被拒、参数以外的前置条件不满足；纯格式错 → 400。
+                    msg = str(exc)
+                    rejected_by = None
+                    if plan_id is not None:
+                        rejected_by = "plan_id"
+                    elif "已有序列在执行中" in msg:
+                        rejected_by = "concurrency"
+                    code = 409 if rejected_by else 400
+                    self._json({"ok": False, "error": msg, "rejected_by": rejected_by}, code)
                     return
                 self._json(result, 200 if result.get("ok") else 409)
                 return

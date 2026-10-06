@@ -308,38 +308,43 @@
         </div>
       </details>
       <details class="panel" id="planPanel" data-persist>
-        <summary>路径规划 / 联合跑</summary>
+        <summary>路径规划 / 运行</summary>
         <div class="toolbar" style="margin-top:8px">
-        <label class="toggle"><input id="planToggle" type="checkbox" checked>显示规划层</label>
-        <div class="row">
-          <button id="startZoneBtn" type="button" title="切换发车启停区（决定下发时重置到哪个中心）">发车区：启停区1</button>
-          <button id="placeBtn" type="button" title="按数量随机摆放障碍并重规划">随机障碍</button>
-        </div>
-        <label class="toggle">障碍数量 <input id="obsCount" type="range" min="0" max="4" step="1" value="2"><b id="obsCountText">2</b></label>
-        <div class="row" id="obsInfo" style="font-size:12px;color:#aeb3b8">--</div>
-        <div class="row" id="routeInfo" style="font-size:12px;color:#d7dade">--</div>
-        <div class="row">
-          <button id="simBtn" type="button" title="本地预演：转向对准行进方向+直行到拐角，不动实车">模拟运行</button>
-        </div>
-        <div class="row" style="font-size:12px;color:#e9b922">
-          下面按钮会<strong>真的驱动实车</strong>：转向对准行进方向 + 直行到拐角（共线合并、一步到位），平移 500mm/s（2×）。发车区要和车实际所在区一致、车头朝西。
-        </div>
-        <div class="row">
-          <button id="dispWholeBtn" type="button" title="一次 POST /run 跑完整趟（首步重置到启停区中心）">下发整条</button>
-          <button id="dispLegBtn" type="button" title="逐段下发：第 1 段重置，后续段不重置续跑">下发下一段</button>
-          <button id="dispStopBtn" type="button" title="POST /stop 停机 + 清队列">停止</button>
-        </div>
-        <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
+          <!-- ① 真实来源水印：全部只读，数据来自 /status（不猜） -->
+          <div class="row">
+            <span id="rsLink" class="badge">链路 --</span>
+            <span id="rsPose" class="badge">位姿 --</span>
+            <span id="rsRadar" class="badge">雷达 --</span>
+          </div>
+          <!-- ② 发车区：自动判定（不再是手选按钮） -->
+          <div class="row" id="zoneInfo">发车区：判定中…</div>
+          <!-- ③ 障碍与路径：全部来自真实雷达 -->
+          <div class="row" id="srcInfo" style="font-size:12px;color:#aeb3b8">障碍：--</div>
+          <div class="row" id="routeInfo" style="font-size:12px;color:#d7dade">--</div>
+          <div class="row" id="planWarn" style="color:#e9b922;display:none"></div>
+          <!-- ④ 三个按钮：模拟运行 / 真实运行 / 急停（K1：急停必须保留） -->
+          <div class="row">
+            <button id="simBtn" type="button" title="模拟运行：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
+            <button id="runRealBtn" type="button" disabled title="真实运行：POST /run（带 plan_id 守卫），会驱动实车">真实运行</button>
+            <button id="stopBtn" type="button" title="POST /stop：全机急停（停轮+停臂+冻结序列）">急停</button>
+          </div>
+          <div class="row" id="runHint" style="font-size:12px;color:#aeb3b8">--</div>
+          <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
+          <!-- ⑤ 报文预览：模拟与真实共用同一份步骤 -->
+          <details id="wireBox">
+            <summary style="font-size:12px">将要下发的报文（与真实运行完全一致）</summary>
+            <pre id="wirePreview" style="max-height:180px;overflow:auto;font-size:11px;white-space:pre-wrap"></pre>
+          </details>
+          <label class="toggle"><input id="planToggle" type="checkbox" checked>显示规划层</label>
         </div>
       </details>
       <details class="panel" id="legendPanel" data-persist>
         <summary>图例</summary>
         <div class="legend" aria-label="地图图例" style="margin-top:6px">
           <span class="legend-item"><span class="swatch lane"></span>灰色行车区</span>
-          <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
-          <span class="legend-item"><span class="swatch start"></span>启停区</span>
-          <span class="legend-item"><span class="swatch station"></span>作业工位</span>
-          <span class="legend-item"><span class="swatch obst"></span>雷达障碍物（实线=多圈确认，虚线=单圈）</span>
+          <span class="legend-item"><span class="swatch block"></span>450×450 区域 / 作业工位（场地固有，永远显示）</span>
+          <span class="legend-item"><span class="swatch start"></span>启停区（绿描边=已判定并启用，黄=待确认，红虚线「?」=未判定）</span>
+          <span class="legend-item"><span class="swatch obst"></span>雷达障碍（实线=多圈确认，虚线=单圈或 1.2s 保持）—— 框尺寸不可靠，旁标 bbox 原始值</span>
           <span class="legend-item"><span class="swatch radar"></span>雷达位姿 / 近场盲区圈</span>
           <span>左上角坐标 (0, 0)，单位 mm</span>
         </div>
@@ -684,26 +689,28 @@ function drawField() {
   ctx.fillStyle = COLORS.ink;
   ctx.fillRect(mapX(qr.x) - mmSize(qr.w), mapY(qr.y - qr.h / 2), mmSize(qr.w), mmSize(qr.h));
   drawBoxedText("原料区", 930, -34, { align: "right" });
-  drawBoxedText("启停区1", 2050, 350, { align: "right" });
-  drawBoxedText("启停区2", 2050, 2050, { align: "right" });
+  // 发车区标注由 drawZoneState() 按**真实判定结果**描边/写标签（设计 §5.6），这里不写死
   drawBoxedText("暂存区", 190, 1200, { rotation: -Math.PI / 2 });
   drawBoxedText("粗加工区", 1200, 2190);
   drawBoxedText("二维码板", 2335, 1200, { rotation: -Math.PI / 2 });
   drawDimensions();
 }
 
-// 雷达位姿（位置 + 视向）+ 场地系障碍物包围盒。
-// 数据来源 /status.radar：obstacles[{x,y,w,h,n,dist,confirmed}] + stat{radar_x,radar_y,radar_heading_deg,...}
+// 雷达位姿（位置 + 视向）+ 场地系障碍物**包围盒**（只画"看到的框"，不当作真实尺寸）。
+// 数据来源 /status.radar：obstacles[{idx,x,y,w,h,n,dist,confirmed}] + stat{radar_x,radar_y,...}
+// 【尺寸不可靠】实测 φ50 靶的框只有 10~20mm（设计 §4.3）：画布只画 max(w,OBST_MIN_W_MM)，
+// 并在框旁标注**原始 w×h(bbox)**，避免把框当真实尺寸。几何判据一律走 drawObstacles 的点+R_OBST。
 function drawRadar() {
   if (!radar) return;
   const st = radar.stat;
   const objs = radar.obstacles || [];
   ctx.save();
-  // 障碍：实心块（确认过的实线、只命中一圈的虚线）+ 距离标注
+  // 障碍：实心块（确认过的实线、只命中一圈的虚线）+ 距离/原始框尺寸标注
   for (const o of objs) {
     const solid = o.confirmed && !o.stale;
-    const x1 = mapX(o.x - o.w / 2), y1 = mapY(o.y - o.h / 2);
-    const w = mmSize(Math.max(o.w, 40)), h = mmSize(Math.max(o.h, 40));
+    const bw = Math.max(o.w || 0, OBST_MIN_W_MM), bh = Math.max(o.h || 0, OBST_MIN_W_MM);
+    const x1 = mapX(o.x - bw / 2), y1 = mapY(o.y - bh / 2);
+    const w = mmSize(bw), h = mmSize(bh);
     ctx.fillStyle = solid ? "rgba(232, 49, 32, 0.35)" : "rgba(232, 49, 32, 0.14)";
     ctx.strokeStyle = solid ? "#e83120" : "#e88a7f";
     ctx.lineWidth = solid ? 3 : 1.5;
@@ -711,8 +718,10 @@ function drawRadar() {
     ctx.fillRect(x1, y1, w, h);
     ctx.strokeRect(x1, y1, w, h);
     ctx.setLineDash([]);
-    drawBoxedText("障#" + o.idx + " " + Math.round(o.dist) + "mm" + (o.stale ? " 保持" : ""),
-                  o.x, o.y - Math.max(o.h, 40) / 2 - 18,
+    drawBoxedText("障#" + o.idx + " " + Math.round(o.dist) + "mm "
+                  + Math.round(o.w) + "×" + Math.round(o.h) + "(bbox)"
+                  + (o.stale ? " 1.2s保持·不参与规划" : ""),
+                  o.x, o.y - bh / 2 - 18,
                   { color: "#fff", background: solid ? "#c92a19" : "#b07a72", align: "center" });
   }
   // 雷达：位置点 + 近场盲区圈（圈内障碍不报，半径由固件 0x2D 上报，见 config/radar_obst.h）
@@ -771,9 +780,11 @@ function drawCar() {
   ctx.restore();
 }
 
-// ═══════════════ 路径规划 + 联合跑（融合自 path-planning.html）═══════════════
-// 位点/障碍/BFS 与离线规划器一致；执行策略 B：转向对准行进方向 + 直行到拐角
-// （共线段合并、一步位移到拐角），本地"模拟运行"与实车按同一序列，二者一致。
+// ═══════════════ 路径规划 / 运行（数据全部来自 /status 与 /plan）═══════════════
+// 分层红线（docs/避障与路径规划设计.md 第一章 §1、§2）：**规划算法只在桥内
+// app/planner.py**。本文件不再复刻规划器：没有 BFS、没有随机障碍、没有手选发车区；
+// 前端只做三件事 —— ① 画真实数据；② 用 evaluateRunState（纯函数）判闸门；③ 触发请求。
+// GRID / GRID_EDGES 仅用于画面（把桥解算器给回的封点/断路画出来），不参与任何选路。
 const CAR_CLEAR = { halfX: 150, halfY: 150 };
 const RAW_ZONE = { x: GEOMETRY.raw.x - 150, y: 0, w: 300, h: 150 };
 const QR_ZONE = { x: FIELD - 150, y: GEOMETRY.qr.y - GEOMETRY.qr.h / 2, w: 150, h: GEOMETRY.qr.h };
@@ -795,7 +806,8 @@ const GRID = {
 const GRID_COLOR = "#e02020";
 const SAFE_COLOR = "#9b30ff";
 const CUT_COLOR = "#585858";
-const OBSTACLE_RADIUS = 25;
+// 边序号与 app/planner.py 的 _build_graph 同序 push（设计声明"逐位一致"）⇒
+// 桥 /plan 回的 cut_edges（边下标）可直接用于画面，不需要前端重新解算。
 const GRID_EDGES = (() => {
   const out = [];
   for (let j = 0; j < GRID.n; j++) {
@@ -810,194 +822,382 @@ const GRID_EDGES = (() => {
   }
   return out;
 })();
-const GRID_ADJ = new Map();
-for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) GRID_ADJ.set(i + "," + j, []);
-GRID_EDGES.forEach((e, idx) => {
-  GRID_ADJ.get(e.i1 + "," + e.j1).push([e.i2 + "," + e.j2, idx]);
-  GRID_ADJ.get(e.i2 + "," + e.j2).push([e.i1 + "," + e.j1, idx]);
-});
-const OBSTACLE_FORBIDDEN = [
-  ...GEOMETRY.blocks, GEOMETRY.temporary, GEOMETRY.rough, ...GEOMETRY.starts, RAW_ZONE, QR_ZONE,
-];
-const TASK_NEED = ["4,2", "2,0", "2,4", "0,2"];
 const TASK_SEQUENCE = ["4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2"];
 const NODE_NAME = {
   "4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
   "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区",
 };
-const EDGE_MM = 425;
-const DOCK = {
-  "4,0": { x: 2250, y: 150, heading: 180 },
-  "4,4": { x: 2250, y: 2250, heading: 180 },
-};
-const ROUTE_SPEED = 1000;  // 平移速度 mm/s（2026-09-30 提速 2×，原 500；实车 move 带此 speed，预演同速）
+// 平移速度 mm/s（2026-09-30 提速 2×，原 500）。**真值一律以桥返回的 steps[].speed 为准**：
+// 前端只显示与预演，不自己定速度（设计 §5.4-B 的 D5）。
+const ROUTE_SPEED = 1000;
 const TURN_SPEED_SIM = 180; // 预演转向速度 °/s（仅本地动画，不影响实车）
-// 行进朝向（场地系视觉角：0 右/东、90 下/南、180 左/西、270 上/北）——走短边到达。
-function headingOf(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  if (Math.abs(dx) >= Math.abs(dy)) return dx >= 0 ? 0 : 180;
-  return dy >= 0 ? 90 : 270;
-}
 function turnPlan(from, to) {
   const diff = ((to - from) % 360 + 360) % 360;
   const cw = diff <= 180;
   return { total: cw ? diff : 360 - diff, dir: cw ? 1 : -1 };
 }
 
-let obstacles = [];
-let blockedNodes = new Set();
-let cutEdges = new Set();
-let startChoice = "4,0";
-let route = [];
-let routeStart = null;
-let routeMarks = new Map();   // 路线下标 → 任务点名（前 7 个任务点，不含"回起点"）
-let exec = null;              // buildExec() 结果（points/legs/whole/dock）
-let execCursor = 0;           // 逐段下发进度
-let dispatching = false;      // 实车下发进行中（禁重复点）
-let ghost = null;             // 本地模拟预演车 {x,y,heading,active,seg,p,last}
+// ══════════════ 真实运行状态判定：RunState（设计 §2 / 附录 A）══════════════
+// 常量（设计 §2.2：全部集中在这里，改阈值只改这一处）
+const ZONES = {
+  1: { key: "4,0", x: 2250, y: 150,  heading: 180 },
+  2: { key: "4,4", x: 2250, y: 2250, heading: 180 },
+};
+const ZONE_HIT_MM   = 300;   // 车心落在区中心 300mm 内才算"在该区"（区本身 300×300）
+const ZONE_HYST_MM  = 150;   // 已锁定某区后，解除锁定要偏出 300+150=450mm
+const ZONE_GOOD_MM  = 150;   // ≤150mm 记"精确"（confidence high）
+const ZONE_MID_Y    = 1200;  // 两区 y 分界（两中心相距 2100mm，中分线余量最大）
+const YAW_TOL_DEG   = 30;    // 【保留】朝向四态量化容差；本版判定用 |yaw−期望|≤CALIB_TOL_DEG
+const CALIB_TOL_DEG = 1.0;   // 与 app/params.py CALIB_HEADING_TOL_DEG 对齐
+const BOOT_MUTE_S   = 15;    // 复位静默期：期间不认任何"已校准"（假绿防护第一道防线）
+const RADAR_TTL_S   = 3.0;   // 障碍批超过该年龄 → 不可用于规划（显示层另见 radarTrack）
+const OBST_HOLD_MS  = 1200;  // 显示保持窗（与 radarTrack / RADAR_HOLD_MS 同值）
+const OBST_MIN_W_MM = 60;    // 尺寸不可靠：画布上的最小可信边长（仅显示，不进几何）
+const EMERGENCY_MM  = 250;   // 发车前近距障碍应急（设计 §4.6，只在发车前生效）
+const REASON_ZH = {
+  DOCK_BLOCKED: "起点/出位被封",
+  TASK_NODE_BLOCKED: "必达任务点被封",
+  NO_PATH: "无可行路径",
+  CORRIDOR_BLOCKED: "走廊复核不通过（这条折线会撞）",
+  SENSOR_DEGRADED: "感知不可信（雷达/标定不满足）",
+};
+function reasonZh(r) { return r ? (REASON_ZH[r] || String(r)) : "无"; }
+function norm180(a) { return ((a + 180) % 360 + 360) % 360 - 180; }
+
+function zoneFromPose(x, y, prevId) {
+  const hits = [];
+  for (const id of [1, 2]) {
+    const z = ZONES[id];
+    const tol = (prevId === id) ? ZONE_HIT_MM + ZONE_HYST_MM : ZONE_HIT_MM;
+    const d = Math.hypot(x - z.x, y - z.y);
+    const half = (id === 1) ? (y <= ZONE_MID_Y) : (y > ZONE_MID_Y);
+    if (d <= tol && half) hits.push({ id: id, errMm: d });
+  }
+  if (hits.length === 1) return hits[0];
+  if (hits.length === 2) return { id: null, errMm: null, why: "两区判据同时命中（几何异常）" };
+  // 判不出时仍给"最近区距离"供面板提示怎么摆——这不是判定，只是提示
+  const d1 = Math.hypot(x - ZONES[1].x, y - ZONES[1].y);
+  const d2 = Math.hypot(x - ZONES[2].x, y - ZONES[2].y);
+  const near = d1 <= d2 ? { id: 1, d: d1 } : { id: 2, d: d2 };
+  return { id: null, errMm: null, nearest: near,
+           why: "车心不在任一启停区 ±" + ZONE_HIT_MM + "mm 内（最近为启停区" +
+                near.id + "，距离 " + Math.round(near.d) + "mm）" };
+}
+
+// evaluateRunState：(/status 快照, 上一次 RunState, 浏览器时刻, 预填的雷达块) → RunState。
+// 纯函数、无副作用：不读 car、不读按钮、不读地图上小车图标、不下发任何命令。
+// 【用户裁决 K7】**不加"标定新鲜度"**门槛：只保持 |yaw−期望|≤1° + 位置在区内；
+// 新鲜度靠赛前必做一次带航向重标定的流程保证（接受"长时间停放后判不在区内"的安全侧失败）。
+function evaluateRunState(status, prev, nowMs, radarBlock) {
+  const rs = {
+    tsMs: nowMs, ageMs: 0, connected: false, frozenMs: 0,
+    link: { frameAgeS: null, maintenance: false },
+    pose: { x: null, y: null, headingDeg: null, moving: false },
+    calib: {}, zone: { id: null, errMm: null, radiusRuleMm: ZONE_HIT_MM, confidence: "none", reason: "" },
+    radar: radarBlock || { hasBatch: false, batchAgeS: null, statCalibrated: false,
+                           freshEnough: false, points: null, rejected: null, kept: null,
+                           clusters: null, planItems: [], displayItems: [],
+                           nearEmergency: false },
+    gates: { linkOk: false, poseOk: false, zoneOk: false, radarOk: false, bootOk: false },
+    blockers: [], executable: false,
+  };
+  if (!status || typeof status !== "object") {
+    rs.blockers.push("拿不到 /status（轮询失败）");
+    rs.zone.reason = "未连接";
+    return rs;
+  }
+  const prevCalib = (prev && prev.calib) || {};
+  const prevZone = (prev && prev.zone) || {};
+
+  // ── G1 链路 ──
+  const maint = !!(status.serial && status.serial.maintenance);
+  const frameAge = (status.serial && status.serial.frame_age_s != null)
+    ? status.serial.frame_age_s : null;
+  rs.link = { frameAgeS: frameAge, maintenance: maint };
+  rs.connected = !!status.connected;
+  rs.gates.linkOk = rs.connected && !maint;
+  if (maint) rs.blockers.push("桥正在烧录 ESP32（串口已让出给 esptool）");
+  else if (!rs.connected) rs.blockers.push("未连接/状态帧停止" +
+    (frameAge == null ? "" : "（帧龄 " + frameAge.toFixed(1) + "s）"));
+
+  // ── G2/G5 位姿与复位闸门（假绿防护）──
+  const zidPrev = (prevZone.id != null) ? prevZone.id : 1;   // 只为取期望发车朝向（两区都是 180）
+  const yawExpected = ZONES[zidPrev].heading;
+  const yawNow = Number(status.heading_deg);
+  const yawErr = norm180(yawNow - yawExpected);
+  rs.pose = { x: status.x, y: status.y, headingDeg: yawNow, moving: !!status.moving };
+
+  const boot = status.boot || null;
+  const bootSeq = boot ? boot.seq : null;
+  const bootAgeS = (boot && boot.age_s != null) ? boot.age_s : null;   // 桥已算好（bridge.py:407）
+  const seqChanged = (bootSeq != null && prevCalib.bootSeq != null && bootSeq !== prevCalib.bootSeq);
+  const resetDetected = (seqChanged) ||
+                        (bootAgeS != null && bootAgeS <= BOOT_MUTE_S) ||
+                        !!(prevCalib.resetDetected && !prevCalib.cleared);
+  const inMute = (bootAgeS != null) ? (bootAgeS <= BOOT_MUTE_S)
+                                    : (seqChanged ? true : !!prevCalib.resetMuted);
+  const yawAnchored = Math.abs(yawErr) <= CALIB_TOL_DEG;
+  const plantedAfterReset = resetDetected && !inMute && !!status.calibrated && yawAnchored;
+  rs.calib = {
+    firmwareCalibrated: !!status.calibrated, yawExpected: yawExpected,
+    yawNow: yawNow, yawErrDeg: yawErr, yawAnchored: yawAnchored,
+    bootSeq: bootSeq, bootAgeS: bootAgeS, resetDetected: resetDetected,
+    resetMuted: inMute, plantedAfterReset: plantedAfterReset,
+    cleared: resetDetected && plantedAfterReset,          // 供下一帧判定用
+  };
+  rs.gates.bootOk = !resetDetected || plantedAfterReset;
+  rs.gates.poseOk = !!status.calibrated && yawAnchored;
+  if (!status.calibrated) rs.blockers.push("固件未标定（calibrated=false）");
+  else if (!yawAnchored) rs.blockers.push("yaw=" + yawNow.toFixed(2) +
+    "° 与发车朝向 " + yawExpected + "° 差 " + yawErr.toFixed(2) + "°：航向零点未重定义");
+  if (!rs.gates.bootOk) rs.blockers.push("检测到 ESP32 复位" +
+    (bootAgeS != null ? "（" + bootAgeS.toFixed(0) + "s 前）" : "") +
+    "：车位可能是默认播种的启停区1（错 2100mm），必须显式重播种");
+
+  // ── G3 发车区 ──
+  const z = zoneFromPose(status.x, status.y, prevZone.id);
+  rs.zone.reason = z.why || "";
+  if (z.id == null) {
+    rs.blockers.push("发车区未确认：" + z.why);
+  } else if (z.errMm > ZONE_HIT_MM) {          // 迟滞命中：锁定但必须摆回区内
+    rs.blockers.push("车心离启停区" + z.id + " 中心 " + Math.round(z.errMm) +
+                     "mm（需 ≤" + ZONE_HIT_MM + "mm，已是迟滞锁定）");
+  }
+  // 置信度按 §2.5（顺序不能换）：
+  //   1) zone 判不出 → none（绝不猜）；2) 链路/位姿/复位任一不过 → low（zone 仅供显示）；
+  //   3) 迟滞命中（errMm>300）→ low；4) errMm≤150 → high，≤300 → medium。
+  const hardGates = rs.gates.linkOk && rs.gates.poseOk && rs.gates.bootOk;
+  if (z.id != null) rs.zone.id = z.id;
+  if (z.id == null) { rs.zone.confidence = "none"; rs.zone.id = null; }
+  else if (!hardGates || z.errMm > ZONE_HIT_MM) rs.zone.confidence = "low";
+  else rs.zone.confidence = (z.errMm <= ZONE_GOOD_MM) ? "high" : "medium";
+  rs.zone.radiusRuleMm = (z.errMm != null && z.errMm > ZONE_HIT_MM)
+    ? (ZONE_HIT_MM + ZONE_HYST_MM) : ZONE_HIT_MM;
+  const hardOk = hardGates && z.id != null && z.errMm <= ZONE_HIT_MM;
+  rs.gates.zoneOk = hardOk;
+
+  // ── G4 雷达（缺数据不阻断真实运行，只标黄；设计 §10-D3 推荐）──
+  rs.gates.radarOk = !!(rs.radar.hasBatch && rs.radar.statCalibrated && rs.radar.freshEnough);
+  if (!rs.gates.radarOk) rs.blockers.push("雷达数据不可用（本次规划只用静态场地几何）");
+  if (rs.radar.nearEmergency) rs.blockers.push("近距障碍（≤" + EMERGENCY_MM + "mm），请勿发车");
+
+  rs.executable = hardOk && rs.zone.confidence !== "none" && !rs.radar.nearEmergency;
+  return rs;
+}
+
+// ── 雷达：规划集（当圈、判定有效）与显示集（叠加 1.2s 保持）分开（设计 §4.2）──
+// 说明：**前端不参与规划**，planItems 只用于面板计数与"发车前近距障碍"判据；
+// 【用户裁决 K6】"障碍消失不移除（只增不减）"由桥内规划集实现（PLANNER_CLEAR_BATCHES=0），
+// 前端显示集仍按设计 §4.2 只保持 OBST_HOLD_MS=1.2s。
+function pickPlanItems(batch, stat, ageS) {
+  if (!stat || !stat.calibrated) return [];
+  if (!(typeof ageS === "number" && ageS <= RADAR_TTL_S)) return [];
+  return batch.slice();
+}
+function buildRadarBlock(rad, batchRaw, now) {
+  if (!rad) {
+    return { hasBatch: false, batchAgeS: null, statCalibrated: false, freshEnough: false,
+             points: null, rejected: null, kept: null, clusters: null,
+             planItems: [], displayItems: [], nearEmergency: false };
+  }
+  const st = rad.stat || null;
+  const age = (typeof rad.age_s === "number") ? rad.age_s : null;
+  const planItems = pickPlanItems(batchRaw || [], st, age);
+  return {
+    hasBatch: true,
+    batchAgeS: age,
+    statCalibrated: !!(st && st.calibrated),
+    freshEnough: age != null && age <= RADAR_TTL_S,
+    points: st ? st.points : null,
+    rejected: st ? st.rejected : null,
+    kept: st ? st.kept : null,
+    clusters: st ? st.clusters : null,
+    planItems: planItems,                 // 当圈、判定有效（confirmed 优先；不参与规划）
+    displayItems: rad.obstacles || [],   // 当圈 ∪ 1.2s 保持（带 stale 标记，只给画布）
+    // 应急规则（§4.6）只在"当圈且 confirmed"里找，且只在发车前生效
+    nearEmergency: planItems.some((o) => o.confirmed && o.dist <= EMERGENCY_MM),
+  };
+}
+
+// ══════════════ 状态与渲染 ══════════════
+let runState = null;         // 最近一次的 RunState（纯函数产物）
+let curPlan = null;          // 桥 GET /plan、POST /plan/eval 返回的计划（唯一计划来源）
+let planBlockedNodes = new Set();   // 桥回的封点（"i,j"），只用于画面
+let planCutEdges = new Set();       // 桥回的断路（边下标），只用于画面
+let planRouteNodes = [];             // 桥回的路由节点键（画蓝线用）
+let ghost = null;            // 本地模拟预演车 {x,y,heading,active,steps,i,p,...}
 let showPlan = true;
+let dispatching = false;     // 真实运行 /run 在飞（禁重复点；急停仍可点）
+let runStartedAt = 0;
+let lastOkMs = -1e9;   // 最近一次成功拿到 /status 的 performance.now()
+let curPlanAt = 0;           // 最近一次成功拿到 /plan 的时刻（>3s 未刷新 → 禁止真实运行）
+let planBusy = false;
 
 function nodeXY(key) { const [i, j] = key.split(",").map(Number); return GRID.xy(i, j); }
-function zoneOf(startKey) { return startKey === "4,4" ? 2 : 1; }
-
-function randomObstaclePosition() {
-  for (let guard = 0; guard < 2000; guard++) {
-    const x = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
-    const y = OBSTACLE_RADIUS + Math.random() * (FIELD - 2 * OBSTACLE_RADIUS);
-    const bad = OBSTACLE_FORBIDDEN.some((r) =>
-      x > r.x - OBSTACLE_RADIUS && x < r.x + r.w + OBSTACLE_RADIUS &&
-      y > r.y - OBSTACLE_RADIUS && y < r.y + r.h + OBSTACLE_RADIUS) || blocksSafePoint(x, y);
-    if (!bad) return { x, y };
-  }
-  return { x: 1200, y: 1200 };
+function setPlanMsg(t) { document.getElementById("planMsg").textContent = t; }
+function setBadge(el, cls, text) { el.className = "badge" + (cls ? " " + cls : ""); el.textContent = text; }
+function showWire(obj) {
+  document.getElementById("wirePreview").textContent = obj ? JSON.stringify(obj, null, 2) : "--";
 }
-function blocksSafePoint(x, y) {
-  const hx = CAR_CLEAR.halfX, hy = CAR_CLEAR.halfY, r = OBSTACLE_RADIUS;
-  for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) {
-    if (!GRID.safe(i, j)) continue;
-    const p = GRID.xy(i, j);
-    const dx = Math.max(Math.abs(x - p.x) - hx, 0), dy = Math.max(Math.abs(y - p.y) - hy, 0);
-    if (dx * dx + dy * dy <= r * r) return true;
-  }
-  return false;
+// 将要下发的 JSON：**模拟与真实共用这一份构造**（保证逐字节一致）
+function previewBody(p, zoneId) {
+  return { zone: zoneId, steps: p.steps, reset: true, plan_id: p.plan_id };
 }
-function taskFeasible() {
-  if (blockedNodes.has(startChoice)) return false;
-  const seen = new Set([startChoice]), queue = [startChoice];
-  while (queue.length) {
-    const u = queue.pop();
-    for (const [v, idx] of GRID_ADJ.get(u)) {
-      if (blockedNodes.has(v) || cutEdges.has(idx) || seen.has(v)) continue;
-      seen.add(v); queue.push(v);
-    }
-  }
-  return TASK_NEED.every((n) => seen.has(n));
+function planMoveSpeed(p) {
+  const mv = (p.steps || []).find((s) => s && s.move);
+  return (mv && mv.speed) ? mv.speed : ROUTE_SPEED;
 }
-function computeObstacleEffect() {
-  blockedNodes = new Set(); cutEdges = new Set();
-  const hx = CAR_CLEAR.halfX, hy = CAR_CLEAR.halfY, r = OBSTACLE_RADIUS;
-  for (let j = 0; j < GRID.n; j++) for (let i = 0; i < GRID.n; i++) {
-    if (GRID.blocked(i, j)) continue;
-    const p = GRID.xy(i, j);
-    for (const o of obstacles) {
-      const dx = Math.max(Math.abs(o.x - p.x) - hx, 0), dy = Math.max(Math.abs(o.y - p.y) - hy, 0);
-      if (dx * dx + dy * dy <= r * r) { blockedNodes.add(i + "," + j); break; }
-    }
-  }
-  GRID_EDGES.forEach((e, idx) => {
-    const horiz = e.a.y === e.b.y;
-    const lo = horiz ? Math.min(e.a.x, e.b.x) : Math.min(e.a.y, e.b.y);
-    const hi = horiz ? Math.max(e.a.x, e.b.x) : Math.max(e.a.y, e.b.y);
-    const line = horiz ? e.a.y : e.a.x;
-    for (const o of obstacles) {
-      const along = horiz ? o.x : o.y;
-      const perp = Math.abs((horiz ? o.y : o.x) - line);
-      if (perp <= hy + r && along >= lo - hx - r && along <= hi + hx + r) { cutEdges.add(idx); break; }
-    }
-  });
-}
-function shortestPath(from, to) {
-  const prev = new Map([[from, null]]), queue = [from];
-  while (queue.length) {
-    const u = queue.shift();
-    if (u === to) break;
-    for (const [v, idx] of GRID_ADJ.get(u)) {
-      if (prev.has(v) || blockedNodes.has(v) || cutEdges.has(idx)) continue;
-      prev.set(v, u); queue.push(v);
-    }
-  }
-  if (!prev.has(to)) return null;
-  const path = [];
-  for (let cur = to; cur !== null; cur = prev.get(cur)) path.unshift(cur);
-  return path;
-}
-function planRoute() {
-  route = []; routeStart = null; routeMarks = new Map();
-  if (blockedNodes.has(startChoice)) return;
-  const targets = [startChoice, ...TASK_SEQUENCE, startChoice];
-  const full = [startChoice];
-  for (let k = 1; k < targets.length; k++) {
-    const leg = shortestPath(full[full.length - 1], targets[k]);
-    if (!leg) return;
-    for (let m = 1; m < leg.length; m++) full.push(leg[m]);
-    if (k < targets.length - 1) routeMarks.set(full.length - 1, NODE_NAME[targets[k]]);
-  }
-  route = full; routeStart = startChoice;
-}
-function routeText() {
-  if (!route.length) return "路径：无可行路径（必达点被切断）";
-  const seq = [routeStart, ...TASK_SEQUENCE, routeStart].map((k) => NODE_NAME[k] || k);
-  const steps = route.length - 1;
-  return "路径：" + seq.join("→") + "　" + steps + " 步 ≈ " + (steps * EDGE_MM / 1000).toFixed(2) + " m";
-}
-// 执行/预演点：起点 dock → L 形入位角 → 各位点 → L 形出位角 → dock。
-// 每个任务点标 mark，据此切成 8 段（7 个任务点 + 回启停区）。
-function buildExec() {
-  if (!route.length || !routeStart) return null;
-  const dock = DOCK[routeStart];
-  const inner = route.map(nodeXY);
-  // 原始点：dock → L 形入位角 → 各位点(带任务标记) → L 形出位角 → dock(回启停区)
-  const raw = [{ x: dock.x, y: dock.y, mark: null }];
-  raw.push({ x: inner[0].x, y: dock.y, mark: null });
-  inner.forEach((p, r) => raw.push({ x: p.x, y: p.y, mark: routeMarks.get(r) || null }));
-  raw.push({ x: inner[inner.length - 1].x, y: dock.y, mark: null });
-  raw.push({ x: dock.x, y: dock.y, mark: "回启停区" });
-  // 去重相邻重复点
-  const clean = [];
-  for (const p of raw) {
-    const last = clean[clean.length - 1];
-    if (last && last.x === p.x && last.y === p.y) { if (p.mark) last.mark = p.mark; continue; }
-    clean.push({ ...p });
-  }
-  // 合并共线段：只保留【拐角 + 任务点】，直线中途的位点丢掉 → 一步位移到拐角
-  const merged = [clean[0]];
-  for (let i = 1; i < clean.length - 1; i++) {
-    const prev = merged[merged.length - 1], b = clean[i], c = clean[i + 1];
-    if (!b.mark && headingOf(prev, b) === headingOf(b, c)) continue; // 共线且非任务点 → 略过
-    merged.push(b);
-  }
-  merged.push(clean[clean.length - 1]);
-  // 展开成动作：每改一次朝向插一个 turn，再 move 到拐角；最后转回停车朝向
-  const steps = [];
-  let heading = dock.heading;
-  for (let i = 1; i < merged.length; i++) {
-    const a = merged[i - 1], b = merged[i];
-    const h = headingOf(a, b);
-    if (h !== heading) { steps.push({ type: "turn", to: h }); heading = h; }
-    steps.push({ type: "move", x: b.x, y: b.y, mark: b.mark || null });
-  }
-  if (heading !== dock.heading) steps.push({ type: "turn", to: dock.heading });
-  // 按"到达任务点的 move"切段；末尾的收尾转向并入最后一段
-  const legs = [];
-  let cur = [];
-  for (const s of steps) {
-    cur.push(s);
-    if (s.type === "move" && s.mark) { legs.push({ label: s.mark, steps: cur }); cur = []; }
-  }
-  if (cur.length) { if (legs.length) legs[legs.length - 1].steps.push(...cur); else legs.push({ label: "?", steps: cur }); }
-  return { steps, legs, dock };
+function applyPlanToMap(p) {
+  const inp = (p && p.inputs) || {};
+  planBlockedNodes = new Set(inp.blocked_nodes || []);
+  planCutEdges = new Set(inp.cut_edges || []);
+  planRouteNodes = inp.route || [];
 }
 
+// renderRunState：把 RunState + 最新计划渲染到面板（设计 §5.5 / §6.1 / §6.3）
+function renderRunState(rs) {
+  if (!rs) return;
+  const elLink = document.getElementById("rsLink");
+  const elPose = document.getElementById("rsPose");
+  const elRadar = document.getElementById("rsRadar");
+  const elZone = document.getElementById("zoneInfo");
+  const elSrc = document.getElementById("srcInfo");
+  const elRoute = document.getElementById("routeInfo");
+  const elWarn = document.getElementById("planWarn");
+  const elHint = document.getElementById("runHint");
+  const btnReal = document.getElementById("runRealBtn");
+  const btnSim = document.getElementById("simBtn");
+
+  // 链路徽标
+  if (rs.link.maintenance) setBadge(elLink, "warn", "桥维护中（烧录）");
+  else if (!rs.connected) {
+    const fz = rs.frozenMs > 900 ? "（已冻结 " + (rs.frozenMs / 1000).toFixed(1) + "s）" : "";
+    setBadge(elLink, "err", "链路 未连接" + fz);
+  } else if (rs.link.frameAgeS != null && rs.link.frameAgeS > 0.5) {
+    setBadge(elLink, "warn", "链路 帧龄 " + rs.link.frameAgeS.toFixed(1) + "s");
+  } else {
+    setBadge(elLink, "ok", "链路 OK" +
+      (rs.link.frameAgeS != null ? "（帧龄 " + rs.link.frameAgeS.toFixed(1) + "s）" : ""));
+  }
+  // 位姿徽标（禁止单独用 calibrated 渲染绿标）
+  if (!rs.calib.firmwareCalibrated) setBadge(elPose, "err", "位姿 未标定");
+  else if (!rs.gates.bootOk) setBadge(elPose, "err", "位姿 复位后疑似假绿" +
+    (rs.calib.bootAgeS != null ? "（" + rs.calib.bootAgeS.toFixed(0) + "s）" : ""));
+  else if (!rs.calib.yawAnchored) setBadge(elPose, "err", "位姿 yaw=" +
+    Number(rs.calib.yawNow).toFixed(1) + "°（偏 " + Math.abs(rs.calib.yawErrDeg).toFixed(1) + "°）");
+  else if (!rs.gates.linkOk) setBadge(elPose, "err", "位姿 --（冻结态不授权）");
+  else setBadge(elPose, "ok", "位姿 已标定 yaw=" + Number(rs.calib.yawNow).toFixed(1) + "°");
+  // 雷达徽标
+  const nObst = rs.radar.planItems.length;
+  if (!rs.radar.hasBatch) setBadge(elRadar, "err", "雷达 无数据（RADAR_OBST_EN=0 / 雷达未接 / 未标定）");
+  else if (!rs.radar.statCalibrated) setBadge(elRadar, "warn", "雷达未标定：障碍不可用");
+  else if (!rs.radar.freshEnough) setBadge(elRadar, "warn", "雷达数据过期 " +
+    (rs.radar.batchAgeS != null ? rs.radar.batchAgeS.toFixed(1) + "s" : "--"));
+  else setBadge(elRadar, "ok", "雷达 " + nObst + " 个障碍（" +
+    (rs.radar.batchAgeS != null ? rs.radar.batchAgeS.toFixed(2) + "s" : "--") + "）");
+
+  // 发车区（自动判定，绝不猜；判不出给可执行提示）
+  if (rs.zone.id == null) {
+    elZone.style.color = "#ff6b6b";
+    elZone.textContent = "发车区 未确认：" + (rs.zone.reason || (rs.blockers[0] || "数据不足")) +
+      "　请读 /status 的 x/y 并与车实际位置核对后摆正";
+  } else if (rs.zone.confidence === "low") {
+    elZone.style.color = "#e9b922";
+    elZone.textContent = "发车区：启停区" + rs.zone.id + " 待确认：" +
+      (rs.blockers[0] || "闸门未过，仅供显示，不授权发车");
+  } else if (rs.zone.confidence === "medium") {
+    elZone.style.color = "#e9b922";
+    elZone.textContent = "发车区：启停区" + rs.zone.id + "（偏差 " +
+      Math.round(rs.zone.errMm) + "mm，摆正些更稳）· 自动判定";
+  } else {
+    elZone.style.color = "#4cd964";
+    elZone.textContent = "发车区：启停区" + rs.zone.id + "（偏差 " +
+      Math.round(rs.zone.errMm) + "mm）· 自动判定";
+  }
+
+  // 障碍来源（真实雷达 vs 静态场地几何，分开计数）
+  const disp = rs.radar.displayItems || [];
+  const conf = disp.filter((o) => o.confirmed && !o.stale).length;
+  const stale = disp.filter((o) => o.stale).length;
+  const staticN = (curPlan && curPlan.inputs && curPlan.inputs.static_blocks_used != null)
+    ? curPlan.inputs.static_blocks_used : PLAN_OBSTACLES.length;
+  elSrc.style.color = rs.radar.nearEmergency ? "#ff6b6b" : "#aeb3b8";
+  elSrc.textContent = rs.radar.hasBatch
+    ? "真实障碍 " + disp.length + "（确认 " + conf + " / 保持 " + stale + "）· 静态几何 " + staticN +
+      " · 封点 " + planBlockedNodes.size + " / 断路 " + planCutEdges.size
+    : "障碍：--（无雷达数据）· 静态几何 " + staticN;
+
+  // 路径（来自桥 /plan，前端不复刻）
+  if (!curPlan) {
+    elRoute.textContent = "路径：--（暂无计划，等 GET /plan）";
+  } else if (!curPlan.feasible || !(curPlan.steps || []).length) {
+    elRoute.textContent = "路径：不可行 —— " + reasonZh(curPlan.reason);
+  } else {
+    // 途经点用**桥给的 legs 标签**（= 真正的任务顺序），不用"路由里路过了哪些任务点"
+    // —— 后者会把沿途借道的节点也算成任务点（例如回程借道暂存区）。
+    const names = (curPlan.legs || []).map((l) => l.label).filter(Boolean);
+    let dist = 0, cx = null, cy = null;
+    for (const s of curPlan.steps) {
+      if (!s.move) continue;
+      if (cx != null) dist += Math.hypot(s.move[0] - cx, s.move[1] - cy);
+      cx = s.move[0]; cy = s.move[1];
+    }
+    elRoute.textContent = "路径：" + curPlan.steps.length + " 步 ≈ " + (dist / 1000).toFixed(2) +
+      " m · 速度 " + planMoveSpeed(curPlan) + " mm/s · 途经 " + names.join("→");
+  }
+
+  // 黄字警告（雷达降级 / 复位静默 / 运行中无保护）
+  const warns = [];
+  if (!rs.gates.radarOk) warns.push("雷达数据不可用：本次规划只用静态场地几何（不代表现场没有障碍）");
+  if (!rs.gates.bootOk) warns.push("ESP32 复位静默期内：坐标疑似假绿，先做一次带航向重播种");
+  if (rs.radar.nearEmergency) warns.push("近距障碍 ≤" + EMERGENCY_MM + "mm，请勿发车");
+  if (rs.executable) warns.push("注意：运行中没有自动刹停（固件 NAV 不看雷达），只有发车前这道检查");
+  elWarn.style.display = warns.length ? "" : "none";
+  elWarn.textContent = warns.join("　｜　");
+
+  // 按钮（§6.1 启用矩阵）
+  const planZone = (curPlan && curPlan.inputs) ? curPlan.inputs.zone : null;
+  const zoneMismatch = (planZone != null && rs.zone.id != null && planZone !== rs.zone.id);
+  const frozenOk = rs.frozenMs <= 2000;
+  const planOk = !!(curPlan && curPlan.feasible && (curPlan.steps || []).length);
+  const planAgeS = (performance.now() - curPlanAt) / 1000;
+  const planFresh = planOk && planAgeS <= 3;      // GET /plan 每 1s 刷新；3s 没成功就不发车
+  const canReal = rs.executable && !dispatching && frozenOk && planFresh && !zoneMismatch;
+  btnReal.disabled = !canReal;
+  btnSim.disabled = dispatching;
+  btnReal.title = canReal
+    ? "POST /run（zone=" + rs.zone.id + "，带 plan_id 守卫，reset:true）"
+    : (dispatching ? "已有序列在执行中"
+       : (!frozenOk ? "状态快照冻结 " + (rs.frozenMs / 1000).toFixed(1) + "s"
+          : (zoneMismatch ? "桥算的计划属于启停区" + planZone + "，与判定区不符"
+             : (!planOk ? "没有可行计划（先看路径/雷达）"
+                : (!planFresh ? "计划已 " + planAgeS.toFixed(1) + "s 未刷新（GET /plan 未成功）"
+                   : (rs.blockers[0] || "闸门未过"))))));
+  document.getElementById("stopBtn").disabled = false;   // K1：任何时刻可用
+
+  // 人话提示
+  if (dispatching) {
+    elHint.textContent = "真实运行中…可点「急停」打断；运行中没有自动刹停";
+  } else if (rs.radar.nearEmergency) {
+    elHint.textContent = "近距障碍 " + Math.round((rs.radar.planItems.find(
+      (o) => o.confirmed && o.dist <= EMERGENCY_MM) || {}).dist || 0) + "mm，请勿发车";
+  } else if (!rs.executable) {
+    elHint.textContent = "真实运行已禁用：" + (rs.blockers[0] || "闸门未过");
+  } else if (!planOk) {
+    elHint.textContent = "真实运行已禁用：没有可行计划（" + reasonZh(curPlan && curPlan.reason) +
+      "）· 模拟运行随时可用（零动作）";
+  } else {
+    // 计划时效：GET /plan 每 1s 刷新，超过 3s 说明桥/网络不正常 → 不发车（只读闸门）
+    if (!planFresh) {
+      elHint.textContent = "真实运行已禁用：计划已 " + planAgeS.toFixed(1) + "s 未刷新（GET /plan 未成功）";
+    } else {
+      elHint.textContent = "可发车：启停区" + rs.zone.id + "（" + curPlan.steps.length +
+        " 步）· 模拟运行随时可用（零动作）";
+    }
+  }
+}
+
+// ══════════════ 绘图（只画真实数据）═════════════
 function drawGridNodes() {
   if (!showPlan) return;
   const n = GRID.n;
@@ -1006,7 +1206,7 @@ function drawGridNodes() {
   for (const cut of [false, true]) {
     ctx.beginPath();
     GRID_EDGES.forEach((e, idx) => {
-      if (cutEdges.has(idx) !== cut) return;
+      if (planCutEdges.has(idx) !== cut) return;
       ctx.moveTo(mapX(e.a.x), mapY(e.a.y)); ctx.lineTo(mapX(e.b.x), mapY(e.b.y));
     });
     ctx.strokeStyle = cut ? CUT_COLOR : GRID_COLOR;
@@ -1017,7 +1217,7 @@ function drawGridNodes() {
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     if (GRID.blocked(i, j)) continue;
     const p = GRID.xy(i, j), px = mapX(p.x), py = mapY(p.y);
-    const dead = blockedNodes.has(i + "," + j), safe = GRID.safe(i, j);
+    const dead = planBlockedNodes.has(i + "," + j), safe = GRID.safe(i, j);
     ctx.fillStyle = dead ? CUT_COLOR : GRID_COLOR;
     ctx.beginPath(); ctx.arc(px, py, safe ? 9.5 : 7, 0, Math.PI * 2); ctx.fill();
     if (safe) { ctx.strokeStyle = dead ? CUT_COLOR : SAFE_COLOR; ctx.lineWidth = 3; ctx.stroke(); }
@@ -1035,22 +1235,33 @@ function drawGridNodes() {
   }
   ctx.restore();
 }
+// 规划输入（桥实际用的几何）：点 + R_OBST 膨胀圈。**绝不拿雷达框 w/h 当几何**（设计 §4.3）。
 function drawObstacles() {
   if (!showPlan) return;
+  const inp = (curPlan && curPlan.inputs) || {};
+  const pts = (inp.obstacles_used || []).length
+    ? inp.obstacles_used.map((o) => ({ x: o.x, y: o.y, r: o.r_expand || inp.r_obst || 75 }))
+    : (runState && runState.radar ? runState.radar.planItems : []).map((o) => ({ x: o.x, y: o.y, r: 75 }));
+  if (!pts.length) return;
   ctx.save();
-  ctx.fillStyle = "#000";
-  for (const o of obstacles) {
-    ctx.beginPath(); ctx.arc(mapX(o.x), mapY(o.y), mmSize(OBSTACLE_RADIUS), 0, Math.PI * 2); ctx.fill();
+  for (const o of pts) {
+    ctx.fillStyle = "#000";
+    ctx.beginPath(); ctx.arc(mapX(o.x), mapY(o.y), mmSize(25), 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.arc(mapX(o.x), mapY(o.y), mmSize(o.r), 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
   }
   ctx.restore();
 }
 function drawRoute() {
-  if (!showPlan || route.length < 2) return;
+  if (!showPlan || planRouteNodes.length < 2) return;
   ctx.save();
   ctx.strokeStyle = "#0aa2ff";
   ctx.lineWidth = 5; ctx.lineJoin = "round"; ctx.lineCap = "round";
   ctx.beginPath();
-  route.forEach((key, k) => {
+  planRouteNodes.forEach((key, k) => {
     const p = nodeXY(key);
     if (k === 0) ctx.moveTo(mapX(p.x), mapY(p.y)); else ctx.lineTo(mapX(p.x), mapY(p.y));
   });
@@ -1077,15 +1288,38 @@ function drawGhost() {
   ctx.strokeRect(-length / 2, -width / 2, length, width);
   ctx.restore();
 }
+// 发车区判定描边（设计 §5.6）：绿=已判定且 confidence≥medium；黄=锁定但待确认；
+// 灰=另一个未启用区；红虚线+「?」=未判定（消除"车图标在这附近=系统知道我在哪个区"的错觉）。
+function drawZoneState() {
+  const zid = (runState && runState.zone) ? runState.zone.id : null;
+  const conf = (runState && runState.zone) ? runState.zone.confidence : "none";
+  for (const id of [1, 2]) {
+    const z = ZONES[id];
+    ctx.save();
+    // 画大一点（±210mm）才看得见：区本身 300×300 与车体等大，画在车下面会被完全遮住
+    ctx.lineWidth = 4;
+    if (zid === id && (conf === "high" || conf === "medium")) ctx.strokeStyle = "#1fbf4b";
+    else if (zid === id) ctx.strokeStyle = "#e9b922";
+    else if (zid === null) ctx.strokeStyle = "#e83120";
+    else ctx.strokeStyle = "rgba(120, 124, 130, 0.9)";
+    ctx.setLineDash(zid === null ? [8, 6] : []);
+    const half = 210;   // 比区大一圈（区 300×300 == 车体），边框才露得出来
+    ctx.strokeRect(mapX(z.x - half), mapY(z.y - half), mmSize(half * 2), mmSize(half * 2));
+    ctx.restore();
+  }
+  if (zid === null) drawBoxedText("发车区未确认 ?", 1200, 1200, { color: "#fff", background: "#c92a19" });
+}
 
-// 本地预演：消费 turn/move 动作序列（转向对准行进方向 → 直行到拐角），与实车一致
-function startSim() {
-  exec = buildExec(); execCursor = 0;
-  if (!exec || !exec.steps.length) { document.getElementById("planMsg").textContent = "无可行路径，先摆障碍/换发车区"; return; }
-  ghost = { x: exec.dock.x, y: exec.dock.y, heading: exec.dock.heading,
-            active: true, i: 0, p: 0, last: performance.now(), steps: exec.steps };
+// ── 本地预演：消费桥返回的 steps（与真实运行同一份），不动实车 ──
+function startSim(p) {
+  const startKey = (p.inputs && p.inputs.start_key) || ZONES[1].key;
+  // 起点 = 判定出的区中心（ZONES 是唯一真值源；原来那份 DOCK 表在建桥只读化时已删）
+  const zi = (p.inputs && p.inputs.zone === 2) || startKey === "4,4" ? 2 : 1;
+  const dock = ZONES[zi];
+  ghost = { x: dock.x, y: dock.y, heading: dock.heading,
+            active: true, steps: p.steps, i: 0, p: 0, last: performance.now() };
   document.getElementById("simBtn").textContent = "停止模拟";
-  document.getElementById("planMsg").textContent = "模拟运行中（本地预演，不动实车）…";
+  setPlanMsg("模拟运行中（POST /plan/eval 真数据、零动作；本地预演不动实车）…");
 }
 function stopSim() {
   ghost = null;
@@ -1097,127 +1331,186 @@ function advanceSim(now) {
   ghost.last = now;
   while (budget > 0 && ghost.i < ghost.steps.length) {
     const s = ghost.steps[ghost.i];
+    const isTurn = (s.turn !== undefined && s.turn !== null);
     if (ghost.p === 0) {
       ghost.fromX = ghost.x; ghost.fromY = ghost.y; ghost.fromH = ghost.heading;
-      if (s.type === "turn") { const tp = turnPlan(ghost.heading, s.to); ghost.total = tp.total; ghost.dir = tp.dir; }
-      else ghost.total = Math.hypot(s.x - ghost.x, s.y - ghost.y);
+      if (isTurn) { const tp = turnPlan(ghost.heading, s.turn); ghost.total = tp.total; ghost.dir = tp.dir; }
+      else { ghost.tx = s.move[0]; ghost.ty = s.move[1]; ghost.total = Math.hypot(ghost.tx - ghost.x, ghost.ty - ghost.y); }
     }
-    if (s.type === "turn") {
+    if (isTurn) {
       const remain = ghost.total - ghost.p, step = TURN_SPEED_SIM * budget;
-      if (step >= remain) { ghost.heading = s.to; ghost.i++; ghost.p = 0; budget -= remain / TURN_SPEED_SIM; }
+      if (step >= remain) { ghost.heading = s.turn; ghost.i++; ghost.p = 0; budget -= remain / TURN_SPEED_SIM; }
       else { ghost.p += step; ghost.heading = ((ghost.fromH + ghost.dir * ghost.p) % 360 + 360) % 360; budget = 0; }
     } else if (ghost.total <= 0) {
-      ghost.x = s.x; ghost.y = s.y; ghost.i++; ghost.p = 0;
+      ghost.x = ghost.tx; ghost.y = ghost.ty; ghost.i++; ghost.p = 0;
     } else {
-      const remain = ghost.total - ghost.p, step = ROUTE_SPEED * budget;
-      if (step >= remain) { ghost.x = s.x; ghost.y = s.y; ghost.i++; ghost.p = 0; budget -= remain / ROUTE_SPEED; }
-      else { ghost.p += step; const t = ghost.p / ghost.total; ghost.x = ghost.fromX + (s.x - ghost.fromX) * t; ghost.y = ghost.fromY + (s.y - ghost.fromY) * t; budget = 0; }
+      const spd = s.speed || ROUTE_SPEED;
+      const remain = ghost.total - ghost.p, step = spd * budget;
+      if (step >= remain) { ghost.x = ghost.tx; ghost.y = ghost.ty; ghost.i++; ghost.p = 0; budget -= remain / spd; }
+      else { ghost.p += step; const t = ghost.p / ghost.total;
+             ghost.x = ghost.fromX + (ghost.tx - ghost.fromX) * t;
+             ghost.y = ghost.fromY + (ghost.ty - ghost.fromY) * t; budget = 0; }
     }
   }
-  if (ghost.i >= ghost.steps.length) { stopSim(); document.getElementById("planMsg").textContent = "模拟运行结束"; }
+  if (ghost.i >= ghost.steps.length) { stopSim(); setPlanMsg("模拟运行结束（本地预演）"); }
 }
 
-// 障碍/发车区变化 → 重算 → 重规划 → 重建执行 → 刷读数
-function planRefresh() {
-  stopSim();
-  computeObstacleEffect();
-  planRoute();
-  exec = buildExec();
-  execCursor = 0;
-  document.getElementById("obsInfo").textContent =
-    "障碍 " + obstacles.length + " · 封点 " + blockedNodes.size + " · 断路 " + cutEdges.size;
-  document.getElementById("routeInfo").textContent = routeText();
-}
-function placeObstacles() {
-  const n = Number(document.getElementById("obsCount").value);
-  obstacles = [];
-  if (n > 0) {
-    for (let attempt = 0; attempt < 400; attempt++) {
-      obstacles = [];
-      for (let i = 0; i < n; i++) obstacles.push(randomObstaclePosition());
-      computeObstacleEffect();
-      if (taskFeasible()) break;
-    }
-  }
-  planRefresh();
-}
-
-// ── 下发到实车（会真的动）：策略 B turn(对准行进)+move(到拐角)，move 带 2× speed ──
-function toRunSteps(acts) {
-  return acts.map((s) => s.type === "turn"
-    ? { turn: s.to }
-    : { move: [Math.round(s.x), Math.round(s.y)], speed: ROUTE_SPEED });
-}
-async function runSteps(acts, withReset) {
-  const steps = toRunSteps(acts);
-  const body = withReset ? { zone: zoneOf(routeStart), steps } : { reset: false, steps };
-  const r = await fetch(API + "/run", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+// ══════════════ 取计划 / 触发（前端不发任何"自己算的"步骤）══════════════
+async function postJson(path, body) {
+  const r = await fetch(API + path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
   });
-  return { status: r.status, result: await r.json() };
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = null; }
+  return { status: r.status, data: data };
 }
-function planMsg(t) { document.getElementById("planMsg").textContent = t; }
-async function dispatchWhole() {
-  if (dispatching) return;
-  exec = buildExec();
-  if (!exec || !exec.steps.length) { planMsg("无可行路径"); return; }
-  const zone = zoneOf(routeStart);
-  if (!confirm("整条下发：实车从启停区" + zone + "（车头须朝西 180°）沿规划路径跑完整趟（转向对准行进方向，共 " +
-    exec.steps.length + " 步）。确认车已摆正、周围无人？")) return;
-  dispatching = true; planMsg("整条下发中…（一次 /run，实车运动，可点停止打断）");
+// 重新取计划（GET /plan，只读零动作）。计划变了才刷 wirePreview 并停掉旧预演。
+function replan(reason) {
+  if (dispatching || planBusy) return;
+  planBusy = true;
+  fetch(API + "/plan")
+    .then((r) => r.json())
+    .then((p) => {
+      if (!p || p.ok === false || p.plan_id === undefined) {
+        // 拿不到计划：保留上一次已显示的内容（不清空真实状态），但真实运行会被时效闸门挡下
+        const msg = (p && p.error) ? p.error : "响应异常";
+        setPlanMsg("拿不到计划：" + msg + "（真实运行已禁用，等 /plan 恢复）");
+        return;
+      }
+      const changed = !curPlan || curPlan.plan_id !== p.plan_id;
+      curPlan = p;
+      curPlanAt = performance.now();
+      applyPlanToMap(p);
+      if (changed) {
+        stopSim();
+        const zForWire = (runState && runState.zone.id) || (p.inputs && p.inputs.zone) || 1;
+        showWire(previewBody(p, zForWire));
+        setPlanMsg(!p.feasible
+          ? "计划不可行（" + reasonZh(p.reason) + "）：真实运行已禁用（用户裁决 K5：无解不允许强发）"
+          : (reason ? reason + " → " : "") + "计划已更新 plan_id=" + p.plan_id +
+            " · " + p.steps.length + " 步");
+      } else if (reason) {
+        setPlanMsg(reason + " → 计划未变 plan_id=" + p.plan_id);
+      }
+    })
+    .catch((e) => { setPlanMsg("GET /plan 失败：" + e + "（真实运行已禁用，等 /plan 恢复）"); })
+    .finally(() => { planBusy = false; });
+}
+
+// simBtn「模拟运行」：POST /plan/eval 拿计划（真数据、零动作）→ 本地播预演动画。
+// 说明：规划器在桥内（用户裁决 K4），所以"模拟运行"也需要桥在线；离线时不本地瞎算。
+async function simFromEval() {
+  if (dispatching) { setPlanMsg("真实运行在飞，模拟已禁用"); return; }
+  const rs = runState;
+  const zone = (rs && rs.zone.id != null) ? rs.zone.id : null;
+  if (zone == null) {
+    setPlanMsg("发车区未确认：起点由桥按最近启停区解析，本次只播路径形状，不代表实车状态");
+  }
   try {
-    const { status, result } = await runSteps(exec.steps, true);
-    planMsg(result.ok ? "整条完成：" + result.steps.length + " 步，用时 " + result.elapsed_s + "s"
-      : "中止：" + (result.error || ("HTTP " + status)));
-    execCursor = exec.legs.length;
-  } catch (e) { planMsg("下发失败：" + e); }
-  dispatching = false;
+    const { status, data } = await postJson("/plan/eval", zone == null ? {} : { zone: zone });
+    if (!data || data.ok === false) {
+      setPlanMsg("模拟失败：桥 /plan/eval " + (data && data.error ? data.error : "HTTP " + status) +
+        "（离线时无法预演：规划器在桥内）");
+      return;
+    }
+    curPlan = data;
+    curPlanAt = performance.now();
+    applyPlanToMap(data);
+    const zUsed = (data.inputs && data.inputs.zone) || zone || 1;
+    showWire(previewBody(data, zUsed));
+    if (data.feasible && (data.steps || []).length) {
+      startSim(data);
+      if (data.degraded) setPlanMsg("模拟运行中（桥标记 degraded：" + reasonZh(data.reason) + "）…");
+    } else {
+      setPlanMsg("模拟：计划不可行（" + reasonZh(data.reason) + "）——不播动画（K5：无解不发车）");
+    }
+  } catch (e) {
+    setPlanMsg("模拟失败：" + e + "（规划器在桥内，离线无法预演）");
+  }
 }
-async function dispatchNextLeg() {
-  if (dispatching) return;
-  exec = buildExec();
-  if (!exec || !exec.legs.length) { planMsg("无可行路径"); return; }
-  if (execCursor >= exec.legs.length) { planMsg("已到最后一段（回启停区）。重规划后可重新开始"); return; }
-  const leg = exec.legs[execCursor];
-  const withReset = execCursor === 0;
-  const zone = zoneOf(routeStart);
-  const tip = withReset
-    ? "第 1 段会先重置标定到启停区" + zone + "（车头须朝西 180°）再走到【" + leg.label + "】。"
-    : "续跑到【" + leg.label + "】（不重置，从当前位姿继续）。";
-  if (!confirm(tip + "共 " + leg.steps.length + " 步（含转向）。确认？")) return;
-  dispatching = true; planMsg("下发第 " + (execCursor + 1) + "/" + exec.legs.length + " 段【" + leg.label + "】…");
+
+// runRealBtn「真实运行」：闸门不过就不发请求（设计 §2.6 / §5.4-B）。
+async function dispatchReal() {
+  if (dispatching) { setPlanMsg("已有序列在执行中（并发 /run 会被桥 409 拒绝）"); return; }
+  const rs = runState;
+  if (!rs) { setPlanMsg("没有状态快照：不发请求"); return; }
+  if (rs.zone.id == null) {
+    setPlanMsg("发车区未确认（" + (rs.zone.reason || "数据不足") + "）：不发请求");
+    return;
+  }
+  if (!rs.executable) { setPlanMsg("闸门未过，不发请求：" + (rs.blockers[0] || "")); return; }
+  if (rs.radar.nearEmergency) { setPlanMsg("近距障碍（≤" + EMERGENCY_MM + "mm），不发请求"); return; }
+  if (performance.now() - lastOkMs > 2000) { setPlanMsg("状态快照冻结，不发请求"); return; }
+  if (!curPlan || !curPlan.feasible || !(curPlan.steps || []).length) {
+    setPlanMsg("没有可行计划，不发请求"); return;
+  }
+  if (performance.now() - curPlanAt > 3000) {
+    setPlanMsg("计划超过 3s 未刷新（GET /plan 未成功），不发请求"); return;
+  }
+  const planZone = (curPlan.inputs && curPlan.inputs.zone != null) ? curPlan.inputs.zone : null;
+  if (planZone != null && planZone !== rs.zone.id) {
+    setPlanMsg("桥算的计划属于启停区" + planZone + "，与判定的启停区" + rs.zone.id +
+      "不符：不发请求（等 /plan 追上真实状态）");
+    return;
+  }
+  const tip = "真实运行：POST /run 驱动实车\n" +
+    "发车区 " + rs.zone.id + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
+      (rs.zone.confidence === "medium" ? "，偏差偏大，建议先摆正" : "") + "）\n" +
+    "步数 " + curPlan.steps.length + " · 平移速度 " + planMoveSpeed(curPlan) +
+      " mm/s · reset:true（入口带航向重置到启停区中心）\n" +
+    "plan_id " + curPlan.plan_id + "\n" +
+    "运行中没有自动刹停，任何时刻可点「急停」。确认车已摆正、周围无人？";
+  if (!confirm(tip)) { setPlanMsg("已取消（未发任何请求）"); return; }
+  const body = previewBody(curPlan, rs.zone.id);
+  dispatching = true;
+  runStartedAt = performance.now();
+  setPlanMsg("真实运行中（POST /run 在飞，可点「急停」打断）…");
   try {
-    const { status, result } = await runSteps(leg.steps, withReset);
-    if (result.ok) { execCursor++; planMsg("到达【" + leg.label + "】（" + execCursor + "/" + exec.legs.length + " 段），用时 " + result.elapsed_s + "s"); }
-    else planMsg("第 " + (execCursor + 1) + " 段中止：" + (result.error || ("HTTP " + status)));
-  } catch (e) { planMsg("下发失败：" + e); }
+    const r = await fetch(API + "/run", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    let result = null;
+    try { result = await r.json(); } catch (e) { result = null; }
+    if (result && result.ok) {
+      setPlanMsg("真实运行完成：" + (result.steps || []).length + " 步，用时 " + result.elapsed_s + "s");
+    } else if (result && result.rejected_by) {
+      setPlanMsg("桥已拒绝（" + (result.error || ("HTTP " + r.status)) +
+        "）——没有下发任何命令，重取计划后再试");
+    } else if (result) {
+      setPlanMsg("中止（HTTP " + r.status + "）：" + (result.error || "序列未完成") +
+        "。车可能仍在跑或已停，看地图上小车是否在动，必要时点「急停」");
+    } else {
+      setPlanMsg("响应不是 JSON（HTTP " + r.status + "）：无法确认结果——看地图上小车是否在动，必要时点「急停」");
+    }
+  } catch (e) {
+    setPlanMsg("请求异常：" + e + " —— 不要据此认为车停了；看地图上小车是否在动，必要时点「急停」");
+  }
   dispatching = false;
+  replan("运行结束");
 }
+
+// stopBtn「急停」（用户裁决 K1）：任何时刻可用，POST /stop。
 async function dispatchStop() {
+  setPlanMsg("已发送急停 POST /stop（车可能仍在滑行，看地图上小车是否在动）…");
   try {
-    await fetch(API + "/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    planMsg("已发送停止（POST /stop）");
-  } catch (e) { planMsg("停止失败：" + e); }
+    const { status, data } = await postJson("/stop", {});
+    setPlanMsg("急停：" + ((data && data.ok) ? "已下发（/stop ok）"
+      : "HTTP " + status + " " + ((data && data.error) || "无应答") + "（可直接 POST " + API + "/stop 兜底）"));
+  } catch (e) {
+    setPlanMsg("急停失败：" + e + "（可直接 POST " + API + "/stop 兜底）");
+  }
 }
 
 function planInit() {
-  document.getElementById("startZoneBtn").addEventListener("click", () => {
-    startChoice = startChoice === "4,0" ? "4,4" : "4,0";
-    document.getElementById("startZoneBtn").textContent = "发车区：" + NODE_NAME[startChoice];
-    if (obstacles.length && !taskFeasible()) { placeObstacles(); return; }
-    planRefresh();
+  document.getElementById("simBtn").addEventListener("click", () => {
+    if (ghost) { stopSim(); setPlanMsg("已停止模拟（只停本地动画，不是急停）"); return; }
+    simFromEval();
   });
-  document.getElementById("placeBtn").addEventListener("click", placeObstacles);
-  document.getElementById("obsCount").addEventListener("input", (e) => {
-    document.getElementById("obsCountText").textContent = e.target.value;
-    placeObstacles();
-  });
-  document.getElementById("simBtn").addEventListener("click", () => { if (ghost) stopSim(); else startSim(); });
-  document.getElementById("dispWholeBtn").addEventListener("click", dispatchWhole);
-  document.getElementById("dispLegBtn").addEventListener("click", dispatchNextLeg);
-  document.getElementById("dispStopBtn").addEventListener("click", dispatchStop);
+  document.getElementById("runRealBtn").addEventListener("click", dispatchReal);
+  document.getElementById("stopBtn").addEventListener("click", dispatchStop);
   document.getElementById("planToggle").addEventListener("change", (e) => { showPlan = e.target.checked; });
-  planRefresh();
+  replan("首次取计划");
 }
 
 function drawTarget() {
@@ -1320,6 +1613,9 @@ function draw(now) {
   drawGhost();
   drawRadar();
   drawCar();
+  // 发车区描边画在车之上：区尺寸=车体尺寸（300×300），画在车下面会被完全盖住
+  drawZoneState();
+  if (ghost) drawGhost();
   drawPointer();
   updateStatusText();
   requestAnimationFrame(draw);
@@ -1329,15 +1625,32 @@ async function pollStatus() {
   try {
     const response = await fetch(API + "/status");
     const status = await response.json();
+    const now = performance.now();
+    lastOkMs = now;
     car.connected = status.connected;
     car.moving = status.moving;
     car.lastArrived = status.last_arrived;
-    if (status.radar) {                    // 固件 0x2C/0x2D（场地系障碍物 + 统计）
-      status.radar.obstacles = mergeRadar(status.radar.obstacles || [], performance.now());
+    // 雷达：**规划集（当圈、判定有效）与显示集（叠加 1.2s 保持）分开**（设计 §4.2）。
+    // 注意顺序：先把当圈原始批次交给 buildRadarBlock，再做显示保持的合并，
+    // 否则"保持项"会被当成当圈数据混进 planItems。
+    const batchRaw = (status.radar && status.radar.obstacles) ? status.radar.obstacles.slice() : [];
+    const rdBlock = buildRadarBlock(status.radar, batchRaw, now);
+    if (status.radar) {
+      status.radar.obstacles = mergeRadar(batchRaw, now);   // 显示集（画布用）
       radar = status.radar;
     } else {
       radar = null;
     }
+    const prev = runState;
+    runState = evaluateRunState(status, prev, now, rdBlock);
+    // 冻结时长：evaluateRunState 是纯函数、拿不到"上一次成功时刻"，在这里补（设计 §2.3）
+    runState.frozenMs = Math.max(0, now - lastOkMs);
+    if (runState.frozenMs > 2000 && runState.executable) {
+      runState.executable = false;
+      runState.blockers.unshift("状态快照冻结 " + (runState.frozenMs / 1000).toFixed(1) + "s（不授权发车）");
+      runState.zone.confidence = "low";
+    }
+    renderRunState(runState);
     GS.live = status.gyro_scale || null;   // 固件 0x0B 回读真值
     gsRenderLive();
     if (overridePos) return; // 标定拖动中：位置/方向以本地为准
@@ -1346,7 +1659,18 @@ async function pollStatus() {
     car.rawHeading = status.heading_deg;
     car.heading = status.heading_deg + headingOffset;
   } catch (error) {
+    // 轮询失败：不能只置 connected=false —— RunState 要进入"冻结态"（设计 §6.2-1）
     car.connected = false;
+    const now = performance.now();
+    const prev = runState;
+    runState = evaluateRunState(null, prev, now, null);
+    runState.frozenMs = Math.max(0, now - lastOkMs);
+    runState.connected = false;
+    if (runState.frozenMs > 2000) {
+      runState.executable = false;
+      runState.blockers.unshift("状态快照冻结 " + (runState.frozenMs / 1000).toFixed(1) + "s（不授权发车）");
+    }
+    renderRunState(runState);
   }
 }
 
@@ -1771,7 +2095,10 @@ gsRenderLive();
 gsSyncZoneLabel();
 planInit();
 
+// 轮询：/status 500ms（设计 §1.1 现状），/plan 1000ms（只读零动作；比状态慢一档即可，
+// 计划的身份由 plan_id 决定，抖动已被桥量化到 25mm）。
 setInterval(pollStatus, 500);
+setInterval(() => replan(""), 1000);
 requestAnimationFrame(draw);
 pollStatus();
 </script>

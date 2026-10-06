@@ -55,8 +55,14 @@ class Bridge:
         self.gyro_scale = None   # 陀螺标度真值（固件 0x0B 回读，不是本地缓存）
         # 雷达障碍物（固件 0x2C/0x2D）：场地系换算与聚类都在 ESP32 做，
         # 桥只缓存"最近一批"结果；一条批次以 0x2D 统计帧收尾。
+        #
+        # ⚠ complete/batch_seq/truncated 三字段是**给避障用的**（2026-10-06 设计 §4.1）：
+        # 0x2C 是多帧，每收到一条就刷新快照（显示要即时）；但"这一批是否收全"只有
+        # 0x2D 到了才知道。避障若把半批次当全集，会把"还没上报的障碍"误判成
+        # "障碍消失了" ⇒ 必须靠 complete 判定，complete=false 时**不得**据此移除障碍。
         self.radar = None
         self._radar_batch = []
+        self._radar_batch_seq = 0      # 只在 0x2D 收尾时 +1（完整批次计数）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -264,7 +270,7 @@ class Bridge:
                 self.log("陀螺标度（固件真值）cw=%.4f ccw=%.4f coarse=%.4f"
                          % (r["cw"], r["ccw"], r["coarse"]))
             elif r["kind"] == "obstacle":
-                # idx==0 起新的一批；同时立刻发布（不依赖统计帧到达，抗丢帧/乱序）
+                # idx==0 起新的一批；同时立刻发布（显示要即时，不依赖统计帧到达）
                 if r["idx"] == 0 or self.radar is None:
                     self._radar_batch = []
                 if len(self._radar_batch) < 16:      # 一批最多 16 条（正常 ≤4）
@@ -272,16 +278,31 @@ class Bridge:
                         "idx": r["idx"], "x": r["x"], "y": r["y"],
                         "w": r["w"], "h": r["h"], "n": r["n"],
                         "dist": r["dist"], "confirmed": r["confirmed"]})
+                # complete=False：本批还没收尾，避障不得据此判定"障碍消失"
                 self.radar = {"obstacles": [dict(o) for o in self._radar_batch],
-                              "stat": (self.radar or {}).get("stat"), "at": now}
+                              "stat": (self.radar or {}).get("stat"),
+                              "complete": False,
+                              "batch_seq": self._radar_batch_seq,
+                              "obstacle_count": len(self._radar_batch),
+                              "truncated": None,
+                              "at": now}
             elif r["kind"] == "radar_stat":
                 # 统计帧 = 一批的收尾：带上雷达位姿与点云/剔除计数
+                self._radar_batch_seq += 1
+                ncls = r["clusters"]
+                # truncated：固件本圈簇数 > 实际上报条数（MAX_REPORT 截断 / 未达确认门槛）
+                # ⇒ 画面之外可能还有障碍，避障必须按"未知"处理（设计 §4.3，B §2.1）
+                truncated = bool(ncls > len(self._radar_batch))
                 self.radar = {"obstacles": [dict(o) for o in self._radar_batch],
                               "stat": {"radar_x": r["radar_x"], "radar_y": r["radar_y"],
                                        "blind_mm": r["blind_mm"],
                                        "points": r["points"], "rejected": r["rejected"],
-                                       "kept": r["kept"], "clusters": r["clusters"],
+                                       "kept": r["kept"], "clusters": ncls,
                                        "calibrated": r["calibrated"]},
+                              "complete": True,
+                              "batch_seq": self._radar_batch_seq,
+                              "obstacle_count": len(self._radar_batch),
+                              "truncated": truncated,
                               "at": now}
                 self._radar_batch = []
             elif r["kind"] == "boot":
@@ -289,6 +310,7 @@ class Bridge:
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
                 self._radar_batch = []
+                self._radar_batch_seq = 0
                 self.gyro_scale = None   # 复位后标度回编译期宏值：等 0x0B 回读再显示
                 self.log("ESP32 BOOT 事件 reason=%d seq=%d（需重新标定）"
                          % (r["reason"], r["seq"]))
@@ -374,7 +396,15 @@ class Bridge:
             if self.radar:
                 radar = {"obstacles": [dict(o) for o in self.radar["obstacles"]],
                          "stat": dict(self.radar["stat"]) if self.radar.get("stat") else None,
-                         "age_s": now - self.radar["at"]}
+                         "age_s": now - self.radar["at"],
+                         # 避障判据三字段（见 _on_report 注释）：complete=本批已收尾、
+                         # batch_seq=完整批次序号、truncated=可能有未上报障碍
+                         "complete": bool(self.radar.get("complete")),
+                         "batch_seq": self.radar.get("batch_seq", 0),
+                         "obstacle_count": self.radar.get("obstacle_count", 0),
+                         "truncated": self.radar.get("truncated")}
+            if boot:
+                boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
             raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
             raw_bytes = self.raw_bytes

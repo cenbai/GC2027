@@ -16,9 +16,15 @@
 重置的语义是"把车当前朝向定义为 heading"——摆错了就是定义错了。
 """
 
+import threading
 import time
 
 from . import params, protocol
+
+# 序列互斥锁：并发两路 /run 会让两串命令交错下发（车会收到矛盾的 MOVE/TURN）。
+# 语义：拿不到锁 → 抛 SeqError（HTTP 409），**不发任何命令**（A §11.6）。
+# 用非阻塞获取，绝不排队等待——排队等于让第二个请求在后台突然开始动。
+SEQ_LOCK = threading.Lock()
 
 
 class SeqError(Exception):
@@ -56,7 +62,31 @@ def _wait_arrival(bridge, since, timeout):
     return None
 
 
-def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True):
+def _preflight_guard(bridge, plan_id):
+    """真实运行前的 plan_id / 时效守卫（docs/避障与路径规划设计.md §4.4.3）。
+
+    - plan_id is None：**完全跳过**（兼容红线：script/*.py 裸发 steps 行为与今日一致）。
+    - 给了 plan_id：用当前快照重算计划 ID，不一致 → SeqError（HTTP 409），
+      **且在此之前不发任何串口命令**（防"拿旧计划发实车"）。
+    重算依赖 planner；planner 不可用（未部署）时保守拒绝，不静默放行。
+    """
+    if plan_id is None:
+        return
+    try:
+        from . import planner
+    except Exception as exc:
+        raise SeqError("带 plan_id 调用但规划器不可用：%s" % exc)
+    cur = planner.current_plan(bridge)
+    if cur is None:
+        raise SeqError("带 plan_id 调用但当前无法生成计划（雷达/标定/链路不满足）")
+    if cur.get("plan_id") != plan_id:
+        raise SeqError("plan_id 不匹配（拿旧计划发实车会被拒）：请求 %s，当前 %s，"
+                       "reason=%s" % (plan_id, cur.get("plan_id"), cur.get("reason")))
+    if not cur.get("feasible"):
+        raise SeqError("当前计划不可行（%s），拒绝下发" % cur.get("reason"))
+
+
+def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True, plan_id=None):
     """执行"（可选）重置 + 序列"。返回结果 dict（含 ok/每步记录）；参数错抛 SeqError。
 
     reset=True（默认，整条 / 逐段的第一段）：入口做 0x06 带航向重置（航向+odom），
@@ -67,6 +97,19 @@ def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True):
     """
     if not isinstance(steps, (list, tuple)) or not steps:
         raise SeqError('steps 必须是非空数组，如 [{"turn":90},{"move":[2250,550]}]')
+
+    # 并发守卫：同一时刻只允许一路序列（拿不到就拒绝，不排队）
+    if not SEQ_LOCK.acquire(blocking=False):
+        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+    try:
+        return _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id)
+    finally:
+        SEQ_LOCK.release()
+
+
+def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id):
+    # plan_id 守卫：**必须在重置/任何下发之前**（否则等于先动再校验）
+    _preflight_guard(bridge, plan_id)
 
     base = None
     if reset:

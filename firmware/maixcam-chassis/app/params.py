@@ -45,6 +45,16 @@ SEQ_STEP_TIMEOUT_S = 30.0       # 单步等 ARRIVED 上限（固件自身看门�
 SEQ_RESET_WAIT_S = 0.4          # 重置后等状态帧刷新再回读校验
 SEQ_RESET_TOL_DEG = 1.0         # 重置后航向回读容差（超过即中止，不带坏基准跑）
 
+# ── 避障规划（docs/避障与路径规划设计.md；用户裁决 K1–K7 优先）──────────
+# 决策在桥内 planner.py（不在前端、不在 ESP32）。
+# ⚠ **门限常量只有一份事实源：app/planner.py**（它不 import 本文件，保证可离线单测）。
+#   这里只放"桥编排层"自己的参数；若需要 planner 的常量，用 planner.<NAME> 引用，
+#   **不要在这里重复定义**——2026-10-06 曾出现 PLAN_EXPIRE_S 两处不一致（params=3.0 /
+#   planner=1.0），两套门限会让"雷达过期"判定在桥内自相矛盾。
+PLAN_TICK_MS = 200              # 规划节流（与雷达批次同频）
+PLAN_BATCH_MAX_GAP_S = 1.0      # 完整批次最大间隔：超时则 complete 视为失效
+PLAN_FRESH_GUARD = True         # 真实运行前校验障碍时效（关掉仅供排障）
+
 # ── 标定契约（与 firmware/esp32-chassis/src/map.cpp 对齐，勿当普通参数改）──
 # "重置标定"= 把小车【当前朝向】定义为指定场地朝向，是【软件操作】：
 #   POST /calibrate {"x":mm,"y":mm,"heading_deg":180}  → 0x06 带航向 → 就地重定义航向零点，
