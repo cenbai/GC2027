@@ -53,6 +53,10 @@ class Bridge:
                      "driver": (serial is not None)}
         self.boot = None
         self.gyro_scale = None   # 陀螺标度真值（固件 0x0B 回读，不是本地缓存）
+        # 雷达障碍物（固件 0x2C/0x2D）：场地系换算与聚类都在 ESP32 做，
+        # 桥只缓存"最近一批"结果；一条批次以 0x2D 统计帧收尾。
+        self.radar = None
+        self._radar_batch = []
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -259,9 +263,32 @@ class Bridge:
                                    "coarse": r["coarse"], "at": now}
                 self.log("陀螺标度（固件真值）cw=%.4f ccw=%.4f coarse=%.4f"
                          % (r["cw"], r["ccw"], r["coarse"]))
+            elif r["kind"] == "obstacle":
+                # idx==0 起新的一批；同时立刻发布（不依赖统计帧到达，抗丢帧/乱序）
+                if r["idx"] == 0 or self.radar is None:
+                    self._radar_batch = []
+                if len(self._radar_batch) < 16:      # 一批最多 16 条（正常 ≤4）
+                    self._radar_batch.append({
+                        "idx": r["idx"], "x": r["x"], "y": r["y"],
+                        "w": r["w"], "h": r["h"], "n": r["n"],
+                        "dist": r["dist"], "confirmed": r["confirmed"]})
+                self.radar = {"obstacles": [dict(o) for o in self._radar_batch],
+                              "stat": (self.radar or {}).get("stat"), "at": now}
+            elif r["kind"] == "radar_stat":
+                # 统计帧 = 一批的收尾：带上雷达位姿与点云/剔除计数
+                self.radar = {"obstacles": [dict(o) for o in self._radar_batch],
+                              "stat": {"radar_x": r["radar_x"], "radar_y": r["radar_y"],
+                                       "blind_mm": r["blind_mm"],
+                                       "points": r["points"], "rejected": r["rejected"],
+                                       "kept": r["kept"], "clusters": r["clusters"],
+                                       "calibrated": r["calibrated"]},
+                              "at": now}
+                self._radar_batch = []
             elif r["kind"] == "boot":
                 self.boot = {"reason": r["reason"], "seq": r["seq"], "at": now}
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
+                self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
+                self._radar_batch = []
                 self.gyro_scale = None   # 复位后标度回编译期宏值：等 0x0B 回读再显示
                 self.log("ESP32 BOOT 事件 reason=%d seq=%d（需重新标定）"
                          % (r["reason"], r["seq"]))
@@ -343,6 +370,11 @@ class Bridge:
             boot = dict(self.boot) if self.boot else None
             arrived = dict(self.arrived) if self.arrived else None
             gyro = dict(self.gyro_scale) if self.gyro_scale else None
+            radar = None
+            if self.radar:
+                radar = {"obstacles": [dict(o) for o in self.radar["obstacles"]],
+                         "stat": dict(self.radar["stat"]) if self.radar.get("stat") else None,
+                         "age_s": now - self.radar["at"]}
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
             raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
             raw_bytes = self.raw_bytes
@@ -359,6 +391,7 @@ class Bridge:
         snap["boot"] = boot
         snap["last_arrived"] = arrived
         snap["gyro_scale"] = gyro
+        snap["radar"] = radar
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

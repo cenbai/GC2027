@@ -110,6 +110,73 @@ void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
     }
 }
 
+// ═══ 雷达外参换算：雷达原始点 → 场地系 ═══════════════════════
+// 外参（config/lidar.h）：车体系安装位置 (Xr, Yr)（+X 车头、+Y 车体左）与零位
+// 偏角 RADAR_ZERO_CW_CDEG（"车头 → 雷达原始 0°"的俯视顺时针角，0.01°）。
+//
+// 全部在场地系 y 下视觉角里做（与 map_heading_deg 同口径：0=东、90=南、
+// 180=西、270=北，角度增 = 俯视顺时针）：
+//   h  = 当前车头在场地系的视觉角
+//   ox,oy = 车位置 + 车体系 (Xr,Yr) 经【同 odom_to_map 的旋转】到场地系：
+//           ox = cx + Xr·cos h + Yr·sin h
+//           oy = cy + Xr·sin h − Yr·cos h
+//   γ  = h + β0 − 原始角        ← 该回波点在场地系的方位角
+//   点 = (ox + d·cos γ, oy + d·sin γ)
+//
+// ⚠ 符号是【减】（2026-10-06 两靶点实测定案）：X3 原始角递增方向与场地系视觉角
+// 【相反】（raw 增 = 俯视逆时针）。单靶点定不了这个符号——换符号总能靠重解 β0
+// 拟合一个靶点（退化），所以首版"单靶标定 + 残差 11mm 通过"是错的却看不出来。
+// 两靶点立刻分开（车在启停区2、车头西 180°、雷达场地 (2075,2175)）：
+//   靶1 = 块角 (1850,1850)：γ=235.30°、raw=124.78° → β0=180.08°（减号）
+//   靶2 = (1445,1800)      ：γ=210.76°、raw=152.81° → β0=183.57°（减号）
+//   减号两解差 3.5°（靶位不确定度内 ✓ 自洽）；加号两解差 52.6°（✗ 矛盾）。
+//   旁证：近场自身回波 raw 265°~385° 换成车体系=β0−raw → 157°~277°（正后方），
+//   与"车体/支架在雷达后方"相符；加号会把它算到左前方 ✗。
+//
+// 校验算例（车在启停区2 中心、车头西 180°、外参 175/−75、β0=181.83°）：
+//   雷达场地位置 = (2250−175, 2250−75) = (2075, 2175)
+//   靶 (1445,1800)：相对雷达 (−630,−375) → d=733.2mm、γ=210.76°
+//   ⇒ 应在雷达读到 raw = h + β0 − γ = 180 + 181.83 − 210.76 = 151.07°
+static void body_to_field(float hdeg, float bx, float by, float *fx, float *fy) {
+    const float h = hdeg * (float)M_PI / 180.0f;
+    const float c = cosf(h), s = sinf(h);
+    *fx = bx * c + by * s;
+    *fy = bx * s - by * c;
+}
+
+// 取当前位姿（车场地坐标 + 车头视觉角）并换算雷达安装位置；未标定返回 false。
+static bool radar_pose(float *cx, float *cy, float *hdeg, float *ox, float *oy) {
+    if (!calib_done) return false;
+    mecanum_odom_t o;
+    mecanum_get_odom(&o);
+    odom_to_map(&o, cx, cy);
+    *hdeg = map_heading_deg(&o);
+    body_to_field(*hdeg, (float)RADAR_MOUNT_X_MM, (float)RADAR_MOUNT_Y_MM, ox, oy);
+    *ox += *cx;
+    *oy += *cy;
+    return true;
+}
+
+bool map_radar_origin(int32_t *fx, int32_t *fy) {
+    float cx, cy, h, ox, oy;
+    if (!radar_pose(&cx, &cy, &h, &ox, &oy)) return false;
+    if (fx) *fx = (int32_t)lroundf(ox);
+    if (fy) *fy = (int32_t)lroundf(oy);
+    return true;
+}
+
+bool map_radar_to_field(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx, int32_t *fy) {
+    float cx, cy, h, ox, oy;
+    if (!radar_pose(&cx, &cy, &h, &ox, &oy)) return false;
+    // 符号见本段顶部：raw 增 = 俯视逆时针，与场地系视觉角相反 ⇒ 相减
+    const float gamma = h + ((float)RADAR_ZERO_CW_CDEG - (float)ang_cdeg) / 100.0f;
+    const float gr = gamma * (float)M_PI / 180.0f;
+    const float d = (float)dist_mm;
+    if (fx) *fx = (int32_t)lroundf(ox + d * cosf(gr));
+    if (fy) *fy = (int32_t)lroundf(oy + d * sinf(gr));
+    return true;
+}
+
 // ── 运动命令：包装层，委托给 nav 模块的 NAV 速度闭环状态机 ─────
 // 未标定拒绝安全网在此层（2026-10-04 全拆后恢复：复位后坐标基准丢失，
 // 执行会按错误坐标系跑飞——实测复位后 calib=False 车往反方向全速跑 1m+

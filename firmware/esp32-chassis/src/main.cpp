@@ -12,6 +12,8 @@
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
 #include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/操纵子系统设计.md）
+#include "devices/x3_lidar/x3_lidar.h"  // X3 雷达：UART2=GPIO6 收流 + GPIO7 M_CTR PWM（台架验证驱动迁移）
+#include "radar_obst.h"        // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
 #include "manip/arm.h"           // 臂机构：ZDT #5 抬臂 + #6 伸缩（位置模式）
 #include "manip/tray.h"          // 物料盘槽位
 #include "manip/mast.h"          // 雷达收放
@@ -183,6 +185,18 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         break;
     }
 
+    case 0x13: // SET_RADAR_DUTY [pct 0..100] —— 雷达 M_CTR 占空比（调试通道）
+        // 转速↔角分辨率是此消彼长（采样率恒定 ~4050 点/s，见 x3_lidar/README §5），
+        // 所以这个命令用来现场找"单圈轮廓点足够多"的工作点，不是"越高越好"。
+        // 只存 RAM，复位回 X3_DUTY_DEFAULT。
+        if (len == 3 && d[2] <= 100) {
+            x3_lidar_set_duty(d[2]);
+            Serial.printf("[X3] M_CTR duty=%u%%（实测曲线见 x3_lidar/README §5）\n",
+                          (unsigned)d[2]);
+            link_ack(1);
+        } else link_ack(0);
+        break;
+
     case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
         link_ack(imu_calibrate_gyro() ? 1 : 0);
         break;
@@ -287,6 +301,10 @@ void setup() {
     Serial.println(servo_init() ? "[S] Servo x4 OK（待首令）"
                    : "[S] Servo init FAIL");
 
+    // X3 雷达（UART2 收 GPIO6 / M_CTR PWM GPIO7）：上电即按 50% 占空比起转，
+    // 解析在 core0 独立任务（prio5），主循环只取统计快照。init 内部自打 [X3] 配置行。
+    if (!x3_lidar_init()) Serial.println("[X3] !! UART init FAIL");
+
     // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
     // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
     Serial.println(arm_init() ? "[A] Arm(5/6) 心跳写入 OK"
@@ -376,9 +394,97 @@ void loop() {
 
     mecanum_tick();  // IMU 轮询 + 新鲜度检测 + 里程计（IMU 归 mecanum 私有）
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
+    radar_obst_tick();   // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
     servo_tick();    // 舵机斜坡推进（SERVO_TICK_MS 节流）
     arm_tick();      // 臂 200ms 位置/状态回读（喂心跳 + 到位跟踪 + 离线判定）
     manip_tick();    // 取放序列状态机推进（非阻塞）
+    x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）
+
+    // 雷达健康行（bring-up 期每 2s 一条，验证数据流）：init/pwm 常驻可见（免找
+    // 已滚出的启动日志）+ 字节/包/采样/圈数/频率/校验错/距上次收字节。
+    static uint32_t last_x3_rep_ms = 0;
+    if (millis() - last_x3_rep_ms >= 2000) {
+        last_x3_rep_ms = millis();
+        const x3_stats_t *s = x3_lidar_stats();
+        const uint32_t idle = x3_lidar_ms_since_data();
+        if (idle == 0xFFFFFFFFul) {
+            Serial.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
+                          "sf=%.1fHz chkerr=%lu idle=never\n",
+                          (int)x3_lidar_inited(), (int)x3_lidar_pwm_ok(),
+                          x3_lidar_pwm_hz(),
+                          (unsigned long)s->bytes, (unsigned long)s->pkt,
+                          (unsigned long)s->samples, (unsigned long)s->scans,
+                          s->sf_hz, (unsigned long)s->chkerr);
+        } else {
+            Serial.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
+                          "sf=%.1fHz chkerr=%lu idle=%lums\n",
+                          (int)x3_lidar_inited(), (int)x3_lidar_pwm_ok(),
+                          x3_lidar_pwm_hz(),
+                          (unsigned long)s->bytes, (unsigned long)s->pkt,
+                          (unsigned long)s->samples, (unsigned long)s->scans,
+                          s->sf_hz, (unsigned long)s->chkerr,
+                          (unsigned long)idle);
+        }
+    }
+
+#if RADAR_MAP_DIAG_EN
+    // ── 雷达→场地系标定判读行（bring-up 临时，默认关）────────────
+    // 取最新整圈，找"离标定靶最近"的回波点，打印其原始角/距离/换算后场地坐标
+    // 与残差。判读：残差小 ⇒ 外参对；由 raw 角反解 RADAR_ZERO_CW_CDEG（见
+    // temp/lidar_calib/radar_calib_check.py）。未标定时提示先做 0x06 标定。
+    static uint32_t last_rd_ms = 0;
+    if (millis() - last_rd_ms >= RADAR_MAP_DIAG_PERIOD_MS) {
+        last_rd_ms = millis();
+        static x3_scan_t s_rd_scan;      // 4800B，静态（不进主循环栈）
+        // 用 peek：不动 take 游标。障碍物聚类是主消费者（每 200ms take 一圈），
+        // 若这里也 take，两边会互相抢圈，2s 的判读行会被饿死（2026-10-06 实测）。
+        if (x3_lidar_peek_scan(&s_rd_scan)) {
+            int32_t cx, cy; int16_t yaw_c;
+            int32_t ox, oy;
+            map_get(&cx, &cy, &yaw_c);
+            if (!map_radar_origin(&ox, &oy)) {
+                Serial.println("[RD] !! 未标定：先发 0x06 CALIBRATE(x,y,heading) 再判读");
+            } else {
+                // near = 全点集里离靶最近（常被车体自回波占住）
+                // far  = 距离 ≥ RADAR_DIAG_MIN_MM 里离靶最近（排除自回波）
+                int32_t best = 0x7FFFFFFF, bfx = 0, bfy = 0; uint16_t ba = 0, bd = 0;
+                int32_t fbest = 0x7FFFFFFF, fbfx = 0, fbfy = 0; uint16_t fba = 0, fbd = 0;
+                char prof[73];
+                for (int b = 0; b < 72; b++) prof[b] = '.';
+                prof[72] = 0;
+                for (uint16_t i = 0; i < s_rd_scan.n; i++) {
+                    int32_t fx, fy;
+                    if (!map_radar_to_field(s_rd_scan.pts[i].ang_cdeg, s_rd_scan.pts[i].dist_mm, &fx, &fy)) break;
+                    const int32_t ddx = fx - RADAR_DIAG_TARGET_X_MM;
+                    const int32_t ddy = fy - RADAR_DIAG_TARGET_Y_MM;
+                    const int32_t d2 = ddx * ddx + ddy * ddy;
+                    if (d2 < best) { best = d2; bfx = fx; bfy = fy; ba = s_rd_scan.pts[i].ang_cdeg; bd = s_rd_scan.pts[i].dist_mm; }
+                    if (s_rd_scan.pts[i].dist_mm >= RADAR_DIAG_MIN_MM &&
+                        s_rd_scan.pts[i].dist_mm <= RADAR_DIAG_MAX_MM && d2 < fbest) {
+                        fbest = d2; fbfx = fx; fbfy = fy; fba = s_rd_scan.pts[i].ang_cdeg; fbd = s_rd_scan.pts[i].dist_mm;
+                    }
+                    int32_t av = s_rd_scan.pts[i].ang_cdeg % 36000; if (av < 0) av += 36000;
+                    int bin = (int)(av / 500); if (bin > 71) bin = 71;
+                    int v = (int)(s_rd_scan.pts[i].dist_mm / 100); if (v > 9) v = 9; if (v < 0) v = 0;
+                    if (prof[bin] == '.' || v < (prof[bin] - '0')) prof[bin] = (char)('0' + v);
+                }
+                const int32_t miss = (best == 0x7FFFFFFF) ? -1 : (int32_t)lroundf(sqrtf((float)best));
+                const int32_t fmiss = (fbest == 0x7FFFFFFF) ? -1 : (int32_t)lroundf(sqrtf((float)fbest));
+                Serial.printf("[RD] car(%ld,%ld) yaw=%d.%02d radar(%ld,%ld) n=%u "
+                              "near raw=%u.%02u d=%umm -> (%ld,%ld) miss=%ldmm | "
+                              "far(d %d..%d) raw=%u.%02u d=%umm -> (%ld,%ld) miss=%ldmm\n",
+                              (long)cx, (long)cy, yaw_c / 100, abs(yaw_c % 100), (long)ox, (long)oy,
+                              (unsigned)s_rd_scan.n,
+                              (unsigned)(ba / 100), (unsigned)(ba % 100), (unsigned)bd,
+                              (long)bfx, (long)bfy, (long)miss,
+                              (int)RADAR_DIAG_MIN_MM, (int)RADAR_DIAG_MAX_MM,
+                              (unsigned)(fba / 100), (unsigned)(fba % 100), (unsigned)fbd,
+                              (long)fbfx, (long)fbfy, (long)fmiss);
+                Serial.printf("[RD2] prof5deg 每格=桶内最小距离/100mm('.'=无点) raw 0..355: %s\n", prof);
+            }
+        }
+    }
+#endif
 
     delay(1);
 }

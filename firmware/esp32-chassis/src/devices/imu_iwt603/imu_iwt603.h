@@ -9,7 +9,8 @@
 // ── 串口资源分配（2026-09-30 用户定案）────────────────────────────────────
 // ESP32-S3 共 3 个硬件 UART，原生 USB（USB CDC）= 唯一上位机链路（PC 烧录与
 // 底盘 MaixCAM 调试桥共用，分时插拔）。分配：UART1=IMU（本驱动，GPIO15/16，
-// 原 MaixCAM 备用链路已让出）、UART2=雷达（x3_lidar，RX=GPIO7）、
+// 原 MaixCAM 备用链路已让出）、UART2=雷达（x3_lidar，RX=GPIO6 / M_CTR=GPIO7，
+// 2026-10-06 边沿探针定案——09-30 的 7/6 对调实测反了）、
 // UART0=臂端相机（GPIO43=TX/44=RX，预留，驱动未写）。
 //
 // 协议要点（WIT Standard Communication Protocol）：

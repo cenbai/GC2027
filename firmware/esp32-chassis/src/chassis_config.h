@@ -11,11 +11,15 @@
 //   config/safety.h  残留速度三层防护（心跳/停止帧重试/空闲自愈）
 //   config/nav.h     导航速度闭环 + 到位确认 + 里程计标定 + 启动默认标定
 //   config/manip.h   操纵子系统（舵机 4 路 + 臂 ZDT 电机，docs/操纵子系统设计.md）
+//   config/lidar.h   雷达外参（雷达在车体上的安装位姿；驱动配置在 devices/x3_lidar/）
+//   config/radar_obst.h 雷达障碍物识别（场地系聚类 + 近场剔除）
 // ═══════════════════════════════════════════════════════════
 
 #include "config/mech.h"
 #include "config/safety.h"
 #include "config/nav.h"
 #include "config/manip.h"
+#include "config/lidar.h"
+#include "config/radar_obst.h"
 
 #endif // CHASSIS_CONFIG_H

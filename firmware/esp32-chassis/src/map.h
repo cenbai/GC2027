@@ -51,6 +51,16 @@ void map_get(int32_t *mx, int32_t *my, int16_t *heading_c);
 // 供 nav 控制环计算航向误差（map 层的内部换算函数，导出给 nav 模块）。
 float map_heading_deg(const mecanum_odom_t *o);
 
+// ── 雷达外参换算（雷达原始点 → 场地系）─────────────────────
+// 外参（雷达在车体的安装位置 + 原始 0° 相对车头的偏角）在 config/lidar.h；
+// 本层是唯一的"雷达→场地系"换算处（红线：位置/场地系只归 map.cpp）。
+// 未标定（calib_done=false）返回 false、不改写出参。
+//
+// 雷达在场地系的安装位置（mm）。
+bool map_radar_origin(int32_t *fx, int32_t *fy);
+// 雷达原始点（ang_cdeg 0.01°、dist_mm mm）→ 场地系坐标（mm）。
+bool map_radar_to_field(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx, int32_t *fy);
+
 // 主循环周期入口：按 ODOM_PERIOD_MS 发送状态帧到 USB CDC
 // （0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]）。
 void map_tick(void);

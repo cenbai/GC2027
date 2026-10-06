@@ -163,6 +163,8 @@
   .swatch.block { background: #fffde3; }
   .swatch.start { background: #102fff; border-color: #102fff; }
   .swatch.station { background: #fff; }
+  .swatch.obst { background: rgba(232, 49, 32, 0.35); border-color: #e83120; }
+  .swatch.radar { background: #1748d5; border-color: #1748d5; }
   @media (max-width: 520px) {
     body { padding: 10px; }
     .topbar { align-items: flex-start; }
@@ -185,6 +187,11 @@
         <div class="row">小车 <b id="cx">--</b>, <b id="cy">--</b> mm</div>
         <div class="row">航向 <b id="ch">--</b>°</div>
         <div class="row"><span id="movebadge" class="badge">静止</span> <span id="arrivedbadge" class="badge">--</span></div>
+        <div class="row" style="gap:8px">
+          <span id="radarbadge" class="badge">雷达 --</span>
+          <span id="radarstat" style="font-size:12px;color:#aeb3b8">点云 -- / 剔除 -- / 保留 -- / 簇 --</span>
+        </div>
+        <div id="radarlist" style="font-size:12px;color:#aeb3b8;line-height:1.5">障碍 --</div>
         <div class="row" style="gap:14px">
           <span>目标 <b id="tx">--</b>, <b id="ty">--</b> mm</span>
           <span>光标 <b id="mx">--</b>, <b id="my">--</b> mm</span>
@@ -332,6 +339,8 @@
           <span class="legend-item"><span class="swatch block"></span>450×450 区域</span>
           <span class="legend-item"><span class="swatch start"></span>启停区</span>
           <span class="legend-item"><span class="swatch station"></span>作业工位</span>
+          <span class="legend-item"><span class="swatch obst"></span>雷达障碍物（实线=多圈确认，虚线=单圈）</span>
+          <span class="legend-item"><span class="swatch radar"></span>雷达位姿 / 近场盲区圈</span>
           <span>左上角坐标 (0, 0)，单位 mm</span>
         </div>
       </details>
@@ -399,6 +408,25 @@ let car = { x: 2250, y: 150, heading: 0, rawHeading: 0, moving: false, connected
 // 标定模式下用滚轮旋转图标对正，旋转量保存在 localStorage（key "hc"），
 // 此后显示方向 = ESP32 原始方向 + 补偿，无需改固件。
 let headingOffset = Number(localStorage.getItem("hc") || 0);
+// 雷达障碍物（固件 0x2C/0x2D → 桥 /status.radar）：场地系换算与聚类都在 ESP32，
+// 网页只画结果，绝不自己推算位置（架构红线）。
+let radar = null;
+// 显示侧稳定化：固件每 200ms 上报"本圈真实簇"，但小目标（实测 ~410mm 处的 90mm
+// 障碍每圈只回 2~4 点）会因个别圈打不到而闪断。网页把最近 1.2s 见过的障碍留住，
+// 未出现在当前批次的画成虚线淡色 —— 只影响显示，固件数据保持"当圈真值"不变，
+// 避免避障消费方拿到过期位置（500mm/s 下 200ms 就是 100mm）。
+let radarTrack = [];
+const RADAR_HOLD_MS = 1200;
+function mergeRadar(obstacles, now) {
+  const out = obstacles.map(o => ({ ...o, seen: now, stale: false }));
+  for (const t of radarTrack) {
+    if (now - t.seen > RADAR_HOLD_MS) continue;
+    if (obstacles.some(o => Math.hypot(o.x - t.x, o.y - t.y) < 200)) continue;
+    out.push({ ...t, stale: true });
+  }
+  radarTrack = out;
+  return out;
+}
 let target = null;
 let pointer = null;
 let calibMode = false;
@@ -662,6 +690,52 @@ function drawField() {
   drawBoxedText("粗加工区", 1200, 2190);
   drawBoxedText("二维码板", 2335, 1200, { rotation: -Math.PI / 2 });
   drawDimensions();
+}
+
+// 雷达位姿（位置 + 视向）+ 场地系障碍物包围盒。
+// 数据来源 /status.radar：obstacles[{x,y,w,h,n,dist,confirmed}] + stat{radar_x,radar_y,radar_heading_deg,...}
+function drawRadar() {
+  if (!radar) return;
+  const st = radar.stat;
+  const objs = radar.obstacles || [];
+  ctx.save();
+  // 障碍：实心块（确认过的实线、只命中一圈的虚线）+ 距离标注
+  for (const o of objs) {
+    const solid = o.confirmed && !o.stale;
+    const x1 = mapX(o.x - o.w / 2), y1 = mapY(o.y - o.h / 2);
+    const w = mmSize(Math.max(o.w, 40)), h = mmSize(Math.max(o.h, 40));
+    ctx.fillStyle = solid ? "rgba(232, 49, 32, 0.35)" : "rgba(232, 49, 32, 0.14)";
+    ctx.strokeStyle = solid ? "#e83120" : "#e88a7f";
+    ctx.lineWidth = solid ? 3 : 1.5;
+    ctx.setLineDash(solid ? [] : [7, 5]);
+    ctx.fillRect(x1, y1, w, h);
+    ctx.strokeRect(x1, y1, w, h);
+    ctx.setLineDash([]);
+    drawBoxedText("障#" + o.idx + " " + Math.round(o.dist) + "mm" + (o.stale ? " 保持" : ""),
+                  o.x, o.y - Math.max(o.h, 40) / 2 - 18,
+                  { color: "#fff", background: solid ? "#c92a19" : "#b07a72", align: "center" });
+  }
+  // 雷达：位置点 + 近场盲区圈（圈内障碍不报，半径由固件 0x2D 上报，见 config/radar_obst.h）
+  if (st && st.calibrated) {
+    const rx = mapX(st.radar_x), ry = mapY(st.radar_y);
+    const blind = st.blind_mm || 400;
+    ctx.strokeStyle = "rgba(23, 72, 213, 0.55)";
+    ctx.fillStyle = "rgba(23, 72, 213, 0.10)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.arc(rx, ry, mmSize(blind), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#1748d5";
+    ctx.beginPath();
+    ctx.arc(rx, ry, 6, 0, Math.PI * 2);
+    ctx.fill();
+    drawBoxedText("雷达 盲区" + Math.round(blind) + "mm", st.radar_x, st.radar_y - blind - 20,
+                  { color: "#fff", background: "#1748d5", align: "center" });
+  }
+  ctx.restore();
 }
 
 function drawCar() {
@@ -1213,6 +1287,27 @@ function updateStatusText() {
   const conn = document.getElementById("conn");
   conn.textContent = car.connected ? "已连接" : "未连接";
   conn.className = "badge" + (car.connected ? " ok" : " err");
+
+  // 雷达面板：位姿 + 本圈点云/剔除计数 + 障碍列表（无数据时明确显示"--"）
+  const st = radar && radar.stat;
+  const rb = document.getElementById("radarbadge");
+  const rs = document.getElementById("radarstat");
+  const rl = document.getElementById("radarlist");
+  if (st) {
+    rb.textContent = st.calibrated ? "雷达 " + Math.round(st.radar_x) + "," + Math.round(st.radar_y) : "雷达未标定";
+    rb.className = "badge" + (st.calibrated ? " ok" : " warn");
+    rs.textContent = "点云 " + st.points + " / 剔除 " + st.rejected + " / 保留 " + st.kept + " / 簇 " + st.clusters;
+  } else {
+    rb.textContent = car.connected ? "雷达 等待数据" : "雷达 --";
+    rb.className = "badge";
+    rs.textContent = "点云 -- / 剔除 -- / 保留 -- / 簇 --";
+  }
+  const objs = (radar && radar.obstacles) || [];
+  rl.textContent = objs.length
+    ? objs.map(o => "障#" + o.idx + " (" + Math.round(o.x) + "," + Math.round(o.y) + ") "
+        + Math.round(o.w) + "×" + Math.round(o.h) + "mm 距" + Math.round(o.dist) + "mm"
+        + (o.stale ? "(本圈未见·显示保持)" : o.confirmed ? "" : "(单圈)")).join("；")
+    : (st ? "障碍 无" : "障碍 --");
 }
 
 function draw(now) {
@@ -1223,6 +1318,7 @@ function draw(now) {
   if (ghost) advanceSim(now || performance.now());
   drawTarget();
   drawGhost();
+  drawRadar();
   drawCar();
   drawPointer();
   updateStatusText();
@@ -1236,6 +1332,12 @@ async function pollStatus() {
     car.connected = status.connected;
     car.moving = status.moving;
     car.lastArrived = status.last_arrived;
+    if (status.radar) {                    // 固件 0x2C/0x2D（场地系障碍物 + 统计）
+      status.radar.obstacles = mergeRadar(status.radar.obstacles || [], performance.now());
+      radar = status.radar;
+    } else {
+      radar = null;
+    }
     GS.live = status.gyro_scale || null;   // 固件 0x0B 回读真值
     gsRenderLive();
     if (overridePos) return; // 标定拖动中：位置/方向以本地为准

@@ -15,8 +15,10 @@
 // 分时插拔，不占 UART。三个硬件 UART 分配：
 //   UART1 = IWT603 IMU   GPIO15(RX ← 模块TX) / GPIO16(TX → 模块RX)
 //           宏在 devices/imu_iwt603/imu_iwt603.h（IWT603_RX_PIN/TX_PIN）
-//   UART2 = YDLIDAR X3 雷达  GPIO7(RX ← 雷达Tx) / GPIO6(M_CTR PWM 输出)
+//   UART2 = YDLIDAR X3 雷达  GPIO6(RX ← 雷达Tx) / GPIO7(M_CTR PWM 输出)
 //           宏在 devices/x3_lidar/x3_lidar.h（X3_RX_PIN/X3_MCTR_PIN；X3 无 RX 线)
+//           ⚠ 2026-10-06 边沿探针实测定案：本板 TX=GPIO6、M_CTR=GPIO7，
+//             推翻 09-30"RX 收 7 / M_CTR 占 6"的对调定案（旧案实测反了）
 //   UART0 = 臂端 MaixCAM（预留，驱动未写）  GPIO44(RX ← 相机TX) / GPIO43(TX → 相机RX)
 //           宏见下 ARM_CAM_*（UART0 原生脚位，Serial0 无需重映射）
 //
@@ -25,8 +27,8 @@
 //   RX-CAN    GPIO18   CAN_RX_PIN
 //   IMU RX    GPIO15   IWT603_RX_PIN   UART1（原 MaixCAM 备用链路让出，2026-09-30 bringup 实测）
 //   IMU TX    GPIO16   IWT603_TX_PIN
-//   雷达 RX   GPIO7    X3_RX_PIN       UART2（2026-09-30 定案，随雷达插线实机验证）
-//   雷达 PWM  GPIO6    X3_MCTR_PIN     LEDC 转速控制（与 RX 对调，随定案）
+//   雷达 RX   GPIO6    X3_RX_PIN       UART2（2026-10-06 边沿探针定案，09-30 定案实测反了）
+//   雷达 PWM  GPIO7    X3_MCTR_PIN     LEDC 转速控制（与 RX 对调，随 10-06 定案）
 //
 // 新板新增、尚未实现（仅按原理图登记，模块未插、未经实机验证）：
 //   夹爪 SIG    GPIO14   舵机信号

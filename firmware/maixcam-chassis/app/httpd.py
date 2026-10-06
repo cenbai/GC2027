@@ -256,6 +256,25 @@ def make_server(bridge, panel, flash=None):
                                 detail, "ESP32 拒绝标定（帧格式错误？）")
                 return
 
+            if self.path.startswith("/radar_duty"):
+                # 0x13 雷达 M_CTR 占空比（现场找"单圈轮廓点够多"的工作点）。
+                # 转速↔角分辨率此消彼长：采样率恒定 ~4050 点/s，100% → 12.3Hz/1.11°每点，
+                # 0% → 7.4Hz/0.66°每点（实测曲线 x3_lidar/README §5）。只写 RAM。
+                try:
+                    pct = int(body.get("pct"))
+                except (TypeError, ValueError):
+                    self._json({"ok": False, "error": 'fps body: {"pct":0..100}'}, 400)
+                    return
+                if not 0 <= pct <= 100:
+                    self._json({"ok": False, "error": "pct 需在 0..100"}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "SET_RADAR_DUTY(%d%%)" % pct, protocol.pack_set_radar_duty(pct))
+                self._reply_cmd("radar_duty", written, acked, status,
+                                {"requested_pct": pct, "ram_only": True},
+                                "ESP32 拒绝设置占空比（旧固件不支持 0x13）")
+                return
+
             if self.path.startswith("/gyro_scale"):
                 # 运行时改陀螺标度（页面微调用，不用烧录）。只写 RAM，复位回宏值；
                 # 三个键都可选，缺省沿用固件此刻的真值（bridge.gyro_scale 是 0x0B 回读）。

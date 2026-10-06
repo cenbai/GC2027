@@ -31,7 +31,7 @@
 - **双执行域互锁（红线，`src/exec/`，规则全文 `docs/操纵子系统设计.md` §三）**：运动命令（0x01/0x04/0x07/0x08）要求 manip 空闲且臂已收拢（stowed）；操纵命令（0x20/0x22/0x23/0x24）要求 nav 空闲（NAV_SETTLING 也算）；`0x02 STOP` = 全机急停（停轮+停臂+冻结序列，无 ARRIVED/0x29）。上电 stowed=未收拢（安全侧），0x20 动作成功才置收拢，0x21 直控转臂/0x22 使其失效。**互锁默认开（MANIP_INTERLOCK_EN=1）：纯底盘调试（script/ 跑圈、`POST /run`）会被拒 → 先 0x20 STOW/HOME 或 `-DMANIP_INTERLOCK_EN=0` 构建**。臂离线看响应不看 TX（>3s 无应答 → 序列快速失败 0x29 ARM_ERR）。
 - **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**MaixCAM 只下发目标/标定值、只读状态帧，绝不持有/推算位置**。
 - 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200 唯一链路**（2026-09-30 定案：PC 烧录与调试桥共用原生 USB，分时插拔；历史 UART1 备用通道已删除让出给 IMU）；臂端 MaixCAM → 底盘 MaixCAM = UART/WiFi。
-- **串口资源分配（2026-09-30 定案，pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=7/M_CTR PWM=6）、UART0=臂端相机（43/44，预留驱动未写）。CAN=GPIO17/18（TWAI 不占 UART）。
+- **串口资源分配（pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=GPIO6 ← 雷达Tx / M_CTR PWM=GPIO7；**2026-10-06 边沿探针定案，推翻 09-30 的 7/6 对调**）、UART0=臂端相机（43/44，预留驱动未写）。CAN=GPIO17/18（TWAI 不占 UART）。
 - 任务核心状态：`pits[0..2]`（车载物料位）+ `temp_placed_color[1..3]`（第二趟码垛颜色与第一趟对齐）。
 - Luck Fox 已从设计移除（其职责并入 MaixCAM），不要再引入。
 
@@ -56,7 +56,7 @@
 
 - 命令：`0x12 SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]`（×10000，运行时改标度，见下航向红线）、`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（**全机急停**：停轮+停臂+冻结取放序列，清队列不回 ARRIVED/0x29）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x10 RAW_TO_ADDR`。
 - 操纵命令（0x20 段，帧格式/result 码全文 `docs/操纵子系统设计.md` §四）：`0x20 MANIP_ACTION [action][param]`、`0x22 ARM_MOVE`、`0x23 TRAY_SET`、`0x24 MAST_SET`、`0x21 SERVO_SET`（id 0=转臂/1=雷达/2=物料盘/3=夹爪，调试通道地位等同 0x10）。
-- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、动作结果 `0x29 ACTION_RESULT [action][result]`（STOP 冻结不发）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
+- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、动作结果 `0x29 ACTION_RESULT [action][result]`（STOP 冻结不发）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、雷达障碍物 `0x2C`（场地系，每条一帧）、雷达统计 `0x2D`（雷达位姿 + 点云/近场剔除/保留/簇计数；换算与聚类都在 ESP32 `radar_obst.cpp`，见技术债 §9.30）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
 - 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。
 - **标定红线（勿混）**：`0x06` 两参数（`map_calibrate`）= 只播位置 + 重置显示基准，**不重定义"当前朝向=哪个场地方向"**；带航向三参数（`map_calibrate_heading`）= 把车当前朝向定义为 θ。搬车/ESP32 单独复位后只发两参数 → 固定航向偏差（实测整体偏 ~90°、车乱转）。**运动前必须读 `/status` 确认 yaw ≈ 期望朝向。**
 

@@ -9,6 +9,12 @@
   0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向 2=看门狗
   0x0A BOOT    [reason][seq_i32]
   0x0B 陀螺标度[cw_i16][ccw_i16][coarse_i16]  各 ×10000（改完/BOOT 时上报真值）
+  0x2C 障碍物  [idx][x_i16][y_i16][w_cm][h_cm][n][dist_u16][flags]  每条一帧，
+        场地系 mm（外参/聚类都在 ESP32，见 firmware/esp32-chassis/src/radar_obst.cpp）；
+        flags bit0=本批最后一帧 bit1=多圈确认
+  0x2D 雷达统计[rx_i16][ry_i16][blind_u8 ×10mm][pts_u16][rej_u16][ncls][flags]
+        每次更新一帧：雷达场地位置 + 自身回波扇区剔除距离上限 + 本圈点数/剔除数/簇数；
+        保留数由 pts-rej 推导（固件里恒等）；flags bit0=已标定 bit1=本批结束
 ACK（4 字节，独立于定长帧）：0xAA 0x02 0x01 [status]  status 1=执行 0=拒绝
 """
 
@@ -24,6 +30,8 @@ RPT_STATUS = 0x05
 RPT_ARRIVED = 0x09
 RPT_BOOT = 0x0A
 RPT_GYRO_SCALE = 0x0B
+RPT_OBST = 0x2C        # 障碍物（场地系），每条一帧
+RPT_RADAR = 0x2D       # 雷达统计（雷达位姿 + 点云/剔除/簇计数），每次更新一帧
 
 CMD_MOVE = 0x01
 CMD_STOP = 0x02
@@ -34,6 +42,7 @@ CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
+CMD_SET_RADAR_DUTY = 0x13
 CMD_SERVO_SET = 0x21
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
@@ -107,6 +116,18 @@ def pack_set_gyro_scale(cw, ccw, coarse):
                        q(cw), q(ccw), q(coarse))
 
 
+def pack_set_radar_duty(pct):
+    """0x13 SET_RADAR_DUTY [pct]：雷达 M_CTR 占空比 0..100（只存 RAM）。
+
+    转速与角分辨率此消彼长（采样率恒定 ~4050 点/s）：100% → 12.3Hz/1.11°每点，
+    0% → 7.4Hz/0.66°每点。现场按"单圈轮廓点数够不够"选，不是越高越好。
+    """
+    pct = int(pct)
+    if not 0 <= pct <= 100:
+        raise ValueError("占空比需在 0..100")
+    return struct.pack(">BBB", STREAM, CMD_SET_RADAR_DUTY, pct)
+
+
 def pack_servo_set(servo_id, angle_deg):
     """0x21 SERVO_SET：舵机直控（0.1°，调试通道，操纵子系统 P1）。
 
@@ -119,7 +140,7 @@ def pack_servo_set(servo_id, angle_deg):
         raise ValueError("servo_id 越界（0~3）")
     if not 0 <= ddeg <= 1800:
         raise ValueError("angle_deg 越界（0~180）")
-    return struct.pack(">BBh", STREAM, CMD_SERVO_SET, int(servo_id), ddeg)
+    return struct.pack(">BBBh", STREAM, CMD_SERVO_SET, int(servo_id), ddeg)
 
 
 def extract_ack(buf):
@@ -149,7 +170,8 @@ def split_reports_ex(buf):
     frames = []
     junk = b""
     tags = [bytes([HEAD, 0x0D, STREAM, c])
-            for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE)]
+            for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
+                      RPT_OBST, RPT_RADAR)]
     while True:
         i = -1
         for tag in tags:
@@ -192,6 +214,21 @@ def parse_report(frame):
         cw_i, ccw_i, coarse_i = struct.unpack(">hhh", frame[4:10])
         return {"kind": "gyro_scale", "cw": cw_i / 10000.0,
                 "ccw": ccw_i / 10000.0, "coarse": coarse_i / 10000.0}
+    if cmd == RPT_OBST:
+        x, y = struct.unpack(">hh", frame[5:9])
+        dist = struct.unpack(">H", frame[12:14])[0]
+        return {"kind": "obstacle", "idx": frame[4], "x": x, "y": y,
+                "w": frame[9] * 10, "h": frame[10] * 10, "n": frame[11],
+                "dist": dist, "last": bool(frame[14] & 0x01),
+                "confirmed": bool(frame[14] & 0x02)}
+    if cmd == RPT_RADAR:
+        rx, ry = struct.unpack(">hh", frame[4:8])
+        blind = frame[8] * 10                                  # 10mm 单位
+        pts, rej = struct.unpack(">HH", frame[9:13])
+        return {"kind": "radar_stat", "radar_x": rx, "radar_y": ry,
+                "blind_mm": blind, "points": pts, "rejected": rej,
+                "kept": max(0, pts - rej), "clusters": frame[13],
+                "calibrated": bool(frame[14] & 0x01), "last": bool(frame[14] & 0x02)}
     reason = frame[4]
     x, y = struct.unpack(">ii", frame[5:13])
     yaw_c = struct.unpack(">h", frame[13:15])[0]

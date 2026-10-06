@@ -167,8 +167,8 @@ bool x3_lidar_init(void) {
     uart_set_rx_timeout((uart_port_t)X3_UART_NUM, 8);
     uart_set_pin((uart_port_t)X3_UART_NUM, UART_PIN_NO_CHANGE, X3_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 
-    xTaskCreatePinnedToCore(parser_task, "x3lidar", X3_TASK_STACK, nullptr,
-                            X3_TASK_PRIO, nullptr, X3_TASK_CORE);
+    if (xTaskCreatePinnedToCore(parser_task, "x3lidar", X3_TASK_STACK, nullptr,
+                                X3_TASK_PRIO, nullptr, X3_TASK_CORE) != pdPASS) return false;
 
     pwm_install();
     x3_lidar_set_duty(X3_DUTY_DEFAULT);
@@ -188,6 +188,7 @@ void x3_lidar_set_duty(uint8_t pct) {
     s_duty = pct;
     if (s_pwm_ok) ledcWrite(X3_PWM_CHANNEL, (uint32_t)((uint64_t)((1u << s_pwm_bits) - 1) * pct / 100));
 }
+bool    x3_lidar_inited(void)   { return s_inited; }
 uint8_t x3_lidar_get_duty(void) { return (uint8_t)s_duty; }
 bool    x3_lidar_pwm_ok(void)   { return s_pwm_ok; }
 int     x3_lidar_pwm_hz(void)   { return s_pwm_hz; }
@@ -226,6 +227,21 @@ bool x3_lidar_take_scan(x3_scan_t *out) {
     uint16_t n = s_scan[r].n;
     if (n > X3_SCAN_MAX_POINTS) n = X3_SCAN_MAX_POINTS;
     out->n = n; out->seq = seq; out->t_ms = s_scan[r].t_ms; out->sf_hz = s_scan[r].sf_hz;
+    memcpy(out->pts, s_scan[r].pts, (size_t)n * sizeof(x3_point_t));
+    return true;
+}
+
+// 只读最新已发布的一圈，【不推进 take 游标】：给"旁路消费者"用（诊断判读行）。
+// 背景：take_scan 用单一 s_taken_seq 游标，多个消费者会互相抢圈——2026-10-06
+// 障碍物聚类（200ms 周期）接入后，2s 周期的 [RD] 判读行整段消失，根因就是这个。
+// 旁路消费者用 peek，主消费者（聚类）继续用 take。
+bool x3_lidar_peek_scan(x3_scan_t *out) {
+    if (!out) return false;
+    const int r = s_ready;
+    if (r < 0) return false;
+    uint16_t n = s_scan[r].n;
+    if (n > X3_SCAN_MAX_POINTS) n = X3_SCAN_MAX_POINTS;
+    out->n = n; out->seq = s_scan[r].seq; out->t_ms = s_scan[r].t_ms; out->sf_hz = s_scan[r].sf_hz;
     memcpy(out->pts, s_scan[r].pts, (size_t)n * sizeof(x3_point_t));
     return true;
 }
