@@ -65,6 +65,7 @@ class Panel:
         self._footer_y = 0
         self._btn_pressed = False
         self._exit = False
+        self._paused_for_task = False      # 任务执行期间暂停刷新的状态位
         self._shot_lock = threading.Lock()
         self._shot_req = False
         self._shot_done = None
@@ -254,6 +255,26 @@ class Panel:
         # 触控每拍都轮询：退出按钮不能被限流拖到失灵（它很便宜）。
         self._check_touch()
 
+        # ── 任务执行期间【完全停掉屏幕刷新】（用户 2026-10-07 定案，最彻底的一招）──
+        # 依据：MaixCAM 单核；面板一帧 _compose 实测 ≈570ms（draw_string 是纯软件渲染，
+        # 中文字体每字符 ~0.7ms）。只要重绘与运动控制抢那唯一的核，串口 reader 就可能
+        # 收不到 4 字节 ACK ⇒ 桥误判"无应答"⇒ 中止整条路径（实机停在 (1198,2052)）。
+        # 与其反复调参，不如**任务期间零重绘**：真正的实时监视走网页
+        # （http://<ip>:8080，HTTP 通道、不占这块屏），屏幕只是调试面板。
+        # 任务期间只做两件廉价事：轮询触控（退出按钮不失灵）+ 每拍小睡，把 CPU 全让给串口。
+        # 不做"任务结束立刻补画"的花哨逻辑：任务一结束 UI_TASK_RESUME_DELAY_MS 后自然恢复。
+        if params.UI_PAUSE_WHILE_RUNNING and self._task_running():
+            if not self._paused_for_task:
+                self._paused_for_task = True
+                print("[ui] 任务执行中：暂停屏幕刷新（把 CPU 让给串口/NAV）", flush=True)
+            time.sleep(0.05)
+            return
+        if self._paused_for_task:
+            self._paused_for_task = False
+            self._last_key = None          # 恢复后强制重画一帧（补上任务期间的变化）
+            self._next_draw_at = 0.0
+            print("[ui] 任务结束：恢复屏幕刷新", flush=True)
+
         now = time.monotonic()
         # ── 硬性占空比上限（见 params.UI_MIN_PERIOD_MS 的推导）──────────
         # 单帧 _compose 实测 ≈570ms；若内容持续在变（日志每 200ms 一行），
@@ -286,6 +307,19 @@ class Panel:
         # （保证"重绘占用的时间 + 间隔"里始终有足够的空隙留给串口）。
         gap = max(params.UI_MIN_PERIOD_MS / 1000.0, 0.0)
         self._next_draw_at = time.monotonic() + gap
+
+    @staticmethod
+    def _task_running():
+        """是否有任务（/run 序列）正在执行。
+
+        用 sequence.SEQ_LOCK 的真值判断——它是"车正在按序列动"的唯一权威来源，
+        不猜、不看状态帧。import 失败（极旧部署）时按"没有任务"处理，不影响主链路。
+        """
+        try:
+            from . import sequence
+            return sequence.is_active()
+        except Exception:
+            return False
 
     def _compose(self, s):
         self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）

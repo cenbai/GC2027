@@ -167,6 +167,31 @@ def main():
     r3 = sequence.run_sequence(b3, 1, [{"turn": 90}])
     check(r3["ok"] is True, "入口重置的 ACK 丢失也不中止（靠航向回读确认）")
 
+    print("== 7) 第 1 步就失败时 failed_step 必须能定位（原为 None）==")
+    # 串口未连接：_send 直接抛 SeqError，此时 res["steps"] 还是空的。
+    # 原实现条件 "failed_step is None and res[steps]" 不成立 ⇒ failed_step=None，
+    # 现场只能靠 cmds.last 猜是哪一步（2026-10-07 复盘时踩到）。
+    class DeadSerial(FakeBridge):
+        """入口 CALIBRATE 正常，之后所有命令都"字节没进串口"。
+
+        这样失败点落在**第 1 步**（turn），且此时 res["steps"] 仍为空
+        —— 正是原实现漏掉的那一种（旧条件要求 steps 非空）。
+        """
+        def send(self, name, payload):
+            if name.startswith("CALIBRATE"):
+                return FakeBridge.send(self, name, payload)
+            self.calls.append((name, bytes(payload)))
+            return False, False, None      # written=False：字节没进串口
+
+    b4 = DeadSerial()
+    r4 = sequence.run_sequence(b4, 1, [{"turn": 90}, {"move": [2250, 550]}])
+    check(r4["ok"] is False, "串口未连接 -> 整体失败")
+    check(r4["failed_step"] == 1, "failed_step=1（不再留 None，可定位到第 1 步）")
+    check("未连接" in (r4["error"] or ""), "错误信息点明串口未连接")
+    # calls 含入口 CALIBRATE，故为 2：CALIBRATE + 第 1 步 TURN_TO（第 2 步未下发）
+    check([c[0].split("(")[0] for c in b4.calls] == ["CALIBRATE", "TURN_TO"],
+          "只下发到第 1 步（后续 MOVE_TO 未下发）")
+
     print("")
     print("== 结果 ==")
     if FAILS:

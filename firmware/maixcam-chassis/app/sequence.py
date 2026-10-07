@@ -27,6 +27,18 @@ from . import params, protocol
 SEQ_LOCK = threading.Lock()
 
 
+def is_active():
+    """是否有序列正在执行（供 UI 决定"任务期间暂停重绘"）。
+
+    ⚠ 2026-10-07 事故的结构性对策：MaixCAM 只有 1 个核，屏幕面板重绘一帧实测 ≈570ms
+    （draw_string 纯软件渲染，中文字体下每字符 ~0.7ms）。只要它在任务执行期间抢 CPU/GIL，
+    串口 reader 就可能收不到 4 字节 ACK ⇒ 桥误判"无应答" ⇒ 中止整条路径。
+    与其反复调参，不如**在任务执行期间彻底停掉屏幕刷新**：任务期间真正的监视手段是
+    网页（http://<ip>:8080，走 HTTP、不占这块屏），屏幕是调试面板，让位。
+    """
+    return SEQ_LOCK.locked()
+
+
 class SeqError(Exception):
     """参数/前置条件错误（HTTP 400）。执行中的失败不抛异常，放 result 里。"""
 
@@ -251,6 +263,11 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
     except SeqError as exc:
         res["error"] = str(exc)
         res["elapsed_s"] = round(time.time() - t_all, 2)
-        if res["failed_step"] is None and res["steps"]:
+        # 失败步 = 已完成的步数 + 1。
+        # ⚠ 原条件 "and res[steps]" 是错的：如果失败发生在**第 1 步的 _send**
+        #   （此时 res["steps"] 还是空），failed_step 会留成 None，现场只能靠
+        #   cmds.last 里的命令名去猜是哪一步（2026-10-07 事故复盘时踩到）。
+        #   现在无条件补位：只要还没记过 failed_step，就取"下一步"。
+        if res["failed_step"] is None:
             res["failed_step"] = len(res["steps"]) + 1
         return res
