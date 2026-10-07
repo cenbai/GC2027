@@ -39,16 +39,47 @@ def _mdist(ax, ay, bx, by):
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
-def _send(bridge, name, payload):
-    written, acked, status = bridge.send(name, payload)
-    if status == "maintenance":
-        raise SeqError("串口维护中（正在烧录），%s 未执行" % name)
-    if not written:
-        raise SeqError("串口未连接，%s 未发出" % name)
-    if not acked:
-        raise SeqError("%s 无应答（ACK 超时）" % name)
-    if status != 1:
-        raise SeqError("%s 被 ESP32 拒绝（ACK=0）" % name)
+def _send(bridge, name, payload, retries=None):
+    """下发一条命令并判定"是否被固件接纳"。
+
+    ⚠ 语义要点（2026-10-07 实机事故后修正）：
+    **"没听到 ACK" ≠ "这一步失败了"。** ACK 只是 4 字节的"命令帧已受理"回执，
+    固件是「先执行/锁存目标、当场 link_ack」——所以丢失一帧 ACK 时车其实照常动了。
+    而 ACK 超时的真实成因是**桥主机（MaixCAM 单核）被 UI 全量重绘打满**，
+    reader 线程拿不到调度：实测桥侧 ACK 延迟 p99=1583ms、max=2710ms，
+    超过 CMD_TIMEOUT_S=1.5s 就误判。原实现把它当致命错误 → 整条 29/30 步的计划作废
+    （实机：第 20 步 TURN_TO 报无应答，1.7s 后车实际转向到位，序列却已中止）。
+
+    现在的判定顺序（只有"确证没发出去"才是致命）：
+      1) status=="maintenance" / written=False → 字节没进串口，**致命**（安全必需）
+      2) status==0（固件明确拒绝） → **致命**（未标定/互锁/参数错，重发无意义）
+      3) acked=False（超时）→ **不是致命**：受理状态未知，返回 None，由调用方
+         **按实际是否到位判定**（等 ARRIVED —— 它是 15B、可恢复的权威完成信号，
+         实机已证 ACK 丢失时命令照样执行、照样发 ARRIVED）
+    返回 True=已确认受理；False=固件拒绝（抛异常）；None=受理状态未知（超时，继续观察）。
+
+    关于重发（params.CMD_ACK_RETRY，**默认 0 = 不重发**）：
+    目标本身是幂等的（TURN_TO/MOVE_TO 是绝对目标，重设不会叠加位移），
+    但**重发不安全**：NAV 忙时它会把重复命令塞进**单槽** pending_cmd（nav.cpp），
+    原命令完成后再发一次 ARRIVED，会被 sequence 的下一步**误当成自己的到位**（错位）。
+    要启用重发，必须先让 ACK 帧带上命令号（protocol 无命令号时无法区分迟到 ACK）。
+    """
+    tries = (params.CMD_ACK_RETRY + 1) if retries is None else retries
+    for attempt in range(tries):
+        written, acked, status = bridge.send(name, payload)
+        if status == "maintenance":
+            raise SeqError("串口维护中（正在烧录），%s 未执行" % name)
+        if not written:
+            raise SeqError("串口未连接，%s 未发出" % name)
+        if acked:
+            if status != 1:
+                raise SeqError("%s 被 ESP32 拒绝（ACK=0）" % name)
+            return True
+        # 超时：可重发（仅当还有次数）
+        if attempt + 1 < tries:
+            bridge.log("%s 未获 ACK（链路/调度抖动，非执行失败）：重发第 %d 次"
+                       % (name, attempt + 2))
+    return None     # 受理状态未知：由调用方以"实际是否到位"为准
 
 
 def _wait_arrival(bridge, since, timeout):
@@ -165,10 +196,13 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
                 raise SeqError("第 %d 条不是对象：%r" % (i, st))
             t0 = time.time()
             since = time.time()
+            # _send 返回 None = "受理状态未知"（ACK 重发后仍超时）——**不是执行失败**：
+            # 设备可能已经在动。绝不据此中止整条序列，改为按"实际是否到位"判定（见 _send 注释）。
+            accepted = True
             if "turn" in st:
                 tgt = float(st["turn"])
-                _send(bridge, "TURN_TO(%.2f°)" % tgt,
-                      protocol.pack_turn_to(int(round(tgt * 100))))
+                accepted = _send(bridge, "TURN_TO(%.2f°)" % tgt,
+                                 protocol.pack_turn_to(int(round(tgt * 100)))) is not None
                 kind, want = "turn", tgt
             elif "move" in st:
                 mv = st["move"]
@@ -177,8 +211,8 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
                 except Exception:
                     raise SeqError("第 %d 条 move 需为 [tx, ty]，得到 %r" % (i, mv))
                 spd = int(st.get("speed", default_speed))
-                _send(bridge, "MOVE_TO(%d,%d)@%d" % (tx, ty, spd),
-                      protocol.pack_move_to(tx, ty, spd))
+                accepted = _send(bridge, "MOVE_TO(%d,%d)@%d" % (tx, ty, spd),
+                                 protocol.pack_move_to(tx, ty, spd)) is not None
                 kind, want = "move", (tx, ty)
             else:
                 raise SeqError("第 %d 条既无 turn 也无 move：%r" % (i, st))
@@ -188,6 +222,8 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
             rec = {"i": i, "kind": kind, "target": want,
                    "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
                    "dt_s": round(time.time() - t0, 2)}
+            if not accepted:
+                rec["ack_lost"] = True      # 受理回执丢失（链路抖动），已按实际到位判定
             if kind == "turn":
                 rec["err_deg"] = round(_norm180(snap["heading_deg"] - want), 3)
             else:

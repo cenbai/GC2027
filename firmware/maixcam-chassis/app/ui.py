@@ -139,23 +139,65 @@ class Panel:
 
     # ── 文本工具 ──────────────────────────────────────────
     def _text_w(self, text, font):
+        # 带缓存：image.string_size 在该平台上约 33ms/次，面板每帧要算十几次；
+        # 缓存在 _compose 开头按帧清空（见 step/_begin_frame），保证同一帧内不重复计算。
+        key = (font or "", text)
+        cached = Panel._TEXT_W_CACHE.get(key)
+        if cached is not None:
+            return cached
         try:
             size = image.string_size(text, scale=1, thickness=-1, font=font or "")
             try:
-                return size.width()
+                w = size.width()
             except Exception:
-                return int(size[0])
+                w = int(size[0])
         except Exception:
-            return len(text) * 12
+            w = len(text) * 12
+        if len(Panel._TEXT_W_CACHE) >= Panel._TEXT_W_CACHE_MAX:
+            Panel._TEXT_W_CACHE.clear()
+        Panel._TEXT_W_CACHE[key] = w
+        return w
+
+    @classmethod
+    def _begin_frame(cls):
+        """每帧清一次文本宽度缓存。
+
+        为什么清：日志行每帧都在变，不清会无限增长；同一帧内同串只算一次已足够
+        （二分查找的每次 mid 都是不同前缀，仍各算一次，但跨帧可复用）。
+        """
+        if len(cls._TEXT_W_CACHE) > cls._TEXT_W_CACHE_MAX // 2:
+            cls._TEXT_W_CACHE.clear()
+
+    # 文本宽度缓存：同一 (文本, 字体) 反复求宽很贵（image.string_size 实测 ~33ms/次），
+    # 而面板每帧要算十几次。缓存把重复计算降到 0；键含字体，避免混用。
+    _TEXT_W_CACHE = {}
+    _TEXT_W_CACHE_MAX = 512
 
     def _clip(self, text, max_w, font=None):
+        """把 text 裁到 max_w 内（超出加省略号）。
+
+        ⚠ 2026-10-07 事故根因（**本函数是元凶**）：原实现是**逐字符回退**——
+        每砍 1 个字符就调一次 _text_w（→ image.string_size，实测 33.4ms/次）。
+        面板每帧要画一行「最新 ESP32 日志原文」（_draw_rows 的 "ESP32输出"），
+        [RD] 行长 155 字符 ⇒ 单次裁剪 ~105 次 string_size ≈ **3.0s**；
+        在**单核** MaixCAM 上主线程一直占着 GIL ⇒ 串口 reader 线程被钉住，
+        4 字节的 ACK 帧来不及收 ⇒ 桥判"无应答" ⇒ /run 中止整条路径
+        （实机停在 (1198,2052)，2026-10-07）。
+        修法：**二分查找**（O(log n) 次求宽）+ 宽度缓存 ⇒ 同长度从 ~105 次降到 ≤8 次，
+        单帧从 ~3.0s 降到 ~0.2s 量级。二分与逐字符的边界语义一致（都取"最大可容纳"）。
+        """
         font = self._body_font if font is None else font
         if self._text_w(text, font) <= max_w:
             return text
-        cut = text
-        while cut and self._text_w(cut + "…", font) > max_w:
-            cut = cut[:-1]
-        return cut + "…"
+        # 二分最大可容纳前缀
+        lo, hi = 0, len(text)                    # 不变式：text[:lo] + "…" 可容纳
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self._text_w(text[:mid] + "…", font) <= max_w:
+                lo = mid
+            else:
+                hi = mid - 1
+        return (text[:lo] + "…") if lo > 0 else "…"
 
     def _draw_text(self, img, x, y, text, color, font=None, max_w=None):
         if max_w is not None:
@@ -163,11 +205,60 @@ class Panel:
         img.draw_string(x, y, text, color, font=font or "", wrap=False)
 
     # ── 渲染 ──────────────────────────────────────────────
+    @staticmethod
+    def _content_key(s):
+        """把"画面上会显示成什么"压成一个可比较的键（内容不变就不重绘）。
+
+        ⚠ 2026-10-07 事故：本面板每帧全量重绘 640×480，且 _clip 逐字符求宽，在单核
+        MaixCAM 上把 GIL 钉死，饿死串口 reader ⇒ ACK 超时 ⇒ /run 误判失败、中止整条路径。
+        屏幕是调试面板，不该与运动控制抢那唯一的核。
+
+        覆盖原则（重要）：**_draw_rows 里每一项都要能引起重绘**，否则会静默显示旧值——
+        对调试面板而言那是新坑。所以这里覆盖 串口/烧录/HTTP/ESP32/底盘/坐标/航向/
+        最近到位/BOOT/命令/最近命令/ESP32输出。
+        变化频繁的"年龄"类取 **5 秒桶**：画面跟得上，又不会每帧都变（否则等于没省）。
+        页脚有"运行时长/时钟"，故保留 **1 秒粒度**时间桶：空闲约 1Hz 重绘，不像死机。
+        """
+        link = s.get("serial") or {}
+        cmds = s.get("cmds") or {}
+        boot = s.get("boot") or {}
+        arr = s.get("last_arrived") or {}
+        rdr = s.get("radar") or {}
+        raw = s.get("raw") or {}
+        raw_lines = raw.get("lines") or []
+        last_raw = (raw_lines[-1].get("text") if raw_lines else "") or ""
+        evs = s.get("events") or []
+        return (
+            int(time.time()),                       # 1s 粒度：页脚时钟/运行时长要看得见在走
+            s.get("x"), s.get("y"), round(s.get("heading_deg") or 0.0, 1),
+            bool(s.get("moving")), bool(s.get("calibrated")), bool(s.get("radar_pose_ok")),
+            bool(link.get("open")), link.get("port"), link.get("hint"), link.get("reopens"),
+            link.get("last_error"), bool(link.get("maintenance")),
+            int((link.get("frame_age_s") or 0) // 5),          # ESP32 行：5s 桶
+            cmds.get("sent"), cmds.get("acked"), cmds.get("timeouts"),
+            cmds.get("rejected"), cmds.get("last"),
+            (s.get("http") or {}).get("requests"), int(s.get("uptime_s") or 0),
+            boot.get("reason"), boot.get("seq"),
+            arr.get("reason"), arr.get("x"), arr.get("y"), round(arr.get("yaw_deg") or 0.0, 1),
+            len(rdr.get("obstacles") or []),
+            last_raw, int(raw.get("bytes", 0) // 4096),        # 末条日志原文/字节量
+            tuple((e.get("text"), int(e.get("age_s", 0) // 5)) for e in evs[-6:]),
+            s.get("flash") if isinstance(s.get("flash"), dict) else None,
+        )
+
     def step(self):
         if not self.enabled:
             time.sleep(0.2)
             return
         snap = self._bridge.snapshot()
+        # 内容未变且上一帧已显示 ⇒ 跳过整帧重建（这是空闲 CPU 降到 ~0 的关键）
+        key = self._content_key(snap)
+        force = getattr(self, "_shot_req", False)      # 截图请求必须出图
+        if (params.UI_REDRAW_ONLY_ON_CHANGE and not force
+                and key == getattr(self, "_last_key", None)):
+            self._check_touch()                        # 触控仍要轮询，否则退出按钮失灵
+            return
+        self._last_key = key
         img = self._compose(snap)
         self._maybe_save_shot(img)
         try:
@@ -177,6 +268,7 @@ class Panel:
         self._check_touch()
 
     def _compose(self, s):
+        self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）
         img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
         img.draw_rect(0, 0, self._W, self._H, image.Color(0, 0, 0), -1)
         self._draw_top_bar(img, s)

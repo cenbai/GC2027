@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from app import params  # noqa: E402
 from app import protocol  # noqa: E402
 from app import sequence  # noqa: E402
 
@@ -34,28 +35,47 @@ class FakeBridge:
         self.status = {"x": 0, "y": 0, "heading_deg": 0.0, "calibrated": False}
         self.arrived = None
         self.turn_reason = 1
+        # 故障注入：这些命令名在**第一次**下发时返回"无应答"，之后正常。
+        # 模拟 2026-10-07 实机事故（桥主机单核被 UI 打满 → ACK 帧来不及收）。
+        self.lose_ack_once = set()
+        self._lost = set()
+        self.logs = []
+
+    def log(self, msg):
+        self.logs.append(msg)
 
     def send(self, name, payload):
+        """⚠ 忠实模拟真机：**"没收到 ACK" 不影响命令被执行**。
+
+        2026-10-07 实机事故的关键就是这一点——ACK 帧（4B）在桥侧丢了/晚了，
+        但 ESP32 早已受理并执行，随后照常发 ARRIVED（实测 1.7s 后到位）。
+        所以这里先按命令语义更新状态并 _emit，再决定 ACK 返回值是否丢失。
+        """
         p = bytes(payload)
         self.calls.append((name, p))
         assert p[0] == protocol.STREAM, "payload 应以 0xFE 开头"
         cmd = p[1]
+
+        # 1) 命令照常执行（真机行为）
         if cmd == protocol.CMD_CALIBRATE:
             x, y = struct.unpack(">ii", p[2:10])
             self.status.update(x=x, y=y, calibrated=True)
             if len(p) >= 14:
                 self.status["heading_deg"] = struct.unpack(">i", p[10:14])[0] / 100.0
-            return True, True, 1
-        if cmd == protocol.CMD_TURN_TO:
+        elif cmd == protocol.CMD_TURN_TO:
             tgt = struct.unpack(">i", p[2:6])[0] / 100.0
             self.status["heading_deg"] = tgt
             self._emit(self.turn_reason, tgt)
-            return True, True, 1
-        if cmd == protocol.CMD_MOVE_TO:
+        elif cmd == protocol.CMD_MOVE_TO:
             tx, ty = struct.unpack(">ii", p[2:10])
             self.status.update(x=tx, y=ty)
             self._emit(0, self.status["heading_deg"])
-            return True, True, 1
+
+        # 2) ACK 回执可能丢失（第 N 次下发该命令时丢一次），但命令**已经执行了**
+        base = name.split("(")[0]
+        if base in self.lose_ack_once and base not in self._lost:
+            self._lost.add(base)
+            return True, False, None        # 写成功、无 ACK（ACK 超时）
         return True, True, 1
 
     def _emit(self, reason, yaw):
@@ -119,6 +139,33 @@ def main():
     sequence.run_sequence(b, 1, [{"turn": 180}], heading_deg=90)
     hc = struct.unpack(">i", b.calls[0][1][10:14])[0]
     check(hc == 9000, "重置航向下发 90 度（非默认 180）")
+
+    print("== 6) ACK 超时（2026-10-07 实机事故）不得中止整条序列 ==")
+    # 故障注入：第 1 步 TURN_TO 的 ACK 丢失，但真机**照常执行并发 ARRIVED**。
+    # 原实现：_send 抛 SeqError ⇒ 整条计划作废（实机第 20 步 TURN_TO 报无应答，
+    # 1.7s 后车其实转向到位，序列却已中止、车停在 (1198,2052)）。
+    # 现实现：ACK 超时不再致命，改以 ARRIVED（权威完成信号）为准。
+    b = FakeBridge()
+    b.lose_ack_once = {"TURN_TO"}
+    r = sequence.run_sequence(b, 1, [{"turn": 90}, {"move": [2250, 550]}, {"turn": 180}])
+    check(r["ok"] is True, "丢 ACK 后整条序列仍然跑完（ok=True）")
+    check(len(r["steps"]) == 3, "后续步照常下发（3 步全有记录）")
+    check(r["failed_step"] is None, "没有失败步")
+    check(b.status["heading_deg"] == 180.0, "车实际走到了最后一步目标（未被中止）")
+    # 默认 CMD_ACK_RETRY=0 ⇒ 不重发（重发会往单槽 pending_cmd 塞重复命令，
+    # 导致原命令完成后再发一个 ARRIVED，被下一步误当成自己的到位）。共 2 次 TURN_TO。
+    n_turn = len([c for c in b.calls if c[0].startswith("TURN_TO")])
+    check(params.CMD_ACK_RETRY == 0, "默认不重发（避免 pending_cmd 重复 → ARRIVED 错位）")
+    check(n_turn == 2, "TURN_TO 只下发 2 次（90 与 180，未重复下发）")
+    check(r["steps"][0].get("ack_lost") is True,
+          "丢 ACK 的那步标记 ack_lost（如实记录，不假装有 ACK）")
+    check(r["steps"][0]["err_deg"] == 0.0, "该步仍按实际到位判定（err_deg=0）")
+
+    # 入口重置的 ACK 丢失：同样不许中止（若 CALIBRATE 的 ACK 丢了，读回校验仍能确认）
+    b3 = FakeBridge()
+    b3.lose_ack_once = {"CALIBRATE"}
+    r3 = sequence.run_sequence(b3, 1, [{"turn": 90}])
+    check(r3["ok"] is True, "入口重置的 ACK 丢失也不中止（靠航向回读确认）")
 
     print("")
     print("== 结果 ==")

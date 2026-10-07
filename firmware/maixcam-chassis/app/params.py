@@ -16,6 +16,20 @@ SERIAL_BAUD = 115200
 SERIAL_GLOBS = ("/dev/ttyACM*", "/dev/ttyUSB*")
 SERIAL_RETRY_S = 1.0            # 无串口/串口掉线后的重试间隔
 CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
+                                # ⚠ 本机 ACK 延迟尾部远超此值：实测桥侧 p99=1583ms、max=2710ms
+                                # （根因：MaixCAM 单核被 UI 全量重绘打满，reader 线程饿死，
+                                #  见 2026-10-07 事故与技术债 §9.33）。故超时**不等于**执行失败，
+                                #  sequence.py 会重发并以"实际是否到位"为准。
+# ACK 超时后重发次数。**默认 0 = 不重发**（2026-10-07 定案，勿随手调大）。
+# 为什么默认不重发：MOVE_TO/TURN_TO 的**目标**是幂等的，但"重发"会在 NAV 忙时
+# 往**单槽** pending_cmd 里塞一条重复命令（nav.cpp：nav_state!=NAV_IDLE 时排队），
+# 原命令完成后这条重复命令会**再发一次 ARRIVED**；而 sequence 靠"新出现的 ARRIVED"
+# 判定每一步完成，多出来的那个 ARRIVED 会被**下一步误当成自己的到位**（错位）。
+# 正确做法是：ACK 丢了就**以 ARRIVED 为准**（ARRIVED 是 15B、可恢复的权威完成信号，
+# 且实机证明 ACK 丢失时命令照样执行、照样发 ARRIVED）。只有将来 ACK 帧带上命令号，
+# 才有条件安全重发。
+# 若确要重发（例如确认了 pending_cmd 语义），再把它设为 1 并重跑 tests/test_sequence.py。
+CMD_ACK_RETRY = 0
 STATUS_TTL_S = 1.0              # 状态帧超过该时间未刷新 → connected=false
 DEFAULT_SPEED_MM_S = 500        # /move 未带 speed 时的默认速度（2026-09-30 提速 2×，原 250）
 EVENT_KEEP = 40                 # 内存事件环形缓冲（屏幕上只画最近几条）
@@ -85,7 +99,20 @@ FLASH_LOG_LINES = 400           # 完整日志环形缓冲上限
 FLASH_MAX_UPLOAD = 8 << 20      # 上传固件上限 8MB（实际 ~400KB）
 
 # ── 界面刷新 ───────────────────────────────────────────────
-UI_FPS = 10
+# ⚠ 2026-10-07 事故根因相关：MaixCAM 只有 **1 个 CPU 核**，而 panel.step() 每帧都在
+# 新建并全量重绘 640×480 RGB888 图（≈921KB）再 disp.show()。10 FPS ⇒ ≈9.2MB/s 纯软件
+# 光栅化，直接把单核吃到 **99%**（实测 /proc/<pid>/stat：598 ticks/6s；loadavg≈5.3，
+# 0% idle）。后果：串口 reader 线程拿不到调度 ⇒ 4 字节的 ACK 帧晚到甚至超时
+# （实测桥侧 ACK 延迟 p99=1583ms、max=2710ms，> CMD_TIMEOUT_S=1.5s）
+# ⇒ /run 误判"无应答"并中止整条路径（实机停在 (1198,2052)）。
+# 屏幕只是调试面板，**不该与运动控制抢那唯一的核**：
+#   · UI_FPS 10 → 2（面板仍可用，CPU 占用降到约 1/5）
+#   · UI_REDRAW_ONLY_ON_CHANGE=1：内容无变化时不再重绘（空闲时几乎 0 占用）
+# 若现场需要更顺滑的面板，优先调这两个值，不要恢复成"每帧无条件全量重绘"。
+UI_FPS = 2
+# 仅在画面内容变化时才重绘（状态行/事件变了才画）。这是把"空闲 CPU"降到接近 0 的关键：
+# 车静止且无事件时，面板每秒只需 0 次重绘，而不是 UI_FPS 次。
+UI_REDRAW_ONLY_ON_CHANGE = 1
 
 # ── 界面布局（屏幕像素）─────────────────────────────────────
 # 退出按钮固定在左上角；顶栏右侧才放标题，顶栏之下才是调试信息，
