@@ -6,6 +6,7 @@
 
 上报帧（15 字节定长，payload = FE <cmd> + 11B）：
   0x05 状态帧  [x_i32][y_i32][yaw_i16 0.01°][flags]  flags bit0=moving bit1=calibrated
+                                                      bit2=radar_pose_ok（舵机确定位，雷达外参成立）
   0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向 2=看门狗
   0x0A BOOT    [reason][seq_i32]
   0x0B 陀螺标度[cw_i16][ccw_i16][coarse_i16]  各 ×10000（改完/BOOT 时上报真值）
@@ -206,7 +207,10 @@ def parse_report(frame):
         yaw_c = struct.unpack(">h", frame[12:14])[0]
         flags = frame[14]
         return {"kind": "status", "x": x, "y": y, "yaw_deg": yaw_c / 100.0,
-                "moving": bool(flags & 0x01), "calibrated": bool(flags & 0x02)}
+                "moving": bool(flags & 0x01), "calibrated": bool(flags & 0x02),
+                # bit2=radar_pose_ok：舵机已到确定位且不在斜坡中（雷达外参成立的前提）。
+                # 2026-10-06 用户定案：舵机悬空/未确定时雷达安装角任意 ⇒ 雷达坐标不可信。
+                "radar_pose_ok": bool(flags & 0x04)}
     if cmd == RPT_BOOT:
         return {"kind": "boot", "reason": frame[4],
                 "seq": struct.unpack(">i", frame[5:9])[0]}

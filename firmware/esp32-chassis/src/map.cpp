@@ -1,6 +1,7 @@
 #include "map.h"
 #include "mecanum.h"
 #include "radar_obst.h"   // radar_obst_accum_clear（标定后清多圈累积）
+#include "manip/mast.h"    // mast_state_known/mast_is_settling（状态帧 bit2：雷达位是否确定）
 #include "nav/nav.h"
 #include "chassis_config.h"
 
@@ -239,7 +240,12 @@ void map_tick(void) {
     f[8]  = (uint8_t)(my >> 24); f[9] = (uint8_t)(my >> 16);
     f[10] = (uint8_t)(my >> 8);  f[11] = (uint8_t)my;
     f[12] = (uint8_t)(yaw_c >> 8); f[13] = (uint8_t)yaw_c;
-    // flags: bit0=moving, bit1=calibrated（标定真相，web 标定状态显示）
-    f[14] = (o.moving ? 0x01 : 0x00) | (calib_done ? 0x02 : 0x00);
+    // flags: bit0=moving, bit1=calibrated（标定真相，web 标定状态显示）、
+    //        bit2=radar_pose_ok（舵机已到确定位且不在斜坡中 ⇒ 雷达外参成立）
+    // bit2 是 2026-10-06 用户定案新增：舵机悬空时雷达安装角任意，此时**所有雷达
+    // 场地坐标不可信**（实机 R7 的稳定假障碍就与舵机状态不确定有关）。上层据此禁用避障。
+    const bool radar_pose_ok = mast_state_known() && !mast_is_settling();
+    f[14] = (uint8_t)((o.moving ? 0x01 : 0x00) | (calib_done ? 0x02 : 0x00)
+                      | (radar_pose_ok ? 0x04 : 0x00));
     Serial.write(f, sizeof f);
 }

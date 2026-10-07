@@ -46,7 +46,9 @@ class Bridge:
         self._thread = None
         self.started_at = time.time()
         self.status = {"x": 0, "y": 0, "heading_deg": 0.0,
-                       "moving": False, "calibrated": False}
+                       "moving": False, "calibrated": False,
+                       # 舵机是否已到确定位（0x05 flags bit2）：false ⇒ 雷达外参不成立
+                       "radar_pose_ok": False}
         self.link = {"open": False, "port": None, "hint": None,
                      "baud": params.SERIAL_BAUD, "frames": 0, "last_frame_ts": 0.0,
                      "reopens": 0, "last_error": None, "maintenance": False,
@@ -255,6 +257,20 @@ class Bridge:
                 if line:
                     self.raw_lines.append((now, line[:params.RAWLOG_LINE_MAX]))
 
+    @staticmethod
+    def _reset_planner_planset(reason):
+        """结束"本次运行"：清空规划集（见 app/planner.py 顶部 K6 注释）。
+
+        必须在**场地系基准变化**时调用，否则旧坐标下的障碍会永久留在规划集里
+        ——2026-10-06 实机 R7：跨标定/跨时攒出 11 条假障碍 ⇒ 整场 TASK_NODE_BLOCKED，
+        车直接无法发车。planner 未部署（旧桥）时静默跳过，不影响主链路。
+        """
+        try:
+            from . import planner
+            planner.reset_planset()
+        except Exception:
+            return
+
     def _on_report(self, frame):
         r = protocol.parse_report(frame)
         now = time.time()
@@ -263,7 +279,8 @@ class Bridge:
             self.link["last_frame_ts"] = now
             if r["kind"] == "status":
                 self.status.update(x=r["x"], y=r["y"], heading_deg=r["yaw_deg"],
-                                   moving=r["moving"], calibrated=r["calibrated"])
+                                   moving=r["moving"], calibrated=r["calibrated"],
+                                   radar_pose_ok=r.get("radar_pose_ok", False))
             elif r["kind"] == "gyro_scale":
                 self.gyro_scale = {"cw": r["cw"], "ccw": r["ccw"],
                                    "coarse": r["coarse"], "at": now}
@@ -311,6 +328,7 @@ class Bridge:
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
                 self._radar_batch = []
                 self._radar_batch_seq = 0
+                Bridge._reset_planner_planset("ESP32 BOOT")
                 self.gyro_scale = None   # 复位后标度回编译期宏值：等 0x0B 回读再显示
                 self.log("ESP32 BOOT 事件 reason=%d seq=%d（需重新标定）"
                          % (r["reason"], r["seq"]))

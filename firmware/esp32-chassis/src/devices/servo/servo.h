@@ -40,6 +40,13 @@ bool servo_busy(servo_id_t id);
 // 主循环周期入口：内部按 SERVO_TICK_MS(20ms) 节流，推进所有路的斜坡。
 void servo_tick(void);
 
+// ── 上电确定态查询（2026-10-06 用户定案：舵机不允许悬空）──────────────
+// 四路都必须在"已知默认位"上，否则依赖它们位姿的功能（尤其雷达外参）不可信。
+// 返回 true = 全部四路都已激活到确定位且不在斜坡中。
+bool servo_state_known(void);
+// 指定路是否已确定（激活且不忙）。id 越界返回 false。
+bool servo_known(servo_id_t id);
+
 #ifdef __cplusplus
 }
 #endif

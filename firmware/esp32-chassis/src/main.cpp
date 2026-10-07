@@ -296,10 +296,14 @@ void setup() {
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
 
-    // 舵机 4 路（LEDC 50Hz）：初始化不输出脉冲、舵机松轴；
-    // 首条 0x21 命令才出脉冲（直写跳变，无位置反馈不可避免）。
-    Serial.println(servo_init() ? "[S] Servo x4 OK（待首令）"
+    // 舵机 4 路（LEDC 50Hz）：**上电即驱动到各自确定默认位，不允许悬空**
+    // （2026-10-06 用户定案：舵机无型号手册/无位置反馈，悬空位姿任意；
+    //  雷达那一路会让外参失效并可能造出稳定假障碍，见 config/manip.h）。
+    Serial.println(servo_init() ? "[S] Servo x4 OK（已到默认位）"
                    : "[S] Servo init FAIL");
+    // 雷达收放：单独确认一次并打印（它是外参成立的前提）
+    Serial.println(mast_init() ? "[S] MAST 已到确定位（雷达外参以此为前提）"
+                   : "[S] !! MAST 驱动失败：雷达安装角不确定，外参不可信");
 
     // X3 雷达（UART2 收 GPIO6 / M_CTR PWM GPIO7）：上电即按 50% 占空比起转，
     // 解析在 core0 独立任务（prio5），主循环只取统计快照。init 内部自打 [X3] 配置行。

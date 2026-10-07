@@ -43,15 +43,32 @@ static void write_deg(servo_chan_t *c, float deg) {
     c->cur_deg = deg;
 }
 
+// 各路上电默认位（顺序与 servo_id_t 一致）。为什么不能留 duty=0：
+// 舵机无位置反馈，无脉冲=松轴悬空，位姿变任意值 —— 对雷达那一路会让外参失效、
+// 并可能制造稳定假障碍（实机 R7）。详见 config/manip.h 的"上电默认位"说明。
+static const float s_boot_deg[SERVO_COUNT] = {
+    ARM_ROT_BOOT_DEG, MAST_BOOT_DEG, TRAY_BOOT_DEG, GRIPPER_BOOT_DEG,
+};
+
 bool servo_init(void) {
     for (int i = 0; i < SERVO_COUNT; i++) {
-        // ledcSetup 返回实际频率（0 = 参数/资源失败）；duty=0 = 不输出脉冲。
+        // ledcSetup 返回实际频率（0 = 参数/资源失败）
         if (ledcSetup(s_ch[i].ch, SERVO_LEDC_FREQ_HZ, SERVO_LEDC_RES_BITS) == 0) {
             return false;
         }
         ledcAttachPin(s_ch[i].pin, s_ch[i].ch);
         ledcWrite(s_ch[i].ch, 0);
     }
+#if SERVO_BOOT_EN
+    // 上电即驱动到确定默认位（不留悬空）。首令直写（无位置反馈，跳变不可避免），
+    // 但"有确定位"远好于"任意位"：舵机静止保持位比松轴乱摆安全得多。
+    for (int i = 0; i < SERVO_COUNT; i++) {
+        s_ch[i].active = true;
+        s_ch[i].tgt_deg = s_boot_deg[i];
+        write_deg(&s_ch[i], s_boot_deg[i]);
+    }
+    Serial.println("[S] 四路已驱动到上电默认位（不允许悬空；首令直写）");
+#endif
     return true;
 }
 
@@ -81,6 +98,19 @@ float servo_get_deg(servo_id_t id) {
 bool servo_busy(servo_id_t id) {
     if (id < 0 || id >= SERVO_COUNT) return false;
     return s_ch[id].cur_deg != s_ch[id].tgt_deg;
+}
+
+bool servo_known(servo_id_t id) {
+    if (id < 0 || id >= SERVO_COUNT) return false;
+    const servo_chan_t *c = &s_ch[id];
+    return c->active && (c->cur_deg == c->tgt_deg);
+}
+
+bool servo_state_known(void) {
+    for (int i = 0; i < SERVO_COUNT; i++) {
+        if (!servo_known((servo_id_t)i)) return false;
+    }
+    return true;
 }
 
 void servo_tick(void) {

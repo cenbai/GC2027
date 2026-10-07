@@ -294,6 +294,11 @@ def make_server(bridge, panel, flash=None):
                         return
                 payload = protocol.pack_calibrate(x, y, heading_c)
                 written, acked, status = bridge.send("CALIBRATE(%d,%d)" % (x, y), payload)
+                # 标定改变了场地系基准 ⇒ 规划集里的旧坐标全部失效，必须清。
+                # 不清的后果（2026-10-06 实机 R7）：跨标定攒下的假障碍永久留在规划集里，
+                # 整场被判 TASK_NODE_BLOCKED，车无法发车。
+                if acked:
+                    bridge._reset_planner_planset("CALIBRATE")
                 detail = {"calibrated": True}
                 if heading_c is None:
                     # 2 参数形态不重定义"当前朝向=哪个场地方向"：搬车/ESP32 单独复位后

@@ -510,13 +510,25 @@ def check_corridor(steps, obstacles, r=None, start=None):
 
 
 # ══════════════════ 计划集（K6：本次运行内只增不减）══════════════
+# K6 原话是"本次运行内"只增不减 —— 2026-10-06 实机 R7 暴露：**"本次运行"的边界原先没有被
+# 定义**，于是 set_obstacle_set() 随着时间无限累积，跨标定/跨半小时噪声攒出 11 条假障碍，
+# 直接把整个场地判成 TASK_NODE_BLOCKED（车无法发车）。
+# 现在把"一次运行"定义清楚（三者任一即结束本次运行、清空规划集）：
+#   1) **场地系基准变化**（/calibrate 带航向、或 ESP32 BOOT）——旧坐标全部失效，必须清；
+#   2) **驱动一次真实运行**（POST /run 成功下发后开新一轮）——下一趟重新观测，不背旧账；
+#   3) **规划集自身老化**：条目连续 PLANSET_TTL_BATCHES 个完整批次未被再观测到就淘汰。
+#      K6 禁止的是"**同一趟运行中**因障碍消失而抄近路"，不是"让历史噪声永久生效"；
+#      老化窗口(默认 150 批次 ≈30s)远大于正常观测间隔(200ms)，真障碍每批都会被刷新，
+#      只有噪声/误差才会被淘汰 ⇒ 安全方向上仍是保守（真障碍不会被误清）。
+PLANSET_TTL_BATCHES = 150   # 连续多少完整批次未被观测到则淘汰（≈30s @5 批/s）
+
 _PLANSET = []          # [{"x","y","source","seen","batch_seq",...}] 冻结首见质心
 _BATCH_SEQ = None      # 最近消费的完整批次序号
 _CLEARED_SEQ = 0       # 「已确认清除的批次序号」：K6 下恒为 0，只进 plan_id
 
 
 def reset_planset():
-    """重新标定 / 重新开始一次运行时重置规划集（唯一允许"减少"障碍的时机）。"""
+    """结束"本次运行"：清空规划集。调用时机见上方注释（标定/BOOT/新一趟运行）。"""
     global _BATCH_SEQ, _CLEARED_SEQ
     del _PLANSET[:]
     _BATCH_SEQ = None
@@ -539,6 +551,10 @@ def set_obstacle_set(obstacles, batch_seq=None):
     global _BATCH_SEQ
     if batch_seq is not None:
         _BATCH_SEQ = batch_seq
+    # 老化：先淘汰长期未被观测到的条目（见文件头 K6 注释；真障碍每批都刷新、不会被清）
+    if batch_seq is not None:
+        _PLANSET[:] = [e for e in _PLANSET
+                       if (batch_seq - e.get("batch_seq", batch_seq)) <= PLANSET_TTL_BATCHES]
     for o in obstacles or ():
         x, y = _ox(o), _oy(o)
         if not _in_field(x, y):
@@ -550,6 +566,7 @@ def set_obstacle_set(obstacles, batch_seq=None):
                 break
         if hit is not None:
             hit["seen"] = hit.get("seen", 1) + 1
+            hit["batch_seq"] = _BATCH_SEQ          # 刷新"最后被观测"的批次，免于老化
             continue
         item = {"x": x, "y": y, "source": "radar", "seen": 1, "batch_seq": _BATCH_SEQ}
         if isinstance(o, dict):
@@ -617,10 +634,21 @@ def _sensor_state(stat):
     calibrated = _stat_get(stat, "calibrated")
     points = _stat_get(stat, "points")
     kept = _stat_get(stat, "kept")
+    pose_ok = _stat_get(stat, "radar_pose_ok")
     out["age"] = float(age) if isinstance(age, (int, float)) else None
     out["complete"] = None if complete is None else bool(complete)
     out["truncated"] = bool(truncated)
     out["calibrated"] = _bool_or(calibrated, True)
+    # ── 舵机确定位（2026-10-06 用户定案）─────────────────────────────
+    # 雷达装在收放舵机上，该舵机**无型号手册、无位置反馈**；若上电悬空(duty=0)或正在
+    # 斜坡中，雷达安装角就是任意值 ⇒ 外参（+175,−75 / β0=180.05°）不成立 ⇒ 所有障碍
+    # 场地坐标全错，还可能扫到自身/支架造出**稳定假障碍**（实机 R7：极差为 0 的假簇
+    # 卡住启停区2 出口带，直接无法发车）。所以这是 **fatal**（拒绝出计划），不是降级。
+    # 口径：字段缺失时按 True（离线单测/旧固件不带该字段，不应被误判为坏）。
+    out["radar_pose_ok"] = _bool_or(pose_ok, True)
+    if not out["radar_pose_ok"]:
+        out["fatal"] = "舵机未到确定位（radar_pose_ok=false）：雷达安装角不确定，外参不可信"
+        return out
     if not out["calibrated"]:
         out["fatal"] = "雷达未标定（stat.calibrated=false）"
         return out
@@ -703,8 +731,28 @@ def _resolve_zone(zone, car):
     return z, START_KEY[z]
 
 
+def _clip_to_field(x, y):
+    """把落在场地外的障碍点**投影回场地边界内侧**（§3.7 的桥侧二次裁剪）。
+
+    为什么需要（2026-10-06 实机 R7 暴露）：雷达在 (2075,2175) 距南/东边界仅 225/325mm，
+    它会把**场地边界/场外结构**也报成障碍（实测 (1916,2397) 140×120mm，bbox 跨过 y=2400；
+    另有 (2413,545) 100×1240mm，bbox 跨过 x=2400 且质心在场外）。这些不是可绕开的场内障碍，
+    若不处理会让"离发车口 222mm 的边界结构"把启停区2 判成 DOCK_BLOCKED ⇒ **直接无法发车**。
+    投影而不是丢弃：贴边结构确实占着那一片空间，投影后仍会挡在真正贴着它的位置上，
+    方向是安全侧（保守），只是不再谎报"场外还有障碍"。
+    """
+    cx = min(max(float(x), 0.0), float(FIELD))
+    cy = min(max(float(y), 0.0), float(FIELD))
+    return cx, cy
+
+
 def _filter_obstacles(obstacles):
-    """§3.7 裁剪：只保留点在场内的障碍；返回 (used, ignored_count)。"""
+    """§3.7 裁剪：场地外的障碍点投影回边界内侧；返回 (used, ignored_count)。
+
+    原口径"质心在场内即保留"不足：实测有簇质心在场内但 bbox 大幅越界（贴边结构），
+    也有簇质心在场外但 bbox 压进场地（同样需要按投影处理）。现在统一：
+    **质心投影到场内**后一律保留（不丢信息，也不谎报场外目标）。
+    """
     used, ignored = [], 0
     for o in obstacles or ():
         try:
@@ -712,10 +760,18 @@ def _filter_obstacles(obstacles):
         except (KeyError, IndexError, TypeError, ValueError):
             ignored += 1
             continue
-        if _in_field(x, y):
-            used.append(o)
+        cx, cy = _clip_to_field(x, y)
+        if (cx, cy) != (float(x), float(y)):
+            # 投影过：说明这是贴边/场外结构，复制一份改坐标，不改调用方的对象
+            if isinstance(o, dict):
+                o2 = dict(o)
+                o2["x"], o2["y"] = cx, cy
+                o2["clipped_from"] = [float(x), float(y)]
+                used.append(o2)
+            else:
+                used.append(o)
         else:
-            ignored += 1
+            used.append(o)
     return used, ignored
 
 
@@ -869,6 +925,8 @@ def _stat_from_radar(radar):
         "kept": st.get("kept"),
         "clusters": st.get("clusters"),
         "blind_mm": st.get("blind_mm"),
+        # 舵机确定位（0x05 flags bit2）：由 bridge.snapshot() 顶层带入（不在 radar.stat 内）
+        "radar_pose_ok": radar.get("radar_pose_ok"),
     }
 
 
@@ -895,6 +953,11 @@ def current_plan(bridge=None, *, car=None, stat=None, zone=None, completed_legs=
             car = {"x": snap.get("x"), "y": snap.get("y"),
                    "heading_deg": snap.get("heading_deg")}
         radar = snap.get("radar")
+        if isinstance(radar, dict):
+            # 舵机确定位在快照顶层（0x05 状态帧），带进 radar 供 _stat_from_radar 消费；
+            # 避免为此改动 bridge.snapshot() 的输出结构。
+            radar = dict(radar)
+            radar["radar_pose_ok"] = snap.get("radar_pose_ok")
         if obstacles is None:
             if _radar_complete(radar):
                 set_obstacle_set(radar.get("obstacles"), radar.get("batch_seq"))

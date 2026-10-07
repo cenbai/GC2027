@@ -19,8 +19,12 @@ CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
 STATUS_TTL_S = 1.0              # 状态帧超过该时间未刷新 → connected=false
 DEFAULT_SPEED_MM_S = 500        # /move 未带 speed 时的默认速度（2026-09-30 提速 2×，原 250）
 EVENT_KEEP = 40                 # 内存事件环形缓冲（屏幕上只画最近几条）
-RAWLOG_LINES = 150              # ESP32 串口文字日志（printf）保留行数（诊断时够翻）
-RAWLOG_LINE_MAX = 200           # 单行截断长度（防一条超长行刷屏）
+RAWLOG_LINES = 1200             # ESP32 串口文字日志（printf）保留行数
+                                # 150 行不够：[ROD] 的一次原始点云导出就有 ~470 行，
+                                # 只留 150 行会把 [ROD] 头挤掉、拿不到整圈（2026-10-07 排障实测）。
+RAWLOG_LINE_MAX = 400           # 单行截断长度（防一条超长行刷屏）
+                                # 200 会把 [RO] 的第二个簇字段截掉（一行要放 2 个簇的
+                                # raw/rng/path，2026-10-07 排障时实测丢失），放宽到 400。
 RAWLOG_TEXT_MAX = 512           # 未成行文本的暂存上限
 SHOT_TIMEOUT_S = 2.0
 
