@@ -250,22 +250,42 @@ class Panel:
         if not self.enabled:
             time.sleep(0.2)
             return
+
+        # 触控每拍都轮询：退出按钮不能被限流拖到失灵（它很便宜）。
+        self._check_touch()
+
+        now = time.monotonic()
+        # ── 硬性占空比上限（见 params.UI_MIN_PERIOD_MS 的推导）──────────
+        # 单帧 _compose 实测 ≈570ms；若内容持续在变（日志每 200ms 一行），
+        # 光靠 UI_FPS 挡不住连续重绘。这里强制"两帧至少隔 UI_MIN_PERIOD_MS"，
+        # 保证任意两次重绘之间都留出 ≥1.5s 给串口 reader 收 ACK。
+        # ⚠ 不可用 return 早退代替：那会让本帧被永久跳过而画面停更；
+        #   这里是"推迟到到期再画"，到期后照常出图。
+        if not getattr(self, "_shot_req", False):
+            due = getattr(self, "_next_draw_at", 0.0)
+            if now < due:
+                time.sleep(min(0.05, due - now))
+                return
+
         snap = self._bridge.snapshot()
-        # 内容未变且上一帧已显示 ⇒ 跳过整帧重建（这是空闲 CPU 降到 ~0 的关键）
+        # 内容未变且上一帧已显示 ⇒ 跳过整帧重建（空闲 CPU 降到 ~0 的关键）
         key = self._content_key(snap)
         force = getattr(self, "_shot_req", False)      # 截图请求必须出图
         if (params.UI_REDRAW_ONLY_ON_CHANGE and not force
                 and key == getattr(self, "_last_key", None)):
-            self._check_touch()                        # 触控仍要轮询，否则退出按钮失灵
             return
         self._last_key = key
+        t0 = time.monotonic()
         img = self._compose(snap)
         self._maybe_save_shot(img)
         try:
             self._disp.show(img)
         except Exception:
             pass
-        self._check_touch()
+        # 下一帧最早何时可画：既不低于 UI_MIN_PERIOD_MS，也把本帧实际耗时算进去
+        # （保证"重绘占用的时间 + 间隔"里始终有足够的空隙留给串口）。
+        gap = max(params.UI_MIN_PERIOD_MS / 1000.0, 0.0)
+        self._next_draw_at = time.monotonic() + gap
 
     def _compose(self, s):
         self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）
