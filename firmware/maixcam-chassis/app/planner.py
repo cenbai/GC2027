@@ -69,14 +69,24 @@ PLANNER_CLEAR_BATCHES = 0       # 【用户裁决 K6】0 = 障碍不因"消失"�
 PLANNER_MATCH_MM = 150          # 障碍身份门限（与固件 RADAR_OBST_MATCH_MM 同口径）
 PLAN_STABLE_MS = 400            # 同一 plan_id 复用窗（§5.2）
 
-# ── 触发 ──
-REPLAN_ON_DEVIATION_MM = 50     # T4 位置偏差门限
-REPLAN_ON_DEVIATION_DEG = 5     # T4 航向偏差门限
-STOP_ON_CORRIDOR_HIT = True     # T5 走廊被侵入 → 0x02 STOP（规划器只发 STOP，不重规划）
+# ── 触发（⚠ 全部为死代码，见下）──────────────────────────────
+# 【用户裁决 K8·2026-10-07：T4/T5/T7/T8 运行期安全网**挂起**，
+#   待机械臂抓取全链路完成后再解锁】
+# 下面几个常量**只是设计文档的占位**，当前**没有任何调用点**（全仓只有定义）。
+# 它们代表"运行期自动触发"（T4 偏离重规划 / T5 走廊被侵入立刻 0x02 STOP /
+# T7 感知异常 STOP / T8 BOOT STOP），本轮明确**不实现**：
+#   · 不要把它们接线成"自动发命令"——跑图期间自动改目标/刹车牵涉序列语义、
+#     NAV 排队（不是抢占）与急停后果，属独立工程，须与机械臂抓取链路一起设计；
+#   · 当前口径：运行期**没有任何自动刹停**，0x02 STOP 唯一产生点是 POST /stop；
+#     安全靠"发车闸门 + 人工急停 + 速度上限"（面板已如实标注）。
+# 解锁时需一并处理 §7.3 已标注的问题（0x02 清队列且不发 ARRIVED ⇒ sequence 等满 30s）。
+REPLAN_ON_DEVIATION_MM = 50     # T4 位置偏差门限（挂起·未接线）
+REPLAN_ON_DEVIATION_DEG = 5     # T4 航向偏差门限（挂起·未接线）
+STOP_ON_CORRIDOR_HIT = True     # T5 走廊被侵入 → 0x02 STOP（挂起·未接线）
 
 # ── 开关 ──
 PLANNER_REORDER_EN = False      # L2 任务顺序重排（默认关，比赛强制物料顺序）
-PLANNER_DYNAMIC_EN = False      # 动态障碍假设（占位，不实现）
+PLANNER_DYNAMIC_EN = False      # 动态障碍假设（挂起·未实现，见上 K8）
 GRAPH_VERSION = 2               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
 
 # ── plan_id ──
@@ -505,7 +515,14 @@ def validate_steps(steps, obstacles, r=None, start=None):
 
 
 def check_corridor(steps, obstacles, r=None, start=None):
-    """T5 走廊入侵监视（车在动时用）：与 validate_steps 同一份判据，语义别名。"""
+    """T5 走廊入侵监视（车在动时用）：与 validate_steps 同一份判据，语义别名。
+
+    ⚠【用户裁决 K8·2026-10-07：T5 **挂起**，待机械臂抓取全链路完成后解锁】
+    本函数当前**没有生产调用点**（只有定义 + 单测）。它算出的"走廊违例"在
+    current_plan() 里只用于**发车前**的可行性判定（corridor_violations 字段），
+    **不会**在运行中触发 0x02 STOP——那正是被挂起的 T5。
+    换言之：本函数可用作"发车前静态复核"，但**不得**接成"运行中自动刹车"。
+    """
     return validate_steps(steps, obstacles, r=r, start=start)
 
 
