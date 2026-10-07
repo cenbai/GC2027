@@ -153,12 +153,20 @@
 #define ARM_EXTEND_PLACE_PULSES 120000  // 伸出放料位
 #endif
 
-// ── 舵机标定角（占位值，全部待实机标定；单位 °）──────────────────
+// ── 舵机标定角（单位 °；夹爪已实机标定，其余仍是占位值）──────────
+// 【夹爪 2026-10-07 实机标定，用户口径】0° = 张开、38° = 夹住：
+//   舵机 0°（= 500µs 行程端点）= 两爪完全张开；
+//   逐度试到 38° 才夹得住（37° 仍会松、45° 过头；39/42 之间由用户判定取 38）；
+//   用户随后在爪面加贴防滑贴，复测确认 **38°** 为夹持角。
+// ⚠ 旧的 OPEN=30 / CLOSE=120 是未标定的占位值，且 30 恰是本次试夹的中间角度，
+//   与实机语义相反（会把"夹住"当"张开"用），必须按实测覆盖。
+// ⚠ 0° 是行程端点（500µs）：待机用 0°（张开）是安全的（张开侧本来就是松的），
+//   但不要在 0° 附近持续堵转。
 #ifndef SERVO_GRIPPER_OPEN_DEG
-#define SERVO_GRIPPER_OPEN_DEG 30.0f
+#define SERVO_GRIPPER_OPEN_DEG 0.0f     // 实机标定：0° = 张开
 #endif
 #ifndef SERVO_GRIPPER_CLOSE_DEG
-#define SERVO_GRIPPER_CLOSE_DEG 120.0f
+#define SERVO_GRIPPER_CLOSE_DEG 38.0f   // 实机标定：38° = 夹住（贴防滑贴后复测）
 #endif
 #ifndef ARM_ROT_HOME_DEG
 #define ARM_ROT_HOME_DEG 90.0f     // 转臂收拢（运输/收拢姿态）
