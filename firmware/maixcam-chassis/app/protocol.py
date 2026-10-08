@@ -45,6 +45,11 @@ CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
 CMD_SERVO_SET = 0x21
+CMD_SERVO_US = 0x2A    # 脉宽直控（舵机量程标定；绕过脉宽↔角度映射）
+CMD_ARM_JOG = 0x26     # 相对点动（标定通道；不依赖软件侧绝对坐标）
+CMD_ARM_POS = 0x27     # 只读遥测：电机位置/到位/故障
+
+RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_i32][target_i32] 大端
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -129,6 +134,52 @@ def pack_set_radar_duty(pct):
     return struct.pack(">BBB", STREAM, CMD_SET_RADAR_DUTY, pct)
 
 
+def pack_servo_us(servo_id, us):
+    """0x2A SERVO_US：脉宽直控（舵机量程标定专用）。
+
+    为什么需要：所有角度控制都建立在"脉宽↔角度"映射上，该映射需逐路实测。
+    转臂（YANTRS B0850-MGX-E）已实测定案：500us=0°、1500us=90°、2500us=180°（线性
+    11.11us/°），超范围无有效增量 => 该舵机为 **180° 配置**。
+    故桥侧限 500~2500us；**固件侧按路护栏才是真正的边界**（ARM_ROT_MIN/MAX_US）。
+    id：0=转臂 1=雷达 2=物料盘 3=夹爪。
+    """
+    sid = int(servo_id)
+    us = int(us)
+    if not 0 <= sid <= 3:
+        raise ValueError("servo_id 越界（0~3）")
+    if not 500 <= us <= 2500:
+        raise ValueError("us 越界（500~2500；实际边界由固件按路护栏决定）")
+    return struct.pack(">BBBH", STREAM, CMD_SERVO_US, sid, us)
+
+
+def pack_arm_jog(axis, delta, rpm):
+    """0x26 ARM_JOG：相对点动。
+
+    为什么标定要用相对模式：0x22/arm_move 是【绝对】位置模式，要求先知道电机内部坐标；
+    若软件侧尚未回读位置就发绝对目标，轴可能反向猛冲。相对点动无此依赖。
+    axis: 0=升降(#5) 1=伸缩(#6)；delta: 脉冲（正负决定方向，符号待实机标定）；rpm: 转速。
+    """
+    axis = int(axis)
+    if not 0 <= axis <= 1:
+        raise ValueError("axis 越界（0=升降 1=伸缩）")
+    delta = int(delta)
+    rpm = int(rpm)
+    if not 0 < rpm <= 3000:
+        raise ValueError("rpm 越界（1~3000）")
+    if abs(delta) > 400000:
+        raise ValueError("delta 过大（|delta| <= 400000 编码器计数 ≈ 6.1 圈）")
+    # payload = FE 26 axis delta_i32 rpm_u16 = 9 字节（与固件 case 0x26 的 len==9 对齐）
+    return struct.pack(">BBBiH", STREAM, CMD_ARM_JOG, axis, delta, rpm)
+
+
+def pack_arm_pos(axis):
+    """0x27 ARM_POS：请求单轴位置/状态遥测（用 extract_arm_pos 解析应答）。"""
+    axis = int(axis)
+    if not 0 <= axis <= 1:
+        raise ValueError("axis 越界（0=升降 1=伸缩）")
+    return struct.pack(">BBB", STREAM, CMD_ARM_POS, axis)
+
+
 def pack_servo_set(servo_id, angle_deg):
     """0x21 SERVO_SET：舵机直控（0.1°，调试通道，操纵子系统 P1）。
 
@@ -172,7 +223,7 @@ def split_reports_ex(buf):
     junk = b""
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
-                      RPT_OBST, RPT_RADAR)]
+                      RPT_OBST, RPT_RADAR, RPT_ARM_POS)]
     while True:
         i = -1
         for tag in tags:
@@ -202,6 +253,15 @@ def split_reports(buf):
 def parse_report(frame):
     """解析 15 字节上报帧 → dict。"""
     cmd = frame[3]
+    if cmd == RPT_ARM_POS:
+        # payload(13) = FE 28 axis flags pos_i32 target_i32 rsv
+        axis = frame[4]
+        flags = frame[5]
+        pos = struct.unpack(">i", frame[6:10])[0]
+        target = struct.unpack(">i", frame[10:14])[0]
+        return {"kind": "arm_pos", "axis": axis, "flags": flags,
+                "present": bool(flags & 1), "busy": bool(flags & 2),
+                "failed": bool(flags & 4), "pos": pos, "target": target}
     if cmd == RPT_STATUS:
         x, y = struct.unpack(">ii", frame[4:12])
         yaw_c = struct.unpack(">h", frame[12:14])[0]

@@ -69,7 +69,17 @@ bool arm_init(void) {
     return ok;
 }
 
-bool arm_move(arm_axis_t axis, int32_t target_pulses, uint16_t rpm) {
+// ── 单位换算（2026-10-08 事故修复）─────────────────────────────
+// 本模块对外一律用【编码器计数】（ZDT_EMM_COUNTS_PER_REV=65536/圈，即 0x36 读数单位），
+// 与 config/manip.h 行程宏注释（"65536/转"）一致；下发 0xFD 位置命令时折算成
+// 【命令脉冲】（ZDT_CMD_PULSE_PER_REV=3200/圈，手册 5.3.12）。两套单位差 20.48 倍：
+// 曾导致 (a) 限位预判量纲错、(b) 行程宏被当命令脉冲直发（LIFT_PICK=-140000 本意
+// −2.14 圈，直发会变成 −43.75 圈）。实测佐证见 docs/机械臂标定清单.md。
+static int32_t counts_to_cmd_pulses(int32_t counts) {
+    return (int32_t)lroundf((float)counts / ZDT_COUNTS_PER_CMD_PULSE);
+}
+
+bool arm_move(arm_axis_t axis, int32_t target_counts, uint16_t rpm) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
 
@@ -77,34 +87,98 @@ bool arm_move(arm_axis_t axis, int32_t target_pulses, uint16_t rpm) {
         Serial.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
         return false;
     }
-    if (target_pulses < st->min_pulses || target_pulses > st->max_pulses) {
-        const int32_t clamped = target_pulses < st->min_pulses
-                                ? st->min_pulses : st->max_pulses;
-        Serial.printf("[A!] %s 目标 %ld 越软限位[%ld,%ld]，钳到 %ld\n",
-                      st->name, (long)target_pulses,
-                      (long)st->min_pulses, (long)st->max_pulses, (long)clamped);
-        target_pulses = clamped;
+    // ⚠ 现在用【拒绝】而非钳位：钳位会让轴真的走到边界（历史隐患，见标定清单 §8.4 第 5 条）
+    if (target_counts < st->min_pulses || target_counts > st->max_pulses) {
+        Serial.printf("[A!] %s 目标 %ld counts 越软限位[%ld,%ld]，拒绝\n",
+                      st->name, (long)target_counts,
+                      (long)st->min_pulses, (long)st->max_pulses);
+        return false;
     }
-    if (st->pos == target_pulses && !st->moving) {
+    if (st->pos == target_counts && !st->moving) {
         return true;   // 已在目标：无需命令
     }
 
     st->fail = false;  // 新命令清除故障锁存（允许重试）
+    // 编码器计数 → 命令脉冲（绝对模式：目标相对电机内部坐标零点）
+    const int32_t cmd = counts_to_cmd_pulses(target_counts);
     const zdt_position_t p = {
-        .direction = (target_pulses >= 0) ? ZDT_CW : ZDT_CCW,
-        .pulses = (uint32_t)labs(target_pulses),
+        .direction = (cmd >= 0) ? ZDT_CW : ZDT_CCW,
+        .pulses = (uint32_t)labs(cmd),
     };
     if (!zdt_emm_move(st->addr, p, rpm, ARM_MOVE_ACCEL,
                       ZDT_POSITION_ABSOLUTE_ZERO, false)) {
         Serial.printf("[A!] %s A%u 位置命令 TX FAIL\n", st->name, (unsigned)st->addr);
         return false;
     }
-    st->target = target_pulses;
+    st->target = target_counts;
     st->moving = true;
     st->cmd_ms = millis();
-    Serial.printf("[A] %s -> %ld pulse（%u rpm）\n",
-                  st->name, (long)target_pulses, (unsigned)rpm);
+    Serial.printf("[A] %s -> %ld counts (=%ld cmd pulses, %u rpm)\n",
+                  st->name, (long)target_counts, (long)cmd, (unsigned)rpm);
     return true;
+}
+
+// 相对点动：走"相对当前位置"模式（ZDT_POSITION_RELATIVE_CURRENT），
+// 不依赖软件侧绝对坐标。软限位按"回读位置 + delta_counts"预判，越限拒绝（不钳位）。
+// 参数 delta_counts 单位 = 【编码器计数】（65536/圈），与 st->pos、行程宏一致；
+// 下发时折算成命令脉冲（3200/圈）——两套单位差 20.48 倍，混淆会走错 20 倍行程。
+bool arm_jog(arm_axis_t axis, int32_t delta_counts, uint16_t rpm) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    arm_axis_state_t *st = &s_ax[axis];
+
+    if (!st->present) {
+        Serial.printf("[A!] %s 离线，点动拒绝\n", st->name);
+        return false;
+    }
+    if (st->moving) {
+        Serial.printf("[A!] %s 正在运动，点动拒绝\n", st->name);
+        return false;
+    }
+    if (delta_counts == 0) return true;
+
+    // 软限位预判：目标 = 回读位置（编码器计数）+ delta_counts；越限直接拒绝（不钳位）
+    const int32_t predicted = st->pos + delta_counts;
+    if (predicted < st->min_pulses || predicted > st->max_pulses) {
+        Serial.printf("[A!] %s 点动越限：pos=%ld delta=%ld -> %ld 不在[%ld,%ld]，拒绝\n",
+                      st->name, (long)st->pos, (long)delta_counts, (long)predicted,
+                      (long)st->min_pulses, (long)st->max_pulses);
+        return false;
+    }
+
+    // 编码器计数 → 命令脉冲（相对模式：相对当前实时位置）
+    const int32_t cmd = counts_to_cmd_pulses(delta_counts);
+    if (cmd == 0) {
+        Serial.printf("[A!] %s 点动 %ld counts 折算后为 0 命令脉冲（<1 圈/20.48），拒绝\n",
+                      st->name, (long)delta_counts);
+        return false;
+    }
+    st->fail = false;
+    const zdt_position_t p = {
+        .direction = (cmd >= 0) ? ZDT_CW : ZDT_CCW,
+        .pulses = (uint32_t)labs(cmd),
+    };
+    if (!zdt_emm_move(st->addr, p, rpm, ARM_MOVE_ACCEL,
+                      ZDT_POSITION_RELATIVE_CURRENT, false)) {
+        Serial.printf("[A!] %s A%u 点动 TX FAIL\n", st->name, (unsigned)st->addr);
+        return false;
+    }
+    st->target = predicted;
+    st->moving = true;
+    st->cmd_ms = millis();
+    Serial.printf("[A] %s JOG %+ld counts (=%+ld cmd pulses, pos=%ld -> %ld, %u rpm)\n",
+                  st->name, (long)delta_counts, (long)cmd,
+                  (long)st->pos, (long)predicted, (unsigned)rpm);
+    return true;
+}
+
+bool arm_axis_present(arm_axis_t axis) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    return s_ax[axis].present;
+}
+
+int32_t arm_get_target(arm_axis_t axis) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return 0;
+    return s_ax[axis].target;
 }
 
 bool arm_home(arm_axis_t axis) {

@@ -363,6 +363,70 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝设置标度（旧固件不支持 0x12）")
                 return
 
+            if self.path.startswith("/servo_us"):
+                # 0x2A SERVO_US：脉宽直控（舵机量程标定）。
+                # ⚠ 立即生效、无斜坡；本接口用于探"刚动/刚停"的脉宽端点。
+                # 标定前请确认该路机械安全（见 docs/机械臂标定清单.md）。
+                try:
+                    sid = int(body["id"])
+                    us = int(body["us"])
+                    payload = protocol.pack_servo_us(sid, us)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"id":0~3,"us":500~2500}：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "SERVO_US(%d,%dus)" % (sid, us), payload)
+                self._reply_cmd("servo_us", written, acked, status,
+                                {"id": sid, "us": us},
+                                "ESP32 拒绝脉宽命令（越界/旧固件不支持 0x2A？）")
+                return
+
+            if self.path.startswith("/arm_pos"):
+                # 0x27 ARM_POS：只读遥测（标定必需——0x36 位置应答在事件层被静默）。
+                # 查询后应答帧 0x28 由 reader 收录进 snapshot["arm_pos"]。
+                try:
+                    axis = int(body["axis"])
+                    payload = protocol.pack_arm_pos(axis)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1}（0=升降#5 1=伸缩#6）：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send("ARM_POS(%d)" % axis, payload)
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": True, "axis": axis,
+                                "arm_pos": bridge.snapshot().get("arm_pos"),
+                                "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
+                return
+
+            if self.path.startswith("/arm_jog"):
+                # 0x26 ARM_JOG：相对点动（标定通道）。
+                # ⚠ 这是真动硬件：先用小 delta（如 10000 脉冲）确认方向，再放大器。
+                # 为什么不用 0x22：0x22 是绝对位置模式，标定初期软件侧坐标不可信，
+                # 绝对目标会让轴反向猛冲（见 docs/机械臂标定清单.md B01/B02）。
+                try:
+                    axis = int(body["axis"])
+                    delta = int(body["delta"])
+                    rpm = int(body.get("rpm", 60))
+                    payload = protocol.pack_arm_jog(axis, delta, rpm)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1,"delta":编码器计数(65536/圈),"rpm":1~3000}：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_JOG(%d,%+d,%drpm)" % (axis, delta, rpm), payload)
+                self._reply_cmd("arm_jog", written, acked, status,
+                                {"axis": axis, "delta": delta, "rpm": rpm},
+                                "ESP32 拒绝点动（离线/运动中/越软限位？看 /rawlog 的 [A!] 行）")
+                return
+
             if self.path.startswith("/servo"):
                 # 0x21 舵机直控（操纵子系统 P1 调试通道）：逐路点名动作。
                 # 首令跳变提醒：ESP32 上电后该路首条命令全速跳到目标，

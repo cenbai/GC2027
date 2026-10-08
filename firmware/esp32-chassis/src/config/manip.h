@@ -32,10 +32,37 @@
 // 并由固件上报"舵机状态是否已确定"，未确定时不允许真实运行。
 // 下面 4 个宏就是各自的默认位；用户口径：未展开/未动作时理应默认 0°。
 #ifndef SERVO_BOOT_EN
-#define SERVO_BOOT_EN 1               // 1=上电驱动四路到默认位（0=退回旧行为，仅供排障）
+#define SERVO_BOOT_EN 1               // 总开关：1=按下方各路开关驱动到默认位（0=全部不驱动）
 #endif
+
+// ── 各路独立的上电驱动开关（2026-10-08 事故后新增，红线）────────────────
+// 【为什么必须按路控制】上电默认位是"首个脉宽**直写跳变**、无斜坡、固件无法中止"的动作
+// （servo.cpp write_deg）。对已组装的转臂来说，"上电必定被驱到某个角度"本身就是风险：
+//   2026-10-08 实测事故 —— 上电直写把转臂驱向 ARM_ROT_BOOT_DEG，臂大幅转动，
+//   夹爪撞上底盘损毁。且该舵机（YANTRS B0850-MGX-E，14bit 编码器位置舵机）铭牌标
+//   "180/270/360/Many laps"【多量程且当前值未标明】⇒ 固件按 0-180° 假设发的脉宽，
+//   物理落到哪个角度【不可预知】。
+// 而雷达收放那一路恰恰必须"上电即确定位"（外参 +175,-75 / β0 只在展开位成立）。
+// 两者需求相反 ⇒ 只能按路控制，不能一刀切。
+//
+// ⚠ 路面效应：某路开关=0 时该路上电不输出脉冲（duty=0 = 舵机松轴）。转臂松轴时臂可能
+//   因重力摆动 ⇒ **必须由人工先摆到安全位并有人看管**。这是"驱动到未知角度"与
+//   "松轴自由摆动"之间的取舍，当前选后者（因为前者已知会撞）。
+#ifndef SERVO_BOOT_EN_ARM_ROT
+#define SERVO_BOOT_EN_ARM_ROT 0       // 转臂：0=上电不驱动（量程/安全位未标定，见上）
+#endif
+#ifndef SERVO_BOOT_EN_MAST
+#define SERVO_BOOT_EN_MAST 1          // 雷达收放：**必须**1（外参只在确定位成立）
+#endif
+#ifndef SERVO_BOOT_EN_TRAY
+#define SERVO_BOOT_EN_TRAY 1          // 车载物料盘：上电到槽位 1 基准
+#endif
+#ifndef SERVO_BOOT_EN_GRIPPER
+#define SERVO_BOOT_EN_GRIPPER 1       // 夹爪：上电到张开（0°=最松侧）
+#endif
+
 #ifndef ARM_ROT_BOOT_DEG
-#define ARM_ROT_BOOT_DEG 0.0f         // 转臂：默认 0°（用户口径"未展开默认 0°"）
+#define ARM_ROT_BOOT_DEG 0.0f         // 转臂上电位（仅 SERVO_BOOT_EN_ARM_ROT=1 时生效）
 #endif
 #ifndef TRAY_BOOT_DEG
 #define TRAY_BOOT_DEG 0.0f            // 转盘：默认 0°（槽位 1 的基准由 TRAY_SLOT*_DEG 定义）
@@ -44,7 +71,10 @@
 #define GRIPPER_BOOT_DEG 0.0f         // 夹爪：默认 0°（= 张开侧最松，安全）
 #endif
 
-// ── 舵机脉宽/角度区间（实机标定后按路覆盖）──────────────────────
+// ── 舵机脉宽/角度区间（**按路**；实机标定后按路覆盖）──────────────────
+// 默认值 500-2500us ↔ 0-180° 是"通用模拟舵机"惯例，本车四路舵机**均未按此验证**：
+// 实测型号 YANTRS B0850-MGX-E 铭牌标 "180/270/360/Many laps" 多量程且当前值未标明
+// ⇒ 500us 未必是"0°"。**未标定前不得假定这套映射成立**（2026-10-08 事故根因之一）。
 #ifndef SERVO_MIN_US
 #define SERVO_MIN_US 500
 #endif
@@ -56,6 +86,27 @@
 #endif
 #ifndef SERVO_MAX_DEG
 #define SERVO_MAX_DEG 180.0f
+#endif
+
+// ── 转臂（YANTRS B0850-MGX-E）：量程已实测定案 = 180° ──────────────
+// 【2026-10-08 量角器实测，用户读数】500us=0°、1500us=90°、2500us=180°，
+// 全程线性 11.11us/°。超范围试探（3000/3500/4000/4400/4800/5000us）：
+//   3500us→187°（趋于钳位）、4800us→180°、5000us→90°（回中位）
+// ⇒ 有效行程就是 500-2500us ↔ 0-180°，**该舵机为 180° 配置，无法做到 270°**
+//   （铭牌四个勾选框 180/270/360/Many laps 均未勾选，实测支持不了更大量程）。
+// ⚠ 该结论是硬约束：任务若需 >180° 转臂摆角，必须换舵机/改机构，不能靠软限位实现。
+// ⚠ 上电驱动仍禁止（SERVO_BOOT_EN_ARM_ROT=0）：见文件上方"按路开关"说明。
+#ifndef ARM_ROT_MIN_US
+#define ARM_ROT_MIN_US 500
+#endif
+#ifndef ARM_ROT_MAX_US
+#define ARM_ROT_MAX_US 2500     // 实测端点（>2500us 无有效增量）
+#endif
+#ifndef ARM_ROT_MIN_DEG
+#define ARM_ROT_MIN_DEG 0.0f
+#endif
+#ifndef ARM_ROT_MAX_DEG
+#define ARM_ROT_MAX_DEG 180.0f    // 实测极限（= 舵机配置量程，非占位值）
 #endif
 // 回中角：上电后建议首条命令先给此值（舵机无位置反馈，首令必跳变，见设计 §六）
 #ifndef SERVO_HOME_DEG
@@ -108,7 +159,12 @@
 #define ARM_HB_READBACK_MS 5000    // 臂电机心跳保护时间周期回读（与轮 1-4 巡检互补）
 #endif
 
-// ── 臂行程软限位（ZDT 脉冲，65536/转；占位值，待实机标定收窄）────────
+// ── 臂行程软限位（**编码器计数**，65536/圈；占位值，待实机标定收窄）────────
+// ⚠ 单位红线（2026-10-08 实机事故）：本分片所有 ARM_*_PULSES 一律是【编码器计数】
+//   （65536/圈，= 0x36 位置回读单位），不是 0xFD 位置命令的脉冲（3200/圈）。
+//   两者差 20.48 倍；换算在 manip/arm.cpp 的 counts_to_cmd_pulses() 内完成，
+//   **任何地方不得把本分片的数直接当命令脉冲下发**。
+//   历史缺陷：arm_move/arm_jog 曾直接下发本值，导致实际行程是意图的 20.48 倍。
 // 零点语义：arm_home() 以当前位置重定零点（操作员预摆收拢位），后续全部走绝对位置。
 // 负值方向（下降/下探）的物理正负待实机确认，标定后修正符号与数值。
 #ifndef ARM_LIFT_MIN_PULSES
@@ -124,7 +180,8 @@
 #define ARM_EXTEND_MAX_PULSES 400000
 #endif
 
-// ── 取放序列关键位（脉冲，占位值，待实机标定）────────────────────
+// ── 取放序列关键位（**编码器计数**，65536/圈；占位值，待实机标定）──────
+// 单位同上方软限位（见那条红线说明）；下发时由 arm 层折算成命令脉冲。
 #ifndef ARM_LIFT_STOW_PULSES
 #define ARM_LIFT_STOW_PULSES 0          // 收拢高度
 #endif

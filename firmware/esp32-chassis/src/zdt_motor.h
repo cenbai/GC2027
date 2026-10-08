@@ -10,7 +10,19 @@ extern "C" {
 
 // ZDT X42S Emm 固件自由协议（CAN）。不实现 X 固件专属运动与配置格式。
 #define ZDT_MAX_MESSAGE_BYTES 128
-#define ZDT_EMM_COUNTS_PER_REV 65536UL
+
+// ⚠ 两套单位不同，混用会导致行程算错 20.48 倍（2026-10-08 实机事故，见 docs/机械臂标定清单.md）：
+//   · 位置命令脉冲（0xFD 的脉冲数）：手册 5.3.12 —— 默认 1.8° 步进 + 细分 16
+//     ⇒ 3200 脉冲 = 1 圈。
+//   · 位置回读（0x36）：手册 5.8 —— 数值 0-65535 表示一圈 ⇒ 65536/圈（编码器计数）。
+//   实测佐证：命令 +5000 脉冲后，0x36 读数变化 +102402，
+//   比值 102402/5000 = 20.4804 = 65536/3200 ✓（手册两处定义一致，非误读）。
+// 约定：**软件侧一律用编码器计数（ZDT_EMM_COUNTS_PER_REV）做位置跟踪与限位**，
+//       下发位置命令时按 ZDT_CMD_PULSE_PER_REV 折算。
+#define ZDT_EMM_COUNTS_PER_REV 65536UL   // 0x36 回读：计数/圈
+#define ZDT_CMD_PULSE_PER_REV  3200UL    // 0xFD 命令：脉冲/圈（细分 16 × 200 步）
+// 命令脉冲 ←→ 编码器计数 的换算比（编码器计数 = 命令脉冲 × 该系数）
+#define ZDT_COUNTS_PER_CMD_PULSE ((float)ZDT_EMM_COUNTS_PER_REV / (float)ZDT_CMD_PULSE_PER_REV)
 
 typedef uint8_t zdt_addr_t;
 

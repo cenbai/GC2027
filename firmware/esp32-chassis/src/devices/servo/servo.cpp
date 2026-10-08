@@ -18,28 +18,45 @@ typedef struct {
     const uint8_t pin;
     const uint8_t ch;
     const char   *name;
+    // 按路脉宽/角度区间（2026-10-08：原为全局宏，无法按路标定——设计文档 §六
+    // 声称"每路可标定"，实现却四路共用一套，属实现与设计不符）
+    uint16_t min_us, max_us;
+    float    min_deg, max_deg;
     bool    active;    // 已出过第一条命令（首条直接写，之后走斜坡）
     float   cur_deg;   // 当前输出角
     float   tgt_deg;   // 目标角
+    uint16_t raw_us;   // 最近一次"脉宽直控"值（0=从未直控过）
 } servo_chan_t;
 
 static servo_chan_t s_ch[SERVO_COUNT] = {
-    { SERVO_PIN_ARM_ROTATE, 0, "ARM_ROT", false, 0.0f, 0.0f },
-    { SERVO_PIN_MAST,       1, "MAST",    false, 0.0f, 0.0f },
-    { SERVO_PIN_TRAY,       2, "TRAY",    false, 0.0f, 0.0f },
-    { SERVO_PIN_GRIPPER,    3, "GRIP",    false, 0.0f, 0.0f },
+    { SERVO_PIN_ARM_ROTATE, 0, "ARM_ROT",
+      ARM_ROT_MIN_US, ARM_ROT_MAX_US, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG, false, 0.0f, 0.0f, 0 },
+    { SERVO_PIN_MAST,       1, "MAST",
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
+    { SERVO_PIN_TRAY,       2, "TRAY",
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
+    { SERVO_PIN_GRIPPER,    3, "GRIP",
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
 };
 
-// 角度 → 脉宽(us) → LEDC 占空比
-static uint32_t deg_to_duty(float deg) {
-    const float span = SERVO_MAX_DEG - SERVO_MIN_DEG;
-    const float us = SERVO_MIN_US + (deg - SERVO_MIN_DEG) / span
-                   * (float)(SERVO_MAX_US - SERVO_MIN_US);
+// 各路是否允许上电驱动（见 config/manip.h 的按路开关说明：转臂默认关）
+static const bool s_boot_en[SERVO_COUNT] = {
+    SERVO_BOOT_EN_ARM_ROT, SERVO_BOOT_EN_MAST,
+    SERVO_BOOT_EN_TRAY, SERVO_BOOT_EN_GRIPPER,
+};
+
+// 角度 → 脉宽(us) → LEDC 占空比（按路参数）
+static uint32_t deg_to_duty(const servo_chan_t *c, float deg) {
+    const float span = c->max_deg - c->min_deg;
+    const float us = (span == 0.0f)
+                   ? (float)c->min_us
+                   : (float)c->min_us + (deg - c->min_deg) / span
+                     * (float)(c->max_us - c->min_us);
     return (uint32_t)lroundf(us / SERVO_PERIOD_US * (float)SERVO_DUTY_MAX);
 }
 
 static void write_deg(servo_chan_t *c, float deg) {
-    ledcWrite(c->ch, deg_to_duty(deg));
+    ledcWrite(c->ch, deg_to_duty(c, deg));
     c->cur_deg = deg;
 }
 
@@ -60,14 +77,23 @@ bool servo_init(void) {
         ledcWrite(s_ch[i].ch, 0);
     }
 #if SERVO_BOOT_EN
-    // 上电即驱动到确定默认位（不留悬空）。首令直写（无位置反馈，跳变不可避免），
-    // 但"有确定位"远好于"任意位"：舵机静止保持位比松轴乱摆安全得多。
+    // 按路驱动（见 config/manip.h 按路开关说明）。首令直写（无位置反馈），
+    // 固件侧无法限速/中止——所以"哪一路上电允许驱动"必须逐路判定：
+    // 雷达那路必须驱动（外参只在确定位成立），转臂那路当前禁止（量程未标定 +
+    // 已发生过上电撞毁事故）。
     for (int i = 0; i < SERVO_COUNT; i++) {
+        if (!s_boot_en[i]) {
+            // 不驱动：duty 保持 0（舵机松轴）。如实打印，不假装已确定。
+            Serial.printf("[S] %s 上电【不驱动】(按路开关=0)：松轴，需人工摆到安全位\n",
+                          s_ch[i].name);
+            continue;
+        }
         s_ch[i].active = true;
         s_ch[i].tgt_deg = s_boot_deg[i];
         write_deg(&s_ch[i], s_boot_deg[i]);
+        Serial.printf("[S] %s 上电 -> %.1f°（直写）\n", s_ch[i].name, s_boot_deg[i]);
     }
-    Serial.println("[S] 四路已驱动到上电默认位（不允许悬空；首令直写）");
+    Serial.println("[S] 上电舵机初始化完成（按路开关；未驱动路=松轴）");
 #endif
     return true;
 }
@@ -75,8 +101,8 @@ bool servo_init(void) {
 bool servo_set_deg(servo_id_t id, float deg) {
     if (id < 0 || id >= SERVO_COUNT) return false;
     servo_chan_t *c = &s_ch[id];
-    if (deg < SERVO_MIN_DEG) deg = SERVO_MIN_DEG;
-    if (deg > SERVO_MAX_DEG) deg = SERVO_MAX_DEG;
+    if (deg < c->min_deg) deg = c->min_deg;
+    if (deg > c->max_deg) deg = c->max_deg;
     c->tgt_deg = deg;
     if (!c->active) {
         // 首条命令：无位置反馈，只能直接写（跳变）。之后走斜坡。
@@ -88,6 +114,30 @@ bool servo_set_deg(servo_id_t id, float deg) {
                       c->name, deg, (double)SERVO_SLEW_DPS);
     }
     return true;
+}
+
+bool servo_set_us(servo_id_t id, uint16_t us) {
+    if (id < 0 || id >= SERVO_COUNT) return false;
+    servo_chan_t *c = &s_ch[id];
+    // 按路护栏（不写死全局宏）：各舵机真实脉宽范围可能不同，标定时需逐路放宽。
+    // 例：转臂（无机械限位、铭牌多配置）需试探 2500us 以上的范围。
+    if (us < c->min_us || us > c->max_us) return false;
+    // 直写脉宽（不经角度映射）。标定探边界用：立即生效，无斜坡。
+    ledcWrite(c->ch, (uint32_t)lroundf((float)us / SERVO_PERIOD_US * (float)SERVO_DUTY_MAX));
+    c->active = true;
+    // cur_deg 失去意义（本路已脱离角度语义），按该路映射反算一个仅供显示的值
+    const float span = c->max_deg - c->min_deg;
+    const float us_span = (float)(c->max_us - c->min_us);
+    c->cur_deg = c->tgt_deg = (us_span == 0.0f) ? c->min_deg
+                 : c->min_deg + ((float)us - (float)c->min_us) / us_span * span;
+    c->raw_us = us;
+    Serial.printf("[S] %s <- %u us（脉宽直控/标定）\n", c->name, (unsigned)us);
+    return true;
+}
+
+uint16_t servo_get_us(servo_id_t id) {
+    if (id < 0 || id >= SERVO_COUNT) return 0;
+    return s_ch[id].raw_us;
 }
 
 float servo_get_deg(servo_id_t id) {

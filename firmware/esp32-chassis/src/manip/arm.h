@@ -58,11 +58,20 @@ bool arm_stop_axis(arm_axis_t axis);
 // 双轴急停（0x02 STOP 全机急停用）。
 void arm_stop_all(void);
 
+// 相对点动（标定/调试通道）：以"相对当前位置"模式下发，不依赖软件侧绝对坐标已知。
+// 【为什么必须用相对模式】绝对模式（arm_move）要求先知道电机内部坐标：若软件侧 pos
+// 尚未回读（或过期），用它算出的绝对目标会让轴反向猛冲（实测风险，见 docs/机械臂标定清单.md）。
+// 软限位按"回读位置 + delta"预判，越限【拒绝】而不是钳位（钳位会真往端点走）。
+// delta 正负由调用方决定（方向符号待 B01/B02 标定）。
+bool arm_jog(arm_axis_t axis, int32_t delta, uint16_t rpm);
+
 bool arm_axis_busy(arm_axis_t axis);   // 命令已提交未到位
-bool arm_axis_failed(arm_axis_t axis); // 故障锁存（超时/堵转保护/过流过温/离线）
+bool arm_axis_failed(arm_axis_t axis); // 故障锁存（超时/堵转保护/过流/离线）
+bool arm_axis_present(arm_axis_t axis);// 单轴在线（响应级判据）
 bool arm_is_busy(void);                // 任一轴 busy
 bool arm_is_present(void);             // 双轴均在线（任一离线即 false）
 int32_t arm_get_pos(arm_axis_t axis);  // 最近回读位置（脉冲）
+int32_t arm_get_target(arm_axis_t axis); // 最近一次命令目标（脉冲；未命令过=0）
 const char *arm_axis_name(arm_axis_t axis);
 
 #ifdef __cplusplus

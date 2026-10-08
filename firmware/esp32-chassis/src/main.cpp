@@ -276,6 +276,60 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    case 0x2A: // SERVO_US [id][us_u16] —— 脉宽直控（舵机量程标定专用）
+        // 全部角度控制都建立在"脉宽↔角度"映射上，而该映射对本车四路舵机尚未验证
+        // （YANTRS B0850-MGX-E 铭牌标 180/270/360/Many laps 多量程）。标定必须先能
+        // 绕过映射直接给脉宽，观察实际行为再反推端点。
+        // ⚠ 立即生效、无斜坡；调用方负责机械安全（见 docs/机械臂标定清单.md）。
+        if (len == 5 && d[2] < SERVO_COUNT) {
+            const uint16_t us = link_read_u16(&d[3]);
+            link_ack(servo_set_us((servo_id_t)d[2], us) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    // ── 标定通道（docs/机械臂标定清单.md）：只读遥测 + 相对点动 ──────────
+    // 为什么单开一段而不是复用 0x22：0x22 走绝对位置模式，标定第一步必须先读到
+    // 电机当前坐标（否则绝对目标会让轴反向猛冲）；相对点动不依赖软件侧坐标。
+    case 0x26: // ARM_JOG [axis][delta_i32][rpm_u16] —— 相对点动（axis 0=升降 1=伸缩）
+        // payload = FE 26 axis delta(4) rpm(2) = 9 字节（对照 0x22 的 len==12 同算法）
+        if (len == 9 && exec_manip_allowed()) {
+            const uint8_t axis = d[2];
+            const int32_t delta = link_read_i32(&d[3]);
+            const uint16_t rpm = link_read_u16(&d[7]);
+            const bool ok = (axis < ARM_AXIS_COUNT)
+                            && arm_jog((arm_axis_t)axis, delta, rpm ? rpm : ARM_HOME_RPM);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    case 0x27: // ARM_POS [axis] —— 只读遥测（pos/target/busy/fail/present）
+        // 标定必须能读到真实位置；0x36 位置应答在事件层被静默（防打印风暴），
+        // 故单开一条查询命令把 arm 侧跟踪值上报给上位机。
+        //
+        // 应答必须是【13 字节 payload】（与 0x05/0x09/0x0B 等上报同规格），
+        // 因为桥的 split_reports_ex 只认 "AA 0D FE <cmd>" 的 15 字节定长帧；
+        // 帧长不符会被当垃圾日志丢掉（本轮实测教训）。
+        //   0xAA 0x0D 0xFE 0x28 [axis][flags][pos_i32][target_i32][rsv]
+        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
+            const arm_axis_t ax = (arm_axis_t)d[2];
+            const int32_t pos = arm_get_pos(ax);
+            const int32_t tgt = arm_get_target(ax);
+            uint8_t out[13];
+            out[0] = 0xFE; out[1] = 0x28;
+            out[2] = d[2];
+            out[3] = (uint8_t)((arm_axis_present(ax) ? 1 : 0) |
+                               (arm_axis_busy(ax) ? 2 : 0) |
+                               (arm_axis_failed(ax) ? 4 : 0));
+            out[4] = (uint8_t)(pos >> 24); out[5] = (uint8_t)(pos >> 16);
+            out[6] = (uint8_t)(pos >> 8);  out[7] = (uint8_t)pos;
+            out[8] = (uint8_t)(tgt >> 24); out[9] = (uint8_t)(tgt >> 16);
+            out[10] = (uint8_t)(tgt >> 8); out[11] = (uint8_t)tgt;
+            out[12] = 0;   // 保留
+            link_tx_usb(out, sizeof out);
+            link_ack(1);
+        } else link_ack(0);
+        break;
+
     case 0x10: { // RAW_TO_ADDR [addr][data...]
         const uint8_t can_len = len >= 3 ? len - 3 : 0;
         if (can_len >= 1 && can_len <= 8 && d[2] != 0) {

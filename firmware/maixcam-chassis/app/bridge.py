@@ -65,6 +65,7 @@ class Bridge:
         self.radar = None
         self._radar_batch = []
         self._radar_batch_seq = 0      # 只在 0x2D 收尾时 +1（完整批次计数）
+        self.arm_pos = None      # 标定遥测（固件 0x28 回读）；None=尚未查询过
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -277,7 +278,13 @@ class Bridge:
         with self._lock:
             self.link["frames"] += 1
             self.link["last_frame_ts"] = now
-            if r["kind"] == "status":
+            if r["kind"] == "arm_pos":
+                # 标定遥测（0x28）：轴位置/到位/故障。供 /arm_pos 查询。
+                self.arm_pos = {"axis": r["axis"], "present": r["present"],
+                                "busy": r["busy"], "failed": r["failed"],
+                                "pos": r["pos"], "target": r["target"],
+                                "at": now}
+            elif r["kind"] == "status":
                 self.status.update(x=r["x"], y=r["y"], heading_deg=r["yaw_deg"],
                                    moving=r["moving"], calibrated=r["calibrated"],
                                    radar_pose_ok=r.get("radar_pose_ok", False))
@@ -326,6 +333,7 @@ class Bridge:
                 self.boot = {"reason": r["reason"], "seq": r["seq"], "at": now}
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
+                self.arm_pos = None                 # 复位后臂位置跟踪作废（电机坐标保持性见标定项 B08）
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -421,6 +429,7 @@ class Bridge:
                          "batch_seq": self.radar.get("batch_seq", 0),
                          "obstacle_count": self.radar.get("obstacle_count", 0),
                          "truncated": self.radar.get("truncated")}
+            arm_pos = dict(self.arm_pos) if self.arm_pos else None
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -440,6 +449,7 @@ class Bridge:
         snap["last_arrived"] = arrived
         snap["gyro_scale"] = gyro
         snap["radar"] = radar
+        snap["arm_pos"] = arm_pos      # 标定遥测（/arm_pos 或 /status 即得）
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at
