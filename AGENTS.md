@@ -14,7 +14,7 @@
 
 | 路径 | 是什么 | 关键文件 |
 |---|---|---|
-| `docs/` | 方案与设计文档（中文） | 根下为**现行案**：软件系统设计、跑图方案、操纵子系统设计、**机械臂模块设计**、**机械臂标定清单**、架构梳理与技术债、底盘固件实测与排障记录、GC2027PCB-v260921引脚分配表；`new/` 子目录 = **规划案**（见「文档约定」） |
+| `docs/` | 方案与设计文档（中文） | 根下为**现行案**：软件系统设计、跑图方案、操纵子系统设计、**机械臂设计公理**（前置约束）、**机械臂模块设计**、**机械臂标定清单**、**机械臂零点获取调研**、架构梳理与技术债、底盘固件实测与排障记录、GC2027PCB-v260921引脚分配表；`new/` 子目录 = **规划案**（见「文档约定」） |
 | `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向策略层 + `src/imu_iwt603.cpp` IMU 后端（维特 IWT603，UART/WIT 协议）、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏（含 `config/manip.h` 操纵分片）、`src/devices/servo/` 舵机驱动、`src/manip/` 取放域（arm 臂/tray 物料盘/mast 雷达/manip 序列状态机）、`src/exec/` 移动⇔操纵互锁 + 全机急停（设计全文见 `docs/操纵子系统设计.md`） |
 | `firmware/maixcam-chassis/` | **底盘调试桥 app**（标准 MaixCAM app：`app.yaml`+`main.py`+`app/`＝屏幕调试面板 + HTTP :8080 ↔ ESP32 串口 + `app/flash.py` 桥内 esptool 烧录）+ `web/index.html`（地图 UI，本地打开）+ `deploy.py` + `tests/`（维护态回归测试） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
@@ -92,6 +92,7 @@
 | 移动指令该用哪条 | `docs/跑图方案.md` §三：**执行任务只走 `GOTO_STATION(station_id,action)`**（场地坐标不出现在任务序列）；**带坐标的 `MOVE_TO`/`TURN_TO` 是长期保留的调试接口**（A2.1），两者共用同一底层执行 |
 | 机械臂模块 / 视觉协同 / 顶层封装 | `docs/机械臂模块设计.md`（设备所有权、对外 API、arm↔臂端相机信息流、站点硬重置预留接口） |
 | 机械臂标定（上机逐项执行） | `docs/机械臂标定清单.md`（51 项，P0 14 项，含"最小可用集 8 项"顺序） |
+| **断电丢零点** / 回零方案 | `docs/机械臂零点获取调研.md`：**本车 ZDT X42S 硬件无"掉电记录"**（选型表已核实）⇒ 电机记不住位置；推荐"靠位死挡 + 越程试探 + `0x0A` 置零"；往届 `0x9A` 回零在应用层 **0 调用** |
 | 机械臂 / 舵机 / 取放 / 互锁 | `docs/操纵子系统设计.md`、`src/config/manip.h`（全部 MANIP_*/ARM_*/SERVO_* 宏）、`src/manip/`（arm/tray/mast/manip）、`src/exec/`、`src/devices/servo/` |
 | 桥 / 调试台 | `firmware/maixcam-chassis/app/`（protocol/bridge/httpd/ui）、`deploy.py`、`web/index.html` |
 | 电机 / CAN 协议 | 技能 `zdt-motor`（协议细节在 `temp/ZDT_XS系列.../用户手册`） |

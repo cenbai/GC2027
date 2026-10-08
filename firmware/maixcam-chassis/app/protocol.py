@@ -48,8 +48,13 @@ CMD_SERVO_SET = 0x21
 CMD_SERVO_US = 0x2A    # 脉宽直控（舵机量程标定；绕过脉宽↔角度映射）
 CMD_ARM_JOG = 0x26     # 相对点动（标定通道；不依赖软件侧绝对坐标）
 CMD_ARM_POS = 0x27     # 只读遥测：电机位置/到位/故障
+CMD_ARM_SOFT_HOME = 0x2B  # 软接触回零（速度模式唯一用途；同步阻塞、会顶硬限位）
+CMD_ARM_TELEM = 0x2C      # 只读遥测：实时转速 + 相电流（标定堵转阈值）
+CMD_ARM_CALIB_ABORT = 0x2D # 校准专用中止：**只停该轴**（≠0x02 全机急停）
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_i32][target_i32] 大端
+RPT_SOFT_HOME = 0x2E   # 上行：0xFE 0x2E [axis][hit|reason<<1][pos_i32][ma_u16][elapsed_u24]
+RPT_ARM_TELEM = 0x2F   # 上行：0xFE 0x2F [axis][ok][rpm][ma][rsv]
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -127,10 +132,12 @@ def pack_set_radar_duty(pct):
 
     转速与角分辨率此消彼长（采样率恒定 ~4050 点/s）：100% → 12.3Hz/1.11°每点，
     0% → 7.4Hz/0.66°每点。现场按"单圈轮廓点数够不够"选，不是越高越好。
+
+    ⚠ 范围由固件判定，桥不做领域校验。
     """
     pct = int(pct)
-    if not 0 <= pct <= 100:
-        raise ValueError("占空比需在 0..100")
+    if not 0 <= pct <= 255:
+        raise ValueError("pct 超出 1 字节（0~255）")
     return struct.pack(">BBB", STREAM, CMD_SET_RADAR_DUTY, pct)
 
 
@@ -138,17 +145,17 @@ def pack_servo_us(servo_id, us):
     """0x2A SERVO_US：脉宽直控（舵机量程标定专用）。
 
     为什么需要：所有角度控制都建立在"脉宽↔角度"映射上，该映射需逐路实测。
-    转臂（YANTRS B0850-MGX-E）已实测定案：500us=0°、1500us=90°、2500us=180°（线性
-    11.11us/°），超范围无有效增量 => 该舵机为 **180° 配置**。
-    故桥侧限 500~2500us；**固件侧按路护栏才是真正的边界**（ARM_ROT_MIN/MAX_US）。
     id：0=转臂 1=雷达 2=物料盘 3=夹爪。
+
+    ⚠ **不做量程校验**：每路的脉宽边界（ARM_ROT_MIN/MAX_US 等）权威在固件
+    config/manip.h。桥只做结构性校验（能否装进帧字段）。
     """
     sid = int(servo_id)
     us = int(us)
-    if not 0 <= sid <= 3:
-        raise ValueError("servo_id 越界（0~3）")
-    if not 500 <= us <= 2500:
-        raise ValueError("us 越界（500~2500；实际边界由固件按路护栏决定）")
+    if not 0 <= sid <= 255:
+        raise ValueError("servo_id 超出 1 字节（0~255）")
+    if not 0 <= us <= 65535:
+        raise ValueError("us 超出 u16 可表示范围（0~65535）")
     return struct.pack(">BBBH", STREAM, CMD_SERVO_US, sid, us)
 
 
@@ -157,42 +164,109 @@ def pack_arm_jog(axis, delta, rpm):
 
     为什么标定要用相对模式：0x22/arm_move 是【绝对】位置模式，要求先知道电机内部坐标；
     若软件侧尚未回读位置就发绝对目标，轴可能反向猛冲。相对点动无此依赖。
-    axis: 0=升降(#5) 1=伸缩(#6)；delta: 脉冲（正负决定方向，符号待实机标定）；rpm: 转速。
+    axis: 0=升降(#5) 1=伸缩(#6)；delta: 编码器计数（正负决定方向，符号待实机标定）；
+    rpm: 转速。
+
+    ⚠ **不做领域校验**：轴号合法性、rpm 上限、软限位全在固件（arm_jog 会拒绝并
+    经 /rawlog 的 [A!] 行说明原因）。桥只保证能装进帧字段。
     """
     axis = int(axis)
-    if not 0 <= axis <= 1:
-        raise ValueError("axis 越界（0=升降 1=伸缩）")
     delta = int(delta)
     rpm = int(rpm)
-    if not 0 < rpm <= 3000:
-        raise ValueError("rpm 越界（1~3000）")
-    if abs(delta) > 400000:
-        raise ValueError("delta 过大（|delta| <= 400000 编码器计数 ≈ 6.1 圈）")
+    if not 0 <= axis <= 255:
+        raise ValueError("axis 超出 1 字节（0~255）")
+    if not -2147483648 <= delta <= 2147483647:
+        raise ValueError("delta 超出 i32 可表示范围")
+    if not 0 <= rpm <= 65535:
+        raise ValueError("rpm 超出 u16 可表示范围")
     # payload = FE 26 axis delta_i32 rpm_u16 = 9 字节（与固件 case 0x26 的 len==9 对齐）
     return struct.pack(">BBBiH", STREAM, CMD_ARM_JOG, axis, delta, rpm)
 
 
 def pack_arm_pos(axis):
-    """0x27 ARM_POS：请求单轴位置/状态遥测（用 extract_arm_pos 解析应答）。"""
+    """0x27 ARM_POS：请求单轴位置/状态遥测（应答 0x28）。
+
+    ⚠ 轴号合法性由固件判定（越界回 ACK=0），桥不做领域校验。
+    """
     axis = int(axis)
-    if not 0 <= axis <= 1:
-        raise ValueError("axis 越界（0=升降 1=伸缩）")
+    if not 0 <= axis <= 255:
+        raise ValueError("axis 超出 1 字节（0~255）")
     return struct.pack(">BBB", STREAM, CMD_ARM_POS, axis)
 
 
-def pack_servo_set(servo_id, angle_deg):
-    """0x21 SERVO_SET：舵机直控（0.1°，调试通道，操纵子系统 P1）。
+def pack_arm_telem(axis):
+    """0x2C ARM_TELEM：只读实时转速+相电流（标定堵转阈值用）。"""
+    axis = int(axis)
+    if not 0 <= axis <= 255:
+        raise ValueError("axis 超出 1 字节（0~255）")
+    return struct.pack(">BBB", STREAM, CMD_ARM_TELEM, axis)
 
-    id：0=转臂 1=雷达收放 2=物料盘 3=夹爪（GPIO11/12/13/14）。
-    舵机无位置反馈：ESP32 上电后首条命令全速跳到目标（固件直写），
-    之后走斜坡限速（SERVO_SLEW_DPS，默认 180°/s）——调试首令先给中间位。
+
+def pack_arm_soft_home(axis, rpm, poll_ms, stall_eps_counts, stall_win,
+                       aux_ma, max_travel_counts, timeout_ms, direction):
+    """0x2B ARM_SOFT_HOME：软接触回零（速度模式唯一用途）。
+
+    ⚠ 同步阻塞、会真顶住机械硬限位。调用方须确保现场安全、有人看管。
+    参数必须来自实机标定基线（先 POST /arm_telem 读空载转速/电流），禁止臆填。
+
+    判据（实测定案，见 arm.h）：
+      aux_ma > 0 → **电流为主**：连续 stall_win 次相电流 > aux_ma 即命中（不看位置）。
+        为什么不用位置：本机构顶到上端后传动打滑/跳齿，编码器照转（实测顶死后仍推进
+        5932 counts）⇒ 位置判据等不到"停滞"，只会超时磨齿。
+        实测电流：静止 ~380mA、行程/上升负载 478~1076mA、顶住 **2567mA** ⇒ 建议 1600~2000。
+      aux_ma = 0 → 退回位置停滞判据（连续 stall_win 次 |Δpos| <= stall_eps_counts）。
+    poll_ms：位置采样节拍；必须显著小于电机心跳保护时间（固件 ARM_HEARTBEAT_MS=2000，
+      采样时的位置回读同时充当喂狗），固件侧上限 1000ms。
+
+    ⚠ 不做领域校验（固件 arm_soft_home 会拒绝非法参数并打印原因）。
+    协议只保证装得进帧字段。
     """
+    axis = int(axis)
+    # payload = FE 2B axis(1) rpm(2) poll(2) eps(4) win(1) aux(2) travel(4) timeout(4) dir(1) = 23
+    # 与固件 case 0x2B 的 len==23 对齐（含 FE）。
+    # 字段：STREAM(B) CMD(B) axis(B) rpm(H) poll(H) eps(i) win(B) aux(H) travel(i) timeout(I) dir(B)
+    frame = struct.pack(">BBbHHibHiIB", STREAM, CMD_ARM_SOFT_HOME, axis,
+                        int(rpm), int(poll_ms), int(stall_eps_counts),
+                        int(stall_win), int(aux_ma), int(max_travel_counts),
+                        int(timeout_ms), int(direction) & 0xFF)
+    # 结构性自检（不是领域校验，不复制固件语义）：payload 长度必须与固件
+    # case 0x2B 的 len==23 一致。曾因注释算错（把 19 记成 18）导致"桥发的帧
+    # 固件永远 reject"，而两边都不报错——这种静默错位必须在这里挡死。
+    if len(frame) != 23:
+        raise ValueError("0x2B payload 应为 23 字节，实为 %d（协议错位）" % len(frame))
+    return frame
+
+
+def pack_arm_calib_abort(axis):
+    """0x2D ARM_CALIB_ABORT [axis]：校准专用中止，**只停该轴**。
+
+    ⛔ 与 0x02 STOP（全机急停：停轮+停臂+冻结取放序列）严格区分。
+    一次"只想停这根轴"的校准中止不该外溢成整车动作——校准语义自包含在 arm 内。
+    """
+    axis = int(axis)
+    if not 0 <= axis <= 255:
+        raise ValueError("axis 超出 1 字节（0~255）")
+    return struct.pack(">BBB", STREAM, CMD_ARM_CALIB_ABORT, axis)
+
+
+def pack_servo_set(servo_id, angle_deg):
+    """0x21 SERVO_SET：舵机直控（0.1°，调试通道）。
+
+    id：0=转臂 1=雷达收放 2=物料盘 3=夹爪（引脚对应见固件 config/manip.h）。
+
+    ⚠ **本函数不做量程校验**：各路量程（转臂 270°、夹爪 180° 等）的权威在
+    固件 config/manip.h 的 *_MIN/MAX_DEG，由 servo_set_deg() 限幅 + 越界拒绝。
+    桥只负责组帧与转述固件 ACK。桥若另抄一份量程，就会出现"固件改了、桥没改"
+    的静默不一致（2026-10-08 实测：固件已支持转臂 270°，桥仍按 180° 拒发）。
+    这里只保留**协议结构性**校验：id/ddeg 必须能装进帧字段（否则组帧即崩）。
+    """
+    sid = int(servo_id)
+    if not 0 <= sid <= 255:
+        raise ValueError("servo_id 超出 1 字节（0~255）")
     ddeg = int(round(float(angle_deg) * 10))
-    if not 0 <= int(servo_id) <= 3:
-        raise ValueError("servo_id 越界（0~3）")
-    if not 0 <= ddeg <= 1800:
-        raise ValueError("angle_deg 越界（0~180）")
-    return struct.pack(">BBBh", STREAM, CMD_SERVO_SET, int(servo_id), ddeg)
+    if not -32768 <= ddeg <= 32767:
+        raise ValueError("angle_deg 超出 i16 可表示范围（-3276.8~3276.7°）")
+    return struct.pack(">BBBh", STREAM, CMD_SERVO_SET, sid, ddeg)
 
 
 def extract_ack(buf):
@@ -223,7 +297,8 @@ def split_reports_ex(buf):
     junk = b""
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
-                      RPT_OBST, RPT_RADAR, RPT_ARM_POS)]
+                      RPT_OBST, RPT_RADAR, RPT_ARM_POS,
+                      RPT_SOFT_HOME, RPT_ARM_TELEM)]
     while True:
         i = -1
         for tag in tags:
@@ -253,6 +328,23 @@ def split_reports(buf):
 def parse_report(frame):
     """解析 15 字节上报帧 → dict。"""
     cmd = frame[3]
+    if cmd == RPT_SOFT_HOME:
+        # payload(13) = FE 2E axis [hit|reason<<1] pos_i32 ma_u16 elapsed_u24
+        axis = frame[4]
+        hr = frame[5]
+        pos = struct.unpack(">i", frame[6:10])[0]
+        ma = struct.unpack(">H", frame[10:12])[0]
+        elapsed = (frame[12] << 16) | (frame[13] << 8) | frame[14]
+        return {"kind": "soft_home", "axis": axis, "hit": bool(hr & 1),
+                "reason": (hr >> 1) & 0x07, "pos": pos, "ma": ma,
+                "elapsed_ms": elapsed}
+    if cmd == RPT_ARM_TELEM:
+        # payload(13) = FE 2F axis ok rpm_u16 ma_u16 ...
+        axis = frame[4]
+        ok = bool(frame[5])
+        rpm = struct.unpack(">H", frame[6:8])[0]
+        ma = struct.unpack(">H", frame[8:10])[0]
+        return {"kind": "arm_telem", "axis": axis, "ok": ok, "rpm": rpm, "ma": ma}
     if cmd == RPT_ARM_POS:
         # payload(13) = FE 28 axis flags pos_i32 target_i32 rsv
         axis = frame[4]

@@ -405,6 +405,86 @@ def make_server(bridge, panel, flash=None):
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
                 return
 
+            if self.path.startswith("/arm_telem"):
+                # 0x2C：只读转速 + 相电流。软接触回零的阈值标定必须先跑这个：
+                # 空载读一次（基线），顶住时读一次（堵转值），再定 detect 阈值。
+                try:
+                    axis = int(body["axis"])
+                    payload = protocol.pack_arm_telem(axis)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1}（0=升降#5 1=伸缩#6）：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send("ARM_TELEM(%d)" % axis, payload)
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": True, "arm_telem": bridge.snapshot().get("arm_telem")})
+                return
+
+            if self.path.startswith("/arm_soft_home"):
+                # 0x2B：软接触回零（速度模式唯一用途，语义完整收敛在固件 arm 内）。
+                # ⚠ 同步阻塞、会真顶住机械硬限位；参数必须来自 /arm_telem 标定的基线。
+                # 判据 = 位置停滞为主 + 电流为辅（stall_eps_counts/stall_win/aux_ma）。
+                # 现场要求：有人看管、该方向端点确认安全。
+                try:
+                    axis = int(body["axis"])
+                    rpm = int(body["rpm"])
+                    poll_ms = int(body.get("poll_ms", 100))
+                    eps = int(body["stall_eps_counts"])
+                    win = int(body.get("stall_win", 8))
+                    aux_ma = int(body.get("aux_ma", 0))
+                    travel = int(body.get("max_travel_counts", 0))
+                    tmo = int(body.get("timeout_ms", 60000))
+                    direction = int(body.get("direction", 0))
+                    payload = protocol.pack_arm_soft_home(
+                        axis, rpm, poll_ms, eps, win, aux_ma, travel, tmo, direction)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1,"rpm","stall_eps_counts",'
+                                         '"stall_win"[,"poll_ms","aux_ma","max_travel_counts",'
+                                         '"timeout_ms","direction"]}：%s' % exc},
+                               400)
+                    return
+                # 同步阻塞：超时给固件的 timeout + 3s 裕量，避免桥先超时误判
+                written, acked, status = bridge.send(
+                    "ARM_SOFT_HOME(%d,rpm=%d)" % (axis, rpm), payload,
+                    timeout=(tmo / 1000.0) + 3.0)
+                self._reply_cmd("arm_soft_home", written, acked, status,
+                                {"axis": axis, "rpm": rpm, "poll_ms": poll_ms,
+                                 "stall_eps_counts": eps, "stall_win": win,
+                                 "aux_ma": aux_ma, "max_travel_counts": travel,
+                                 "direction": direction,
+                                 "result": bridge.snapshot().get("soft_home")},
+                                "固件拒绝软接触（参数非法/离线/正忙？看 /rawlog 的 [A!] 行）")
+                return
+
+            if self.path.startswith("/arm_calib_abort"):
+                # 0x2D：校准专用中止 —— **只停该轴**。
+                # ⛔ 不要用 /stop 中止校准：那是 0x02 全机急停（停轮+停臂+冻结取放序列），
+                # 会把一次纯轴级校准外溢成整车动作。
+                try:
+                    axis = int(body["axis"])
+                    payload = protocol.pack_arm_calib_abort(axis)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1}（0=升降#5 1=伸缩#6）：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_CALIB_ABORT(%d)" % axis, payload)
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": bool(status == 1), "axis": axis,
+                                "note": "仅中止该轴；轮系/取放序列/互锁均未触碰"})
+                return
+
             if self.path.startswith("/arm_jog"):
                 # 0x26 ARM_JOG：相对点动（标定通道）。
                 # ⚠ 这是真动硬件：先用小 delta（如 10000 脉冲）确认方向，再放大器。

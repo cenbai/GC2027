@@ -330,6 +330,75 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // ── 软接触回零（速度模式唯一用途；语义完整收敛在 arm 内）──────────────
+    // 0x2B ARM_SOFT_HOME [axis][rpm_u16][poll_ms_u16][eps_i32][win_u8][aux_ma_u16]
+    //                    [max_travel_i32][timeout_ms_u32][dir_u8]
+    //   payload = FE 2B axis(1) rpm(2) poll(2) eps(4) win(1) aux(2) travel(4) timeout(4) dir(1)
+    //             = 23
+    // main.cpp 只做"解帧 + 转发 + 组结果帧"，判据/中止/置零全在 arm_soft_home 内。
+    // 判据 = 位置停滞为主 + 电流为辅（实测电流区分度不足，见 arm.h）。
+    // ⚠ 同步阻塞、会真顶住机械硬限位：调用方须确保现场安全、有人看管。
+    // 中止：走 arm_calib_abort（只停本轴），**不要用 0x02 全机急停**。
+    case 0x2B: {
+        if (len == 23 && exec_manip_allowed()) {
+            const uint8_t axis = d[2];
+            if (axis >= ARM_AXIS_COUNT) { link_ack(0); break; }
+            arm_soft_home_cfg_t cfg;
+            cfg.rpm              = link_read_u16(&d[3]);
+            cfg.poll_ms          = link_read_u16(&d[5]);
+            cfg.stall_eps_counts = link_read_i32(&d[7]);
+            cfg.stall_win        = d[11];
+            cfg.aux_ma           = link_read_u16(&d[12]);
+            cfg.max_travel_counts = link_read_i32(&d[14]);
+            cfg.timeout_ms       = (uint32_t)link_read_i32(&d[18]);
+            cfg.direction        = d[22];
+            arm_soft_home_result_t res;
+            const bool ok = arm_soft_home((arm_axis_t)axis, &cfg, &res);
+            // 结果帧 0x2E（13 字节 payload，桥 split_reports_ex 才认得）：
+            //   FE 2E [axis][hit|reason<<1][pos_i32][ma_u16][elapsed_u32]
+            uint8_t out[13];
+            out[0] = 0xFE; out[1] = 0x2E;
+            out[2] = axis;
+            out[3] = (uint8_t)((res.hit ? 1 : 0) | ((res.reason & 0x07) << 1));
+            const int32_t p = res.last_pos;
+            out[4] = (uint8_t)(p >> 24); out[5] = (uint8_t)(p >> 16);
+            out[6] = (uint8_t)(p >> 8);  out[7] = (uint8_t)p;
+            out[8] = (uint8_t)(res.last_ma >> 8); out[9] = (uint8_t)res.last_ma;
+            const uint32_t e = res.elapsed_ms;
+            out[10] = (uint8_t)(e >> 16); out[11] = (uint8_t)(e >> 8); out[12] = (uint8_t)e;
+            link_tx_usb(out, sizeof out);
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
+        break;
+    }
+
+    // 0x2D ARM_CALIB_ABORT [axis] —— 校准专用中止：**只停该轴**
+    // 与 0x02 全机急停严格区分：不停轮、不冻结取放序列、不动互锁。
+    case 0x2D:
+        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
+            link_ack(arm_calib_abort((arm_axis_t)d[2]) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    // 0x2C ARM_TELEM [axis] —— 只读：实时转速 + 相电流（标定堵转阈值用）
+    //   应答 0x2F：0xAA 0x0D 0xFE 0x2F [axis][ok][rpm_u16][ma_u16][rsv...]
+    case 0x2C:
+        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
+            const arm_axis_t ax = (arm_axis_t)d[2];
+            uint16_t rpm = 0, ma = 0;
+            const bool ok = arm_read_telem(ax, &rpm, &ma);
+            uint8_t out[13];
+            out[0] = 0xFE; out[1] = 0x2F;
+            out[2] = d[2];
+            out[3] = ok ? 1 : 0;
+            out[4] = (uint8_t)(rpm >> 8); out[5] = (uint8_t)rpm;
+            out[6] = (uint8_t)(ma >> 8);  out[7] = (uint8_t)ma;
+            for (int i = 8; i < 13; i++) out[i] = 0;
+            link_tx_usb(out, sizeof out);
+            link_ack(1);
+        } else link_ack(0);
+        break;
+
     case 0x10: { // RAW_TO_ADDR [addr][data...]
         const uint8_t can_len = len >= 3 ? len - 3 : 0;
         if (can_len >= 1 && can_len <= 8 && d[2] != 0) {
@@ -483,7 +552,6 @@ void loop() {
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
     radar_obst_tick();   // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
     arm_link_tick(); // 臂端相机链路：收帧解析 + 半帧超时复位（UART0）
-    servo_tick();    // 舵机斜坡推进（SERVO_TICK_MS 节流）
     arm_tick();      // 臂 200ms 位置/状态回读（喂心跳 + 到位跟踪 + 离线判定）
     manip_tick();    // 取放序列状态机推进（非阻塞）
     x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）

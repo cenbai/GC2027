@@ -8,13 +8,13 @@
 extern "C" {
 #endif
 
-// ── LEDC 舵机驱动（4 路，50Hz）：脉宽区间可标定 + 斜坡限速 ──────────
+// ── LEDC 舵机驱动（4 路，50Hz）：按路脉宽区间可标定 ──────────
 // 设计全文见 docs/操纵子系统设计.md §六。
-// 参数（引脚/脉宽/角度区间/斜率）全在 config/manip.h，可 -D 覆盖。
+// 参数（引脚/脉宽/角度区间）全在 config/manip.h，可 -D 覆盖。
 //
-// 上电不输出脉冲（舵机松轴）；首条命令直接写目标脉宽——舵机无位置反馈，
-// 跳变不可避免，调试时首条命令先给中间位（SERVO_HOME_DEG）。
-// 之后所有命令走斜坡限速（SERVO_SLEW_DPS），servo_tick() 20ms 推进。
+// 所有角度命令一律【直写】目标脉宽（无斜坡）。舵机是位置舵机，自身以固定速度
+// 转向目标，软件限速不改变到达时间、只是徒增状态；"是否还在动"由 servo_busy()
+// 按 SERVO_SPEED_DPS 推算。
 
 typedef enum {
     SERVO_ARM_ROTATE = 0,  // 转臂舵机（GPIO11，机械臂 SIG）
@@ -27,8 +27,7 @@ typedef enum {
 // 初始化 LEDC 通道（不输出脉冲）。返回 false = LEDC 资源分配失败。
 bool servo_init(void);
 
-// 设目标角（度）：限幅到 [SERVO_MIN_DEG, SERVO_MAX_DEG] 后执行。
-// 首条命令立即到位（跳变），之后按斜坡限速逼近。id 越界返回 false。
+// 设目标角（度）：限幅到该路 [min_deg, max_deg] 后直写脉宽。id 越界返回 false。
 bool servo_set_deg(servo_id_t id, float deg);
 
 // ── 脉宽直控（量程标定专用，2026-10-08 新增）─────────────────────────
@@ -42,14 +41,11 @@ bool servo_set_us(servo_id_t id, uint16_t us);
 // 当前输出脉宽（us）；未激活返回 0。
 uint16_t servo_get_us(servo_id_t id);
 
-// 当前输出角（斜坡中的实时值）；未激活（从未命令过）返回 -1。
+// 当前【命令】角；未激活（从未命令过）返回 -1。
 float servo_get_deg(servo_id_t id);
 
-// 斜坡进行中（输出角尚未到目标角）。
+// 是否仍在运动：舵机无位置反馈，按 角度差/SERVO_SPEED_DPS 推算的到位时刻判定。
 bool servo_busy(servo_id_t id);
-
-// 主循环周期入口：内部按 SERVO_TICK_MS(20ms) 节流，推进所有路的斜坡。
-void servo_tick(void);
 
 // ── 上电确定态查询（2026-10-06 用户定案：舵机不允许悬空）──────────────
 // 四路都必须在"已知默认位"上，否则依赖它们位姿的功能（尤其雷达外参）不可信。

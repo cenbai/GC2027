@@ -8,7 +8,7 @@
 
 // ── 舵机引脚（LEDC 通道 0-3，50Hz）──────────────────────────────
 #ifndef SERVO_PIN_ARM_ROTATE
-#define SERVO_PIN_ARM_ROTATE 11   // 机械臂 SIG：转臂舵机
+#define SERVO_PIN_ARM_ROTATE 14   // 机械臂 SIG：转臂舵机（2026-10-08 起与夹爪路对调，见下）
 #endif
 #ifndef SERVO_PIN_MAST
 #define SERVO_PIN_MAST 12         // 雷达 SIG：雷达收放舵机
@@ -17,8 +17,13 @@
 #define SERVO_PIN_TRAY 13         // 物料 SIG：物料盘舵机
 #endif
 #ifndef SERVO_PIN_GRIPPER
-#define SERVO_PIN_GRIPPER 14      // 夹爪 SIG：夹爪舵机
+#define SERVO_PIN_GRIPPER 11      // 夹爪 SIG：夹爪舵机（2026-10-08 起与转臂路对调）
 #endif
+// ⚠ 引脚与物理舵机的对应（当前实物接线，改线前勿动）：
+//   SERVO_ARM_ROTATE(id0) → GPIO14 → 物理【转臂】舵机
+//   SERVO_GRIPPER(id3)    → GPIO11 → 物理【夹爪】舵机
+//   两条路曾经是 11=转臂 / 14=夹爪，实物对调后必须同步交换上面的宏，
+//   否则 id0 会去驱动夹爪、id3 去驱动转臂（语义整体错位）。
 
 // ── 舵机上电默认位（**上电必须进入确定状态，禁止 duty=0 悬空**）────────
 // 【2026-10-06 用户定案】四路舵机都没有型号手册、且舵机本身无位置反馈；若上电只写
@@ -49,8 +54,11 @@
 //   因重力摆动 ⇒ **必须由人工先摆到安全位并有人看管**。这是"驱动到未知角度"与
 //   "松轴自由摆动"之间的取舍，当前选后者（因为前者已知会撞）。
 #ifndef SERVO_BOOT_EN_ARM_ROT
-#define SERVO_BOOT_EN_ARM_ROT 0       // 转臂：0=上电不驱动（量程/安全位未标定，见上）
+#define SERVO_BOOT_EN_ARM_ROT 1       // 转臂：**上电驱动到 ARM_ROT_BOOT_DEG**（用户 2026-10-08 晚定案）
 #endif
+// 【2026-10-08 晚用户定案】转臂与夹爪两路均置上电驱动、角度 0°。
+// 背景：两路舵机实物接线已对调（见 SERVO_PIN_* 宏），且用户要求先让臂伸出。
+// 注意：置 0° 是"命令角 0°"，不代表物理绝对角 0°；该路量程/零点仍待标定。
 #ifndef SERVO_BOOT_EN_MAST
 #define SERVO_BOOT_EN_MAST 1          // 雷达收放：**必须**1（外参只在确定位成立）
 #endif
@@ -60,6 +68,7 @@
 #ifndef SERVO_BOOT_EN_GRIPPER
 #define SERVO_BOOT_EN_GRIPPER 1       // 夹爪：上电到张开（0°=最松侧）
 #endif
+// 两路角度默认位均为 0°（ARM_ROT_BOOT_DEG / GRIPPER_BOOT_DEG 见下）。
 
 #ifndef ARM_ROT_BOOT_DEG
 #define ARM_ROT_BOOT_DEG 0.0f         // 转臂上电位（仅 SERVO_BOOT_EN_ARM_ROT=1 时生效）
@@ -88,38 +97,35 @@
 #define SERVO_MAX_DEG 180.0f
 #endif
 
-// ── 转臂（YANTRS B0850-MGX-E）：量程已实测定案 = 180° ──────────────
-// 【2026-10-08 量角器实测，用户读数】500us=0°、1500us=90°、2500us=180°，
-// 全程线性 11.11us/°。超范围试探（3000/3500/4000/4400/4800/5000us）：
-//   3500us→187°（趋于钳位）、4800us→180°、5000us→90°（回中位）
-// ⇒ 有效行程就是 500-2500us ↔ 0-180°，**该舵机为 180° 配置，无法做到 270°**
-//   （铭牌四个勾选框 180/270/360/Many laps 均未勾选，实测支持不了更大量程）。
-// ⚠ 该结论是硬约束：任务若需 >180° 转臂摆角，必须换舵机/改机构，不能靠软限位实现。
-// ⚠ 上电驱动仍禁止（SERVO_BOOT_EN_ARM_ROT=0）：见文件上方"按路开关"说明。
+// ── 转臂舵机：**270° 量程**（2026-10-08 用户定案，修正此前 180° 误配）──────
+// 实物为 270° 配置舵机。此前按 0-180° 发脉宽 ⇒ 命令角被压缩到实际行程的 2/3，
+// 中位也错（发 90° 实际只到 135° 的一半行程位置上）。现按 270° 全行程映射：
+//   500µs ↔ 0°，2500µs ↔ 270° ⇒ 全程线性 2000µs/270° = 7.407µs/°。
+// ⚠ 端点语义未逐点复测（此前量角器读数是在 180° 假设下记的），
+//   下列 MIN/MAX 是"按 270° 量程 + 同一脉宽区间"的推算值，**待实测复核**。
 #ifndef ARM_ROT_MIN_US
 #define ARM_ROT_MIN_US 500
 #endif
 #ifndef ARM_ROT_MAX_US
-#define ARM_ROT_MAX_US 2500     // 实测端点（>2500us 无有效增量）
+#define ARM_ROT_MAX_US 2500
 #endif
 #ifndef ARM_ROT_MIN_DEG
 #define ARM_ROT_MIN_DEG 0.0f
 #endif
 #ifndef ARM_ROT_MAX_DEG
-#define ARM_ROT_MAX_DEG 180.0f    // 实测极限（= 舵机配置量程，非占位值）
+#define ARM_ROT_MAX_DEG 270.0f    // 270° 量程（用户定案；非 180°）
 #endif
-// 回中角：上电后建议首条命令先给此值（舵机无位置反馈，首令必跳变，见设计 §六）
+// 回中角：270° 行程的中位 = 135°
 #ifndef SERVO_HOME_DEG
-#define SERVO_HOME_DEG 90.0f
+#define SERVO_HOME_DEG 135.0f
 #endif
 
-// 斜坡限速（°/s）：防多路同时满速启动的电流冲击（供电脆弱前科，见 docs/02）。
-#ifndef SERVO_SLEW_DPS
-#define SERVO_SLEW_DPS 180.0f
-#endif
-// 斜坡推进节拍（ms）：50Hz 与舵机 PWM 周期对齐。
-#ifndef SERVO_TICK_MS
-#define SERVO_TICK_MS 20
+// 舵机角速度（°/s）：用于把"命令已下发"推算成"物理何时到位"（servo_busy）。
+// 实测值 0.08s/60° = 750°/s（转臂 YANTRS B0850-MGX-E @8.4V）。
+// ⚠ 其余三路舵机速度【未知】，暂用同一值：若实际更慢，servo_busy 会提前判"到位"，
+//   序列时序会偏乐观 —— 标定那三路后须分别修正（可能要改成按路取值）。
+#ifndef SERVO_SPEED_DPS
+#define SERVO_SPEED_DPS 750.0f
 #endif
 
 // ── 臂 ZDT 电机（CAN 地址 5/6；P2 用，先登记）────────────────────
@@ -149,6 +155,13 @@
 #ifndef ARM_HOME_RPM
 #define ARM_HOME_RPM 100       // 回零/预摆位转速
 #endif
+// 到位到达窗口（编码器计数）：|目标-实测| <= 此值即判到位。
+// 用位置回读判到位，不依赖 0x9F REACHED（后者需周期上报配置，本工程未配，永不触发）。
+// 取值依据：默认到达窗口 0.8°（手册 3.4.1）→ 0.8/360*65536 ≈ 146 counts；
+// 适当放宽到 300 counts（≈1.6°）以吸收回读抖动与负载残差。待实测收紧。
+#ifndef ARM_REACHED_WINDOW_COUNTS
+#define ARM_REACHED_WINDOW_COUNTS 300
+#endif
 #ifndef ARM_AXIS_TIMEOUT_MS
 #define ARM_AXIS_TIMEOUT_MS 15000  // 单轴命令到位超时（无 REACHED 判失败）
 #endif
@@ -165,7 +178,8 @@
 //   两者差 20.48 倍；换算在 manip/arm.cpp 的 counts_to_cmd_pulses() 内完成，
 //   **任何地方不得把本分片的数直接当命令脉冲下发**。
 //   历史缺陷：arm_move/arm_jog 曾直接下发本值，导致实际行程是意图的 20.48 倍。
-// 零点语义：arm_home() 以当前位置重定零点（操作员预摆收拢位），后续全部走绝对位置。
+// 零点语义：零点由 arm_soft_home（软接触顶到收拢极限）建立，arm_home() 只做
+// 无运动的置零（0x0A 0x6D）。零点定义在收拢极限＝规则要求的出发折叠位。
 // 负值方向（下降/下探）的物理正负待实机确认，标定后修正符号与数值。
 #ifndef ARM_LIFT_MIN_PULSES
 #define ARM_LIFT_MIN_PULSES -300000
@@ -182,8 +196,17 @@
 
 // ── 取放序列关键位（**编码器计数**，65536/圈；占位值，待实机标定）──────
 // 单位同上方软限位（见那条红线说明）；下发时由 arm 层折算成命令脉冲。
+//
+// ⛔ **零点位置与符号（2026-10-08 升降实测，影响下面每一个宏）**：
+//   升降零点由软接触回零建立在**收拢极限（上端定位块）**上，故
+//     计数【增大 = 下降 = 离开零点】，计数【减小 = 上升 = 顶向零点】。
+//   ⇒ 收拢位必须留余量、且余量为**正值**：零点正上方就是挡块，停在那里 = 持续堵转保持
+//     （实测 1692~1860mA；退开 15000 counts 后仅 85mA）。
+//   ⚠ 下方各"下探/取料"占位宏目前是**负值**（历史口径"负=下降"），与上述实测符号**相反**；
+//     零点取在收拢极限后，它们会朝"顶过挡块"的方向走。**标定 B03/B04/B05 时必须统一符号后
+//     重新取值**，在此之前臂不得进入自动序列。
 #ifndef ARM_LIFT_STOW_PULSES
-#define ARM_LIFT_STOW_PULSES 0          // 收拢高度
+#define ARM_LIFT_STOW_PULSES 15000      // 收拢待机位：零点下方留余量（实测此值电流 1692→85mA）
 #endif
 #ifndef ARM_LIFT_PREPICK_PULSES
 #define ARM_LIFT_PREPICK_PULSES -100000 // 取料预降（环/料上方）
@@ -201,7 +224,7 @@
 #define ARM_LIFT_STACK_STEP_PULSES -25000 // 码垛每加一层的高度增量（可负）
 #endif
 #ifndef ARM_EXTEND_HOME_PULSES
-#define ARM_EXTEND_HOME_PULSES 0        // 伸缩收拢
+#define ARM_EXTEND_HOME_PULSES 0        // 伸缩收拢（⚠ 同零点余量问题，待 #6 回零后定）
 #endif
 #ifndef ARM_EXTEND_PICK_PULSES
 #define ARM_EXTEND_PICK_PULSES 150000   // 伸出取料位
@@ -225,14 +248,33 @@
 #ifndef SERVO_GRIPPER_CLOSE_DEG
 #define SERVO_GRIPPER_CLOSE_DEG 38.0f   // 实机标定：38° = 夹住（贴防滑贴后复测）
 #endif
+
+// ── 夹爪舵机：**180° 量程**（2026-10-08 用户定案）────────────────────
+// 与转臂（270°）不同路、不同量程 ⇒ 必须按路取参，不能共用 SERVO_MIN/MAX_*。
+//   500µs ↔ 0°、2500µs ↔ 180° ⇒ 11.11µs/°。
+// 上电默认位 0° = 张开侧（最松），安全。
+#ifndef GRIPPER_MIN_US
+#define GRIPPER_MIN_US 500
+#endif
+#ifndef GRIPPER_MAX_US
+#define GRIPPER_MAX_US 2500
+#endif
+#ifndef GRIPPER_MIN_DEG
+#define GRIPPER_MIN_DEG 0.0f
+#endif
+#ifndef GRIPPER_MAX_DEG
+#define GRIPPER_MAX_DEG 180.0f    // 180° 量程（用户定案）
+#endif
+// 转臂站位角（270° 量程；由旧 180° 假设的等比例位置换算，待实机精标）
+//   旧值(180°) → 行程% → 新值(270°)：90→50%→135、10→6%→15、170→94%→255
 #ifndef ARM_ROT_HOME_DEG
-#define ARM_ROT_HOME_DEG 90.0f     // 转臂收拢（运输/收拢姿态）
+#define ARM_ROT_HOME_DEG 135.0f    // 转臂收拢（行程中位）
 #endif
 #ifndef ARM_ROT_TURNTABLE_DEG
-#define ARM_ROT_TURNTABLE_DEG 10.0f  // 转臂对准转盘取料位
+#define ARM_ROT_TURNTABLE_DEG 15.0f  // 转臂对准转盘取料位
 #endif
 #ifndef ARM_ROT_RING_DEG
-#define ARM_ROT_RING_DEG 170.0f    // 转臂对准圆环/码垛位
+#define ARM_ROT_RING_DEG 255.0f    // 转臂对准圆环/码垛位
 #endif
 #ifndef TRAY_SLOT1_DEG
 #define TRAY_SLOT1_DEG 30.0f

@@ -27,13 +27,22 @@ typedef struct {
     bool     present;      // 在线（>ARM_OFFLINE_MS 无应答置 false，任何应答恢复）
     uint32_t last_resp_ms; // 最近一次该地址应答时刻（离线判据）
     uint32_t cmd_ms;       // 命令下发时刻（超时判据）
+    // 遥测缓存（软接触回零判据用；由 arm_handle_zdt_event 更新，读侧同步取）
+    volatile uint16_t telem_rpm;   // 实时转速绝对值（RPM）
+    volatile uint16_t telem_ma;    // 相电流（mA）
+    volatile bool     telem_valid; // 是否已收到过至少一次遥测
+    volatile uint32_t telem_ms;    // 遥测时刻
 } arm_axis_state_t;
+
+// 软接触回零的"外部中止请求"标志：由 arm_calib_abort() 置位、校准循环消费。
+// volatile：校准是同步阻塞循环，标志可能在中断/其它上下文被置位。
+static volatile bool s_soft_home_abort = false;
 
 static arm_axis_state_t s_ax[ARM_AXIS_COUNT] = {
     { ARM_ZDT_ADDR_LIFT,   "LIFT", ARM_LIFT_MIN_PULSES,   ARM_LIFT_MAX_PULSES,
-      0, 0, false, false, true, 0, 0 },
+      0, 0, false, false, true, 0, 0, 0, 0, false, 0 },
     { ARM_ZDT_ADDR_EXTEND, "EXT",  ARM_EXTEND_MIN_PULSES, ARM_EXTEND_MAX_PULSES,
-      0, 0, false, false, true, 0, 0 },
+      0, 0, false, false, true, 0, 0, 0, 0, false, 0 },
 };
 
 const char *arm_axis_name(arm_axis_t axis) {
@@ -181,20 +190,21 @@ int32_t arm_get_target(arm_axis_t axis) {
     return s_ax[axis].target;
 }
 
+// 置零：0x0A 0x6D = "把当前位置角度清零"，**不产生任何运动**（手册 5.2.3）。
+// ⛔ 曾经误用 0x06 0x45（编码器线性化校准：电机会正转一圈再反转一圈）——
+//    那是"会动的校准"，既会撞机械端点，又把"置零"这件本该干净的事污染成动作。
 bool arm_home(arm_axis_t axis) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
-    // 零点语义：以当前位置重定编码器零点（操作员预摆收拢位）。
-    // 待机械限位方案定案后可升级为堵转回零（ZDT_HOME_STALL）。
-    if (!zdt_calibrate_encoder(st->addr)) {
-        Serial.printf("[A!] %s 编码器校准 TX FAIL\n", st->name);
+    if (!zdt_zero_current_position(st->addr)) {
+        Serial.printf("[A!] %s 置零命令 TX FAIL\n", st->name);
         return false;
     }
     st->pos = 0;
     st->target = 0;
     st->moving = false;
     st->fail = false;
-    Serial.printf("[A] %s 零点重定（当前位置 = 0）\n", st->name);
+    Serial.printf("[A] %s 置零：当前位置 = 0（无运动）\n", st->name);
     return true;
 }
 
@@ -238,6 +248,168 @@ int32_t arm_get_pos(arm_axis_t axis) {
     return s_ax[axis].pos;
 }
 
+// ── 只读遥测（软接触回零/阈值标定用）────────────────────────────
+// 主动请求 0x3A，然后等一小段让事件回来（缓存由 arm_handle_zdt_event 填）。
+// 为什么要"请求+等"而不是直接用缓存：缓存可能是上一次运动的残留值，
+// 标定时必须拿到"当前这一瞬"的数据。
+bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    arm_axis_state_t *st = &s_ax[axis];
+    if (!st->present) return false;
+
+    st->telem_valid = false;
+    if (!zdt_read_system_state(st->addr)) return false;
+    // 等应答（典型 <10ms；给 60ms 裕量）。此处短阻塞可接受：标定/回零是低频动作。
+    const uint32_t t0 = millis();
+    while (!st->telem_valid && (millis() - t0) < 60) {
+        delay(1);
+    }
+    if (rpm_out) *rpm_out = st->telem_rpm;
+    if (ma_out)  *ma_out  = st->telem_ma;
+    return st->telem_valid;
+}
+
+// ── 软接触回零 ─────────────────────────────────────────────────
+// 【判据：位置停滞为主 + 电流为辅】实测依据（2026-10-08 升降轴）：
+//   静止 261~633mA（随姿态漂）、上升负载 1076mA、顶住 1386mA+ ⇒ 电流区分度不足。
+//   故主判据 = 位置不再推进（顶住的直接证据），电流仅作可选辅助。
+// ⛔ 红线（速度模式）：本函数是**全模块唯一允许调用 zdt_set_speed() 的地方**。
+// ⛔ 红线（中止语义）：只停本轴，**绝不调全机急停/互锁/轮系**（用户 2026-10-08 定案）。
+bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
+                   arm_soft_home_result_t *out) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    arm_axis_state_t *st = &s_ax[axis];
+
+    if (out) { out->hit = 0; out->reason = 0; out->elapsed_ms = 0;
+               out->last_pos = 0; out->last_ma = 0; }
+
+    // 参数/状态校验（宁可拒绝，也不要带着错参数去撞机械限位）
+    if (cfg == NULL) { if (out) out->reason = 3; return false; }
+    // poll_ms 上限：本函数同步阻塞 ⇒ arm_tick 不再运行，循环里唯一的总线流量
+    // 就是每次采样的位置回读，它同时充当心跳喂狗（chassis_config.h L1 注：
+    // 读命令也算喂狗）。故 poll_ms 必须显著小于 ARM_HEARTBEAT_MS(2000)，
+    // 否则轴会在途中被心跳保护判"无命令"而停机，回零永远等不到顶住。
+    if (cfg->rpm == 0 || cfg->poll_ms == 0 || cfg->poll_ms > 1000 ||
+        cfg->stall_win == 0 || cfg->stall_eps_counts < 0 || cfg->timeout_ms == 0 ||
+        cfg->max_travel_counts < 0) {
+        Serial.printf("[A!] %s 软接触参数非法（rpm/poll_ms(<=1000)/stall_win/timeout_ms 不得为 0）\n",
+                      st->name);
+        if (out) out->reason = 3;
+        return false;
+    }
+    if (!st->present) { if (out) out->reason = 2; return false; }
+    if (st->moving)   { if (out) out->reason = 5; return false; }
+
+    Serial.printf("[A] %s 软接触回零开始：dir=%u rpm=%u 判据(%s) 超时%ums\n",
+                  st->name, cfg->direction, cfg->rpm,
+                  cfg->aux_ma ? "电流为主" : "位置停滞",
+                  (unsigned)cfg->timeout_ms);
+
+    const uint32_t t0 = millis();
+    st->fail = false;
+    s_soft_home_abort = false;
+    const zdt_direction_t dir = cfg->direction ? ZDT_CCW : ZDT_CW;
+    if (!zdt_set_speed(st->addr, dir, cfg->rpm, ARM_MOVE_ACCEL, false)) {
+        Serial.printf("[A!] %s 软接触：速度命令 TX FAIL\n", st->name);
+        if (out) out->reason = 4;
+        return false;
+    }
+
+    // 位置停滞计数：每次采样与上次比较，变化 <= eps 记为一次"没动"
+    int32_t last_pos = st->pos;
+    const int32_t pos_start = st->pos;
+    uint8_t stall_cnt = 0;
+    bool hit = false;
+    uint8_t abort_reason = 0;
+    for (;;) {
+        const uint32_t el = millis() - t0;
+        if (out) out->elapsed_ms = el;
+        if (el >= cfg->timeout_ms) break;                    // 超时
+        if (s_soft_home_abort) { abort_reason = 6; break; }  // 外部中止
+        if (!st->present)      { abort_reason = 2; break; }  // 离线
+
+        // 追加一次位置回读（周期回读是 200ms，这里按 poll_ms 更快）
+        zdt_read_position(st->addr);
+        delay(cfg->poll_ms);
+        const int32_t pos = st->pos;
+        int32_t d = pos - last_pos;
+        if (d < 0) d = -d;
+        last_pos = pos;
+
+        // ⛔ 行程硬上限（防"跳齿当堵转"磨坏齿条，见 arm.h）：累计推进超过上限即停。
+        // 用 |pos - pos_start| 而非 d 的累加，避免测量抖动被重复计入。
+        if (cfg->max_travel_counts > 0) {
+            int32_t travel = pos - pos_start;
+            if (travel < 0) travel = -travel;
+            if (travel > cfg->max_travel_counts) { abort_reason = 7; break; }
+        }
+
+        uint16_t ma = 0;
+        bool telem_ok = true;
+        if (cfg->aux_ma > 0) telem_ok = arm_read_telem(axis, NULL, &ma);
+        if (out) { out->last_pos = pos; out->last_ma = ma; }
+
+        // 判据选择（实测依据见 arm.h）：
+        //   aux_ma > 0 → 电流为主：只认"电流持续超过阈值"，不看位置。
+        //     为什么不能再看位置：本机构顶到上端后传动打滑/跳齿，编码器照转
+        //     （实测顶死后仍推进 5932 counts）⇒ 位置判据永远等不到停滞，只会超时磨齿。
+        //   aux_ma = 0 → 退回位置停滞判据（无电流遥测时的保守回退）。
+        // 连续 stall_win 次才算命中 = 天然去抖（启动涌流/途中负载波动不会连续命中）。
+        bool cond;
+        if (cfg->aux_ma > 0) {
+            // 遥测无效（读不到）时不认为命中：宁可超时失败，也不把"读不到"当"顶住"。
+            cond = telem_ok && (ma > cfg->aux_ma);
+        } else {
+            cond = (d <= cfg->stall_eps_counts);
+        }
+        if (cond) {
+            if (++stall_cnt >= cfg->stall_win) { hit = true; break; }
+        } else {
+            stall_cnt = 0;
+        }
+    }
+
+    // 无论命中/超时/中止，先把本轴停住（绝不继续顶；也绝不动其它组件）
+    zdt_stop(st->addr, false);
+    if (out) out->hit = hit ? 1 : 0;
+
+    if (!hit) {
+        if (out && out->reason == 0) out->reason = abort_reason ? abort_reason : 1;
+        Serial.printf("[A!] %s 软接触未命中（%lums，末次 pos=%ld mA=%u，reason=%u）——本轴已停\n",
+                      st->name, (unsigned long)(millis() - t0),
+                      out ? (long)out->last_pos : 0L, out ? out->last_ma : 0,
+                      out ? out->reason : 0);
+        return false;
+    }
+
+    Serial.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%u）→ 置零\n",
+                  st->name, (unsigned long)(millis() - t0),
+                  out ? (long)out->last_pos : 0L, out ? out->last_ma : 0);
+
+    // 顶住状态下把"当前位置"定义为 0：软件零点与机械真值在此对齐。
+    // 复用 arm_home() —— 全模块只有这一处置零实现（见其注），避免两份置零逻辑漂移。
+    if (!arm_home(axis)) {
+        if (out) out->reason = 4;
+        return false;
+    }
+    zdt_clear_fault(st->addr);   // 解除本轴堵转/过热/过流保护
+    Serial.printf("[A] %s 软接触回零完成：pos=0\n", st->name);
+    return true;
+}
+
+// 校准专用中止：只停指定轴，绝不外溢（见 arm.h 红线）。
+// 【为什么不复用 0x02 STOP】那是全机急停——停轮 + 停臂 + 冻结取放序列。
+// 一次"只想停这根轴"的校准中止，不该造成整车动作；校准语义必须自包含。
+bool arm_calib_abort(arm_axis_t axis) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    arm_axis_state_t *st = &s_ax[axis];
+    s_soft_home_abort = true;      // 打断正在进行的软接触循环
+    const bool ok = zdt_stop(st->addr, false);
+    st->moving = false;
+    Serial.printf("[A] %s 校准中止（仅本轴；不发全机急停）\n", st->name);
+    return ok;
+}
+
 void arm_handle_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
     arm_axis_state_t *st = axis_of(event->addr);
@@ -247,6 +419,34 @@ void arm_handle_zdt_event(const zdt_event_t *event) {
     st->present = true;
 
     switch (event->type) {
+    case ZDT_EVENT_SYSTEM_STATE: {
+        // 0x3A 系统状态：一次带回"实时转速 + 相电流"，正是软接触回零的判据量。
+        // 放这里缓存而不是软接触时逐次同步读：事件驱动已是异步，同步等应答需要
+        // 在 arm_soft_home 的循环里收事件，缓存让读侧零等待、也无额外总线负载。
+        const zdt_emm_system_state_t *s = &event->value.system_state;
+        st->telem_ma  = s->phase_ma;
+        st->telem_rpm = (uint16_t)(s->actual_rpm < 0 ? -s->actual_rpm : s->actual_rpm);
+        st->telem_ms  = millis();
+        st->telem_valid = true;
+        break;
+    }
+    case ZDT_EVENT_SIGNED_U16:
+        // 0x35 实时转速（备用来源，绝对值）
+        if (event->function == 0x35) {
+            const int16_t v = event->value.i16;
+            st->telem_rpm = (uint16_t)(v < 0 ? -v : v);
+            st->telem_ms = millis();
+            st->telem_valid = true;
+        }
+        break;
+    case ZDT_EVENT_U16:
+        // 0x33/0x34 相电流（备用来源）
+        if (event->function == 0x33 || event->function == 0x34) {
+            st->telem_ma = event->value.u16;
+            st->telem_ms = millis();
+            st->telem_valid = true;
+        }
+        break;
     case ZDT_EVENT_SIGNED_U32:
         // 位置回读（0x36）：更新位置跟踪
         if (event->function == 0x36) {
@@ -298,12 +498,27 @@ void arm_tick(void) {
                           st->name, (unsigned)st->addr, (unsigned)ARM_OFFLINE_MS);
         }
 
-        // 单轴命令超时：无 REACHED 判失败（防序列原地傻等）
-        if (st->moving && now - st->cmd_ms > ARM_AXIS_TIMEOUT_MS) {
-            st->moving = false;
-            st->fail = true;
-            Serial.printf("[A!] %s 到位超时（>%ums 无 REACHED）\n",
-                          st->name, (unsigned)ARM_AXIS_TIMEOUT_MS);
+        // 到位判定：用【位置回读】而非 REACHED 事件。
+        // 【2026-10-08 实测教训】0x9F REACHED 依赖电机周期上报，而本工程从未调用
+        // zdt_set_periodic_report() 配置它 ⇒ 该事件【永远不来】，原判据把
+        // "实际已到位"误判为超时（实测 +10000 counts 走完、位置正确、STATUS=0x03
+        // 到位位=1，但 busy 卡到 15s 报 failed）。
+        // 改为：位置进入该轴到达窗口即判到位，不依赖任何事件上报。
+        if (st->moving) {
+            const int32_t err = st->target - st->pos;
+            const int32_t aerr = (err < 0) ? -err : err;
+            if (aerr <= ARM_REACHED_WINDOW_COUNTS) {
+                st->moving = false;
+                Serial.printf("[A] %s 到位 %ld（残差 %ld counts）\n",
+                              st->name, (long)st->pos, (long)err);
+            } else if (now - st->cmd_ms > ARM_AXIS_TIMEOUT_MS) {
+                // 超时才算失败（位置始终没进窗口）
+                st->moving = false;
+                st->fail = true;
+                Serial.printf("[A!] %s 到位超时（>%ums，位置 %ld 距目标 %ld counts）\n",
+                              st->name, (unsigned)ARM_AXIS_TIMEOUT_MS,
+                              (long)st->pos, (long)err);
+            }
         }
     }
 

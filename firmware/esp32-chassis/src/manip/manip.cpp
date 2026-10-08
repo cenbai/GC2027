@@ -49,8 +49,10 @@ typedef struct {
 
 // ── 动作模板（占位值，待实机标定；语义见 docs/操纵子系统设计.md）────
 // STOW/HOME：收拢 = 松爪 → 缩回 → 转回 → 升顶。
-// HOME 与 STOW 的差异在零点重定（builder 里先做 arm_home），
-// 机械限位方案定案前序列本体一致。
+// ⛔ HOME 与 STOW 的机械序列一致：零点重定**不在这里做**。
+//    原因（2026-10-08 用户红线）：校准语义必须完整收敛在 arm 内、且只能影响自己那根轴，
+//    绝不允许"构建一个步骤表"这种副作用去悄悄重置零点。零点的建立只有一条入口——
+//    arm_soft_home（软接触顶到收拢极限后就地置零），单独下发、单独上报。
 static const manip_step_t s_tmpl_stow[] = {
     ST_SERVO(SERVO_GRIPPER,    SERVO_GRIPPER_OPEN_DEG, SERVO_STEP_TIMEOUT_GRIP_MS),
     ST_EXTEND(ARM_EXTEND_HOME_PULSES,                    ARM_STEP_TIMEOUT_MS),
@@ -106,7 +108,7 @@ void manip_set_result_cb(manip_result_cb_t cb) { s_cb = cb; }
 bool manip_is_busy(void)   { return s_running; }
 
 // 展开动作模板到 s_steps。返回步数；0 = 动作/参数非法。
-// HOME 在此重定双臂零点（机械限位方案定案前的预摆位语义）。
+// 本函数**只构建步骤表，不产生任何副作用**（尤其不得置零，见上注）。
 static uint8_t build_steps(uint8_t action, uint8_t param) {
     switch ((manip_action_t)action) {
     case MANIP_ACT_STOW:
@@ -114,8 +116,7 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
         return sizeof s_tmpl_stow / sizeof s_tmpl_stow[0];
 
     case MANIP_ACT_HOME:
-        arm_home(ARM_AXIS_LIFT);
-        arm_home(ARM_AXIS_EXTEND);
+        // 与 STOW 同序列：零点由 arm_soft_home 单独建立（见上注）。
         memcpy(s_steps, s_tmpl_stow, sizeof s_tmpl_stow);
         return sizeof s_tmpl_stow / sizeof s_tmpl_stow[0];
 

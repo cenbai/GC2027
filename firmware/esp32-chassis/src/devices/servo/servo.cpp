@@ -22,21 +22,23 @@ typedef struct {
     // 声称"每路可标定"，实现却四路共用一套，属实现与设计不符）
     uint16_t min_us, max_us;
     float    min_deg, max_deg;
-    bool    active;    // 已出过第一条命令（首条直接写，之后走斜坡）
-    float   cur_deg;   // 当前输出角
+    bool    active;    // 已出过至少一条命令
+    float   cur_deg;   // 当前【命令】角（= 最近一次下发的角，无斜坡后即刻等于目标）
     float   tgt_deg;   // 目标角
     uint16_t raw_us;   // 最近一次"脉宽直控"值（0=从未直控过）
+    uint32_t arrive_ms;// 按舵机速度推算的"物理到位时刻"（millis 基准）
 } servo_chan_t;
 
 static servo_chan_t s_ch[SERVO_COUNT] = {
     { SERVO_PIN_ARM_ROTATE, 0, "ARM_ROT",
-      ARM_ROT_MIN_US, ARM_ROT_MAX_US, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG, false, 0.0f, 0.0f, 0 },
+      ARM_ROT_MIN_US, ARM_ROT_MAX_US, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_MAST,       1, "MAST",
-      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_TRAY,       2, "TRAY",
-      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_GRIPPER,    3, "GRIP",
-      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0 },
+      // 夹爪独立量程（180°）：与转臂 270° 不同路，不能共用 SERVO_MIN/MAX_*
+      GRIPPER_MIN_US, GRIPPER_MAX_US, GRIPPER_MIN_DEG, GRIPPER_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
 };
 
 // 各路是否允许上电驱动（见 config/manip.h 的按路开关说明：转臂默认关）
@@ -101,18 +103,24 @@ bool servo_init(void) {
 bool servo_set_deg(servo_id_t id, float deg) {
     if (id < 0 || id >= SERVO_COUNT) return false;
     servo_chan_t *c = &s_ch[id];
-    if (deg < c->min_deg) deg = c->min_deg;
-    if (deg > c->max_deg) deg = c->max_deg;
-    c->tgt_deg = deg;
-    if (!c->active) {
-        // 首条命令：无位置反馈，只能直接写（跳变）。之后走斜坡。
-        c->active = true;
-        write_deg(c, deg);
-        Serial.printf("[S] %s <- %.1f°（首令直写）\n", c->name, deg);
-    } else {
-        Serial.printf("[S] %s -> %.1f°（斜坡 %.0f°/s）\n",
-                      c->name, deg, (double)SERVO_SLEW_DPS);
+    // 【拒绝而非静默钳位】量程的权威在本函数（各路 *_MIN/MAX_DEG）。
+    // 桥不做量程校验（避免两端抄两份、改一处漏一处），所以这里越界必须**明确拒绝**
+    // 并打印原因；若静默钳位，上层会收到 ok:true 却执行了另一个角度（更危险）。
+    if (deg < c->min_deg || deg > c->max_deg) {
+        Serial.printf("[S!] %s 命令 %.1f° 越本路量程[%.0f,%.0f]，拒绝\n",
+                      c->name, deg, (double)c->min_deg, (double)c->max_deg);
+        return false;
     }
+    const float from = c->active ? c->tgt_deg : c->cur_deg;
+    c->tgt_deg = deg;
+    c->active = true;
+    write_deg(c, deg);   // 直写目标脉宽（无斜坡）
+    // 按本路角速度推算物理到位时刻：舵机自身以固定速度转到目标，
+    // 软件限速不改变到达时间，故只需算 角度差/速度。
+    float d = deg - from;
+    if (d < 0) d = -d;
+    c->arrive_ms = millis() + (uint32_t)lroundf(d / SERVO_SPEED_DPS * 1000.0f);
+    Serial.printf("[S] %s -> %.1f°\n", c->name, deg);
     return true;
 }
 
@@ -145,15 +153,19 @@ float servo_get_deg(servo_id_t id) {
     return s_ch[id].cur_deg;
 }
 
+// 是否"仍在运动"：舵机无位置反馈，用【按本路速度推算的到位时刻】判定。
+// 这不是实测位置，但在"命令已下发 + 到达时间可估算"的前提下，比"立即 false"更接近真值。
 bool servo_busy(servo_id_t id) {
     if (id < 0 || id >= SERVO_COUNT) return false;
-    return s_ch[id].cur_deg != s_ch[id].tgt_deg;
+    const servo_chan_t *c = &s_ch[id];
+    if (!c->active) return false;
+    return (int32_t)(millis() - c->arrive_ms) < 0;
 }
 
 bool servo_known(servo_id_t id) {
     if (id < 0 || id >= SERVO_COUNT) return false;
     const servo_chan_t *c = &s_ch[id];
-    return c->active && (c->cur_deg == c->tgt_deg);
+    return c->active && !servo_busy(id);
 }
 
 bool servo_state_known(void) {
@@ -163,20 +175,4 @@ bool servo_state_known(void) {
     return true;
 }
 
-void servo_tick(void) {
-    static uint32_t last_ms = 0;
-    const uint32_t now = millis();
-    if (now - last_ms < SERVO_TICK_MS) return;
-    const float dt = (now - last_ms) / 1000.0f;
-    last_ms = now;
 
-    const float max_step = SERVO_SLEW_DPS * dt;
-    for (int i = 0; i < SERVO_COUNT; i++) {
-        servo_chan_t *c = &s_ch[i];
-        if (!c->active || c->cur_deg == c->tgt_deg) continue;
-        float d = c->tgt_deg - c->cur_deg;
-        if (d > max_step) d = max_step;
-        else if (d < -max_step) d = -max_step;
-        write_deg(c, c->cur_deg + d);
-    }
-}

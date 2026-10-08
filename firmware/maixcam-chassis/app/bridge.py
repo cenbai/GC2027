@@ -66,6 +66,8 @@ class Bridge:
         self._radar_batch = []
         self._radar_batch_seq = 0      # 只在 0x2D 收尾时 +1（完整批次计数）
         self.arm_pos = None      # 标定遥测（固件 0x28 回读）；None=尚未查询过
+        self.soft_home = None    # 软接触回零结果（固件 0x2E）
+        self.arm_telem = None    # 转速/相电流遥测（固件 0x2F）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -278,7 +280,11 @@ class Bridge:
         with self._lock:
             self.link["frames"] += 1
             self.link["last_frame_ts"] = now
-            if r["kind"] == "arm_pos":
+            if r["kind"] == "soft_home":
+                self.soft_home = dict(r); self.soft_home["at"] = now
+            elif r["kind"] == "arm_telem":
+                self.arm_telem = dict(r); self.arm_telem["at"] = now
+            elif r["kind"] == "arm_pos":
                 # 标定遥测（0x28）：轴位置/到位/故障。供 /arm_pos 查询。
                 self.arm_pos = {"axis": r["axis"], "present": r["present"],
                                 "busy": r["busy"], "failed": r["failed"],
@@ -430,6 +436,8 @@ class Bridge:
                          "obstacle_count": self.radar.get("obstacle_count", 0),
                          "truncated": self.radar.get("truncated")}
             arm_pos = dict(self.arm_pos) if self.arm_pos else None
+            soft_home = dict(self.soft_home) if self.soft_home else None
+            arm_telem = dict(self.arm_telem) if self.arm_telem else None
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -450,6 +458,8 @@ class Bridge:
         snap["gyro_scale"] = gyro
         snap["radar"] = radar
         snap["arm_pos"] = arm_pos      # 标定遥测（/arm_pos 或 /status 即得）
+        snap["soft_home"] = soft_home  # 软接触回零结果（/arm_soft_home）
+        snap["arm_telem"] = arm_telem  # 转速/相电流（/arm_telem）
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at
