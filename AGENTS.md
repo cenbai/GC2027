@@ -14,7 +14,7 @@
 
 | 路径 | 是什么 | 关键文件 |
 |---|---|---|
-| `docs/` | 方案与设计文档（中文） | 根下为**现行案**：软件系统设计、跑图方案、操纵子系统设计、架构梳理与技术债、底盘固件实测与排障记录、GC2027PCB-v260921引脚分配表；`new/` 子目录 = **规划案**（见「文档约定」） |
+| `docs/` | 方案与设计文档（中文） | 根下为**现行案**：软件系统设计、跑图方案、操纵子系统设计、**机械臂模块设计**、**机械臂标定清单**、架构梳理与技术债、底盘固件实测与排障记录、GC2027PCB-v260921引脚分配表；`new/` 子目录 = **规划案**（见「文档约定」） |
 | `firmware/esp32-chassis/` | **底盘固件**（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`） | `src/main.cpp` 命令分发、`src/map.cpp` 地图+导航状态机、`src/mecanum.cpp` 里程计+运动学、`src/imu.cpp` 航向策略层 + `src/imu_iwt603.cpp` IMU 后端（维特 IWT603，UART/WIT 协议）、`src/can.cpp`+`src/zdt_motor.cpp` 电机、`src/chassis_config.h` 全部参数宏（含 `config/manip.h` 操纵分片）、`src/devices/servo/` 舵机驱动、`src/manip/` 取放域（arm 臂/tray 物料盘/mast 雷达/manip 序列状态机）、`src/exec/` 移动⇔操纵互锁 + 全机急停（设计全文见 `docs/操纵子系统设计.md`） |
 | `firmware/maixcam-chassis/` | **底盘调试桥 app**（标准 MaixCAM app：`app.yaml`+`main.py`+`app/`＝屏幕调试面板 + HTTP :8080 ↔ ESP32 串口 + `app/flash.py` 桥内 esptool 烧录）+ `web/index.html`（地图 UI，本地打开）+ `deploy.py` + `tests/`（维护态回归测试） | |
 | `firmware/maixcam-detect/`、`firmware/maixcam-streaming/`、`firmware/桌面圆环检测/` | MaixCAM 视觉 app 与桌面圆环检测工具 | |
@@ -24,14 +24,14 @@
 
 ## 核心架构事实（红线，别搞错）
 
-- **两块 MaixCAM Pro**：
-  - **底盘 MaixCAM #1** = 决策核，自带**底盘相机**（扫二维码、维护航点表、任务状态机、收臂端偏差、发指令）。它不是臂端相机。
-  - **臂端 MaixCAM #2** = 末端/俯视视觉（色环、物料、圆环、码垛验证），把偏差量回传底盘 MaixCAM。
+- **两块 MaixCAM Pro（符号统一，见 `docs/机械臂设计公理.md` A0）**：
+  - **底盘相机**（车体底盘上，192.168.100.104）= 决策方，自带底盘相机（扫二维码、维护航点表、任务状态机、**下发任务序列**）。它**不涉足地图**、**不进执行环**。
+  - **臂端相机**（机械臂伸缩段随动板上，192.168.100.105）= 末端/俯视视觉（色环、物料、圆环、码垛验证），输出**臂坐标系偏差**；**偏差由 ESP32 本地消费，不回传底盘相机**（A3）。
 - **ESP32-S3 = 唯一运动执行者**：底盘 PID/里程计、SCARA+Z+夹爪、IMU、传感器、本地取放子状态。
-- **双执行域互锁（红线，`src/exec/`，规则全文 `docs/操纵子系统设计.md` §三）**：运动命令（0x01/0x04/0x07/0x08）要求 manip 空闲且臂已收拢（stowed）；操纵命令（0x20/0x22/0x23/0x24）要求 nav 空闲（NAV_SETTLING 也算）；`0x02 STOP` = 全机急停（停轮+停臂+冻结序列，无 ARRIVED/0x29）。上电 stowed=未收拢（安全侧），0x20 动作成功才置收拢，0x21 直控转臂/0x22 使其失效。**互锁默认开（MANIP_INTERLOCK_EN=1）：纯底盘调试（script/ 跑圈、`POST /run`）会被拒 → 先 0x20 STOW/HOME 或 `-DMANIP_INTERLOCK_EN=0` 构建**。臂离线看响应不看 TX（>3s 无应答 → 序列快速失败 0x29 ARM_ERR）。
-- **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**MaixCAM 只下发目标/标定值、只读状态帧，绝不持有/推算位置**。
-- 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200 唯一链路**（2026-09-30 定案：PC 烧录与调试桥共用原生 USB，分时插拔；历史 UART1 备用通道已删除让出给 IMU）；臂端 MaixCAM → 底盘 MaixCAM = UART/WiFi。
-- **串口资源分配（pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=GPIO6 ← 雷达Tx / M_CTR PWM=GPIO7；**2026-10-06 边沿探针定案，推翻 09-30 的 7/6 对调**）、UART0=臂端相机（43/44，预留驱动未写）。CAN=GPIO17/18（TWAI 不占 UART）。
+- **双执行域互锁（`src/exec/`，以代码为准）**：`exec.cpp` 只有**两把真值锁**——运动命令（0x01/0x04/0x07/0x08）要求 `!manip_is_busy()`；操纵命令（0x20/0x22/0x23/0x24）要求 `!nav_is_busy()`（NAV_SETTLING 也算忙）；`0x02 STOP` = 全机急停（停轮+停臂+冻结序列，无 ARRIVED/0x29）。**"臂未收拢（stowed）拒绝运动"判据与 `MANIP_INTERLOCK_EN` 宏在固件源码中均不存在**（全仓 grep 0 命中），故纯底盘调试（`script/` 跑圈、`POST /run`）**不会被臂侧拒绝**；文档里"上电 stowed=未收拢"等口径已失效。臂离线看响应不看 TX（>3s 无应答 → 序列快速失败 0x29 ARM_ERR）。**`0x06 CALIBRATE` 目前没有任何闸门**（nav 忙也能重播种）——修法与"定标观察窗 0x25"见 `docs/机械臂模块设计.md` §7.4。
+- **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**相机侧只下发目标值、只读状态帧，绝不持有/推算位置、绝不换算场地系坐标**（`docs/机械臂设计公理.md` A2）。其中"臂系偏差→场地系修正量"的换算与重播种**在 ESP32 本地完成**（A3），不由相机下发标定值。
+- 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200 唯一上位机链路**（2026-09-30 定案：PC 烧录与调试桥共用原生 USB，分时插拔；历史 UART1 备用通道已删除让出给 IMU）；**臂端 MaixCAM ↔ ESP32 = UART0 = GPIO43(TX)/44(RX) 115200，已实机双向打通**（2026-10-08；驱动 `src/link/arm_link.{h,cpp}`，与 USB 链路**分离**的两条独立 0xAA 链路）。**臂端相机→底盘相机 不存在视觉回传链路**（臂端相机偏差由 ESP32 本地消费，见 A3；不要新增该回传）。
+- **串口资源分配（pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=GPIO6 ← 雷达Tx / M_CTR PWM=GPIO7；**2026-10-06 边沿探针定案，推翻 09-30 的 7/6 对调**）、UART0=臂端相机（43/44，**已实现**，见上；⚠ MaixCAM 侧 UART0 默认被系统 maix comm protocol 占用，须 `[comm] method=none`，否则整帧被吞）。CAN=GPIO17/18（TWAI 不占 UART）。
 - 任务核心状态：`pits[0..2]`（车载物料位）+ `temp_placed_color[1..3]`（第二趟码垛颜色与第一趟对齐）。
 - Luck Fox 已从设计移除（其职责并入 MaixCAM），不要再引入。
 
@@ -88,6 +88,10 @@
 | 机械 / 电气假设 | `GC2027PCB-v260921引脚分配表.md`、`命题 PDF`、`底盘固件实测与排障记录.md` |
 | 航向 / 定位 / 里程计 | `src/imu.cpp`（策略）、`src/imu_backend.h`+`src/imu_iwt603.cpp`（后端）、`src/mecanum.cpp`、`src/map.cpp`、`架构梳理与技术债.md` |
 | 导航参数 / 常量 | `src/chassis_config.h`（所有 NAV_*/MAP_* 都在此） |
+| 机械臂设计**前置约束**（红线的红线） | `docs/机械臂设计公理.md`（符号规范、设备所有权判据＝任务复杂度分配、场地坐标唯一归 ESP32、分工边界；与设计冲突以其为准） |
+| 移动指令该用哪条 | `docs/跑图方案.md` §三：**执行任务只走 `GOTO_STATION(station_id,action)`**（场地坐标不出现在任务序列）；**带坐标的 `MOVE_TO`/`TURN_TO` 是长期保留的调试接口**（A2.1），两者共用同一底层执行 |
+| 机械臂模块 / 视觉协同 / 顶层封装 | `docs/机械臂模块设计.md`（设备所有权、对外 API、arm↔臂端相机信息流、站点硬重置预留接口） |
+| 机械臂标定（上机逐项执行） | `docs/机械臂标定清单.md`（51 项，P0 14 项，含"最小可用集 8 项"顺序） |
 | 机械臂 / 舵机 / 取放 / 互锁 | `docs/操纵子系统设计.md`、`src/config/manip.h`（全部 MANIP_*/ARM_*/SERVO_* 宏）、`src/manip/`（arm/tray/mast/manip）、`src/exec/`、`src/devices/servo/` |
 | 桥 / 调试台 | `firmware/maixcam-chassis/app/`（protocol/bridge/httpd/ui）、`deploy.py`、`web/index.html` |
 | 电机 / CAN 协议 | 技能 `zdt-motor`（协议细节在 `temp/ZDT_XS系列.../用户手册`） |

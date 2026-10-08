@@ -19,8 +19,9 @@
 //           宏在 devices/x3_lidar/x3_lidar.h（X3_RX_PIN/X3_MCTR_PIN；X3 无 RX 线)
 //           ⚠ 2026-10-06 边沿探针实测定案：本板 TX=GPIO6、M_CTR=GPIO7，
 //             推翻 09-30"RX 收 7 / M_CTR 占 6"的对调定案（旧案实测反了）
-//   UART0 = 臂端 MaixCAM（预留，驱动未写）  GPIO44(RX ← 相机TX) / GPIO43(TX → 相机RX)
-//           宏见下 ARM_CAM_*（UART0 原生脚位，Serial0 无需重映射）
+//   UART0 = 臂端 MaixCAM（已实现，2026-10-08 实机双向打通）
+//           GPIO44(RX ← 相机TX) / GPIO43(TX → 相机RX)，宏见下 ARM_CAM_*
+//           （UART0 原生脚位，Serial0 不需重映射）；驱动 src/link/arm_link.{h,cpp}
 //
 // 已实现（均已实机验证）：
 //   TX-CAN    GPIO17   CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps，TWAI 专用外设）
@@ -48,8 +49,12 @@
 #define CAN_TX_PIN   17
 #define CAN_RX_PIN   18
 
-// 臂端 MaixCAM（UART0，预留）：对端 TX → 本机 RX=GPIO44，本机 TX=GPIO43 → 对端 RX。
-// UART0 原生脚位即 43/44，Serial0.begin() 不传引脚即可；驱动未写，先登记占位。
+// 臂端 MaixCAM（UART0）：对端 TX → 本机 RX=GPIO44，本机 TX=GPIO43 → 对端 RX。
+// UART0 原生脚位即 43/44（驱动显式传引脚，不依赖内核默认映射）。
+// ⚠ 43/44 同时是 ESP32-S3 的 U0TXD/U0RXD：ROM 上电日志也走这两脚，相机侧会先
+//   看到非协议文本 —— 不能用"收到乱码"判链路坏，判据是 arm_link 的 rx_frames。
+// ⚠ 相机侧的坑在对端：MaixCAM 的 UART0 默认被系统 maix comm protocol 占用
+//   （sys_conf.ini [comm] method=uart），必须置 none，否则整帧被它吞掉。
 #define ARM_CAM_RX_PIN 44
 #define ARM_CAM_TX_PIN 43
 
