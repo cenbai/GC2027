@@ -351,6 +351,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     //   统计回读走 arm_cam_tick() 的 1Hz 日志行，不另开上报命令。
     case 0x2F:
         if (len == 4 && d[2] == 0) {
+            // sub=0：数据开关（0=不上行 1=上行 2=按需）
             link_ack(arm_cam_set_capture_mode(d[3]) ? 1 : 0);
         } else link_ack(0);
         break;

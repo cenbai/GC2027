@@ -82,6 +82,12 @@ bool arm_calibrate(arm_calib_result_t *out);
 // 不在 0 位时撞机）。manip 序列、上位机调试都不得绕过本函数直接写该路舵机。
 bool arm_rot_set_deg(float deg);
 
+// 转臂舵机是否还在走（按 SERVO_SPEED_DPS 推算的到位时刻）。
+// 【为什么必须有】舵机内部自带斜坡：**在斜坡中途改目标 = 打断重启 = 一次抖动**，
+// 反复改就抖成持续晃动（2026-10-09 用户实测：单条 180° 平滑，拆成小步反而剧烈晃）。
+// 所以 ψ 的规则是"一步到位下发 → 等它走完 → 再量下一步"。
+bool arm_rot_busy(void);
+
 // ── ② 唯一的运动入口：四个语义动作，单位 mm ─────────────────────────
 // 底层自己完成：mm→编码器计数（ARM_*_COUNTS_PER_MM）、软限位预判（越限
 // 【拒绝】并打印，不钳位）、限速（min(ARM_MOVE_RPM, 按 ARM_SERVO_VMAX_MM_S

@@ -134,44 +134,83 @@ static bool read_target(void) {
 // ── 三个轴的执行原语 ──────────────────────────────────────────────
 // 转臂是位置舵机（只能给目标角），所以"速度"要靠每拍积分成角度增量；
 // 升降/伸缩走 arm_servo_velocity()，直接给 mm/s——这才是真正的连续闭环。
-// ψ 是位置舵机（只能给目标角），所以"速度"靠每拍积分；但**下发必须量化**。
-// ⚠ 不能每拍都下发：舵机内部自带斜坡且 750°/s，20ms 重写一次目标 = 每秒 50 次
-//   起步/停 + 微增量落在约 1.1° 的机械回差里 ⇒ 粘滑抖动，臂结构剧烈摇晃
-//   （2026-10-09 用户实测）。量化后每个命令都真能推动机构，斜坡也有时间走完。
+// ψ 的唯一下发口：**一条命令转到位，然后等它走完**。
+// ⚠ 绝不做"速度积分 + 每拍下发"：舵机内部自带斜坡，在斜坡中途改目标 = 打断重启
+//   = 一次抖动，反复改就叠成持续晃动（2026-10-09 用户实测：单条 180° 平滑，
+//   拆成 1.5° 小步反而剧烈晃）。位置舵机的正确用法就是"给目标 + 等到达"。
+static bool psi_ready(uint32_t now) {
+    if (arm_rot_busy()) return false;                       // 还在走：不许改目标
+    if (now - s.psi_cmd_ms < ARM_VIS_PSI_SETTLE_MS) return false;  // 稳定窗口
+    return true;
+}
+
 static void step_psi(float du_deg) {
     if (du_deg == 0.0f) return;
     const float want = clampf(s.psi_deg + du_deg, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG);
     if (want == s.psi_deg) return;
-    s.psi_deg = want;                       // 软件积分：只记账
-    const uint32_t now = millis();
-    if (now - s.psi_cmd_ms < ARM_VIS_PSI_CMD_MS) return;
-    if (fabsf(want - s.psi_cmd_deg) < ARM_VIS_PSI_MIN_STEP_DEG) return;
     if (!arm_rot_set_deg(want)) return;
+    s.psi_deg = want;
     s.psi_cmd_deg = want;
-    s.psi_cmd_ms = now;
+    s.psi_cmd_ms = millis();
     s.psi_cmds++;
 }
 
 // 连续速度律：把像素误差直接映射成速度，每帧（≈25~40Hz）重算一次。
-// 与传统"算一步位置 → 下发 → 等到位"的区别：闭环周期不再被机构行程锁住。
-// band_u/band_v 是**停带**（速度给 0 的阈值），不是验收带——见 config/manip.h 注释。
-static void drive_axes(float band_u, float band_v) {
-    const float dt = (float)ARM_VIS_TICK_MS / 1000.0f;
-    const float u = (float)s.u_err;
-    const float v = (float)s.v_err;
+// band_v 是**停带**（速度给 0 的阈值），不是验收带——见 config/manip.h 注释。
+static bool psi_trim(float band_u, uint32_t now);   // 定义在下方
 
-    // 水平 → 转臂：∂cu/∂ψ>0 ⇒ 要让 u 变小就得让 ψ 变小
-    if (fabsf(u) > band_u) {
-        const float w = clampf(-u * ARM_VIS_V_PSI_PER_PX,
-                               -ARM_VIS_V_PSI_MAX, ARM_VIS_V_PSI_MAX);
-        step_psi(w * dt);
-    }
+// ψ 与伸缩一起驱动：ψ 走 psi_trim（小角度闭环），伸缩走连续速度律。
+// ⚠ ψ 不能挪到后面单独做：水平对中同时决定"哪些环在画面内"（对准目标=把别的环转
+//   出画面），与排他判断**耦合**。实测把它挪到 d/z 收敛之后：三次对中全部 TIMEOUT，
+//   且都一路降到 w=216（目标 150）——相机歪着做排他，判断本身失真。
+static void drive_axes(float band_u, float band_v) {
+    psi_trim(band_u, millis());
+    const float v = (float)s.v_err;
     // 垂直 → 伸缩：∂cv/∂d<0 ⇒ 目标偏下(v>0) 就收回(正速度)
     const float vd = (fabsf(v) > band_v)
                          ? clampf(v * ARM_VIS_V_D_PER_PX,
                                   -ARM_VIS_V_D_MAX, ARM_VIS_V_D_MAX)
                          : 0.0f;
     arm_servo_velocity(ARM_AXIS_EXTEND, vd);
+}
+
+// ψ 小角度精修：**全流程唯一允许舵机闭环的地方**（2026-10-09 用户定案）。
+// 【为什么按幅度分工，而不是一套机制走到底】舵机的"斜坡"特性决定两种工况相反：
+//   · 大幅度定位（预置 0→180°）：**一条命令一步到位**，让舵机内部的斜坡完整走完。
+//     实测单条 180° 平滑；把它拆成小步反而剧烈晃（旧代码的错误做法）。
+//   · 小角度精修（对准后的水平残差，几度量级）：允许闭环，但仍是
+//     "一条命令 → 等 arm_rot_busy() 落 + 稳定窗 → 再量再发"，绝不在斜坡中途改目标。
+//   把这两者混成一套"速度积分 + 每拍下发"，就是在斜坡中途反复改目标 ⇒ 抖动累加。
+// 【为什么只在 SETTLE 调用】到这里 升降(RANGE) 与 伸缩(FINE) 都已收敛，机构是静的。
+//   d/z 还在动时闭环，等于控制对象本身在动，闭环只会把扰动放大。
+// 【幅度上限】ARM_VIS_PSI_STEP_MAX_DEG 必须远小于 30°：超过 30° 的移动一律走
+//   "一步到位"，禁止拆斜坡（实测那是纯自找晃动）。
+// 返回 true = 本次真的下发了一条命令。
+// 增益按画面尺度缩放：∂cu/∂ψ ∝ w。实测 w=179 时 5.45px/°，标定点(w=148) 4.66px/°，
+// 比值 1.17 vs 尺度比值 1.21 —— 吻合。用固定 4.66 在大尺度下就是增益偏低/偏高。
+static float k_psi_now(void) {
+    const float w = (float)s.w_px;
+    if (w < 32.0f) return ARM_VIS_K_PSI;
+    return ARM_VIS_K_PSI * w / ARM_VIS_CAL_W_PX;
+}
+
+// 返回 true = 本次真的下发了一条命令。
+// 【阻尼为什么必须有】"一次算清整步"(du=-u/K) 是无阻尼死拍控制：只要真实增益与模型
+// 不符、或反馈帧陈旧/目标被截断，就会等幅自激。实测 2026-10-09：SETTLE 段连发 12 条，
+// 角度在 179.4~198.0 之间来回摆（±9°、每 0.2s 一次），u 始终不收敛。
+static bool psi_trim(float band_u, uint32_t now) {
+    const float u = (float)s.u_err;
+    if (fabsf(u) <= band_u) return false;
+    if (!psi_ready(now)) return false;
+    float du = clampf(-u / k_psi_now() * ARM_VIS_PSI_TRIM_DAMP,
+                      -ARM_VIS_PSI_STEP_MAX_DEG, ARM_VIS_PSI_STEP_MAX_DEG);
+    // ⚠ 最小步进必须**大于机械回差**：阻尼后的亚回差小步（如 0.77°）推不动机构，
+    //   u 不变 ⇒ 下一拍再发同一条 ⇒ 在停带边缘来回找，看着就是抖动。
+    if (fabsf(du) < ARM_VIS_PSI_MIN_STEP_DEG) {
+        du = (du >= 0.0f) ? ARM_VIS_PSI_MIN_STEP_DEG : -ARM_VIS_PSI_MIN_STEP_DEG;
+    }
+    step_psi(du);
+    return true;
 }
 
 // 两轴一起停（把伸缩从连续速度模式摘出来；升降由调用方按需给 0）
