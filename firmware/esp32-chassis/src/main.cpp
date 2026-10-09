@@ -275,7 +275,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // 全部角度控制都建立在"脉宽↔角度"映射上，而该映射对本车四路舵机尚未验证
         // （YANTRS B0850-MGX-E 铭牌标 180/270/360/Many laps 多量程）。标定必须先能
         // 绕过映射直接给脉宽，观察实际行为再反推端点。
-        // ⚠ 立即生效、无斜坡；调用方负责机械安全（见 docs/机械臂标定清单.md）。
+        // ⚠ 立即生效、无斜坡；调用方负责机械安全（见 docs/机械臂模块设计.md §9.3 C09）。
         if (len == 5 && d[2] < SERVO_COUNT) {
             const uint16_t us = link_read_u16(&d[3]);
             link_ack(servo_set_us((servo_id_t)d[2], us) ? 1 : 0);

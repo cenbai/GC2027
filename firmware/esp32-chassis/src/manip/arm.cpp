@@ -24,7 +24,7 @@
 // 判据＝电流为主（hit_ma>0；位置停滞只在 hit_ma=0 时回退使用），因为本机构顶到
 // 端部是"打滑/跳齿"而非堵转——顶住后编码器仍推进，位置判据永远等不到。
 // ⛔ 必须有行程硬上限 max_travel_counts：判据没命中时靠它停，不能只靠 timeout
-//    （超时期间一直在磨）。实测与推导见 docs/机械臂零点获取调研.md。
+//    （超时期间一直在磨）。实测与推导见 docs/机械臂模块设计.md §12.7。
 typedef struct {
     uint16_t rpm;
     uint16_t poll_ms;
@@ -113,7 +113,7 @@ bool arm_init(void) {
 // 与 config/manip.h 行程宏注释（"65536/转"）一致；下发 0xFD 位置命令时折算成
 // 【命令脉冲】（ZDT_CMD_PULSE_PER_REV=3200/圈，手册 5.3.12）。两套单位差 20.48 倍：
 // 曾导致 (a) 限位预判量纲错、(b) 行程宏被当命令脉冲直发（LIFT_PICK=-140000 本意
-// −2.14 圈，直发会变成 −43.75 圈）。实测佐证见 docs/机械臂标定清单.md。
+// −2.14 圈，直发会变成 −43.75 圈）。实测佐证见 docs/机械臂模块设计.md §9.5。
 static int32_t counts_to_cmd_pulses(int32_t counts) {
     return (int32_t)lroundf((float)counts / ZDT_COUNTS_PER_CMD_PULSE);
 }

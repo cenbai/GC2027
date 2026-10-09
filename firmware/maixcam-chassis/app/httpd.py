@@ -366,7 +366,7 @@ def make_server(bridge, panel, flash=None):
             if self.path.startswith("/servo_us"):
                 # 0x2A SERVO_US：脉宽直控（舵机量程标定）。
                 # ⚠ 立即生效、无斜坡；本接口用于探"刚动/刚停"的脉宽端点。
-                # 标定前请确认该路机械安全（见 docs/机械臂标定清单.md）。
+                # 标定前请确认该路机械安全（见 docs/机械臂模块设计.md §9.3 C09）。
                 try:
                     sid = int(body["id"])
                     us = int(body["us"])
