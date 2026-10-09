@@ -47,3 +47,35 @@ SHOW_DISPLAY = True
 
 # Runtime 调度上限
 STREAM_FPS = 30
+
+# ═══════════════════════════════════════════════════════════════════
+#  臂端相机链路（UART0 → ESP32；协议 docs/机械臂模块设计.md §7）
+# ═══════════════════════════════════════════════════════════════════
+
+# 是否开链路（关掉 = 纯本地预览，完全不碰 UART）
+UART_ENABLE = True
+
+# UART0：MaixCAM A16=TX / A17=RX，与 ESP32 GPIO43(TX)/44(RX) 交叉
+UART_DEV  = "/dev/ttyS0"
+UART_BAUD = 115200
+
+# 上电抓帧模式：0=STANDBY（**公理 A5 默认**：不取帧/不检测/不上行）
+# 只有 ESP32 在动作窗口内下发 0x05 CMD_CAPTURE_MODE 才会切到 1/2。
+# 仅调链路时临时置 1（PERIODIC），验证完必须回 0。
+UART_CAP_MODE_BOOT = 0
+
+# PERIODIC 上行节流（秒）：与 Runtime 帧率解耦，防 UART 拥塞
+UART_TX_MIN_INTERVAL_S = 1.0 / 30.0
+
+# 像素→毫米（§7.4：相机外参随臂位姿变，只标定"观测位姿"下的一次系数）
+# ⚠ 它只用于 VISION_RESULT 的 dx/dy 语义字段（供抓取序列）；
+#   本地闭环用 cu/cv（像素），**不依赖**这个系数。
+UART_MM_PER_PX = 0.75
+
+# 贴边判定余量（像素）：仅用于置 item.flags 的 BOX_AT_EDGE 报告位，不做剔除。
+# ⚠ 实测（视觉伺服设计 §2.1）：观测位姿下两个真环都贴着画面下边缘，
+#   所以"贴边即剔除"会误杀真目标，剔除判据必须另定（B06）。
+DET_EDGE_MARGIN_PX = 8
+
+# 是否在 STANDBY 下也发 1Hz VSYNC 心跳（A5 要求"不上行"，默认关）
+UART_VSYNC_IN_STANDBY = False

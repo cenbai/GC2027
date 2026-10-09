@@ -4,8 +4,9 @@ deploy.py - 部署/运行/停止圆环检测 app 到臂端 MaixCAM
 app 通过 launcher_daemon 的 auto_start.txt 机制启动，launcher 会在
 fork 前释放 camera/display 资源，使 app 获得完整权限。
 
-本 app 在设备端跑 V4 两级检测（YOLO ring/ball/num + 分类器读环号），
-不推流、不发 UART；检测结果画框后直接上屏。
+本 app 在设备端跑 V4 两级检测（YOLO ring/ball/num + 分类器读环号），检测结果画框后上屏，
+并按需经 UART0 向 ESP32 上行 VISION_RESULT（协议 docs/机械臂模块设计.md §7）。
+抓帧模式由 ESP32 的 0x05 CMD_CAPTURE_MODE 控制，默认 STANDBY（公理 A5）。
 
 模型随仓库入库在 models/ 下；重新训练后按 models/README.md 覆盖即可。
 缺文件时本脚本会拒绝推送（推一半会让 app 在加载时炸）。
@@ -49,6 +50,7 @@ PRODUCTION_FILES = frozenset({
     'app/params.py',
     'app/run.py',
     'app/detect_stream.py',
+    'app/arm_uart.py',
     'app/smoother.py',
     'app/ring_detector_v4.py',
     'fw/__init__.py',

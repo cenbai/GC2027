@@ -1,0 +1,95 @@
+#ifndef LINK_ARM_CAM_H
+#define LINK_ARM_CAM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ── 臂端相机消息层：arm_link（成帧/CRC）之上的 VISION_RESULT 消费与模式控制 ──
+// 协议：docs/机械臂模块设计.md §7.2（消息全集）/ §7.3（VISION_RESULT）/ §7.8（按需接入）。
+// 本模块只做"收下来 + 判能不能用"，不做任何运动；闭环消费方是 manip/arm（后续阶段）。
+
+// 单帧最多项数：body_len ≤ 114，每项 18 字节 ⇒ 6 项（含 4 字节位姿回显仍为 6）
+#define ARM_CAM_MAX_ITEMS   6
+#define ARM_CAM_ITEM_LEN    18
+
+// VISION_RESULT body 布局（帧长 = 13 + 2 + n*18 [+4]）
+//   [0]     n_items   u8
+//   [1]     flags     u8   bit0 = 末尾带 arm_pose_echo(4B)
+//   [2..]   items[n]  × 18
+//   末尾    [lift_div16 u16][extend_div16 u16]  （仅 flags.bit0=1）
+#define ARM_CAM_BODY_F_POSE_ECHO  0x01
+
+// item.flags 位（§7.3）
+#define ARM_CAM_IF_VALID        0x01   // bit0
+#define ARM_CAM_IF_RING_NO_CLS  0x02   // bit1 ring_no 来自分类器
+#define ARM_CAM_IF_IS_BALL      0x04   // bit2 该项是物料球不是环
+#define ARM_CAM_IF_BOX_AT_EDGE  0x08   // bit3 外接框贴边（伪框嫌疑）
+
+typedef struct {
+    int16_t dx_0p1mm;   // 臂系 x 偏差（0.1mm）
+    int16_t dy_0p1mm;   // 臂系 y 偏差（0.1mm）
+    int16_t x_0p1mm;    // 目标臂系绝对位置（0.1mm）
+    int16_t y_0p1mm;
+    int16_t cu_px;      // 外接框中心 x（画面坐标）——本地闭环的直接测量
+    int16_t cv_px;      // 外接框中心 y
+    uint8_t w_px;       // 外接框宽（原样像素）
+    uint8_t h_px;
+    uint8_t score_pct;  // 0..100
+    uint8_t target_slot;// 1..3，未知=0
+    uint8_t ring_no;    // 读出数字 1..3，读不出=0
+    uint8_t flags;      // ARM_CAM_IF_*
+} arm_cam_item_t;
+
+typedef struct {
+    uint32_t rx_frames;      // 链路层 CRC 通过的帧总数
+    uint32_t not_structured; // 非结构化（文本）帧
+    uint32_t unknown_type;
+    uint32_t bad_len;        // 结构化但 body_len 与类型不符
+    uint32_t hello;
+    uint32_t vsync;
+    uint32_t vision;         // VISION_RESULT 帧数
+    uint32_t vision_items;   // 累计项数
+    uint32_t event;
+    uint32_t err;
+    uint32_t log;
+    uint32_t last_vision_ms; // 最近一帧 VISION_RESULT 时刻（0=从未）
+    uint32_t last_hello_ms;
+    uint32_t pose_echo_bad;  // 位姿回显与本地不符的次数（消费方判定，见 §7.4）
+    uint16_t last_seq;
+    uint8_t  n_items;        // 最近一帧的项数
+    uint8_t  last_cap_mode;  // 最近一次下发的抓帧模式（0/1/2）
+    arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
+} arm_cam_stats_t;
+
+// 注册链路回调 + 复位统计。返回 false = 链路未初始化。
+bool arm_cam_init(void);
+
+// 周期入口（内部转 arm_link_tick 的统计打印，1Hz 限流）。由主循环调用。
+void arm_cam_tick(void);
+
+// 下发 0x05 CMD_CAPTURE_MODE（§7.8 按需接入：默认 STANDBY）。
+bool arm_cam_set_capture_mode(uint8_t mode);
+
+// 是否"能用"：链路在 + 近期收到过 VISION_RESULT（§7.7 红线的 fail-safe 入口）。
+// ttl_ms=0 时取默认 ARM_CAM_FRAME_TTL_MS。
+bool arm_cam_vision_ready(uint32_t ttl_ms);
+
+// 取最近一帧（拷贝）。返回 false = 还没收到过。
+bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms);
+
+const arm_cam_stats_t *arm_cam_stats(void);
+
+// 帧龄上限（§7.7「帧过期」判据；初值 200ms，见视觉伺服设计 §八·1）
+#ifndef ARM_CAM_FRAME_TTL_MS
+#define ARM_CAM_FRAME_TTL_MS 200
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // LINK_ARM_CAM_H

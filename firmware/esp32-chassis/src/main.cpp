@@ -8,7 +8,8 @@
 #include "imu.h"               // imu_calibrate_gyro（IWT603 官方校准，0x11）
 #include "display_task.h"
 #include "link/link.h"
-#include "link/arm_link.h"     // 臂端 MaixCAM 链路（UART0=GPIO43/44，bring-up）
+#include "link/arm_cam.h"      // 臂端相机消息层（VISION_RESULT 缓存 + 抓帧模式）
+#include "link/arm_link.h"     // 臂端 MaixCAM 链路成帧层（UART0=GPIO43/44）
 #include "app/pins.h"
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
@@ -56,27 +57,11 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 #endif
 }
 
-// ── 臂端 MaixCAM 链路（UART0，bring-up）──────────────────────────
-// 设计全文 docs/操纵子系统设计.md；引脚 app/pins.h（GPIO43=TX / GPIO44=RX）。
-// 当前阶段只验证通道：收到帧 → 打印 → 原样回声（让相机侧能自证往返）。
-// 视觉偏差量的机器可读载荷与上层消费方待机械臂模块设计要求给定后再定，
-// 现在不引入任何运动语义（不碰 manip/exec 的既有接缝）。
-static void on_arm_cam_frame(const uint8_t *payload, uint8_t len) {
-    // payload[0] = 0xFE；其余按文本打印（带长度，便于对端核对截断）
-    char txt[ARM_LINK_MAX_PAYLOAD + 1];
-    uint8_t n = 0;
-    for (uint8_t i = 1; i < len && n < ARM_LINK_MAX_PAYLOAD; i++) {
-        const uint8_t c = payload[i];
-        txt[n++] = (c >= 32 && c < 127) ? (char)c : '.';
-    }
-    txt[n] = 0;
-    Serial.printf("[AC] <- %uB \"%s\"\n", (unsigned)len, txt);
-
-    // 回声：ASE 前缀 + 原文，供对端确认"帧完整往返"
-    char echo[ARM_LINK_MAX_PAYLOAD + 1];
-    snprintf(echo, sizeof echo, "ASE %s", txt);
-    arm_link_send_text(echo);
-}
+// ── 臂端 MaixCAM 链路（UART0）─────────────────────────────────────
+// 成帧/CRC 在 link/arm_link.{h,cpp}，消息分派与 VISION_RESULT 缓存在
+// link/arm_cam.{h,cpp}；协议 docs/机械臂模块设计.md §7。
+// 本文件**不引入运动语义**：臂的视觉闭环消费方在 manip/arm（后续阶段），
+// 接缝与互锁沿用 exec/ 既有规则。
 
 // ── 运动命令统一门（exec 层互斥锁）：操纵序列执行中 → 拒绝运动（ACK=0）────
 // 只挡"序列在执行"这一真值。"臂未收拢"判据已彻底移除（2026-10-04：
@@ -325,6 +310,15 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x2F ARM_CAM_CTL [sub][arg] —— 臂端相机链路控制（公理 A5 按需接入的开关）
+    //   sub=0：抓帧模式 arg=0 STANDBY / 1 PERIODIC / 2 ON_DEMAND（§7.8）
+    //   统计回读走 arm_cam_tick() 的 1Hz 日志行，不另开上报命令。
+    case 0x2F:
+        if (len == 4 && d[2] == 0) {
+            link_ack(arm_cam_set_capture_mode(d[3]) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
     // ── 完整臂校准（唯一校准入口；语义全部收敛在 arm 内）──────────────────
     // 0x25 ARM_CALIBRATE（无参数）：升降软接触回零 → 转臂舵机回 0 → 伸缩软接触回零
     //   → 两轴编码器归零；完成后两轴停在各自零点（不回待机位）。
@@ -427,10 +421,11 @@ void setup() {
     manip_set_result_cb(app_send_action_result);
 
     // 臂端 MaixCAM 链路（UART0=GPIO43/44，115200）：与 USB 上位机链路分离的
-    // 第二条 0xAA 链路，bring-up 阶段只做收发通断（见 on_arm_cam_frame）。
-    arm_link_set_handler(on_arm_cam_frame);
-    Serial.println(arm_link_init() ? "[AC] ArmCam UART0 OK @115200 (TX=43 RX=44)"
-                   : "[AC] !! ArmCam UART0 init FAIL");
+    // 第二条 0xAA 链路。arm_link=成帧+CRC，arm_cam=消息层（VISION_RESULT 缓存）。
+    const bool ac_ok = arm_link_init();
+    arm_cam_init();
+    Serial.println(ac_ok ? "[AC] ArmCam UART0 OK @115200 (TX=43 RX=44)"
+                         : "[AC] !! ArmCam UART0 init FAIL");
 
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
@@ -514,7 +509,7 @@ void loop() {
     mecanum_tick();  // IMU 轮询 + 新鲜度检测 + 里程计（IMU 归 mecanum 私有）
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
     radar_obst_tick();   // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
-    arm_link_tick(); // 臂端相机链路：收帧解析 + 半帧超时复位（UART0）
+    arm_cam_tick();  // 臂端相机链路：收帧/CRC/消息分派 + 1Hz 统计（内部含 arm_link_tick）
     arm_tick();      // 臂 200ms 位置/状态回读（喂心跳 + 到位跟踪 + 离线判定）
     manip_tick();    // 取放序列状态机推进（非阻塞）
     x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）

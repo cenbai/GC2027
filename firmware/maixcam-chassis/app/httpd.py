@@ -435,6 +435,22 @@ def make_server(bridge, panel, flash=None):
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
                 return
 
+            if self.path.startswith("/arm_cam"):
+                # 0x2F ARM_CAM_CTL：臂端相机链路控制。P1 只开 sub=0（抓帧模式），
+                # 是 A5"按需接入"的对外开关：非动作窗口必须回 STANDBY。
+                try:
+                    mode = int(body["mode"])
+                    payload = protocol.pack_arm_cam_ctl(0, mode)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"mode":0|1|2}（0=STANDBY 1=PERIODIC 2=ON_DEMAND）：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_CAM_CTL(mode=%d)" % mode, payload)
+                self._reply_cmd("arm_cam", written, acked, status,
+                                {"mode": mode}, "ESP32 拒绝（旧固件不支持 0x2F？）")
+                return
+
             if self.path.startswith("/servo"):
                 # 0x21 舵机直控（操纵子系统 P1 调试通道）：逐路点名动作。
                 # 首令跳变提醒：ESP32 上电后该路首条命令全速跳到目标，

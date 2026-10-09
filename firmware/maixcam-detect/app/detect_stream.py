@@ -8,7 +8,7 @@ import os
 import time
 
 from fw import Component
-from . import params
+from . import arm_uart, params
 from .smoother import SimpleSmoother
 from .ring_detector_v4 import RingDigitDetector
 
@@ -65,6 +65,16 @@ class DetectOnly(Component):
         self._touch_was_pressed = False
         self._touch_debug = False
         self._disp_w = self._disp_h = 0
+        # ── 臂端相机链路（UART0）状态 ──
+        self._uart = None
+        self._cap_mode = int(params.UART_CAP_MODE_BOOT)      # A5：默认 STANDBY
+        self._last_tx = 0.0
+        self._last_vsync = 0.0
+        self._pending_verify = False                         # ON_DEMAND 用
+        self._msg_cap_mode = 0
+        self._msg_verify = 0
+        self._msg_ack = 0
+        self._tx_frames = 0
 
     # 退出按钮区域（图像坐标系 320x320，左上角）
     BTN_X, BTN_Y, BTN_W, BTN_H = 5, 5, 70, 30
@@ -116,9 +126,119 @@ class DetectOnly(Component):
             self._touch_ts = None
         self._touch_was_pressed = False
         self._touch_debug = False
+        self._open_link()
+
+    # ── 臂端相机链路（UART0 → ESP32，协议 §7）────────────────────────
+    def _open_link(self):
+        if not params.UART_ENABLE:
+            print("[uart] 链路关闭（params.UART_ENABLE=False）", flush=True)
+            return
+        try:
+            self._uart = arm_uart.ArmUart(
+                dev=params.UART_DEV, baud=params.UART_BAUD,
+                on_msg=self._on_msg, log=lambda s: print(s, flush=True))
+            self._uart.open()
+            # HELLO：上线握手，ESP32 回 HELLO_ACK（§7.2）
+            self._uart.send(arm_uart.MSG_HELLO, b"\x01")
+            print("[uart] HELLO 已发，模式=%d（0=STANDBY）" % self._cap_mode, flush=True)
+        except Exception as exc:
+            print("[uart] 链路打开失败（检测继续，只是不上行）: %r" % (exc,), flush=True)
+            self._uart = None
+
+    def _on_msg(self, msg_type, body, flags):
+        """下行消息：只认模式/请求，不做任何运动（相机无执行权，§7.6）。"""
+        if msg_type == arm_uart.MSG_CMD_CAPTURE_MODE and len(body) >= 1:
+            self._msg_cap_mode += 1
+            self._cap_mode = int(body[0])
+            print("[uart] <- CAPTURE_MODE=%d" % self._cap_mode, flush=True)
+            self._uart.send(arm_uart.MSG_ACK, bytes([arm_uart.MSG_CMD_CAPTURE_MODE,
+                                                     self._cap_mode & 0xFF]))
+        elif msg_type == arm_uart.MSG_VERIFY_REQ:
+            self._msg_verify += 1
+            self._pending_verify = True
+        elif msg_type in (arm_uart.MSG_HELLO_ACK, arm_uart.MSG_ACK):
+            self._msg_ack += 1
+
+    def _heartbeat(self):
+        """1Hz VSYNC：仅在有活动模式下发（A5 要求 STANDBY 不上行）。"""
+        if self._cap_mode == arm_uart.CAP_STANDBY and not params.UART_VSYNC_IN_STANDBY:
+            return
+        now = time.monotonic()
+        if now - self._last_vsync < 1.0:
+            return
+        self._last_vsync = now
+        self._uart.send(arm_uart.MSG_VSYNC, bytes([self._cap_mode & 0xFF]))
+
+    def _link_log(self):
+        """STANDBY 下也周期输出链路统计（5s），用于排查"发了但对端没收到"。"""
+        if self._uart is None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_link_log", 0.0) < 5.0:
+            return
+        self._last_link_log = now
+        print("[uart] stat tx=%d(last=%dB) rx=%d crc=%d drop=%d err=%d "
+              "capmsg=%d verify=%d ack=%d mode=%d"
+              % (self._uart.tx_frames, self._uart.last_tx_bytes,
+                 self._uart.rx_frames, self._uart.rx_crc_err, self._uart.rx_drops,
+                 self._uart.tx_err, self._msg_cap_mode, self._msg_verify,
+                 self._msg_ack, self._cap_mode), flush=True)
+
+    def _upload(self, rings, balls):
+        """按模式/节流上行一帧 VISION_RESULT（§7.3：最多 6 项，环优先按面积排序）。"""
+        if self._uart is None:
+            return
+        now = time.monotonic()
+        on_demand = (self._cap_mode == arm_uart.CAP_ON_DEMAND)
+        if not on_demand and now - self._last_tx < params.UART_TX_MIN_INTERVAL_S:
+            return
+        self._last_tx = now
+        W, H = self._w, self._h
+        m = params.DET_EDGE_MARGIN_PX
+        items = []
+        for (x, y, bw, bh, score, ring_no) in sorted(
+                rings, key=lambda r: r[2] * r[3], reverse=True):
+            fl = arm_uart.IF_VALID
+            if ring_no is not None:
+                fl |= arm_uart.IF_RING_NO_CLS
+            if x <= m or y <= m or x + bw >= W - m or y + bh >= H - m:
+                fl |= arm_uart.IF_BOX_AT_EDGE
+            items.append(arm_uart.pack_item(
+                x + bw // 2, y + bh // 2, bw, bh,
+                int(round(float(score) * 100.0)),
+                0, int(ring_no) if ring_no else 0, fl))
+        for (x, y, bw, bh, score, _no) in sorted(
+                balls, key=lambda b: b[2] * b[3], reverse=True):
+            if len(items) >= arm_uart.MAX_ITEMS:
+                break
+            items.append(arm_uart.pack_item(
+                x + bw // 2, y + bh // 2, bw, bh,
+                int(round(float(score) * 100.0)), 0, 0,
+                arm_uart.IF_VALID | arm_uart.IF_IS_BALL))
+        # ⚠ dx/dy/x/y（臂系毫米）本阶段留 0：它需要"观测位姿"下的外参（§7.4），
+        #   在 P4 接入臂位姿回显后由相机侧换算；本地闭环用 cu/cv（像素），不依赖它。
+        body = arm_uart.pack_vision_result(items)
+        if self._uart.send(arm_uart.MSG_VISION_RESULT, body):
+            self._tx_frames += 1
+            if on_demand:
+                self._pending_verify = False
 
     def step(self, bus):
+        # 下行优先：模式切换必须赶在"是否取帧"之前生效（公理 A5）
+        if self._uart is not None:
+            self._uart.poll()
+            self._heartbeat()
+        if self._cap_mode == arm_uart.CAP_STANDBY:
+            # STANDBY：不取帧、不检测、不上行（A5）。但仍每 5s 打一条链路统计——
+            # 否则"关了模式就完全瞎"，接线/收发问题只能靠猜。
+            self._link_log()
+            time.sleep(0.02)
+            return
         if self._cam is None:
+            return
+        if self._cap_mode == arm_uart.CAP_ON_DEMAND and not self._pending_verify:
+            self._link_log()
+            time.sleep(0.005)
             return
         img = self._cam.read()
         if img is None:
@@ -135,6 +255,7 @@ class DetectOnly(Component):
                 # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
                 # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
                 draw_result(img, rings, balls, self._im)
+                self._upload(rings, balls)
             except Exception as exc:
                 print(f"[detect] 检测失败: {exc!r}", flush=True)
                 self._detect_ms = -1
@@ -153,7 +274,12 @@ class DetectOnly(Component):
         if now - self._last_log >= 2.0:
             info = [(x, y, w, h, no) for (x, y, w, h, s, no) in rings]
             binfo = [(x, y, w, h) for (x, y, w, h, s, no) in balls]
-            print(f"[detect] {self._detect_ms:.0f}ms 环={info} 物料={binfo}",
+            link = ""
+            if self._uart is not None:
+                link = (" | uart tx=%d rx=%d crc=%d drop=%d mode=%d"
+                        % (self._uart.tx_frames, self._uart.rx_frames,
+                           self._uart.rx_crc_err, self._uart.rx_drops, self._cap_mode))
+            print(f"[detect] {self._detect_ms:.0f}ms 环={info} 物料={binfo}{link}",
                   flush=True)
             self._last_log = now
 
@@ -185,5 +311,12 @@ class DetectOnly(Component):
             pass
 
     def teardown(self, bus):
+        if self._uart is not None:
+            try:
+                self._uart.send(arm_uart.MSG_EVENT, b"bye")   # 下线告知
+            except Exception:
+                pass
+            self._uart.close()
+            self._uart = None
         self._cam = None
         self._disp = None

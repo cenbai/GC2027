@@ -49,6 +49,7 @@ CMD_SERVO_US = 0x2A    # 脉宽直控（舵机量程标定；绕过脉宽↔角�
 CMD_ARM_CALIBRATE = 0x25  # 唯一校准入口：升降回零→转臂舵机0→伸缩回零→双轴编码器归零
 CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 N mm（底层换算+软限位）
 CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
+CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式（A5 按需接入）
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
@@ -166,6 +167,20 @@ def pack_arm_pos(axis):
         raise ValueError("axis 超出 1 字节（0~255）")
     return struct.pack(">BBB", STREAM, CMD_ARM_POS, axis)
 
+
+
+def pack_arm_cam_ctl(sub, arg):
+    """0x2F ARM_CAM_CTL [sub][arg]：sub=0 设置臂端相机抓帧模式。
+
+    arg：0=STANDBY（默认，不取帧不检测不上行）/ 1=PERIODIC / 2=ON_DEMAND，
+    语义见 docs/机械臂模块设计.md §7.8 与公理 A5。统计回读在固件的 1Hz 日志行。
+    """
+    sub, arg = int(sub), int(arg)
+    if not 0 <= sub <= 255 or not 0 <= arg <= 255:
+        raise ValueError("sub/arg 超出 1 字节")
+    if sub == 0 and arg not in (0, 1, 2):
+        raise ValueError("抓帧模式只能是 0/1/2")
+    return struct.pack(">BBBB", STREAM, CMD_ARM_CAM_CTL, sub, arg)
 
 
 def pack_arm_move_mm(dir_id, mm):
