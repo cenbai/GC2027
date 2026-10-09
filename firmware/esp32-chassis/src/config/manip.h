@@ -178,15 +178,24 @@
 //   两者差 20.48 倍；换算在 manip/arm.cpp 的 counts_to_cmd_pulses() 内完成，
 //   **任何地方不得把本分片的数直接当命令脉冲下发**。
 //   历史缺陷：arm_move/arm_jog 曾直接下发本值，导致实际行程是意图的 20.48 倍。
-// 零点语义：零点由 arm_soft_home（软接触顶到收拢极限）建立，arm_home() 只做
-// 无运动的置零（0x0A 0x6D）。零点定义在收拢极限＝规则要求的出发折叠位。
-// 负值方向（下降/下探）的物理正负待实机确认，标定后修正符号与数值。
+// 零点语义：零点由 arm_soft_home（软接触顶到机械限位）建立，arm_home() 只做
+// 无运动的置零（0x0A 0x6D）。
+// ⛔ 两轴的零点端不同，不要互相套用（口径表见 docs/机械臂零点获取调研.md §五点七）：
+//   #5 升降 → 零点在【收拢极限＝上端定位块】（已实测定案）。
+//   #6 伸缩 → 零点在【伸长端机械限位】；缩回侧没有止挡 ⇒ 伸缩的"收拢位"
+//              是零点正向的一段距离，不等于零点。
 #ifndef ARM_LIFT_MIN_PULSES
 #define ARM_LIFT_MIN_PULSES -300000
 #endif
 #ifndef ARM_LIFT_MAX_PULSES
 #define ARM_LIFT_MAX_PULSES 300000
 #endif
+// #6 伸缩：零点就在伸长端限位上 ⇒ MIN 必须是 0（0 以下＝再往挡块里顶）。
+// MAX 是缩回行程（占位，未标定；真值由 B04 一次带行程硬上限的收口行程测得）。
+// ⚠ 上电即用陷阱（2026-10-09 实测）：X42S 无掉电记录 ⇒ 上电后 pos 不是绝对位置；
+//   MIN=0 的前提是"0＝伸长端"，两者不一致时**伸出方向(dir=1)会被本限位整个堵死**
+//   （实机：pos=-3 时 dir=1 点动被拒 `[A!] EXT 点动越限`）。上电后要动伸缩，
+//   先做一次软接触回零（B06）；无回零窗口时可用软接触通道带上限走受限行程。
 #ifndef ARM_EXTEND_MIN_PULSES
 #define ARM_EXTEND_MIN_PULSES 0
 #endif
@@ -205,6 +214,14 @@
 //   ⚠ 下方各"下探/取料"占位宏目前是**负值**（历史口径"负=下降"），与上述实测符号**相反**；
 //     零点取在收拢极限后，它们会朝"顶过挡块"的方向走。**标定 B03/B04/B05 时必须统一符号后
 //     重新取值**，在此之前臂不得进入自动序列。
+//
+// ⛔ **#6 伸缩的零点端与符号（用户现场给定＋2026-10-09 目视复核确认）**：
+//   伸缩零点取在【伸长端机械限位】（缩回侧无止挡，只有伸长端有）；且
+//     dir=1（CCW，计数**减小**）＝ **伸长** ＝ 顶向零点；
+//     dir=0（CW，计数**增大**）＝ 缩回 ＝ 离开零点。
+//   ⇒ **两轴"顶向零点"都是 dir=1(CCW)**；两轴一律"计数增大 = 离开零点"。
+//   ⇒ 下面 ARM_EXTEND_* 的正值宏，在新口径下含义是**从零点缩回**，与注释里的
+//      "伸出…"字样相反——数值与注释都待 B04/B06 标定后重取。
 #ifndef ARM_LIFT_STOW_PULSES
 #define ARM_LIFT_STOW_PULSES 15000      // 收拢待机位：零点下方留余量（实测此值电流 1692→85mA）
 #endif
@@ -223,14 +240,18 @@
 #ifndef ARM_LIFT_STACK_STEP_PULSES
 #define ARM_LIFT_STACK_STEP_PULSES -25000 // 码垛每加一层的高度增量（可负）
 #endif
+// ⛔ 零点余量红线（两轴同）：零点就顶在机械限位上，停在零点＝持续堵转保持
+//    （升降实测 1692~1860mA；退开 15000 counts 后 85mA）。收拢/待机位必须是正值余量。
+// ⛔ 下面 PICK/PLACE 的注释写"伸出…"，但在"零点＝伸长端限位"口径下正值＝缩回，
+//    注释与数值都必须在 B04/B06 标定后重取。在此之前臂不得进入自动序列。
 #ifndef ARM_EXTEND_HOME_PULSES
-#define ARM_EXTEND_HOME_PULSES 0        // 伸缩收拢（⚠ 同零点余量问题，待 #6 回零后定）
+#define ARM_EXTEND_HOME_PULSES 15000    // 占位余量（沿用升降已验证的卸载量级，非 #6 标定值）
 #endif
 #ifndef ARM_EXTEND_PICK_PULSES
-#define ARM_EXTEND_PICK_PULSES 150000   // 伸出取料位
+#define ARM_EXTEND_PICK_PULSES 150000   // ⛔ 占位：新口径下＝缩回 150000，不是"伸出取料位"
 #endif
 #ifndef ARM_EXTEND_PLACE_PULSES
-#define ARM_EXTEND_PLACE_PULSES 120000  // 伸出放料位
+#define ARM_EXTEND_PLACE_PULSES 120000  // ⛔ 占位：新口径下＝缩回 120000，不是"伸出放料位"
 #endif
 
 // ── 舵机标定角（单位 °；夹爪已实机标定，其余仍是占位值）──────────

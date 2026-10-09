@@ -336,7 +336,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     //   payload = FE 2B axis(1) rpm(2) poll(2) eps(4) win(1) aux(2) travel(4) timeout(4) dir(1)
     //             = 23
     // main.cpp 只做"解帧 + 转发 + 组结果帧"，判据/中止/置零全在 arm_soft_home 内。
-    // 判据 = 位置停滞为主 + 电流为辅（实测电流区分度不足，见 arm.h）。
+    // 判据 = 电流为主（aux_ma>0）／位置停滞回退（aux_ma=0），实测依据见 arm.h。
     // ⚠ 同步阻塞、会真顶住机械硬限位：调用方须确保现场安全、有人看管。
     // 中止：走 arm_calib_abort（只停本轴），**不要用 0x02 全机急停**。
     case 0x2B: {
@@ -353,7 +353,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             cfg.timeout_ms       = (uint32_t)link_read_i32(&d[18]);
             cfg.direction        = d[22];
             arm_soft_home_result_t res;
-            const bool ok = arm_soft_home((arm_axis_t)axis, &cfg, &res);
+            const bool executed = arm_soft_home((arm_axis_t)axis, &cfg, &res);
             // 结果帧 0x2E（13 字节 payload，桥 split_reports_ex 才认得）：
             //   FE 2E [axis][hit|reason<<1][pos_i32][ma_u16][elapsed_u32]
             uint8_t out[13];
@@ -367,7 +367,9 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const uint32_t e = res.elapsed_ms;
             out[10] = (uint8_t)(e >> 16); out[11] = (uint8_t)(e >> 8); out[12] = (uint8_t)e;
             link_tx_usb(out, sizeof out);
-            link_ack(ok ? 1 : 0);
+            // ACK 只表达"命令已执行/受理"：未命中（reason=7 超程等）也是执行结果，
+            // 由 0x2E 的 hit/reason 表达，不按 NAK 上报（2026-10-09 修）。
+            link_ack(executed ? 1 : 0);
         } else link_ack(0);
         break;
     }

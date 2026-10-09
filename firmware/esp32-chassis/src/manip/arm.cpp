@@ -270,9 +270,11 @@ bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out) {
 }
 
 // ── 软接触回零 ─────────────────────────────────────────────────
-// 【判据：位置停滞为主 + 电流为辅】实测依据（2026-10-08 升降轴）：
-//   静止 261~633mA（随姿态漂）、上升负载 1076mA、顶住 1386mA+ ⇒ 电流区分度不足。
-//   故主判据 = 位置不再推进（顶住的直接证据），电流仅作可选辅助。
+// 【判据：电流为主（aux_ma>0）／位置停滞（aux_ma=0），2026-10-09 实测定案】
+//   为什么不能以位置为主：本机构顶到端部是**跳齿/打滑**，编码器照转（实测顶住后仍
+//   推进 5932 counts）⇒ 位置判据永远等不到停滞，只会超时磨齿条。
+//   电流为主：顶住瞬值远高于行程电流（升降实测行程≤1076mA、顶住 2567~3177mA），
+//   阈值 + 连续 stall_win 拍去抖（细节见 arm.h）；无电流遥测时回退位置停滞判据。
 // ⛔ 红线（速度模式）：本函数是**全模块唯一允许调用 zdt_set_speed() 的地方**。
 // ⛔ 红线（中止语义）：只停本轴，**绝不调全机急停/互锁/轮系**（用户 2026-10-08 定案）。
 bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
@@ -315,7 +317,12 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
         return false;
     }
 
-    // 位置停滞计数：每次采样与上次比较，变化 <= eps 记为一次"没动"
+    // 起始位置必须【现读】再取，不能用缓存：st->pos 是最近一次 0x36 应答的结果，
+    // 可能停在几拍之前（甚至上一条命令时的旧值）。用旧值当 pos_start 会让
+    // max_travel_counts 的行程计算整体偏移 —— 实测 EXT 曾在只走了 282 counts 时
+    // 就报 reason=7（超程），根因就是 pos_start 读到了几百 counts 之外的旧缓存。
+    zdt_read_position(st->addr);
+    delay(cfg->poll_ms);
     int32_t last_pos = st->pos;
     const int32_t pos_start = st->pos;
     uint8_t stall_cnt = 0;
@@ -379,7 +386,10 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
                       st->name, (unsigned long)(millis() - t0),
                       out ? (long)out->last_pos : 0L, out ? out->last_ma : 0,
                       out ? out->reason : 0);
-        return false;
+        // 返回语义＝"命令是否执行"：未命中（超程/超时/被中止）是**执行结果**，
+        // 由 out->hit/reason 表达，不是"拒绝"。此前这里 return false，被链路报成
+        // "固件拒绝"，把一次正常执行说成被拒（2026-10-09 修）。
+        return true;
     }
 
     Serial.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%u）→ 置零\n",

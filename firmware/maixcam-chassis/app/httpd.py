@@ -428,7 +428,7 @@ def make_server(bridge, panel, flash=None):
             if self.path.startswith("/arm_soft_home"):
                 # 0x2B：软接触回零（速度模式唯一用途，语义完整收敛在固件 arm 内）。
                 # ⚠ 同步阻塞、会真顶住机械硬限位；参数必须来自 /arm_telem 标定的基线。
-                # 判据 = 位置停滞为主 + 电流为辅（stall_eps_counts/stall_win/aux_ma）。
+                # 判据 = 电流为主（aux_ma>0）／位置停滞回退（aux_ma=0）；参数 stall_eps_counts/stall_win/aux_ma。
                 # 现场要求：有人看管、该方向端点确认安全。
                 try:
                     axis = int(body["axis"])

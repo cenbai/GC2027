@@ -111,7 +111,9 @@ bool arm_jog(arm_axis_t axis, int32_t delta, uint16_t rpm);
 // 【为什么自己做而不是用 0x9A mode=02】驱动器内置碰撞回零把速度/判据写在电机里，
 // ESP32 无法控制、不上报过程；自己做可控、可中止、可如实上报。
 // 参数必须先用只读遥测（arm_read_telem）标定基线，**禁止臆填**。
-// 同步阻塞：内部轮询推进；返回 false = 失败（原因见 out->reason）。
+// 同步阻塞：内部轮询推进。**返回＝命令是否执行**（拒绝/失败才 false：离线、正忙、
+// 参数非法、TX 失败、命中后置零失败）；**执行结果一律看 out->hit/reason** ——
+// 未命中（超程/超时/被中止）属执行结果，**不是拒绝**（2026-10-09 修，见 arm.cpp）。
 // 成功后该轴软件侧 pos 已置零，与机械真值一致。
 typedef struct {
     uint16_t rpm;            // 驱动速度（低速，建议 <=60）
@@ -121,7 +123,7 @@ typedef struct {
     uint16_t aux_ma;         // 电流阈值（0=退回位置判据；>0=电流为主判据）
     int32_t  max_travel_counts;// ⛔ 行程硬上限（累计推进超过即判失败并停；0=不启用）
     uint32_t timeout_ms;     // 总超时（到点未触发即失败并停该轴）
-    uint8_t  direction;      // 0=CW 1=CCW（朝收拢极限；实测升降轴 CCW=上升＝收拢端）
+    uint8_t  direction;      // 0=CW 1=CCW（朝零点端）；#5、#6 两轴的零点端都是 CCW(dir=1)
 } arm_soft_home_cfg_t;
 
 typedef struct {
