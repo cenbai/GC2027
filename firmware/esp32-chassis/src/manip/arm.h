@@ -12,9 +12,14 @@ extern "C" {
 
 // ── 臂机构：ZDT #5 抬臂（升降）+ #6 伸缩 + 臂端转臂舵机 ──────────────
 // 设计全文见 docs/操纵子系统设计.md §五、docs/机械臂模块设计.md。
-// 与轮电机策略差异：位置模式 + REACHED 应答；心跳 2000ms（ARM_HEARTBEAT_MS）
-// + 本模块 200ms 周期位置/状态回读喂狗；软限位（config/manip.h 行程宏）
-// + 堵转/过流故障锁存。心跳写入与回读由本模块自管。
+// 与轮电机策略差异：**两轴走速度模式闭环**（用户 2026-10-09 定案，位置模式
+// 一条命令一个有限目标、到位前不能再动 ⇒ 视觉闭环的控制周期被锁死在秒级）。
+// 目标位置由本模块维护，每 20ms 用 0x36 回读做闭环（arm_servo_tick）；
+// 另有面向视觉闭环的连续速度接口 arm_servo_velocity()（无目标位置）。
+// 心跳 500ms（ARM_HEARTBEAT_MS，速度模式下固件卡死时电机不会自己停 ⇒ 这是
+// 最外层兜底）+ 本模块 200ms 周期位置/状态回读喂狗；软限位（config/manip.h
+// 行程宏，速度模式下**每拍**判而非只预判）+ 堵转/过流故障锁存。
+// 心跳写入与回读由本模块自管。
 //
 // 零点语义（唯一口径：docs/机械臂模块设计.md §9.5）：
 //   零点＝机械硬端（升降＝收拢端定位块、伸缩＝伸长端硬限位），由 arm_calibrate()
@@ -78,8 +83,12 @@ bool arm_calibrate(arm_calib_result_t *out);
 bool arm_rot_set_deg(float deg);
 
 // ── ② 唯一的运动入口：四个语义动作，单位 mm ─────────────────────────
-// 底层自己完成：mm→编码器计数（ARM_*_COUNTS_PER_MM）、相对位置模式、软限位预判
-// （越限【拒绝】并打印，不钳位）、转速（ARM_MOVE_RPM）。
+// 底层自己完成：mm→编码器计数（ARM_*_COUNTS_PER_MM）、软限位预判（越限
+// 【拒绝】并打印，不钳位）、限速（min(ARM_MOVE_RPM, 按 ARM_SERVO_VMAX_MM_S
+// 折算的上限)），然后交给速度闭环执行。
+// ⚠ mm 是整数：靠"从当前位置走 N mm"去逼近一个绝对位置时，四舍五入可能冲过
+//   软限位被拒（实测 58.52mm→59mm 就越界）。要精确落到某个位置请用
+//   arm_move(axis, 绝对计数, rpm)。
 // 计数增大＝离开零点 ⇒ 升降＝下降、伸缩＝收回（口径表见上）。
 // 非阻塞：提交后看 arm_axis_busy() 转 false。
 typedef enum {
@@ -110,6 +119,86 @@ bool arm_move(arm_axis_t axis, int32_t target_counts, uint16_t rpm);
 bool arm_home(arm_axis_t axis);          // 把当前位置写成电机零点（不产生运动）
 bool arm_stop_axis(arm_axis_t axis);
 void arm_stop_all(void);
+
+// ── ④ 视觉伺服对中（抓取前置动作；三器件实时联动）─────────────────────
+// 设计全文 docs/机械臂视觉伺服对中设计.md（控制律 §五 / 判据 §六 / 状态机 §七）。
+// 语义全部收敛在本模块内：外部只能"启动/中止/只读状态"，不传任何参数、
+// 不参与任何一步计算（与 arm_calibrate 同款收口）。
+//
+// 器件分工（都由本状态机驱动，外部不得同时动这三路）：
+//   转臂舵机 ψ（arm_rot_set_deg）＝画面水平定位
+//   伸缩 d（ARM_MOVE_IN/OUT）    ＝画面垂直定位
+//   升降 z（ARM_MOVE_UP/DOWN）   ＝目标框大小（测距）＋ 视野收缩（排他）
+//
+// 前提：必须先 arm_calibrate()（未校准一律拒绝启动）；整个过程**非阻塞**，
+// 由 arm_tick() 推进；相机按需接入（公理 A5）：进入时切 PERIODIC，
+// 结束/中止一律切回 STANDBY。
+
+typedef enum {
+    ARM_VIS_IDLE = 0,    // 未运行
+    ARM_VIS_PRESET,      // 预置位：ψ→外侧角、d→行程中点、z→采集高度
+    ARM_VIS_ACQUIRE,     // 等视觉帧 + 等到有效环
+    ARM_VIS_SELECT,      // 选目标（外接框面积最大＝最近）
+    ARM_VIS_COARSE,      // 粗定心（大步长）
+    ARM_VIS_FINE,        // 精定心（死区 + 连续 N 帧）
+    ARM_VIS_RANGE,       // 测距：用 z 把框宽调到工作距离
+    ARM_VIS_EXCLUSIVE,   // 排他：继续下降直到画面内只剩目标环
+    ARM_VIS_SETTLE,      // 终态稳定观察窗
+    ARM_VIS_DONE,        // 成功（终态，可通过 arm_vis_status 读）
+    ARM_VIS_FAIL         // 失败（终态，reason 见下）
+} arm_vis_state_t;
+
+// 失败原因（ARM_VIS_FAIL 时有效）
+typedef enum {
+    ARM_VIS_R_OK = 0,
+    ARM_VIS_R_NOT_CALIBRATED,  // 未校准
+    ARM_VIS_R_BUSY,            // 轴忙 / 已在运行
+    ARM_VIS_R_OFFLINE,         // 臂电机离线
+    ARM_VIS_R_NO_FRAME,        // 到不了视觉帧（链路/模式）
+    ARM_VIS_R_NO_RING,         // 没有有效环
+    ARM_VIS_R_MULTI_RING,      // 排不掉：降到 z 上限仍有多环
+    ARM_VIS_R_MOVE_FAIL,       // 动作被拒（软限位/轴故障）
+    ARM_VIS_R_TIMEOUT,         // 全过程超时
+    ARM_VIS_R_ABORTED          // 被 arm_vis_abort() 中止
+} arm_vis_reason_t;
+
+typedef struct {
+    uint8_t  state;        // arm_vis_state_t
+    uint8_t  reason;       // arm_vis_reason_t
+    uint8_t  n_rings;      // 最近一帧有效环数
+    uint8_t  iters;        // 已迭代次数
+    uint8_t  psi_deg;      // 当前转臂角（整度，仅显示）
+    int16_t  u_err;        // 最近水平误差 px（目标中心 − 画面中心）
+    int16_t  v_err;        // 最近垂直误差 px
+    uint16_t w_px;         // 目标外接框宽
+    uint16_t h_px;
+    uint8_t  ring_no;      // 目标环号（读不出=0）
+    uint8_t  hold;         // 死区内连续帧计数
+    int32_t  d_counts;     // 伸缩计数
+    int32_t  z_counts;     // 升降计数
+    uint32_t elapsed_ms;
+} arm_vis_status_t;
+
+// ── 连续速度接口（臂端两轴；视觉闭环的执行层，见 arm.cpp「连续速度模式」）
+// 与 arm_move_mm 的区别：没有目标位置，速度由调用方按误差每帧重算 ⇒ 闭环
+// 周期不再被"走完一段"锁住。本层自带四重保护（命令新鲜度 TTL / 软限位每拍判
+// +停止余量 / 位置回读失联 / 无进展），调用方卡死也不会一直冲。
+// ⚠ 退出时必须调 arm_servo_release()，不要指望 TTL 兜。
+bool arm_servo_velocity(arm_axis_t axis, float mm_s);
+void arm_servo_release(arm_axis_t axis);
+bool arm_servo_velocity_active(arm_axis_t axis);
+
+// 启动（非阻塞）。false ＝当场拒绝（未校准/离线/轴忙/已在运行）。
+bool arm_vis_start(void);
+// 中止：停轴 + 相机回 STANDBY + 置 FAIL(ABORTED)。未运行时无副作用。
+void arm_vis_abort(void);
+// 由 arm_tick() 调用（50Hz 节流在内部）。
+void arm_vis_tick(void);
+bool arm_vis_active(void);
+// 状态名（日志/上报用）。
+const char *arm_vis_state_name(uint8_t st);
+// 只读状态快照（NULL 安全）。
+const arm_vis_status_t *arm_vis_status(void);
 
 #ifdef __cplusplus
 }

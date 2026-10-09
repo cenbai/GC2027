@@ -67,6 +67,7 @@ class Bridge:
         self._radar_batch_seq = 0      # 只在 0x2D 收尾时 +1（完整批次计数）
         self.arm_pos = None      # 臂轴回读（固件 0x28：位移 mm + 编码器计数）；None=尚未查询过
         self.arm_calib = None    # 完整校准结果（固件 0x30；/arm_calibrate 后即得）
+        self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -281,6 +282,8 @@ class Bridge:
             self.link["last_frame_ts"] = now
             if r["kind"] == "arm_calib":
                 self.arm_calib = dict(r); self.arm_calib["at"] = now
+            elif r["kind"] == "arm_vis":
+                self.arm_vis = dict(r); self.arm_vis["at"] = now
             elif r["kind"] == "arm_pos":
                 # 臂轴回读（0x28）：位移 mm + 编码器计数 + 在线/运动/故障/已校准。
                 self.arm_pos = {"axis": r["axis"], "present": r["present"],
@@ -339,6 +342,7 @@ class Bridge:
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
                 self.arm_pos = None                 # 复位后臂位置跟踪作废（电机坐标保持性见标定项 B08）
                 self.arm_calib = None               # 复位后零点失效（X42S 无掉电记录）⇒ 校准结果作废
+                self.arm_vis = None                 # 复位后状态机回 IDLE
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -436,6 +440,7 @@ class Bridge:
                          "truncated": self.radar.get("truncated")}
             arm_pos = dict(self.arm_pos) if self.arm_pos else None
             arm_calib = dict(self.arm_calib) if self.arm_calib else None
+            arm_vis = dict(self.arm_vis) if self.arm_vis else None
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -457,6 +462,7 @@ class Bridge:
         snap["radar"] = radar
         snap["arm_pos"] = arm_pos      # 臂轴回读（/arm_pos 或 /status 即得）
         snap["arm_calib"] = arm_calib  # 完整校准结果（/arm_calibrate）
+        snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

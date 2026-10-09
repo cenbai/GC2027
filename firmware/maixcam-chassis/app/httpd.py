@@ -413,6 +413,32 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝完整校准（轴离线/有轴在动/互锁：nav 忙）")
                 return
 
+            if self.path.startswith("/arm_visual_center"):
+                # 0x2E ARM_VISUAL_CENTER：视觉伺服对中（抓取前置动作）。
+                # ⚠ 非阻塞：sub=0 只把固件状态机拉起来，动作在 ESP32 里跑；
+                #   进度/结果靠固件 0x31 回读（=> snapshot["arm_vis"]），
+                #   桥**不参与任何控制计算**（公理 A3/A3.1）。
+                #   中止一律用 sub=1（等价于停臂 + 相机回 STANDBY）。
+                try:
+                    sub = int(body.get("sub", 2))
+                    payload = protocol.pack_arm_visual_center(sub)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"sub":0|1|2}'
+                                         '（0=启动 1=中止 2=读状态）：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send("ARM_VISUAL_CENTER(%d)" % sub, payload)
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": True, "sub": sub,
+                                "arm_vis": bridge.snapshot().get("arm_vis"),
+                                "note": "0x31：state/reason/n_rings/iters/u_err/v_err/"
+                                        "w_px/ring_no；状态名为固件语义"})
+                return
+
             if self.path.startswith("/arm_pos"):
                 # 0x27 ARM_POS：只读遥测（标定必需——0x36 位置应答在事件层被静默）。
                 # 查询后应答帧 0x28 由 reader 收录进 snapshot["arm_pos"]。

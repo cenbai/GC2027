@@ -50,8 +50,10 @@ CMD_ARM_CALIBRATE = 0x25  # 唯一校准入口：升降回零→转臂舵机0→
 CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 N mm（底层换算+软限位）
 CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
 CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式（A5 按需接入）
+CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
+RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
@@ -183,6 +185,19 @@ def pack_arm_cam_ctl(sub, arg):
     return struct.pack(">BBBB", STREAM, CMD_ARM_CAM_CTL, sub, arg)
 
 
+def pack_arm_visual_center(sub):
+    """0x2E ARM_VISUAL_CENTER [sub]：视觉伺服对中（抓取前置动作）。
+
+    sub：0=启动（非阻塞）1=中止 2=读状态（应答 0x31 RPT_ARM_VIS）。
+    语义/状态机/判据全文 docs/机械臂视觉伺服对中设计.md；
+    控制律与增益全部在固件里（B01 实测），桥只做转发，不参与任何计算。
+    """
+    sub = int(sub)
+    if sub not in (0, 1, 2):
+        raise ValueError("sub 只能是 0/1/2")
+    return struct.pack(">BBB", STREAM, CMD_ARM_VISUAL_CENTER, sub)
+
+
 def pack_arm_move_mm(dir_id, mm):
     """0x26 ARM_MOVE_MM [dir][mm_u16]：臂唯一运动入口（0=上升 1=降低 2=伸长 3=收回）。"""
     dir_id = int(dir_id)
@@ -248,10 +263,13 @@ def split_reports_ex(buf):
     """
     frames = []
     junk = b""
+    # ⚠ 新增上报类型必须同时登记在这里和 parse_report()：本函数按**硬编码帧头
+    #   白名单**切帧，漏登记的帧不会被当帧，而是被当文字日志丢进 junk（症状：
+    #   命令 ACK 正常，但 snapshot 里对应字段永远是 None）。
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_ARM_CALIB)]
+                      RPT_ARM_CALIB, RPT_ARM_VIS)]
     while True:
         i = -1
         for tag in tags:
@@ -300,6 +318,15 @@ def parse_report(frame):
                 "present": bool(flags & 1), "busy": bool(flags & 2),
                 "failed": bool(flags & 4), "calibrated": bool(flags & 8),
                 "pos_mm": mm100 / 100.0, "pos": pos}
+    if cmd == RPT_ARM_VIS:
+        # payload(13) = FE 31 state reason n_rings iters u_i16 v_i16 w_u16 ring_no
+        return {"kind": "arm_vis",
+                "state": frame[4], "reason": frame[5],
+                "n_rings": frame[6], "iters": frame[7],
+                "u_err": struct.unpack(">h", frame[8:10])[0],
+                "v_err": struct.unpack(">h", frame[10:12])[0],
+                "w_px": struct.unpack(">H", frame[12:14])[0],
+                "ring_no": frame[14]}
     if cmd == RPT_STATUS:
         x, y = struct.unpack(">ii", frame[4:12])
         yaw_c = struct.unpack(">h", frame[12:14])[0]

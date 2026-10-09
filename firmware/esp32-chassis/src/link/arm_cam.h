@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "arm_link.h"   // 抓帧模式枚举 arm_cap_mode_t 归链路层
+
 #ifdef __cplusplus
 extern "C" {
 #endif

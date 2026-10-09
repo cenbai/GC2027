@@ -23,6 +23,7 @@ bool exec_manip_allowed(void) {
 bool exec_estop(void) {
     map_nav_disarm();      // 中断移动到位跟踪（不触发 ARRIVED）
     manip_abort_freeze();  // 冻结取放序列（不触发 ACTION_RESULT）
+    arm_vis_abort();       // 中止视觉伺服对中（停轴 + 相机回 STANDBY，A5）
     arm_stop_all();        // 停臂电机（位置模式急停）
     return mecanum_stop(); // 停四轮（速度模式）
 }

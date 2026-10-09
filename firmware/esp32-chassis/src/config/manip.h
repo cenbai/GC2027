@@ -140,8 +140,12 @@
 #endif
 // 心跳策略与轮电机不同（docs/操纵子系统设计.md §五）：位置模式到位后长时间
 // 无命令，轮式 500ms 心跳会误急停；放宽心跳 + arm 模块周期位置回读喂狗。
+// L1 心跳保护：速度模式下固件卡死时电机**不会自己停**（无目标位置），
+// 所以这层从 2000 收到 500（与四轮同值，已验证）：30mm/s 限速 ⇒ 最坏冲 15mm。
+// 代价：必须保证每 <500ms 有帧到达该地址——arm_tick 的 200ms 巡检与
+// 速度闭环的 20ms 下发都满足。
 #ifndef ARM_HEARTBEAT_MS
-#define ARM_HEARTBEAT_MS 2000
+#define ARM_HEARTBEAT_MS 500
 #endif
 #ifndef ARM_POLL_MS
 #define ARM_POLL_MS 200        // 位置回读周期：喂心跳 + 到位跟踪
@@ -435,3 +439,99 @@
 #endif
 
 #endif // CONFIG_MANIP_H
+
+
+// ═══════════════════════════════════════════════════════════════════
+//  视觉伺服对中（抓取前置：转臂 180° + 升降 + 伸缩 三器件实时联动）
+//  设计全文 docs/机械臂视觉伺服对中设计.md；实现 manip/arm_visual.cpp。
+//  增益来源：B01 实机实测（2026-10-09，ψ=180°、z=5.1mm、d=0）——
+//  三轴近解耦，所以控制律是三条独立比例律，**不需要矩阵求逆**。
+// ═══════════════════════════════════════════════════════════════════
+
+#define ARM_VIS_CX_PX      160.0f   // 画面中心 x（CAM 320×320）
+#define ARM_VIS_CY_PX      160.0f
+
+// ── 实测增益（B01；⛔ 改这些数必须附新的实机依据）──────────────────
+#define ARM_VIS_K_PSI      4.66f    // ∂cu/∂ψ = +4.66 px/°（5° ⇒ 23.3px）
+#define ARM_VIS_K_D        0.65f    // 收回 1mm ⇒ cv 减 0.65px（∂v/∂d = −0.65）
+#define ARM_VIS_K_Z_PCT    0.467f   // 下降 1mm ⇒ 框宽 +0.467%（k_z = w×0.467/100 px/mm）
+
+// ── 预置位（S2）─────────────────────────────────────────────────
+#define ARM_VIS_PSI_OUT_DEG   180.0f  // 转臂"外侧"观测角（B01 观测位姿）
+// 伸缩预置＝行程中点：零点在伸长端硬限位，取中才换来 ±62.5mm 双向行程。
+// 66419 counts(125.0mm) / 2 = 33209 counts(62.5mm)。
+#define ARM_VIS_D_MID_COUNTS  33209
+#define ARM_VIS_Z_START_MM    0.0f    // 采集起始高度：0＝最高（视场最大，先看见再排他）
+
+// ── 目标与判据 ─────────────────────────────────────────────────
+#define ARM_VIS_TARGET_W_PX   150.0f  // 抓取工作距离对应的框宽（待 B07 标定）
+#define ARM_VIS_RANGE_TOL_PX  6.0f    // 测距判据：|w − 目标宽| ≤ 此值
+#define ARM_VIS_DZ_PX         10.0f   // 精定心死区（已覆盖实测 ψ 回差 ≈5px）
+#define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
+#define ARM_VIS_N_HOLD        5       // 连续 N 帧落在死区内才算稳
+#define ARM_VIS_MIN_SCORE     40      // 有效环最低置信度（0..100）
+#define ARM_VIS_EXCL_MIN_RINGS 1      // 排他要满足的"画面内环数"
+
+// ── 步长上限（单帧最大动作量；防过冲/防把目标甩出画面）──────────────
+#define ARM_VIS_PSI_STEP_DEG  2.0f
+#define ARM_VIS_D_STEP_MM     5.0f
+// z 步长上限：k_z≈0.6px/mm ⇒ 8mm ≈ 4.8px，仍小于 RANGE_TOL(6px)，
+// 所以不会过冲；但把"下降 57mm"从 19 步压到 8 步（首次实测很紧地卡在 20s 超时上）。
+#define ARM_VIS_Z_STEP_MM     8.0f
+
+// ── 时序 ───────────────────────────────────────────────────────
+#define ARM_VIS_TICK_MS       20      // 控制律 50Hz
+#define ARM_VIS_CMD_HOLD_MS   150     // 下发动作后的最小静默（等机构动起来）
+#define ARM_VIS_ACQ_MS        3000    // 等首帧 / 等目标出现
+#define ARM_VIS_SETTLE_MS     400     // 终态稳定观察窗
+#define ARM_VIS_TOTAL_MS      30000   // 全过程超时（首次实测收敛在 ~20s，余量太薄）
+#define ARM_VIS_MAX_ITERS     60      // 单次对中最大迭代次数
+#define ARM_VIS_RAISE_MM      2       // 每次上升/收回步进的 mm 量化下限
+
+
+// ═══════════════════════════════════════════════════════════════════
+//  臂端速度模式闭环（2026-10-09 用户定案：臂端控制全换速度模式）
+//  位置模式（0xFD）＝一条命令一个有限目标、到位前不能再动 ⇒ 视觉闭环的控制
+//  周期被锁死在秒级（实测一次对中 RANGE 段 19 步、收敛 20s）。
+//  速度模式让 ESP32 每 20ms 重算一次速度，闭环才做得起来。
+//  实现见 manip/arm.cpp「速度模式闭环」一节；红线替换理由见该节顶部注释。
+// ═══════════════════════════════════════════════════════════════════
+#define ARM_SERVO_TICK_MS        20       // 闭环周期（50Hz）
+#define ARM_SERVO_ACCEL          0        // ZDT 加速度档：0=直接（速度曲线由本层规划）
+// 限速用物理量（mm/s），再按各轴 counts/mm 折算——两轴齿条导程差 3 倍，
+// 用同一个 rpm 会让两轴的实际线速度差 3 倍。这个值同时是心跳兜底的最坏冲程：
+// 30mm/s × 0.5s(ARM_HEARTBEAT_MS) = 15mm。
+#define ARM_SERVO_VMAX_MM_S      30.0f
+#define ARM_SERVO_DECEL_C2       200000.0f // 规划减速度 counts/s²（满速停住约 6k counts）
+#define ARM_SERVO_VMIN_C2        4000     // 起步最小速度 counts/s，防死区外爬不动
+#define ARM_SERVO_DEAD_COUNTS    260      // 到位死区（LIFT 0.16mm / EXT 0.49mm）
+#define ARM_SERVO_FB_TIMEOUT_MS  120      // 位置回读失联 ⇒ 停车（最内层兜底）
+#define ARM_SERVO_STALL_MS       900      // 位置长时间无进展 ⇒ 停车（顶硬端/堵转）
+#define ARM_SERVO_PROGRESS_C2    60       // 判"有进展"的最小位移 counts
+#define ARM_SERVO_TIMEOUT_MS     8000     // 单条速度运动最长时长
+
+#define ARM_SERVO_VEL_TTL_MS     300     // 连续速度模式：调用方停更 ⇒ 自动停车
+#define ARM_SERVO_VEL_MARGIN_C2  3000    // 软限位前的停止余量（counts）
+// 软限位"允许越界带"：减速滞后必然让轴在硬端多冲几十~几百 counts（实测 LIFT
+// 停在 -276）。零点本身就是硬端，这点过冲是机械正常的，不能当故障——否则
+// 越限后所有运动被拒，状态机会死锁（2026-10-09 实机）。
+#define ARM_SERVO_LIMIT_SLACK_C2 3000
+// 减速提前量：把规划减速度的起点往前挪，减少撞硬端的过冲
+#define ARM_SERVO_STOP_MARGIN_C2 1500
+
+// ── 视觉闭环的连续速度增益（px 误差 → 速度；每帧重算，不是走一段等一段）──
+#define ARM_VIS_V_PSI_PER_PX  0.35f   // °/s per px（水平 → 转臂）
+#define ARM_VIS_V_PSI_MAX     20.0f   // °/s 上限
+#define ARM_VIS_V_D_PER_PX    1.20f   // mm/s per px（垂直 → 伸缩；正=收回）
+#define ARM_VIS_V_D_MAX       25.0f
+#define ARM_VIS_V_Z_PER_PX    1.00f   // mm/s per px（尺度 → 升降；正=下降）
+#define ARM_VIS_V_Z_MAX       25.0f
+#define ARM_VIS_V_Z_EXCL_MM_S 8.0f    // 排他段固定下降速度（慢，边降边数环）
+
+// 停带（速度给 0 的阈值）与验收带（判合格的阈值）**分开**：
+// 只用一个带的话，速度律一进带就停，稳定点必然贴在带的上沿——
+// 实测 v_err 三次都停在 +9px（DZ=10 的上沿），不是"到中心"。
+// 水平停带卡在 ψ 实测回差(≈5px)之上：再紧就是在回差里来回蹭。
+#define ARM_VIS_V_STOP_U_PX   6.0f    // 水平停带（px）
+#define ARM_VIS_V_STOP_V_PX   4.0f    // 垂直停带（px；伸缩无回差，可收紧）
+#define ARM_VIS_RANGE_STOP_PX 3.0f    // 测距停带（px；验收仍用 ARM_VIS_RANGE_TOL_PX）

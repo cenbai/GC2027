@@ -310,6 +310,42 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x2E ARM_VISUAL_CENTER [sub] —— 视觉伺服对中（抓取前置动作；设计全文
+    //   docs/机械臂视觉伺服对中设计.md）。非阻塞：启动后由 arm_tick 推进状态机，
+    //   完成/失败状态通过 sub=2 的 0x31 帧回读（不主动上报，避免日志风暴）。
+    //     sub=0 启动（未校准/离线/轴忙/已在跑 ⇒ ACK=0）
+    //     sub=1 中止（停轴 + 相机回 STANDBY）
+    //     sub=2 读状态 ⇒ 答 0x31
+    //   结果帧 0x31（13 字节 payload）：
+    //     FE 31 [state][reason][n_rings][iters][u_err i16][v_err i16][w_px u16][ring_no]
+    case 0x2E: {
+        if (len != 3) { link_ack(0); break; }
+        const uint8_t sub = d[2];
+        if (sub == 0) {
+            const bool ok = exec_manip_allowed() && arm_vis_start();
+            link_ack(ok ? 1 : 0);
+        } else if (sub == 1) {
+            arm_vis_abort();
+            link_ack(1);
+        } else if (sub == 2) {
+            const arm_vis_status_t *v = arm_vis_status();
+            uint8_t out[13];
+            out[0] = 0xFE; out[1] = 0x31;
+            out[2] = v->state;  out[3] = v->reason;
+            out[4] = v->n_rings; out[5] = v->iters;
+            out[6] = (uint8_t)((uint16_t)v->u_err >> 8);
+            out[7] = (uint8_t)((uint16_t)v->u_err & 0xFF);
+            out[8] = (uint8_t)((uint16_t)v->v_err >> 8);
+            out[9] = (uint8_t)((uint16_t)v->v_err & 0xFF);
+            out[10] = (uint8_t)(v->w_px >> 8);
+            out[11] = (uint8_t)(v->w_px & 0xFF);
+            out[12] = v->ring_no;
+            link_tx_usb(out, sizeof out);
+            link_ack(1);
+        } else link_ack(0);
+        break;
+    }
+
     // 0x2F ARM_CAM_CTL [sub][arg] —— 臂端相机链路控制（公理 A5 按需接入的开关）
     //   sub=0：抓帧模式 arg=0 STANDBY / 1 PERIODIC / 2 ON_DEMAND（§7.8）
     //   统计回读走 arm_cam_tick() 的 1Hz 日志行，不另开上报命令。
