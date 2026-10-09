@@ -126,7 +126,7 @@ bool arm_move(arm_axis_t axis, int32_t target_counts, uint16_t rpm) {
         Serial.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
         return false;
     }
-    // ⚠ 现在用【拒绝】而非钳位：钳位会让轴真的走到边界（历史隐患，见标定清单 §8.4 第 5 条）
+    // ⚠ 现在用【拒绝】而非钳位：钳位会让轴真的走到边界（历史隐患，见 docs/机械臂模块设计.md §9.4）。
     if (target_counts < st->min_pulses || target_counts > st->max_pulses) {
         Serial.printf("[A!] %s 目标 %ld counts 越软限位[%ld,%ld]，拒绝\n",
                       st->name, (long)target_counts,
