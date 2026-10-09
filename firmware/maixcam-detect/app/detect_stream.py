@@ -13,6 +13,14 @@ from .smoother import SimpleSmoother
 from .ring_detector_v4 import RingDigitDetector
 
 
+# ── 快照口 ────────────────────────────────────────────────────────────
+# 臂端相机**没有 /dev/fb***（截不了屏），app 也不推流，所以画面只能从 app 内部
+# 取：SSH 侧 touch 触发文件，下一帧把**已经画好框的** img 存成 JPEG，再取回来看。
+# 用触发文件而不是常开 HTTP 口：不占端口、不常写盘、不影响检测节拍。
+SNAP_REQ = "/maixapp/tmp/snap.req"
+SNAP_JPG = "/maixapp/tmp/snap.jpg"
+
+
 def draw_result(img, rings, balls, im):
     """把检测结果画到 img 上：环（绿框 + 圆心红点 + 环号）+ 物料（蓝框）。
 
@@ -257,6 +265,18 @@ class DetectOnly(Component):
                 self._disp.show(img)
             except Exception:
                 pass
+
+        # ── 快照：存在触发文件就把当前带框画面存盘（见文件头 SNAP_* 说明）──
+        try:
+            import os as _os
+            if _os.path.exists(SNAP_REQ):
+                _os.remove(SNAP_REQ)
+                img.save(SNAP_JPG)
+                print("[snap] 已保存 %s %dx%d" % (SNAP_JPG, img.width(), img.height()),
+                      flush=True)
+        except Exception as exc:
+            print("[snap] 保存失败 %r" % (exc,), flush=True)
+
         now = time.monotonic()
         if now - self._last_log >= 2.0:
             info = [(x, y, w, h, no) for (x, y, w, h, s, no) in rings]
