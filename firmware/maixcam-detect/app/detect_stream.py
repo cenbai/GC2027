@@ -67,7 +67,7 @@ class DetectOnly(Component):
         self._disp_w = self._disp_h = 0
         # ── 臂端相机链路（UART0）状态 ──
         self._uart = None
-        self._cap_mode = int(params.UART_CAP_MODE_BOOT)      # A5：默认 STANDBY
+        self._cap_mode = int(params.UART_CAP_MODE_BOOT)      # 数据开关，见 params.py
         self._last_tx = 0.0
         self._last_vsync = 0.0
         self._pending_verify = False                         # ON_DEMAND 用
@@ -140,7 +140,8 @@ class DetectOnly(Component):
             self._uart.open()
             # HELLO：上线握手，ESP32 回 HELLO_ACK（§7.2）
             self._uart.send(arm_uart.MSG_HELLO, b"\x01")
-            print("[uart] HELLO 已发，模式=%d（0=STANDBY）" % self._cap_mode, flush=True)
+            print("[uart] HELLO 已发，数据开关=%d（0=不上行 1=上行 2=按需）"
+                  % self._cap_mode, flush=True)
         except Exception as exc:
             print("[uart] 链路打开失败（检测继续，只是不上行）: %r" % (exc,), flush=True)
             self._uart = None
@@ -168,21 +169,6 @@ class DetectOnly(Component):
             return
         self._last_vsync = now
         self._uart.send(arm_uart.MSG_VSYNC, bytes([self._cap_mode & 0xFF]))
-
-    def _link_log(self):
-        """STANDBY 下也周期输出链路统计（5s），用于排查"发了但对端没收到"。"""
-        if self._uart is None:
-            return
-        now = time.monotonic()
-        if now - getattr(self, "_last_link_log", 0.0) < 5.0:
-            return
-        self._last_link_log = now
-        print("[uart] stat tx=%d(last=%dB) rx=%d crc=%d drop=%d err=%d "
-              "capmsg=%d verify=%d ack=%d mode=%d"
-              % (self._uart.tx_frames, self._uart.last_tx_bytes,
-                 self._uart.rx_frames, self._uart.rx_crc_err, self._uart.rx_drops,
-                 self._uart.tx_err, self._msg_cap_mode, self._msg_verify,
-                 self._msg_ack, self._cap_mode), flush=True)
 
     def _upload(self, rings, balls):
         """按模式/节流上行一帧 VISION_RESULT（§7.3：最多 6 项，环优先按面积排序）。"""
@@ -228,18 +214,18 @@ class DetectOnly(Component):
         if self._uart is not None:
             self._uart.poll()
             self._heartbeat()
-        if self._cap_mode == arm_uart.CAP_STANDBY:
-            # STANDBY：不取帧、不检测、不上行（A5）。但仍每 5s 打一条链路统计——
-            # 否则"关了模式就完全瞎"，接线/收发问题只能靠猜。
-            self._link_log()
-            time.sleep(0.02)
-            return
         if self._cam is None:
             return
-        if self._cap_mode == arm_uart.CAP_ON_DEMAND and not self._pending_verify:
-            self._link_log()
-            time.sleep(0.005)
-            return
+        # ── 数据开关（2026-10-09 用户定案：ESP32 主动操控上行）──
+        # 三个模式**都**照常取帧/检测/上屏，只有"发不发 VISION_RESULT"不同：
+        #   0 STANDBY  : 不发（默认）
+        #   1 PERIODIC : 发
+        #   2 ON_DEMAND: 只在 VERIFY_REQ 后发
+        # ⚠ 这里绝不能在取帧之前 return：那样屏上停在开机那一帧 = 黑屏，
+        #   跟"app 没启动"完全分辨不出来（2026-10-09 实际误导过一次排查）。
+        uplink = (self._cap_mode == arm_uart.CAP_PERIODIC or
+                  (self._cap_mode == arm_uart.CAP_ON_DEMAND
+                   and self._pending_verify))
         img = self._cam.read()
         if img is None:
             return
@@ -255,7 +241,8 @@ class DetectOnly(Component):
                 # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
                 # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
                 draw_result(img, rings, balls, self._im)
-                self._upload(rings, balls)
+                if uplink:
+                    self._upload(rings, balls)
             except Exception as exc:
                 print(f"[detect] 检测失败: {exc!r}", flush=True)
                 self._detect_ms = -1

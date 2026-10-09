@@ -36,15 +36,32 @@ void app_zdt_event(const zdt_event_t *event) {
                           (unsigned)event->addr, (unsigned long)event->value.u32);
         }
         break;
-    case ZDT_EVENT_MOTOR_STATUS:
+    case ZDT_EVENT_MOTOR_STATUS: {
+        // 【只在变化时打印】本事件是**周期轮询的应答**：arm_tick 每 200ms 对臂两轴
+        // 各请求一次 ⇒ 常驻 10 行/s。实测 92s 日志窗口 1200 行里 913 行是这条，
+        // 恒定不变的"STATUS=0x01 使能=1"反复刷屏，把真正要看的东西挤出去
+        // （2026-10-09：查 [S] GRIP 那行差点被淹掉，误判成"固件没执行"）。
+        // 状态位的变化才是信息量所在，按地址缓存上次值，只在变化时打印。
+        // ⚠ 故障判据不在这里：arm_handle_zdt_event() 自己看 flags 并锁存 st->fail，
+        //   与本打印无关（关掉这行不影响任何安全逻辑）。
+        static uint8_t s_last[32];
+        static bool s_seen[32] = {false};
+        const uint8_t a = event->addr;
+        const uint8_t f = event->value.flags;
+        if (a < 32) {
+            if (s_seen[a] && s_last[a] == f) break;
+            s_seen[a] = true;
+            s_last[a] = f;
+        }
         Serial.printf("[Z] A%u STATUS=0x%02X 使能=%d 到位=%d 堵转=%d 堵转保护=%d 过流/过温=%d\n",
-                      event->addr, event->value.flags,
-                      event->value.flags & 0x01 ? 1 : 0,
-                      event->value.flags & 0x02 ? 1 : 0,
-                      event->value.flags & 0x04 ? 1 : 0,
-                      event->value.flags & 0x08 ? 1 : 0,
-                      event->value.flags & 0x80 ? 1 : 0);
+                      event->addr, f,
+                      f & 0x01 ? 1 : 0,
+                      f & 0x02 ? 1 : 0,
+                      f & 0x04 ? 1 : 0,
+                      f & 0x08 ? 1 : 0,
+                      f & 0x80 ? 1 : 0);
         break;
+    }
     case ZDT_EVENT_CONFIGURATION: {
         // 诊断：打印方向有效电平，定位"3号电机方向反"根因
         const zdt_emm_configuration_t *cfg = &event->value.configuration;

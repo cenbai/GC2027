@@ -35,7 +35,7 @@ SRC_ESP32  = 0
 SRC_CAMERA = 1
 
 # 抓帧模式（§7.8 / 公理 A5）
-CAP_STANDBY   = 0   # 不取帧、不检测、不上行（默认）
+CAP_STANDBY   = 0   # **只停上行**（数据开关关）；取帧/检测/上屏照常，默认
 CAP_PERIODIC  = 1
 CAP_ON_DEMAND = 2
 

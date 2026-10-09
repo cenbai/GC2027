@@ -33,7 +33,10 @@ typedef struct {
     uint8_t  hold;
     uint8_t  n_rings;
     uint8_t  ring_no;
-    float    psi_deg;
+    float    psi_deg;        // 软件积分的"理想角"（不代表已下发）
+    float    psi_cmd_deg;    // 最近一次**真正下发**给舵机的角
+    uint32_t psi_cmd_ms;     // 最近一次下发时刻
+    uint16_t psi_cmds;       // 下发次数（诊断：与 tick 数比能看出量化效果）
     int16_t  u_err;
     int16_t  v_err;
     uint16_t w_px;
@@ -58,7 +61,11 @@ static void vis_fail(uint8_t reason) {
     s.reason = reason;
     arm_servo_release(ARM_AXIS_EXTEND);          // 连续速度模式必须显式退出
     arm_servo_release(ARM_AXIS_LIFT);
-    arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // 公理 A5：出窗口一律收相机
+    // 出窗口就关**数据上行**（用户 2026-10-09 定案：ESP32 主动操控数据开关）。
+    // ⚠ 模式 0 只停上行，相机侧照常取帧/检测/上屏 —— 所以这里切回去不会再黑屏
+    //   （旧语义是"连帧都不取"，屏上停帧，看起来像 app 没启动）。
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+    Serial.printf("[AV] ψ 下发 %u 次\n", (unsigned)s.psi_cmds);
     Serial.printf("[AV!] 对中失败 reason=%u（iter=%u u=%d v=%d w=%u 环=%u t=%lums）\n",
                   (unsigned)reason, (unsigned)s.iters, (int)s.u_err, (int)s.v_err,
                   (unsigned)s.w_px, (unsigned)s.n_rings,
@@ -68,9 +75,13 @@ static void vis_fail(uint8_t reason) {
 static void vis_done(void) {
     s.state = ARM_VIS_DONE;
     s.reason = ARM_VIS_R_OK;
+    // 诊断：ψ 下发次数。量化前是"几乎每拍一次"（50Hz 微增量 ⇒ 舵机嗡+臂晃），
+    // 量化后应降到几十次量级。
+    Serial.printf("[AV] ψ 下发 %u 次（%.1f°→%.1f°）\n", (unsigned)s.psi_cmds,
+                  (double)ARM_VIS_PSI_OUT_DEG, (double)s.psi_deg);
     arm_servo_release(ARM_AXIS_EXTEND);          // 到位即退出速度模式（速度 0 保持）
     arm_servo_release(ARM_AXIS_LIFT);
-    arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // 公理 A5
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // 关数据上行（理由见 vis_fail）
     Serial.printf("[AV] 对中完成：u=%d v=%d w=%u 环=%u ring_no=%u iter=%u t=%lums\n",
                   (int)s.u_err, (int)s.v_err, (unsigned)s.w_px, (unsigned)s.n_rings,
                   (unsigned)s.ring_no, (unsigned)s.iters,
@@ -123,12 +134,22 @@ static bool read_target(void) {
 // ── 三个轴的执行原语 ──────────────────────────────────────────────
 // 转臂是位置舵机（只能给目标角），所以"速度"要靠每拍积分成角度增量；
 // 升降/伸缩走 arm_servo_velocity()，直接给 mm/s——这才是真正的连续闭环。
+// ψ 是位置舵机（只能给目标角），所以"速度"靠每拍积分；但**下发必须量化**。
+// ⚠ 不能每拍都下发：舵机内部自带斜坡且 750°/s，20ms 重写一次目标 = 每秒 50 次
+//   起步/停 + 微增量落在约 1.1° 的机械回差里 ⇒ 粘滑抖动，臂结构剧烈摇晃
+//   （2026-10-09 用户实测）。量化后每个命令都真能推动机构，斜坡也有时间走完。
 static void step_psi(float du_deg) {
     if (du_deg == 0.0f) return;
-    const float target = clampf(s.psi_deg + du_deg, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG);
-    if (target == s.psi_deg) return;
-    if (!arm_rot_set_deg(target)) return;
-    s.psi_deg = target;
+    const float want = clampf(s.psi_deg + du_deg, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG);
+    if (want == s.psi_deg) return;
+    s.psi_deg = want;                       // 软件积分：只记账
+    const uint32_t now = millis();
+    if (now - s.psi_cmd_ms < ARM_VIS_PSI_CMD_MS) return;
+    if (fabsf(want - s.psi_cmd_deg) < ARM_VIS_PSI_MIN_STEP_DEG) return;
+    if (!arm_rot_set_deg(want)) return;
+    s.psi_cmd_deg = want;
+    s.psi_cmd_ms = now;
+    s.psi_cmds++;
 }
 
 // 连续速度律：把像素误差直接映射成速度，每帧（≈25~40Hz）重算一次。
@@ -184,6 +205,8 @@ static void do_preset(uint32_t now) {
             // ① 转臂转至外侧观测角（相机按需接入已在 start() 打开）
             s.psi_deg = ARM_VIS_PSI_OUT_DEG;
             if (!arm_rot_set_deg(s.psi_deg)) { vis_fail(ARM_VIS_R_MOVE_FAIL); return; }
+            s.psi_cmd_deg = s.psi_deg;   // 已下发，别让量化逻辑再补发一次
+            s.psi_cmd_ms = millis();
             Serial.printf("[AV] 预置① 转臂→%.1f°\n", (double)s.psi_deg);
             s.cmd_ms = now;
             s.preset_step = 1;
@@ -359,10 +382,13 @@ bool arm_vis_start(void) {
     s.state = ARM_VIS_PRESET;
     s.preset_step = 0;
     s.psi_deg = ARM_CAL_ROT_DEG;   // 校准序第二步已把转臂舵机停在 0°
+    s.psi_cmd_deg = s.psi_deg;
+    s.psi_cmd_ms = 0;
     s.t0 = millis();
     s.t_state = s.t0;
     s.cmd_ms = s.t0;
-    // 公理 A5：进入动作窗口才把相机从 STANDBY 拉到 PERIODIC
+    // 进窗口：开数据上行（用户 2026-10-09 定案：ESP32 主动操控数据开关）。
+    // 相机侧本来就一直在检测，这一发只是让它开始发 VISION_RESULT。
     arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
     Serial.printf("[AV] 启动对中：ψ=%.1f° d=%d z=%.1fmm 目标宽=%.0fpx\n",
                   (double)ARM_VIS_PSI_OUT_DEG, (int)arm_get_pos(ARM_AXIS_EXTEND),

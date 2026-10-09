@@ -522,6 +522,13 @@
 // ── 视觉闭环的连续速度增益（px 误差 → 速度；每帧重算，不是走一段等一段）──
 #define ARM_VIS_V_PSI_PER_PX  0.35f   // °/s per px（水平 → 转臂）
 #define ARM_VIS_V_PSI_MAX     20.0f   // °/s 上限
+// ψ 的下发量化（速度律照算，但**下发**要过阈值 + 限频）。
+// 舵机只能收"目标角"，驱动是直写脉宽无斜坡、内部自带斜坡且 750°/s；以 50Hz 微增量
+// 重写目标 = 斜坡被反复打断、每秒 50 次起步/停，叠加约 1.1° 的机械回差 ⇒ 粘滑抖动，
+// 把整条臂激振到剧烈摇晃（2026-10-09 用户实测）。
+// 最小步进必须**大于回差**，否则命令落在回差里，臂不动、只有舵机在嗡。
+#define ARM_VIS_PSI_MIN_STEP_DEG 1.5f // 最小下发步进（°）；实测回差 ≈1.1°
+#define ARM_VIS_PSI_CMD_MS       60   // 下发最小间隔（ms）⇒ ≤16Hz
 #define ARM_VIS_V_D_PER_PX    1.20f   // mm/s per px（垂直 → 伸缩；正=收回）
 #define ARM_VIS_V_D_MAX       25.0f
 #define ARM_VIS_V_Z_PER_PX    1.00f   // mm/s per px（尺度 → 升降；正=下降）
