@@ -533,7 +533,10 @@
 #define ARM_VIS_PSI_STEP_MAX_DEG 10.0f // 精修单次修正上限（°），防一步过冲
 #define ARM_VIS_PSI_SETTLE_MS    150   // 发完到允许再发的稳定窗口（ms）
 #define ARM_VIS_CAL_W_PX         148.0f // ∂cu/∂ψ=4.66px/° 的标定画面宽（B01 位姿）
-#define ARM_VIS_PSI_TRIM_DAMP    0.7f  // 精修阻尼：死拍(1.0)在增益/model 有偏时自激
+#define ARM_VIS_PSI_TRIM_DAMP    1.0f  // 精修阻尼：1.0=死拍（一条命令落到目标）。
+                                       // 死拍原先会自激，根因是"命令在斜坡中途被重发、
+                                       // 两条叠加"；响应门控（RESP_PX）关掉这个前提后
+                                       // 死拍才是对的。若再出现来回摆，回到 0.7。
 #define ARM_VIS_PSI_MIN_STEP_DEG 1.5f  // 精修最小步进（°）：实测回差 ≈1.1°(=5px)；
                                        // 阻尼后的亚回差小步落在回差里 ⇒ 臂不动、
                                        // 命令反复发 = 停带边缘来回找（抖动）
