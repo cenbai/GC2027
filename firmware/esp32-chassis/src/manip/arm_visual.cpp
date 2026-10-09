@@ -56,9 +56,12 @@ static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
+static void psi_log_dump(const char *tag);   // 定义在下方（收尾打 1 行）
+
 static void vis_fail(uint8_t reason) {
     s.state = ARM_VIS_FAIL;
     s.reason = reason;
+    psi_log_dump("FAIL");
     arm_servo_release(ARM_AXIS_EXTEND);          // 连续速度模式必须显式退出
     arm_servo_release(ARM_AXIS_LIFT);
     // 出窗口就关**数据上行**（用户 2026-10-09 定案：ESP32 主动操控数据开关）。
@@ -72,9 +75,40 @@ static void vis_fail(uint8_t reason) {
                   (unsigned long)(millis() - s.t0));
 }
 
+// ── ψ 精修序列记录（**有界**：只在收尾打 1 行，绝不逐帧打印）────────────
+// 目的：分清"每次下发前的 u 是多少"，才能判断 10 条命令是**过冲**还是在
+// **追一个本身在抖的信号**。逐帧 printf 会把 ESP32 打复位（见技术债 §12.12），
+// 所以只记不印、收尾一次性输出。
+#define ARM_VIS_PSI_LOG_N 16
+static int16_t s_log_u[ARM_VIS_PSI_LOG_N];
+static int16_t s_log_w[ARM_VIS_PSI_LOG_N];
+static int16_t s_log_psi[ARM_VIS_PSI_LOG_N];   // 0.1° 为单位
+static uint8_t s_log_n = 0;
+
+static void psi_log_add(int u_px, int w_px, float psi_deg) {
+    if (s_log_n >= ARM_VIS_PSI_LOG_N) return;
+    s_log_u[s_log_n] = (int16_t)u_px;
+    s_log_w[s_log_n] = (int16_t)w_px;
+    s_log_psi[s_log_n] = (int16_t)lroundf(psi_deg * 10.0f);
+    s_log_n++;
+}
+
+static void psi_log_dump(const char *tag) {
+    if (s_log_n == 0) return;
+    Serial.printf("[AV] ψ精修序列 %s n=%u\n", tag, (unsigned)s_log_n);
+    Serial.print("[AV]   u :");
+    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %d", (int)s_log_u[i]);
+    Serial.print("\n[AV]   w :");
+    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %u", (unsigned)s_log_w[i]);
+    Serial.print("\n[AV]   ψ :");
+    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %.1f", (double)s_log_psi[i] / 10.0);
+    Serial.print("\n");
+}
+
 static void vis_done(void) {
     s.state = ARM_VIS_DONE;
     s.reason = ARM_VIS_R_OK;
+    psi_log_dump("DONE");
     // 诊断：ψ 下发次数。量化前是"几乎每拍一次"（50Hz 微增量 ⇒ 舵机嗡+臂晃），
     // 量化后应降到几十次量级。
     Serial.printf("[AV] ψ 下发 %u 次（%.1f°→%.1f°）\n", (unsigned)s.psi_cmds,
@@ -138,8 +172,27 @@ static bool read_target(void) {
 // ⚠ 绝不做"速度积分 + 每拍下发"：舵机内部自带斜坡，在斜坡中途改目标 = 打断重启
 //   = 一次抖动，反复改就叠成持续晃动（2026-10-09 用户实测：单条 180° 平滑，
 //   拆成 1.5° 小步反而剧烈晃）。位置舵机的正确用法就是"给目标 + 等到达"。
+// 发完一条命令后，必须**看到画面真的响应**（u 变化 ≥ RESP_PX）或超时才放行下一条。
+// ⚠ 不能只靠 arm_rot_busy()：它按 SERVO_SPEED_DPS 推算，而那个值不含舵机内部斜坡。
+//   实测 +4.2° 命令后 150ms 内 u 完全没动 —— 此时 busy 早就报"到位"，于是又发一条，
+//   两条叠加冲过头（u 从 −22 一路到 +11），然后往回找 ⇒ 这就是下发次数虚高的来源。
+static bool     s_psi_armed = false;
+static int16_t  s_psi_u0 = 0;
+static uint32_t s_psi_t0 = 0;
+
 static bool psi_ready(uint32_t now) {
     if (arm_rot_busy()) return false;                       // 还在走：不许改目标
+    if (s_psi_armed) {
+        int du = (int)s.u_err - (int)s_psi_u0;
+        if (du < 0) du = -du;
+        if (du < ARM_VIS_PSI_RESP_PX &&
+            now - s_psi_t0 < ARM_VIS_PSI_RESP_TIMEOUT_MS) {
+            return false;              // 画面还没动 ⇒ 斜坡还没走完，绝不改目标
+        }
+        s_psi_armed = false;
+        s.psi_cmd_ms = now;            // 确认动了；稳定窗从此刻重新计
+        return false;
+    }
     if (now - s.psi_cmd_ms < ARM_VIS_PSI_SETTLE_MS) return false;  // 稳定窗口
     return true;
 }
@@ -153,6 +206,9 @@ static void step_psi(float du_deg) {
     s.psi_cmd_deg = want;
     s.psi_cmd_ms = millis();
     s.psi_cmds++;
+    s_psi_armed = true;                // 进入"等画面响应"状态
+    s_psi_u0 = (int16_t)s.u_err;
+    s_psi_t0 = millis();
 }
 
 // 连续速度律：把像素误差直接映射成速度，每帧（≈25~40Hz）重算一次。
@@ -202,8 +258,10 @@ static bool psi_trim(float band_u, uint32_t now) {
     const float u = (float)s.u_err;
     if (fabsf(u) <= band_u) return false;
     if (!psi_ready(now)) return false;
-    float du = clampf(-u / k_psi_now() * ARM_VIS_PSI_TRIM_DAMP,
+    const float k = k_psi_now();
+    float du = clampf(-u / k * ARM_VIS_PSI_TRIM_DAMP,
                       -ARM_VIS_PSI_STEP_MAX_DEG, ARM_VIS_PSI_STEP_MAX_DEG);
+    psi_log_add((int)s.u_err, (int)s.w_px, s.psi_deg + du);
     // ⚠ 最小步进必须**大于机械回差**：阻尼后的亚回差小步（如 0.77°）推不动机构，
     //   u 不变 ⇒ 下一拍再发同一条 ⇒ 在停带边缘来回找，看着就是抖动。
     if (fabsf(du) < ARM_VIS_PSI_MIN_STEP_DEG) {
@@ -420,6 +478,8 @@ bool arm_vis_start(void) {
     memset(&s, 0, sizeof(s));
     s.state = ARM_VIS_PRESET;
     s.preset_step = 0;
+    s_log_n = 0;
+    s_psi_armed = false;
     s.psi_deg = ARM_CAL_ROT_DEG;   // 校准序第二步已把转臂舵机停在 0°
     s.psi_cmd_deg = s.psi_deg;
     s.psi_cmd_ms = 0;

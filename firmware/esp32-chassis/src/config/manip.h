@@ -537,6 +537,12 @@
 #define ARM_VIS_PSI_MIN_STEP_DEG 1.5f  // 精修最小步进（°）：实测回差 ≈1.1°(=5px)；
                                        // 阻尼后的亚回差小步落在回差里 ⇒ 臂不动、
                                        // 命令反复发 = 停带边缘来回找（抖动）
+// ψ 下发的"等它动"判据（**不靠模型猜，靠画面实证**）。
+// 为什么需要：SERVO_SPEED_DPS=375°/s 是 60° 行程的**平均**速度；小角度移动的耗时
+// 主体是舵机内部斜坡的加/减速段。实测发一条 +4.2° 后 150ms，u 仍**完全没变**
+// （−22 → −22）⇒ 用固定窗口就是在斜坡中途改目标，两条叠加直接冲过头到 +11。
+#define ARM_VIS_PSI_RESP_PX         3   // 判定"画面确实响应了"的最小 u 变化（px）
+#define ARM_VIS_PSI_RESP_TIMEOUT_MS 600 // 等不到响应时的放行上限（ms）
 #define ARM_VIS_V_D_PER_PX    1.20f   // mm/s per px（垂直 → 伸缩；正=收回）
 #define ARM_VIS_V_D_MAX       25.0f
 #define ARM_VIS_V_Z_PER_PX    1.00f   // mm/s per px（尺度 → 升降；正=下降）
