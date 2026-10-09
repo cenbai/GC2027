@@ -132,7 +132,17 @@ static bool ready_to_step(uint32_t now) {
 }
 
 // ── 取最近一帧，挑目标并算误差 ─────────────────────────────────────
-// 目标＝有效环里外接框面积最大者（最近代理；B08 尚未证单调，见设计 §十二）
+// 【两级判据】① 已经锁定目标 → 按"离上一拍目标最近"跟踪（最近邻，门 ARM_VIS_TRACK_GATE_PX）；
+//            ② 首次/跟丢 → 在有效环里取外接框面积最大者（最近代理；B08 尚未证单调）。
+//
+// ⚠ 为什么必须有 ①：原先每拍都按面积重挑，而 SELECT 段**没有任何东西把选择固定下来**
+//   ⇒ 臂下降时远处的环长大、画面边缘被截断的环也参与竞争，目标每拍都可能换人。
+//   实测（2026-10-09）目标在 w=120 与 w=17/47/66 之间乱跳、u 在 ±150px 之间甩，
+//   一次对中的 ψ 下发次数从 1 条涨到 16 条、通过率从 5/5 掉到 2/5。
+//   相机侧环号可能未分类（RING_NO_CLS），所以用空间最近邻而不是 ID。
+static bool s_have_tgt = false;
+static int16_t s_tgt_cu = 0, s_tgt_cv = 0;
+
 static bool read_target(void) {
     arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
     uint8_t n = 0;
@@ -142,21 +152,51 @@ static bool read_target(void) {
     if (age > ARM_CAM_FRAME_TTL_MS) return false;
 
     uint8_t n_ring = 0;
-    int best = -1;
-    uint32_t best_area = 0;
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t *it = &items[i];
         if (!(it->flags & ARM_CAM_IF_VALID)) continue;
         if (it->flags & ARM_CAM_IF_IS_BALL) continue;
         if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
         ++n_ring;
-        const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
-        if (best < 0 || area > best_area) { best = (int)i; best_area = area; }
     }
     s.n_rings = n_ring;
+
+    int best = -1;
+    // ① 跟踪：离上一拍目标最近，且在门内
+    if (s_have_tgt) {
+        const int32_t gate2 = (int32_t)(ARM_VIS_TRACK_GATE_PX * ARM_VIS_TRACK_GATE_PX);
+        int32_t bestd = gate2;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t *it = &items[i];
+            if (!(it->flags & ARM_CAM_IF_VALID)) continue;
+            if (it->flags & ARM_CAM_IF_IS_BALL) continue;
+            if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
+            const int32_t dx = (int32_t)it->cu_px - (int32_t)s_tgt_cu;
+            const int32_t dy = (int32_t)it->cv_px - (int32_t)s_tgt_cv;
+            const int32_t d2 = dx * dx + dy * dy;
+            if (d2 < bestd) { bestd = d2; best = (int)i; }
+        }
+    }
+    // ② 首帧/跟丢：按最大面积重挑。此处**排除贴边被截断的框**——截断框的中心
+    //    有系统偏差，拿它当目标会让闭环去追一个假误差。
+    if (best < 0) {
+        uint32_t best_area = 0;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t *it = &items[i];
+            if (!(it->flags & ARM_CAM_IF_VALID)) continue;
+            if (it->flags & ARM_CAM_IF_IS_BALL) continue;
+            if (it->flags & ARM_CAM_IF_BOX_AT_EDGE) continue;
+            if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
+            const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
+            if (best < 0 || area > best_area) { best = (int)i; best_area = area; }
+        }
+    }
     if (best < 0) return false;
 
     const arm_cam_item_t *t = &items[best];
+    s_tgt_cu = t->cu_px;
+    s_tgt_cv = t->cv_px;
+    s_have_tgt = true;
     s.u_err = (int16_t)(t->cu_px - (int16_t)ARM_VIS_CX_PX);
     s.v_err = (int16_t)(t->cv_px - (int16_t)ARM_VIS_CY_PX);
     s.w_px = t->w_px;
@@ -480,6 +520,8 @@ bool arm_vis_start(void) {
     s.preset_step = 0;
     s_log_n = 0;
     s_psi_armed = false;
+    s_have_tgt = false;      // 新一次对中重新选目标（跟踪状态必须清）
+
     s.psi_deg = ARM_CAL_ROT_DEG;   // 校准序第二步已把转臂舵机停在 0°
     s.psi_cmd_deg = s.psi_deg;
     s.psi_cmd_ms = 0;
