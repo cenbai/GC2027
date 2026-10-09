@@ -17,14 +17,16 @@ extern "C" {
 // 按 SERVO_SPEED_DPS 推算。
 
 typedef enum {
-    SERVO_ARM_ROTATE = 0,  // 转臂舵机（GPIO11，机械臂 SIG）
+    SERVO_ARM_ROTATE = 0,  // 转臂舵机（机械臂 SIG）；**归属臂模块**：上电不驱动，
+                           // 唯一入口 arm_rot_set_deg()（未校准时拒绝该路任何角度信号）
     SERVO_MAST       = 1,  // 雷达收放舵机（GPIO12，雷达 SIG）
     SERVO_TRAY       = 2,  // 物料盘舵机（GPIO13，物料 SIG）
     SERVO_GRIPPER    = 3,  // 夹爪舵机（GPIO14，夹爪 SIG）
     SERVO_COUNT      = 4
 } servo_id_t;
 
-// 初始化 LEDC 通道（不输出脉冲）。返回 false = LEDC 资源分配失败。
+// 初始化 LEDC 通道；随后按 config/manip.h 的**按路开关**把允许的路驱动到上电默认位
+// （转臂那路 SERVO_BOOT_EN_ARM_ROT=0 ⇒ 上电不驱动＝松轴）。返回 false = LEDC 资源分配失败。
 bool servo_init(void);
 
 // 设目标角（度）：限幅到该路 [min_deg, max_deg] 后直写脉宽。id 越界返回 false。
@@ -48,8 +50,10 @@ float servo_get_deg(servo_id_t id);
 bool servo_busy(servo_id_t id);
 
 // ── 上电确定态查询（2026-10-06 用户定案：舵机不允许悬空）──────────────
-// 四路都必须在"已知默认位"上，否则依赖它们位姿的功能（尤其雷达外参）不可信。
-// 返回 true = 全部四路都已激活到确定位且不在斜坡中。
+// 依赖位姿的功能（尤其雷达外参）要求对应那路在"已知默认位"上。
+// ⚠ 转臂那路是例外：上电【不驱动】（避免直写 0° 撞机），臂模块完整校准前位姿未知
+//   ⇒ 校准前本函数必然返回 false，属预期（雷达外参判据实际用 mast_state_known()）。
+// 返回 true = 四路都已激活到确定位且不在斜坡中。
 bool servo_state_known(void);
 // 指定路是否已确定（激活且不忙）。id 越界返回 false。
 bool servo_known(servo_id_t id);

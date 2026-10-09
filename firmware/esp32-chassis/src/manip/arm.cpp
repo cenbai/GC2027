@@ -15,6 +15,36 @@
 #include <stdlib.h>
 
 #include "chassis_config.h"   // config/manip.h 经统一入口引入
+#include "devices/servo/servo.h"  // 完整校准第 ② 步：转臂舵机回 ARM_CAL_ROT_DEG
+
+// ── 软接触回零的内部参数/结果（**不对外**：标定通道已收敛进 arm_calibrate）──
+// 红线（2026-10-08 用户定案）：臂端两电机（#5/#6）的**速度模式仅供软接触回零**，
+// 任何其它场景禁止（速度模式无目标位置、不参与软限位预判）；实现约束＝全模块
+// 只有 arm_soft_home() 调 zdt_set_speed()。
+// 判据＝电流为主（hit_ma>0；位置停滞只在 hit_ma=0 时回退使用），因为本机构顶到
+// 端部是"打滑/跳齿"而非堵转——顶住后编码器仍推进，位置判据永远等不到。
+// ⛔ 必须有行程硬上限 max_travel_counts：判据没命中时靠它停，不能只靠 timeout
+//    （超时期间一直在磨）。实测与推导见 docs/机械臂零点获取调研.md。
+typedef struct {
+    uint16_t rpm;
+    uint16_t poll_ms;
+    int32_t  stall_eps_counts;
+    uint8_t  stall_win;
+    uint16_t hit_ma;
+    int32_t  max_travel_counts;
+    uint32_t timeout_ms;
+    uint8_t  direction;          // 0=CW 1=CCW（朝零点端）；两轴零点端都是 dir=1
+} arm_soft_home_cfg_t;
+
+typedef struct {
+    int32_t  last_pos;
+    uint16_t last_ma;
+    uint32_t elapsed_ms;
+    uint8_t  hit;
+    uint8_t  reason;
+} arm_soft_home_result_t;
+
+static bool s_calibrated = false;   // arm_calibrate() 成功后置位（本次上电可信）
 
 typedef struct {
     zdt_addr_t  addr;
@@ -131,7 +161,7 @@ bool arm_move(arm_axis_t axis, int32_t target_counts, uint16_t rpm) {
 // 不依赖软件侧绝对坐标。软限位按"回读位置 + delta_counts"预判，越限拒绝（不钳位）。
 // 参数 delta_counts 单位 = 【编码器计数】（65536/圈），与 st->pos、行程宏一致；
 // 下发时折算成命令脉冲（3200/圈）——两套单位差 20.48 倍，混淆会走错 20 倍行程。
-bool arm_jog(arm_axis_t axis, int32_t delta_counts, uint16_t rpm) {
+static bool arm_jog(arm_axis_t axis, int32_t delta_counts, uint16_t rpm) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
 
@@ -252,7 +282,7 @@ int32_t arm_get_pos(arm_axis_t axis) {
 // 主动请求 0x3A，然后等一小段让事件回来（缓存由 arm_handle_zdt_event 填）。
 // 为什么要"请求+等"而不是直接用缓存：缓存可能是上一次运动的残留值，
 // 标定时必须拿到"当前这一瞬"的数据。
-bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out) {
+static bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
     if (!st->present) return false;
@@ -270,14 +300,14 @@ bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out) {
 }
 
 // ── 软接触回零 ─────────────────────────────────────────────────
-// 【判据：电流为主（aux_ma>0）／位置停滞（aux_ma=0），2026-10-09 实测定案】
+// 【判据：电流为主（hit_ma>0）／位置停滞（hit_ma=0），2026-10-09 实测定案】
 //   为什么不能以位置为主：本机构顶到端部是**跳齿/打滑**，编码器照转（实测顶住后仍
 //   推进 5932 counts）⇒ 位置判据永远等不到停滞，只会超时磨齿条。
 //   电流为主：顶住瞬值远高于行程电流（升降实测行程≤1076mA、顶住 2567~3177mA），
 //   阈值 + 连续 stall_win 拍去抖（细节见 arm.h）；无电流遥测时回退位置停滞判据。
 // ⛔ 红线（速度模式）：本函数是**全模块唯一允许调用 zdt_set_speed() 的地方**。
 // ⛔ 红线（中止语义）：只停本轴，**绝不调全机急停/互锁/轮系**（用户 2026-10-08 定案）。
-bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
+static bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
                    arm_soft_home_result_t *out) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
@@ -304,7 +334,7 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
 
     Serial.printf("[A] %s 软接触回零开始：dir=%u rpm=%u 判据(%s) 超时%ums\n",
                   st->name, cfg->direction, cfg->rpm,
-                  cfg->aux_ma ? "电流为主" : "位置停滞",
+                  cfg->hit_ma ? "电流为主" : "位置停滞",
                   (unsigned)cfg->timeout_ms);
 
     const uint32_t t0 = millis();
@@ -326,6 +356,7 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
     int32_t last_pos = st->pos;
     const int32_t pos_start = st->pos;
     uint8_t stall_cnt = 0;
+    uint16_t ma_peak = 0;      // 运动期电流峰值（不含命中拍）：判据阈值余量的现场依据
     bool hit = false;
     uint8_t abort_reason = 0;
     for (;;) {
@@ -353,19 +384,19 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
 
         uint16_t ma = 0;
         bool telem_ok = true;
-        if (cfg->aux_ma > 0) telem_ok = arm_read_telem(axis, NULL, &ma);
+        if (cfg->hit_ma > 0) telem_ok = arm_read_telem(axis, NULL, &ma);
         if (out) { out->last_pos = pos; out->last_ma = ma; }
 
         // 判据选择（实测依据见 arm.h）：
-        //   aux_ma > 0 → 电流为主：只认"电流持续超过阈值"，不看位置。
+        //   hit_ma > 0 → 电流为主：只认"电流持续超过阈值"，不看位置。
         //     为什么不能再看位置：本机构顶到上端后传动打滑/跳齿，编码器照转
         //     （实测顶死后仍推进 5932 counts）⇒ 位置判据永远等不到停滞，只会超时磨齿。
-        //   aux_ma = 0 → 退回位置停滞判据（无电流遥测时的保守回退）。
+        //   hit_ma = 0 → 退回位置停滞判据（无电流遥测时的保守回退）。
         // 连续 stall_win 次才算命中 = 天然去抖（启动涌流/途中负载波动不会连续命中）。
         bool cond;
-        if (cfg->aux_ma > 0) {
+        if (cfg->hit_ma > 0) {
             // 遥测无效（读不到）时不认为命中：宁可超时失败，也不把"读不到"当"顶住"。
-            cond = telem_ok && (ma > cfg->aux_ma);
+            cond = telem_ok && (ma > cfg->hit_ma);
         } else {
             cond = (d <= cfg->stall_eps_counts);
         }
@@ -373,6 +404,7 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
             if (++stall_cnt >= cfg->stall_win) { hit = true; break; }
         } else {
             stall_cnt = 0;
+            if (ma > ma_peak) ma_peak = ma;   // 未命中的电流＝运动负载，记峰值
         }
     }
 
@@ -382,19 +414,20 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
 
     if (!hit) {
         if (out && out->reason == 0) out->reason = abort_reason ? abort_reason : 1;
-        Serial.printf("[A!] %s 软接触未命中（%lums，末次 pos=%ld mA=%u，reason=%u）——本轴已停\n",
+        Serial.printf("[A!] %s 软接触未命中（%lums，末次 pos=%ld mA=%u，全程峰值 %umA，reason=%u）——本轴已停\n",
                       st->name, (unsigned long)(millis() - t0),
                       out ? (long)out->last_pos : 0L, out ? out->last_ma : 0,
-                      out ? out->reason : 0);
+                      (unsigned)ma_peak, out ? out->reason : 0);
         // 返回语义＝"命令是否执行"：未命中（超程/超时/被中止）是**执行结果**，
         // 由 out->hit/reason 表达，不是"拒绝"。此前这里 return false，被链路报成
         // "固件拒绝"，把一次正常执行说成被拒（2026-10-09 修）。
         return true;
     }
 
-    Serial.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%u）→ 置零\n",
+    Serial.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%u，全程峰值 %umA）→ 置零\n",
                   st->name, (unsigned long)(millis() - t0),
-                  out ? (long)out->last_pos : 0L, out ? out->last_ma : 0);
+                  out ? (long)out->last_pos : 0L, out ? out->last_ma : 0,
+                  (unsigned)ma_peak);
 
     // 顶住状态下把"当前位置"定义为 0：软件零点与机械真值在此对齐。
     // 复用 arm_home() —— 全模块只有这一处置零实现（见其注），避免两份置零逻辑漂移。
@@ -407,18 +440,8 @@ bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
     return true;
 }
 
-// 校准专用中止：只停指定轴，绝不外溢（见 arm.h 红线）。
-// 【为什么不复用 0x02 STOP】那是全机急停——停轮 + 停臂 + 冻结取放序列。
-// 一次"只想停这根轴"的校准中止，不该造成整车动作；校准语义必须自包含。
-bool arm_calib_abort(arm_axis_t axis) {
-    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
-    arm_axis_state_t *st = &s_ax[axis];
-    s_soft_home_abort = true;      // 打断正在进行的软接触循环
-    const bool ok = zdt_stop(st->addr, false);
-    st->moving = false;
-    Serial.printf("[A] %s 校准中止（仅本轴；不发全机急停）\n", st->name);
-    return ok;
-}
+// （外部"校准中止"入口 0x2D 已随标定通道一并剔除：完整校准是单一动作，
+//   运行中的兜底是行程硬上限 + 超时；s_soft_home_abort 保留给将来的非阻塞实现。）
 
 void arm_handle_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
@@ -541,3 +564,138 @@ void arm_tick(void) {
         }
     }
 }
+// ══ 对外接口（收敛后）═══════════════════════════════════════════════
+// ① 完整校准（唯一校准入口）：升降回零 → 转臂舵机回 0 → 伸缩回零 → 两轴编码器归零。
+//    完成后两轴停在各自零点，不回待机位。
+bool arm_calibrate(arm_calib_result_t *out) {
+    arm_calib_result_t res = {};
+    const uint32_t t0 = millis();
+
+    // 前提：两轴在线且空闲。离线/正忙一律不执行——半途停下会留下未知位姿。
+    if (!arm_is_present() || arm_is_busy()) {
+        Serial.printf("[A!] 完整校准未执行：%s\n",
+                      arm_is_present() ? "有轴在运动" : "有轴离线");
+        if (out) *out = res;
+        return false;
+    }
+
+    // ① 升降：向上顶收拢端定位块 → 命中即就地置零
+    arm_soft_home_cfg_t cfg = {
+        .rpm = ARM_CAL_RPM,
+        .poll_ms = ARM_CAL_POLL_MS,
+        .stall_eps_counts = ARM_CAL_STALL_EPS_COUNTS,
+        .stall_win = ARM_CAL_STALL_WIN,
+        .hit_ma = ARM_CAL_HIT_MA_LIFT,
+        .max_travel_counts = ARM_CAL_LIFT_MAX_TRAVEL,
+        .timeout_ms = ARM_CAL_LIFT_TIMEOUT_MS,
+        .direction = 1,                 // 两轴零点端都是 dir=1（计数减小）
+    };
+    arm_soft_home_result_t r = {};
+    Serial.printf("[A] 完整校准 ①/④ 升降软接触回零（hit_ma=%u）\n",
+                  (unsigned)ARM_CAL_HIT_MA_LIFT);
+    if (!arm_soft_home(ARM_AXIS_LIFT, &cfg, &r)) {
+        res.lift_reason = r.reason;
+        res.elapsed_ms = millis() - t0;
+        if (out) *out = res;
+        return false;                   // 未执行
+    }
+    res.lift_hit = r.hit;
+    res.lift_reason = r.reason;
+    if (!r.hit) {                       // 升降高度是后续动作的前提：没顶到就不继续
+        Serial.printf("[A!] 完整校准中止于第 ① 步（reason=%u）\n", (unsigned)r.reason);
+        res.elapsed_ms = millis() - t0;
+        if (out) *out = res;
+        return true;
+    }
+
+    // ② 臂端转臂舵机回 ARM_CAL_ROT_DEG —— 必须【等它物理到位】再进第 ③ 步：
+    //    舵机是位置舵机、命令即返回；不等就会和伸缩校准重叠，而臂端姿态变化会改
+    //    伸缩的悬臂负载 ⇒ 直接污染伸缩的电流判据（2026-10-09 用户指出）。
+    //    1=已到位；2=命令已发但等待超时（未确认，第③步照走但如实记账）。
+    const bool rot_cmd = servo_set_deg(SERVO_ARM_ROTATE, ARM_CAL_ROT_DEG);
+    uint32_t rot_wait_ms = 0;
+    res.rot_ok = rot_cmd ? 1 : 0;
+    if (rot_cmd) {
+        const uint32_t t_rot = millis();
+        while (servo_busy(SERVO_ARM_ROTATE) && (millis() - t_rot) < ARM_CAL_ROT_WAIT_MS) {
+            delay(10);
+        }
+        rot_wait_ms = millis() - t_rot;
+        if (rot_wait_ms >= ARM_CAL_ROT_WAIT_MS) res.rot_ok = 2;
+    }
+    Serial.printf("[A] 完整校准 ②/④ 转臂舵机回 %.1f° %s（等待 %lums）\n",
+                  (double)ARM_CAL_ROT_DEG,
+                  res.rot_ok == 1 ? "已到位" : (res.rot_ok == 2 ? "等待超时" : "失败"),
+                  (unsigned long)rot_wait_ms);
+
+    // ③ 伸缩：伸长顶硬限位 → 命中即就地置零
+    cfg.hit_ma = ARM_CAL_HIT_MA_EXT;
+    cfg.max_travel_counts = ARM_CAL_EXT_MAX_TRAVEL;
+    cfg.timeout_ms = ARM_CAL_EXT_TIMEOUT_MS;
+    Serial.printf("[A] 完整校准 ③/④ 伸缩软接触回零（hit_ma=%u）\n",
+                  (unsigned)ARM_CAL_HIT_MA_EXT);
+    if (arm_soft_home(ARM_AXIS_EXTEND, &cfg, &r)) {
+        res.ext_hit = r.hit;
+        res.ext_reason = r.reason;
+    }
+
+    // ④ 编码器归零：软接触命中时已就地置零，这里显式复核一次（幂等、不产生运动）
+    if (res.lift_hit && arm_home(ARM_AXIS_LIFT))  res.zeroed |= 0x01;
+    if (res.ext_hit  && arm_home(ARM_AXIS_EXTEND)) res.zeroed |= 0x02;
+
+    s_calibrated = (res.lift_hit && res.ext_hit && res.zeroed == 0x03);
+    res.elapsed_ms = millis() - t0;
+    Serial.printf("[A] 完整校准%s：升降 hit=%u reason=%u / 舵机=%u / 伸缩 hit=%u reason=%u / zeroed=0x%X / %lums\n",
+                  s_calibrated ? "完成" : "未完成", (unsigned)res.lift_hit,
+                  (unsigned)res.lift_reason, (unsigned)res.rot_ok,
+                  (unsigned)res.ext_hit, (unsigned)res.ext_reason,
+                  (unsigned)res.zeroed, (unsigned long)res.elapsed_ms);
+    if (out) *out = res;
+    return true;
+}
+
+// 臂端转臂舵机唯一入口：未校准一律拒绝（见 arm.h）。校准本身走 arm_calibrate()
+// 内部的 servo_set_deg 直通——那是"第一个信号=校准回0"的落点。
+bool arm_rot_set_deg(float deg) {
+    if (!s_calibrated) {
+        Serial.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是 0x25 校准的回0");
+        return false;
+    }
+    return servo_set_deg(SERVO_ARM_ROTATE, deg);
+}
+
+// ② 唯一运动入口：四个语义动作（单位 mm），底层换算 + 软限位 + 限速。
+const char *arm_move_dir_name(arm_move_dir_t dir) {
+    switch (dir) {
+        case ARM_MOVE_UP:   return "上升";
+        case ARM_MOVE_DOWN: return "降低";
+        case ARM_MOVE_OUT:  return "伸长";
+        case ARM_MOVE_IN:   return "收回";
+        default:            return "?";
+    }
+}
+
+bool arm_move_mm(arm_move_dir_t dir, uint16_t mm) {
+    if (dir > ARM_MOVE_IN) return false;
+    if (mm == 0) return true;                      // 空动作：不报错
+    const arm_axis_t axis = (dir <= ARM_MOVE_DOWN) ? ARM_AXIS_LIFT : ARM_AXIS_EXTEND;
+    const bool toward_zero = (dir == ARM_MOVE_UP || dir == ARM_MOVE_OUT);
+    const float per_mm = (axis == ARM_AXIS_LIFT) ? ARM_LIFT_COUNTS_PER_MM
+                                                 : ARM_EXTEND_COUNTS_PER_MM;
+    const int32_t counts = (int32_t)((float)mm * per_mm + 0.5f);
+    const int32_t delta = toward_zero ? -counts : counts;   // 计数增大＝离开零点
+    Serial.printf("[A] %s %s %umm（%ld counts）\n", arm_axis_name(axis),
+                  arm_move_dir_name(dir), (unsigned)mm, (long)counts);
+    return arm_jog(axis, delta, ARM_MOVE_RPM);     // 内部做软限位预判（越限拒绝）
+}
+
+// ③ 只读
+bool arm_is_calibrated(void) { return s_calibrated; }
+
+float arm_get_pos_mm(arm_axis_t axis) {
+    if (axis < 0 || axis >= ARM_AXIS_COUNT) return 0.0f;
+    const float per_mm = (axis == ARM_AXIS_LIFT) ? ARM_LIFT_COUNTS_PER_MM
+                                                 : ARM_EXTEND_COUNTS_PER_MM;
+    return (float)arm_get_pos(axis) / per_mm;
+}
+

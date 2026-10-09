@@ -54,11 +54,14 @@
 //   因重力摆动 ⇒ **必须由人工先摆到安全位并有人看管**。这是"驱动到未知角度"与
 //   "松轴自由摆动"之间的取舍，当前选后者（因为前者已知会撞）。
 #ifndef SERVO_BOOT_EN_ARM_ROT
-#define SERVO_BOOT_EN_ARM_ROT 1       // 转臂：**上电驱动到 ARM_ROT_BOOT_DEG**（用户 2026-10-08 晚定案）
+#define SERVO_BOOT_EN_ARM_ROT 0       // 转臂：**上电不驱动**（用户 2026-10-09 定案，见下方说明）
 #endif
-// 【2026-10-08 晚用户定案】转臂与夹爪两路均置上电驱动、角度 0°。
-// 背景：两路舵机实物接线已对调（见 SERVO_PIN_* 宏），且用户要求先让臂伸出。
-// 注意：置 0° 是"命令角 0°"，不代表物理绝对角 0°；该路量程/零点仍待标定。
+// 【2026-10-09 用户定案】转臂那路改为**上电不驱动**：上电直写 0° 在"臂不在 0 位"
+// 时就是一次撞机（同一类事故已发生过一次）。**上电后该路舵机的第一个信号只能是
+// 臂模块完整校准（0x25 / arm_calibrate）的回 0 信号**；该路舵机因此归属臂模块，
+// 其它模块/上位机角度命令都走 arm_rot_set_deg（未校准时拒绝）。
+// 夹爪那路保持上电驱动到 SERVO_GRIPPER_OPEN_DEG（0°=张开，松爪防夹料硬拽）。
+// 注意：0° 是"命令角 0°"，不代表物理绝对角 0°；该路量程/零点仍待标定。
 #ifndef SERVO_BOOT_EN_MAST
 #define SERVO_BOOT_EN_MAST 1          // 雷达收放：**必须**1（外参只在确定位成立）
 #endif
@@ -68,10 +71,10 @@
 #ifndef SERVO_BOOT_EN_GRIPPER
 #define SERVO_BOOT_EN_GRIPPER 1       // 夹爪：上电到张开（0°=最松侧）
 #endif
-// 两路角度默认位均为 0°（ARM_ROT_BOOT_DEG / GRIPPER_BOOT_DEG 见下）。
+// 夹爪上电默认位 0°=张开；转臂上电不驱动（ARM_ROT_BOOT_DEG 仅作记录，见下）。
 
 #ifndef ARM_ROT_BOOT_DEG
-#define ARM_ROT_BOOT_DEG 0.0f         // 转臂上电位（仅 SERVO_BOOT_EN_ARM_ROT=1 时生效）
+#define ARM_ROT_BOOT_DEG 0.0f         // 转臂"上电位"记录值（当前开关=0，不生效；开回去前先读上面红线）
 #endif
 #ifndef TRAY_BOOT_DEG
 #define TRAY_BOOT_DEG 0.0f            // 转盘：默认 0°（槽位 1 的基准由 TRAY_SLOT*_DEG 定义）
@@ -184,11 +187,97 @@
 //   #5 升降 → 零点在【收拢极限＝上端定位块】（已实测定案）。
 //   #6 伸缩 → 零点在【伸长端机械限位】；缩回侧没有止挡 ⇒ 伸缩的"收拢位"
 //              是零点正向的一段距离，不等于零点。
+// ── 臂 mm 口径（2026-10-09 实机标定，单源；标定过程开过的原始通道已全部剔除）──
+// 对外只有两类语义：arm_calibrate() 完整校准；arm_move_mm() 上升/降低/伸长/收回 N mm。
+// 全行程实测（零点 → 另一端，0x36 编码器计数，65536/圈）：
+//   升降 #5：270063 counts ＝ 163mm（零点＝上端定位块，另一端＝最低点）
+//   伸缩 #6： 77046 counts ＝ 145mm（零点＝伸长端硬限位，另一端＝收拢到底）
+#ifndef ARM_LIFT_TRAVEL_COUNTS
+#define ARM_LIFT_TRAVEL_COUNTS 270063
+#endif
+#ifndef ARM_EXTEND_TRAVEL_COUNTS
+#define ARM_EXTEND_TRAVEL_COUNTS 77046
+#endif
+#ifndef ARM_LIFT_COUNTS_PER_MM
+#define ARM_LIFT_COUNTS_PER_MM 1656.8f
+#endif
+#ifndef ARM_EXTEND_COUNTS_PER_MM
+#define ARM_EXTEND_COUNTS_PER_MM 531.35f
+#endif
+#ifndef ARM_TRAVEL_MARGIN_COUNTS
+#define ARM_TRAVEL_MARGIN_COUNTS 1500   // 软限位余量（升降 ≈0.9mm；伸缩见 ARM_EXTEND_SAFE_MARGIN_COUNTS）
+#endif
+// 完整校准参数（软接触回零；数值来自 2026-10-09 实机标定，禁止臆改）
+// ⏱ 校准耗时＝从当前位姿走到零点的距离。判据节拍收到 1/4（命中滞后 ≈ poll_ms × win，
+//    远小于 8rpm 时代的 100×4ms）⇒ 顶住后的越程量更小。
+// ⛔ 转速上限由【自由行程电流必须明显低于顶住电流】决定，不由驱动能力决定：
+//    实测 30rpm 时升降从最低点上行，自由行程电流就冲到 2487mA（电机已饱和），
+//    而顶住是 2509~3211mA —— 两者重叠 ⇒ 判据在行程 10mm 处假命中、零点静默错位；
+//    伸缩 30rpm 同样（自由 561 vs 阈值 600，11.6mm 处假命中）。
+//    8rpm 时余量是够的（升降自由 ≤1076、顶住 2500+）⇒ 取 18rpm 折中，余量看 ma_peak。
+// ⚠ 阈值随转速重定过（见下 aux_ma 注释）。命中打印带"全程峰值 mA"（ma_peak）：
+//   峰值贴近阈值就说明该转速下还得再调，别硬跑。
+#ifndef ARM_CAL_RPM
+#define ARM_CAL_RPM 8                   // 实测上限：见上"转速上限"注释（30rpm 判据失效）
+#endif
+#ifndef ARM_CAL_POLL_MS
+#define ARM_CAL_POLL_MS 25
+#endif
+#ifndef ARM_CAL_STALL_EPS_COUNTS
+#define ARM_CAL_STALL_EPS_COUNTS 50
+#endif
+#ifndef ARM_CAL_STALL_WIN
+#define ARM_CAL_STALL_WIN 3
+#endif
+// ═══ 软件电流阈值的使用范围（红线）═══════════════════════════════════
+// ① 校准流程（arm_soft_home / arm_calibrate）**全程**使用软件电流阈值：
+//    从软接触第一拍采样起就判，直到命中——这是设计，不是缺陷。
+// ② **校准之外一律不得引入软件电流阈值**：正常运动/序列/保护都不许用电流去判
+//    "堵没堵"。保护由电机自身承担（X42S 内部 stall_rpm/stall_current_ma/
+//    stall_time_ms/overcurrent_ma 始终生效），固件只读它的状态位
+//    （0x08 堵转保护 / 0x80 过流过温）。
+// ③ 两条线各自独立：校准阈值 ≠ 电机保护参数，不许互相顶替、不许共用一个数。
+//
+// 判据阈值：软接触循环从第一次采样起就在判，所以它要同时满足两件事：
+//   ① 行程中不许被负载电流擦过（否则把"途中负载"当"顶住"⇒ 零点静默错位）；
+//   ② 顶住时必须稳定判到。
+//   用户 2026-10-09 定案口径：阈值 = 行程峰值 + 500mA 余量；与顶住值必须拉开差距。
+//   升降 2000（行程峰值按 ~1500 计）。
+//   ⛔ 不要用"把不同起点/方向/转速下的电流放在一起比大小"的办法定这个数
+//     （2026-10-09 这样做过一次，推导已作废）。
+// 升降阈值 1850：用户 2026-10-09 现场观察"接触时仍会滑两个齿"⇒ 下调阈值让判据更早
+// 抓到接触、减少滑齿量。代价已知并接受：实测行程峰值 1992mA 高于此值，行程中存在被
+// 误判成"顶住"的风险（试这一版的目的是看接触端滑齿是否变少，先不动伸缩）。
+#ifndef ARM_CAL_HIT_MA_LIFT
+#define ARM_CAL_HIT_MA_LIFT 1850
+#endif
+#ifndef ARM_CAL_HIT_MA_EXT
+#define ARM_CAL_HIT_MA_EXT 600
+#endif
+#ifndef ARM_CAL_LIFT_MAX_TRAVEL
+#define ARM_CAL_LIFT_MAX_TRAVEL 300000  // 行程硬上限（判据没命中时的兜底，防磨齿条）
+#endif
+#ifndef ARM_CAL_EXT_MAX_TRAVEL
+#define ARM_CAL_EXT_MAX_TRAVEL 90000
+#endif
+#ifndef ARM_CAL_LIFT_TIMEOUT_MS
+#define ARM_CAL_LIFT_TIMEOUT_MS 45000
+#endif
+#ifndef ARM_CAL_EXT_TIMEOUT_MS
+#define ARM_CAL_EXT_TIMEOUT_MS 25000
+#endif
+#ifndef ARM_CAL_ROT_DEG
+#define ARM_CAL_ROT_DEG 0.0f            // 校准序第二步：臂端转臂舵机回 0°
+#endif
+#ifndef ARM_CAL_ROT_WAIT_MS
+#define ARM_CAL_ROT_WAIT_MS 5000        // 等该路舵机【物理到位】的上限（超时按未确认到位记账）
+#endif
+
 #ifndef ARM_LIFT_MIN_PULSES
-#define ARM_LIFT_MIN_PULSES -300000
+#define ARM_LIFT_MIN_PULSES 0            // 0 以下＝再往收拢端定位块里顶
 #endif
 #ifndef ARM_LIFT_MAX_PULSES
-#define ARM_LIFT_MAX_PULSES 300000
+#define ARM_LIFT_MAX_PULSES (ARM_LIFT_TRAVEL_COUNTS - ARM_TRAVEL_MARGIN_COUNTS)
 #endif
 // #6 伸缩：零点就在伸长端限位上 ⇒ MIN 必须是 0（0 以下＝再往挡块里顶）。
 // MAX 是缩回行程（占位，未标定；真值由 B04 一次带行程硬上限的收口行程测得）。
@@ -199,8 +288,16 @@
 #ifndef ARM_EXTEND_MIN_PULSES
 #define ARM_EXTEND_MIN_PULSES 0
 #endif
+// 伸缩缩回端安全限位余量：**在标定的缩回极限（ARM_EXTEND_TRAVEL_COUNTS）基础上再往里收 20mm**
+// （用户 2026-10-09 定案：缩回侧没有机械挡块，全靠软限位兜住，2.8mm 的通用余量不够）。
+// 531.35 counts/mm × 20mm = 10627 counts ⇒ 上限 = 77046 − 10627 = 66419 counts（≈125.02mm）。
+// ⚠ 这与 ARM_TRAVEL_MARGIN_COUNTS(1500) 是两个不同口径：那是"防顶挡块的通用余量"，
+//   这是"缩回端独立的安全行程上限"（缩回端无挡块，所以余量按用户要求单独给足）。
+#ifndef ARM_EXTEND_SAFE_MARGIN_COUNTS
+#define ARM_EXTEND_SAFE_MARGIN_COUNTS 10627
+#endif
 #ifndef ARM_EXTEND_MAX_PULSES
-#define ARM_EXTEND_MAX_PULSES 400000
+#define ARM_EXTEND_MAX_PULSES (ARM_EXTEND_TRAVEL_COUNTS - ARM_EXTEND_SAFE_MARGIN_COUNTS)
 #endif
 
 // ── 取放序列关键位（**编码器计数**，65536/圈；占位值，待实机标定）──────
@@ -241,7 +338,7 @@
 #define ARM_LIFT_STACK_STEP_PULSES -25000 // 码垛每加一层的高度增量（可负）
 #endif
 // ⛔ 零点余量红线（两轴同）：零点就顶在机械限位上，停在零点＝持续堵转保持
-//    （升降实测 1692~1860mA；退开 15000 counts 后 85mA）。收拢/待机位必须是正值余量。
+//    （升降 1692~1860mA；伸缩顶住停置 1141mA，10-09 实测）。收拢/待机位必须是正值余量。
 // ⛔ 下面 PICK/PLACE 的注释写"伸出…"，但在"零点＝伸长端限位"口径下正值＝缩回，
 //    注释与数值都必须在 B04/B06 标定后重取。在此之前臂不得进入自动序列。
 #ifndef ARM_EXTEND_HOME_PULSES

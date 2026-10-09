@@ -46,15 +46,12 @@ CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
 CMD_SERVO_SET = 0x21
 CMD_SERVO_US = 0x2A    # 脉宽直控（舵机量程标定；绕过脉宽↔角度映射）
-CMD_ARM_JOG = 0x26     # 相对点动（标定通道；不依赖软件侧绝对坐标）
-CMD_ARM_POS = 0x27     # 只读遥测：电机位置/到位/故障
-CMD_ARM_SOFT_HOME = 0x2B  # 软接触回零（速度模式唯一用途；同步阻塞、会顶硬限位）
-CMD_ARM_TELEM = 0x2C      # 只读遥测：实时转速 + 相电流（标定堵转阈值）
-CMD_ARM_CALIB_ABORT = 0x2D # 校准专用中止：**只停该轴**（≠0x02 全机急停）
+CMD_ARM_CALIBRATE = 0x25  # 唯一校准入口：升降回零→转臂舵机0→伸缩回零→双轴编码器归零
+CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 N mm（底层换算+软限位）
+CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
 
-RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_i32][target_i32] 大端
-RPT_SOFT_HOME = 0x2E   # 上行：0xFE 0x2E [axis][hit|reason<<1][pos_i32][ma_u16][elapsed_u24]
-RPT_ARM_TELEM = 0x2F   # 上行：0xFE 0x2F [axis][ok][rpm][ma][rsv]
+RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
+RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -159,30 +156,6 @@ def pack_servo_us(servo_id, us):
     return struct.pack(">BBBH", STREAM, CMD_SERVO_US, sid, us)
 
 
-def pack_arm_jog(axis, delta, rpm):
-    """0x26 ARM_JOG：相对点动。
-
-    为什么标定要用相对模式：0x22/arm_move 是【绝对】位置模式，要求先知道电机内部坐标；
-    若软件侧尚未回读位置就发绝对目标，轴可能反向猛冲。相对点动无此依赖。
-    axis: 0=升降(#5) 1=伸缩(#6)；delta: 编码器计数（正负决定方向，符号待实机标定）；
-    rpm: 转速。
-
-    ⚠ **不做领域校验**：轴号合法性、rpm 上限、软限位全在固件（arm_jog 会拒绝并
-    经 /rawlog 的 [A!] 行说明原因）。桥只保证能装进帧字段。
-    """
-    axis = int(axis)
-    delta = int(delta)
-    rpm = int(rpm)
-    if not 0 <= axis <= 255:
-        raise ValueError("axis 超出 1 字节（0~255）")
-    if not -2147483648 <= delta <= 2147483647:
-        raise ValueError("delta 超出 i32 可表示范围")
-    if not 0 <= rpm <= 65535:
-        raise ValueError("rpm 超出 u16 可表示范围")
-    # payload = FE 26 axis delta_i32 rpm_u16 = 9 字节（与固件 case 0x26 的 len==9 对齐）
-    return struct.pack(">BBBiH", STREAM, CMD_ARM_JOG, axis, delta, rpm)
-
-
 def pack_arm_pos(axis):
     """0x27 ARM_POS：请求单轴位置/状态遥测（应答 0x28）。
 
@@ -194,60 +167,25 @@ def pack_arm_pos(axis):
     return struct.pack(">BBB", STREAM, CMD_ARM_POS, axis)
 
 
-def pack_arm_telem(axis):
-    """0x2C ARM_TELEM：只读实时转速+相电流（标定堵转阈值用）。"""
-    axis = int(axis)
-    if not 0 <= axis <= 255:
-        raise ValueError("axis 超出 1 字节（0~255）")
-    return struct.pack(">BBB", STREAM, CMD_ARM_TELEM, axis)
+
+def pack_arm_move_mm(dir_id, mm):
+    """0x26 ARM_MOVE_MM [dir][mm_u16]：臂唯一运动入口（0=上升 1=降低 2=伸长 3=收回）。"""
+    dir_id = int(dir_id)
+    mm = int(mm)
+    if not 0 <= dir_id <= 3:
+        raise ValueError("dir 需 0..3（上升/降低/伸长/收回）")
+    if not 0 <= mm <= 65535:
+        raise ValueError("mm 需 0..65535")
+    return struct.pack(">BBBH", STREAM, CMD_ARM_MOVE_MM, dir_id, mm)
 
 
-def pack_arm_soft_home(axis, rpm, poll_ms, stall_eps_counts, stall_win,
-                       aux_ma, max_travel_counts, timeout_ms, direction):
-    """0x2B ARM_SOFT_HOME：软接触回零（速度模式唯一用途）。
+def pack_arm_calibrate():
+    """0x25 ARM_CALIBRATE：完整校准（升降回零→转臂舵机回0→伸缩回零→双轴编码器归零）。
 
-    ⚠ 同步阻塞、会真顶住机械硬限位。调用方须确保现场安全、有人看管。
-    参数必须来自实机标定基线（先 POST /arm_telem 读空载转速/电流），禁止臆填。
-
-    判据（实测定案，见 arm.h）：
-      aux_ma > 0 → **电流为主**：连续 stall_win 次相电流 > aux_ma 即命中（不看位置）。
-        为什么不用位置：本机构顶到上端后传动打滑/跳齿，编码器照转（实测顶死后仍推进
-        5932 counts）⇒ 位置判据等不到"停滞"，只会超时磨齿。
-        实测电流：静止 ~380mA、行程/上升负载 478~1076mA、顶住 **2567mA** ⇒ 建议 1600~2000。
-      aux_ma = 0 → 退回位置停滞判据（连续 stall_win 次 |Δpos| <= stall_eps_counts）。
-    poll_ms：位置采样节拍；必须显著小于电机心跳保护时间（固件 ARM_HEARTBEAT_MS=2000，
-      采样时的位置回读同时充当喂狗），固件侧上限 1000ms。
-
-    ⚠ 不做领域校验（固件 arm_soft_home 会拒绝非法参数并打印原因）。
-    协议只保证装得进帧字段。
+    无参数：判据/阈值/行程硬上限全在固件 config/manip.h，由 arm 模块内部取用。
+    ⚠ 固件侧同步阻塞（最长 ~90s），桥侧超时必须给足（params.ARM_CALIB_TIMEOUT_S）。
     """
-    axis = int(axis)
-    # payload = FE 2B axis(1) rpm(2) poll(2) eps(4) win(1) aux(2) travel(4) timeout(4) dir(1) = 23
-    # 与固件 case 0x2B 的 len==23 对齐（含 FE）。
-    # 字段：STREAM(B) CMD(B) axis(B) rpm(H) poll(H) eps(i) win(B) aux(H) travel(i) timeout(I) dir(B)
-    frame = struct.pack(">BBbHHibHiIB", STREAM, CMD_ARM_SOFT_HOME, axis,
-                        int(rpm), int(poll_ms), int(stall_eps_counts),
-                        int(stall_win), int(aux_ma), int(max_travel_counts),
-                        int(timeout_ms), int(direction) & 0xFF)
-    # 结构性自检（不是领域校验，不复制固件语义）：payload 长度必须与固件
-    # case 0x2B 的 len==23 一致。曾因注释算错（把 19 记成 18）导致"桥发的帧
-    # 固件永远 reject"，而两边都不报错——这种静默错位必须在这里挡死。
-    if len(frame) != 23:
-        raise ValueError("0x2B payload 应为 23 字节，实为 %d（协议错位）" % len(frame))
-    return frame
-
-
-def pack_arm_calib_abort(axis):
-    """0x2D ARM_CALIB_ABORT [axis]：校准专用中止，**只停该轴**。
-
-    ⛔ 与 0x02 STOP（全机急停：停轮+停臂+冻结取放序列）严格区分。
-    一次"只想停这根轴"的校准中止不该外溢成整车动作——校准语义自包含在 arm 内。
-    """
-    axis = int(axis)
-    if not 0 <= axis <= 255:
-        raise ValueError("axis 超出 1 字节（0~255）")
-    return struct.pack(">BBB", STREAM, CMD_ARM_CALIB_ABORT, axis)
-
+    return struct.pack(">BB", STREAM, CMD_ARM_CALIBRATE)
 
 def pack_servo_set(servo_id, angle_deg):
     """0x21 SERVO_SET：舵机直控（0.1°，调试通道）。
@@ -298,7 +236,7 @@ def split_reports_ex(buf):
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_SOFT_HOME, RPT_ARM_TELEM)]
+                      RPT_ARM_CALIB)]
     while True:
         i = -1
         for tag in tags:
@@ -328,32 +266,25 @@ def split_reports(buf):
 def parse_report(frame):
     """解析 15 字节上报帧 → dict。"""
     cmd = frame[3]
-    if cmd == RPT_SOFT_HOME:
-        # payload(13) = FE 2E axis [hit|reason<<1] pos_i32 ma_u16 elapsed_u24
-        axis = frame[4]
-        hr = frame[5]
-        pos = struct.unpack(">i", frame[6:10])[0]
-        ma = struct.unpack(">H", frame[10:12])[0]
-        elapsed = (frame[12] << 16) | (frame[13] << 8) | frame[14]
-        return {"kind": "soft_home", "axis": axis, "hit": bool(hr & 1),
-                "reason": (hr >> 1) & 0x07, "pos": pos, "ma": ma,
-                "elapsed_ms": elapsed}
-    if cmd == RPT_ARM_TELEM:
-        # payload(13) = FE 2F axis ok rpm_u16 ma_u16 ...
-        axis = frame[4]
-        ok = bool(frame[5])
-        rpm = struct.unpack(">H", frame[6:8])[0]
-        ma = struct.unpack(">H", frame[8:10])[0]
-        return {"kind": "arm_telem", "axis": axis, "ok": ok, "rpm": rpm, "ma": ma}
+    if cmd == RPT_ARM_CALIB:
+        # payload(13) = FE 30 flags lift_reason ext_reason lift_pos_i32 ext_pos_i32
+        flags = frame[4]
+        return {"kind": "arm_calib", "executed": bool(flags & 1),
+                "lift_hit": bool(flags & 2), "rot_ok": bool(flags & 4),
+                "ext_hit": bool(flags & 8), "zeroed": bool(flags & 16),
+                "lift_reason": frame[5], "ext_reason": frame[6],
+                "lift_pos": struct.unpack(">i", frame[7:11])[0],
+                "ext_pos": struct.unpack(">i", frame[11:15])[0]}
     if cmd == RPT_ARM_POS:
-        # payload(13) = FE 28 axis flags pos_i32 target_i32 rsv
+        # payload(13) = FE 28 axis flags pos_mm_x100_i32 pos_counts_i32 rsv
         axis = frame[4]
         flags = frame[5]
-        pos = struct.unpack(">i", frame[6:10])[0]
-        target = struct.unpack(">i", frame[10:14])[0]
+        mm100 = struct.unpack(">i", frame[6:10])[0]
+        pos = struct.unpack(">i", frame[10:14])[0]
         return {"kind": "arm_pos", "axis": axis, "flags": flags,
                 "present": bool(flags & 1), "busy": bool(flags & 2),
-                "failed": bool(flags & 4), "pos": pos, "target": target}
+                "failed": bool(flags & 4), "calibrated": bool(flags & 8),
+                "pos_mm": mm100 / 100.0, "pos": pos}
     if cmd == RPT_STATUS:
         x, y = struct.unpack(">ii", frame[4:12])
         yaw_c = struct.unpack(">h", frame[12:14])[0]

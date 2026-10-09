@@ -229,7 +229,12 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // 组合动作（取放序列）由 manip 模块以同一驱动编排。
         if (len == 5 && d[2] < SERVO_COUNT) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
-            link_ack(servo_set_deg((servo_id_t)d[2], deg) ? 1 : 0);
+            // 转臂（id 0）归属臂模块：未校准前拒绝任何角度信号（上电后该路舵机的
+            // 第一个信号必须是 0x25 校准的回 0）。量程标定仍走 0x2A 脉宽直控。
+            const bool ok = (d[2] == SERVO_ARM_ROTATE)
+                            ? arm_rot_set_deg(deg)
+                            : servo_set_deg((servo_id_t)d[2], deg);
+            link_ack(ok ? 1 : 0);
         } else link_ack(0);
         break;
 
@@ -251,18 +256,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
-    case 0x22: // ARM_MOVE [z_i32][ext_i32][rot_ddeg_i16] —— 臂半自动直控（调试/标定）
-        // 三参数直发：抬臂/伸缩走位置模式绝对脉冲，转臂走舵机（0.1°）。
-        if (len == 12 && exec_manip_allowed()) {
-            const int32_t z = link_read_i32(&d[2]);
-            const int32_t ext = link_read_i32(&d[6]);
-            const float rot = (float)link_read_i16(&d[10]) / 10.0f;
-            bool ok = arm_move(ARM_AXIS_LIFT, z, ARM_MOVE_RPM);
-            ok &= arm_move(ARM_AXIS_EXTEND, ext, ARM_MOVE_RPM);
-            ok &= servo_set_deg(SERVO_ARM_ROTATE, rot);
-            link_ack(ok ? 1 : 0);
-        } else link_ack(0);
-        break;
+    // （0x22 ARM_MOVE 原始"绝对点数+角度"直控已剔除：臂的运动入口收敛为 0x26 mm 动作，
+    //   目标点数由臂模块内部按标定比换算，上位机不再接触计数与方向符号。）
 
     case 0x23: // TRAY_SET [slot] —— 物料盘到槽位（1..3）
         if (len == 3 && exec_manip_allowed()) {
@@ -287,119 +282,85 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
-    // ── 标定通道（docs/机械臂标定清单.md）：只读遥测 + 相对点动 ──────────
-    // 为什么单开一段而不是复用 0x22：0x22 走绝对位置模式，标定第一步必须先读到
-    // 电机当前坐标（否则绝对目标会让轴反向猛冲）；相对点动不依赖软件侧坐标。
-    case 0x26: // ARM_JOG [axis][delta_i32][rpm_u16] —— 相对点动（axis 0=升降 1=伸缩）
-        // payload = FE 26 axis delta(4) rpm(2) = 9 字节（对照 0x22 的 len==12 同算法）
-        if (len == 9 && exec_manip_allowed()) {
-            const uint8_t axis = d[2];
-            const int32_t delta = link_read_i32(&d[3]);
-            const uint16_t rpm = link_read_u16(&d[7]);
-            const bool ok = (axis < ARM_AXIS_COUNT)
-                            && arm_jog((arm_axis_t)axis, delta, rpm ? rpm : ARM_HOME_RPM);
+    // 0x26 ARM_MOVE_MM [dir][mm_u16] —— 臂唯一运动入口：上升/降低/伸长/收回 N mm
+    //   payload = FE 26 dir(1) mm(2) = 5 字节；dir 0=上升 1=降低 2=伸长 3=收回
+    //   底层（arm_move_mm）自己完成 mm→编码器计数（标定比）、相对位置模式、软限位
+    //   预判（越限拒绝并打印）；上位机不接触计数/转速/方向符号。
+    // ⚠ len 是【含 FE 与 cmd 在内的 payload 长度】：0x21 的 [id][i16] 也是 5，
+    //   写成 4 会让每条命令在此静默 NAK（2026-10-09 实测踩过）。
+    case 0x26:
+        if (len == 5 && exec_manip_allowed()) {
+            const uint8_t dir = d[2];
+            const uint16_t mm = link_read_u16(&d[3]);
+            const bool ok = (dir < 4) && arm_move_mm((arm_move_dir_t)dir, mm);
             link_ack(ok ? 1 : 0);
         } else link_ack(0);
         break;
 
-    case 0x27: // ARM_POS [axis] —— 只读遥测（pos/target/busy/fail/present）
-        // 标定必须能读到真实位置；0x36 位置应答在事件层被静默（防打印风暴），
-        // 故单开一条查询命令把 arm 侧跟踪值上报给上位机。
-        //
-        // 应答必须是【13 字节 payload】（与 0x05/0x09/0x0B 等上报同规格），
-        // 因为桥的 split_reports_ex 只认 "AA 0D FE <cmd>" 的 15 字节定长帧；
-        // 帧长不符会被当垃圾日志丢掉（本轮实测教训）。
-        //   0xAA 0x0D 0xFE 0x28 [axis][flags][pos_i32][target_i32][rsv]
+    case 0x27: // ARM_POS [axis] —— 只读回读（位移 mm×100 + 编码器计数 + 状态位）
+        // 0x36 位置应答在事件层被静默（防打印风暴），故开一条查询命令回读臂侧跟踪值。
+        // 应答必须是【13 字节 payload】（桥 split_reports_ex 只认 "AA 0D FE <cmd>" 的
+        // 15 字节定长帧；帧长不符会被当垃圾日志丢掉）：
+        //   0xAA 0x0D 0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
+        //   flags bit0=在线 bit1=运动中 bit2=故障 bit3=已校准
         if (len == 3 && d[2] < ARM_AXIS_COUNT) {
             const arm_axis_t ax = (arm_axis_t)d[2];
             const int32_t pos = arm_get_pos(ax);
-            const int32_t tgt = arm_get_target(ax);
+            const float mm = arm_get_pos_mm(ax);
+            const int32_t mm100 = (int32_t)(mm * 100.0f + (mm >= 0.0f ? 0.5f : -0.5f));
             uint8_t out[13];
             out[0] = 0xFE; out[1] = 0x28;
             out[2] = d[2];
             out[3] = (uint8_t)((arm_axis_present(ax) ? 1 : 0) |
                                (arm_axis_busy(ax) ? 2 : 0) |
-                               (arm_axis_failed(ax) ? 4 : 0));
-            out[4] = (uint8_t)(pos >> 24); out[5] = (uint8_t)(pos >> 16);
-            out[6] = (uint8_t)(pos >> 8);  out[7] = (uint8_t)pos;
-            out[8] = (uint8_t)(tgt >> 24); out[9] = (uint8_t)(tgt >> 16);
-            out[10] = (uint8_t)(tgt >> 8); out[11] = (uint8_t)tgt;
+                               (arm_axis_failed(ax) ? 4 : 0) |
+                               (arm_is_calibrated() ? 8 : 0));
+            out[4] = (uint8_t)(mm100 >> 24); out[5] = (uint8_t)(mm100 >> 16);
+            out[6] = (uint8_t)(mm100 >> 8);  out[7] = (uint8_t)mm100;
+            out[8] = (uint8_t)(pos >> 24); out[9] = (uint8_t)(pos >> 16);
+            out[10] = (uint8_t)(pos >> 8); out[11] = (uint8_t)pos;
             out[12] = 0;   // 保留
             link_tx_usb(out, sizeof out);
             link_ack(1);
         } else link_ack(0);
         break;
 
-    // ── 软接触回零（速度模式唯一用途；语义完整收敛在 arm 内）──────────────
-    // 0x2B ARM_SOFT_HOME [axis][rpm_u16][poll_ms_u16][eps_i32][win_u8][aux_ma_u16]
-    //                    [max_travel_i32][timeout_ms_u32][dir_u8]
-    //   payload = FE 2B axis(1) rpm(2) poll(2) eps(4) win(1) aux(2) travel(4) timeout(4) dir(1)
-    //             = 23
-    // main.cpp 只做"解帧 + 转发 + 组结果帧"，判据/中止/置零全在 arm_soft_home 内。
-    // 判据 = 电流为主（aux_ma>0）／位置停滞回退（aux_ma=0），实测依据见 arm.h。
-    // ⚠ 同步阻塞、会真顶住机械硬限位：调用方须确保现场安全、有人看管。
-    // 中止：走 arm_calib_abort（只停本轴），**不要用 0x02 全机急停**。
-    case 0x2B: {
-        if (len == 23 && exec_manip_allowed()) {
-            const uint8_t axis = d[2];
-            if (axis >= ARM_AXIS_COUNT) { link_ack(0); break; }
-            arm_soft_home_cfg_t cfg;
-            cfg.rpm              = link_read_u16(&d[3]);
-            cfg.poll_ms          = link_read_u16(&d[5]);
-            cfg.stall_eps_counts = link_read_i32(&d[7]);
-            cfg.stall_win        = d[11];
-            cfg.aux_ma           = link_read_u16(&d[12]);
-            cfg.max_travel_counts = link_read_i32(&d[14]);
-            cfg.timeout_ms       = (uint32_t)link_read_i32(&d[18]);
-            cfg.direction        = d[22];
-            arm_soft_home_result_t res;
-            const bool executed = arm_soft_home((arm_axis_t)axis, &cfg, &res);
-            // 结果帧 0x2E（13 字节 payload，桥 split_reports_ex 才认得）：
-            //   FE 2E [axis][hit|reason<<1][pos_i32][ma_u16][elapsed_u32]
+    // ── 完整臂校准（唯一校准入口；语义全部收敛在 arm 内）──────────────────
+    // 0x25 ARM_CALIBRATE（无参数）：升降软接触回零 → 转臂舵机回 0 → 伸缩软接触回零
+    //   → 两轴编码器归零；完成后两轴停在各自零点（不回待机位）。
+    // 标定参数（电流阈值/转速/行程硬上限/超时）全部在 config/manip.h，由 arm 内部取用；
+    // 上位机只发这一条命令，不再传任何原始参数。
+    // ⚠ 同步阻塞（最长 ~90s），期间 loop 不转；运行中兜底＝arm 内的行程硬上限 + 超时。
+    // 结果帧 0x30（13 字节 payload）：
+    //   FE 30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
+    //   flags bit0=已执行 bit1=升降命中 bit2=舵机OK bit3=伸缩命中 bit4=双轴已归零
+    case 0x25: {
+        if (len == 2 && exec_manip_allowed()) {
+            arm_calib_result_t res;
+            const bool executed = arm_calibrate(&res);
             uint8_t out[13];
-            out[0] = 0xFE; out[1] = 0x2E;
-            out[2] = axis;
-            out[3] = (uint8_t)((res.hit ? 1 : 0) | ((res.reason & 0x07) << 1));
-            const int32_t p = res.last_pos;
-            out[4] = (uint8_t)(p >> 24); out[5] = (uint8_t)(p >> 16);
-            out[6] = (uint8_t)(p >> 8);  out[7] = (uint8_t)p;
-            out[8] = (uint8_t)(res.last_ma >> 8); out[9] = (uint8_t)res.last_ma;
-            const uint32_t e = res.elapsed_ms;
-            out[10] = (uint8_t)(e >> 16); out[11] = (uint8_t)(e >> 8); out[12] = (uint8_t)e;
+            out[0] = 0xFE; out[1] = 0x30;
+            out[2] = (uint8_t)((executed ? 1 : 0) |
+                               (res.lift_hit ? 2 : 0) |
+                               (res.rot_ok ? 4 : 0) |
+                               (res.ext_hit ? 8 : 0) |
+                               (res.zeroed == 0x03 ? 16 : 0));
+            out[3] = res.lift_reason;
+            out[4] = res.ext_reason;
+            const int32_t lp = arm_get_pos(ARM_AXIS_LIFT);
+            const int32_t ep = arm_get_pos(ARM_AXIS_EXTEND);
+            out[5] = (uint8_t)(lp >> 24); out[6] = (uint8_t)(lp >> 16);
+            out[7] = (uint8_t)(lp >> 8);  out[8] = (uint8_t)lp;
+            out[9] = (uint8_t)(ep >> 24); out[10] = (uint8_t)(ep >> 16);
+            out[11] = (uint8_t)(ep >> 8); out[12] = (uint8_t)ep;
             link_tx_usb(out, sizeof out);
-            // ACK 只表达"命令已执行/受理"：未命中（reason=7 超程等）也是执行结果，
-            // 由 0x2E 的 hit/reason 表达，不按 NAK 上报（2026-10-09 修）。
             link_ack(executed ? 1 : 0);
         } else link_ack(0);
         break;
     }
 
-    // 0x2D ARM_CALIB_ABORT [axis] —— 校准专用中止：**只停该轴**
-    // 与 0x02 全机急停严格区分：不停轮、不冻结取放序列、不动互锁。
-    case 0x2D:
-        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
-            link_ack(arm_calib_abort((arm_axis_t)d[2]) ? 1 : 0);
-        } else link_ack(0);
-        break;
-
-    // 0x2C ARM_TELEM [axis] —— 只读：实时转速 + 相电流（标定堵转阈值用）
-    //   应答 0x2F：0xAA 0x0D 0xFE 0x2F [axis][ok][rpm_u16][ma_u16][rsv...]
-    case 0x2C:
-        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
-            const arm_axis_t ax = (arm_axis_t)d[2];
-            uint16_t rpm = 0, ma = 0;
-            const bool ok = arm_read_telem(ax, &rpm, &ma);
-            uint8_t out[13];
-            out[0] = 0xFE; out[1] = 0x2F;
-            out[2] = d[2];
-            out[3] = ok ? 1 : 0;
-            out[4] = (uint8_t)(rpm >> 8); out[5] = (uint8_t)rpm;
-            out[6] = (uint8_t)(ma >> 8);  out[7] = (uint8_t)ma;
-            for (int i = 8; i < 13; i++) out[i] = 0;
-            link_tx_usb(out, sizeof out);
-            link_ack(1);
-        } else link_ack(0);
-        break;
+    // （0x2B 原始软接触参数 / 0x2C 实时遥测 / 0x2D 校准中止 三条标定期通道已剔除：
+    //   软接触判据、遥测读取与置零全部下沉进 arm_calibrate()，对外只剩 0x25。）
 
     case 0x10: { // RAW_TO_ADDR [addr][data...]
         const uint8_t can_len = len >= 3 ? len - 3 : 0;

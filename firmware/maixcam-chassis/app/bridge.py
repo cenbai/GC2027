@@ -65,9 +65,8 @@ class Bridge:
         self.radar = None
         self._radar_batch = []
         self._radar_batch_seq = 0      # 只在 0x2D 收尾时 +1（完整批次计数）
-        self.arm_pos = None      # 标定遥测（固件 0x28 回读）；None=尚未查询过
-        self.soft_home = None    # 软接触回零结果（固件 0x2E）
-        self.arm_telem = None    # 转速/相电流遥测（固件 0x2F）
+        self.arm_pos = None      # 臂轴回读（固件 0x28：位移 mm + 编码器计数）；None=尚未查询过
+        self.arm_calib = None    # 完整校准结果（固件 0x30；/arm_calibrate 后即得）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -280,15 +279,14 @@ class Bridge:
         with self._lock:
             self.link["frames"] += 1
             self.link["last_frame_ts"] = now
-            if r["kind"] == "soft_home":
-                self.soft_home = dict(r); self.soft_home["at"] = now
-            elif r["kind"] == "arm_telem":
-                self.arm_telem = dict(r); self.arm_telem["at"] = now
+            if r["kind"] == "arm_calib":
+                self.arm_calib = dict(r); self.arm_calib["at"] = now
             elif r["kind"] == "arm_pos":
-                # 标定遥测（0x28）：轴位置/到位/故障。供 /arm_pos 查询。
+                # 臂轴回读（0x28）：位移 mm + 编码器计数 + 在线/运动/故障/已校准。
                 self.arm_pos = {"axis": r["axis"], "present": r["present"],
                                 "busy": r["busy"], "failed": r["failed"],
-                                "pos": r["pos"], "target": r["target"],
+                                "calibrated": r["calibrated"],
+                                "pos": r["pos"], "pos_mm": r["pos_mm"],
                                 "at": now}
             elif r["kind"] == "status":
                 self.status.update(x=r["x"], y=r["y"], heading_deg=r["yaw_deg"],
@@ -340,6 +338,7 @@ class Bridge:
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
                 self.arm_pos = None                 # 复位后臂位置跟踪作废（电机坐标保持性见标定项 B08）
+                self.arm_calib = None               # 复位后零点失效（X42S 无掉电记录）⇒ 校准结果作废
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -436,8 +435,7 @@ class Bridge:
                          "obstacle_count": self.radar.get("obstacle_count", 0),
                          "truncated": self.radar.get("truncated")}
             arm_pos = dict(self.arm_pos) if self.arm_pos else None
-            soft_home = dict(self.soft_home) if self.soft_home else None
-            arm_telem = dict(self.arm_telem) if self.arm_telem else None
+            arm_calib = dict(self.arm_calib) if self.arm_calib else None
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -457,9 +455,8 @@ class Bridge:
         snap["last_arrived"] = arrived
         snap["gyro_scale"] = gyro
         snap["radar"] = radar
-        snap["arm_pos"] = arm_pos      # 标定遥测（/arm_pos 或 /status 即得）
-        snap["soft_home"] = soft_home  # 软接触回零结果（/arm_soft_home）
-        snap["arm_telem"] = arm_telem  # 转速/相电流（/arm_telem）
+        snap["arm_pos"] = arm_pos      # 臂轴回读（/arm_pos 或 /status 即得）
+        snap["arm_calib"] = arm_calib  # 完整校准结果（/arm_calibrate）
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

@@ -170,7 +170,7 @@ bool manip_start(uint8_t action, uint8_t param) {
 // 臂离线时跳过臂动作（arm_move 自身也会拒绝并打印）。
 static void recover_safe(void) {
     servo_set_deg(SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);   // 松爪防夹料硬拽
-    servo_set_deg(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG);      // 转回安全角
+    arm_rot_set_deg(ARM_ROT_HOME_DEG);                      // 转回安全角（未校准则被拒）
     if (arm_is_present()) {
         arm_move(ARM_AXIS_EXTEND, ARM_EXTEND_HOME_PULSES, ARM_HOME_RPM);
         arm_move(ARM_AXIS_LIFT, ARM_LIFT_STOW_PULSES, ARM_HOME_RPM);
@@ -194,7 +194,11 @@ static void fail_sequence(uint8_t result) {
 static void issue_step(const manip_step_t *st) {
     switch ((manip_step_type_t)st->type) {
     case MANIP_STEP_SERVO:
-        if (!servo_set_deg((servo_id_t)st->servo, st->angle_deg)) {
+        // 臂端转臂舵机归属臂模块：必须走 arm_rot_set_deg（未校准一律拒绝，
+        // 保证上电后该路舵机的第一个信号只能是 0x25 校准的回 0 信号）。
+        if (!(st->servo == SERVO_ARM_ROTATE
+              ? arm_rot_set_deg(st->angle_deg)
+              : servo_set_deg((servo_id_t)st->servo, st->angle_deg))) {
             s_step_fail = MANIP_RES_INTERNAL;
         }
         break;
