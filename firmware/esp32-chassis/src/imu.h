@@ -55,3 +55,10 @@ bool imu_calibrate_gyro(void);
 // 超界参数被逐项忽略（保持原值），不会把标度打成离谱值。
 void imu_set_gyro_scale(float cw, float ccw, float coarse);
 void imu_get_gyro_scale(float *cw, float *ccw, float *coarse);
+
+// 振动分桶统计（诊断）：启动 ms 毫秒窗口，按 250ms 分桶累计垂直轴角速度 rms，
+// 窗口结束**只打一行**。用途：把"臂晃得厉害"变成数字。臂绕 ψ 摆动的反作用是
+// 车体偏航，所以看垂直轴（=航向积分用的那个速率）。
+// ⚠ 绝不逐样本打印：ESP32 上 ~40 行/s 的 printf 会把主循环拖垮并触发软件复位
+//   （实测 rst:0xc，140s 内 19 次）。
+void imu_vib_start(uint16_t ms);

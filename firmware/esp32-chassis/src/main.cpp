@@ -67,6 +67,13 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 // 只挡"序列在执行"这一真值。"臂未收拢"判据已彻底移除（2026-10-04：
 // 无实机事故背书，固件无从判断臂装没装，只会误伤无臂调试）。
 static bool nav_gate(const char *what) {
+    // L4 底盘运动总锁（台架保护，见 config/safety.h）。放在互锁之前：它是硬拦截，
+    // 与"操纵序列是否在进行"无关。
+    if (CHASSIS_MOVE_LOCK) {
+        Serial.printf("[X!] 底盘运动已锁定，拒绝 %s（台架保护，config/safety.h）\n", what);
+        link_ack(0);
+        return false;
+    }
     if (exec_nav_allowed()) return true;
     Serial.printf("[X] 互锁拒绝 %s：操纵序列进行中\n", what);
     link_ack(0);
@@ -203,6 +210,12 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
                           (unsigned)d[2]);
             link_ack(1);
         } else link_ack(0);
+        break;
+
+    case 0x14: // IMU_VIB [ms/100 u8] —— 振动分桶统计窗口（诊断，收尾打 1 行）
+        // 帧 = [0xFE][0x14][ms/100] ⇒ len==3（d[1] 才是命令，见本函数开头）
+        if (len == 3) { imu_vib_start((uint16_t)d[2] * 100); link_ack(1); }
+        else link_ack(0);
         break;
 
     case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
@@ -435,6 +448,12 @@ void setup() {
     // 此前固件只在收到上位机 ENABLE 命令时使能，上电后电机可能一直松轴。
     Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
+#if CHASSIS_MOVE_LOCK
+    Serial.println("[M!] ★ 底盘运动总锁 = 开：0x01/0x04/0x07/0x08 一律拒绝（台架保护）");
+    Serial.println("[M!]    上车跑图前把 config/safety.h 的 CHASSIS_MOVE_LOCK 改为 0");
+#else
+    Serial.println("[M] 底盘运动总锁 = 关（正常跑图模式）");
+#endif
 
     // 舵机 4 路（LEDC 50Hz）：**上电即驱动到各自确定默认位，不允许悬空**
     // （2026-10-06 用户定案：舵机无型号手册/无位置反馈，悬空位姿任意；

@@ -439,6 +439,22 @@ def make_server(bridge, panel, flash=None):
                                         "w_px/ring_no；状态名为固件语义"})
                 return
 
+            if self.path.startswith("/imu_vib"):
+                # 0x14 IMU_VIB：启动一段 IMU 振动分桶统计（诊断）。固件按 250ms 分桶
+                # 累计垂直轴角速度 rms，窗口结束只打 1 行 [IV] —— 用 /rawlog 读。
+                # 用途：把"臂晃得厉害"变成数字。臂绕 ψ 摆动的反作用是车体偏航。
+                try:
+                    ms = int(body["ms"])
+                    payload = protocol.pack_imu_vib(ms)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"ms":100..25500}：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send("IMU_VIB(%dms)" % ms, payload)
+                self._reply_cmd("imu_vib", written, acked, status, {"ms": ms},
+                                "ESP32 拒绝（旧固件不支持 0x14？）")
+                return
+
             if self.path.startswith("/arm_pos"):
                 # 0x27 ARM_POS：只读遥测（标定必需——0x36 位置应答在事件层被静默）。
                 # 查询后应答帧 0x28 由 reader 收录进 snapshot["arm_pos"]。

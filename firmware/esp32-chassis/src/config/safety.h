@@ -21,4 +21,15 @@
 #define ZDT_RESIDUAL_GRACE_MS 1000  // L3：停车后宽限时间(ms)，避开正常减速尾段误判
 #endif
 
+// ── L4 底盘运动总锁（台架保护）────────────────────────────────────────
+// 拦掉**全部**底盘运动命令（0x01 MOVE / 0x04 TURN / 0x07 MOVE_TO / 0x08 TURN_TO），
+// 唯一闸门是 main.cpp 的 nav_gate()。目的：车被架在桌面上做臂/视觉调试时，
+// 任何上位机误发（桥的 /run、web 地图、脚本）都驱动不了轮子 —— 一旦跑起来就掉桌。
+// 不动的东西：0x02 STOP（急停仍可用）、0x06 CALIBRATE（只重播种位姿，不驱动轮子）、
+//             全部 0x2x 操纵命令。
+// ⚠ 上车跑图前必须改回 0，否则车永远不动。上电横幅会打印本项状态。
+#ifndef CHASSIS_MOVE_LOCK
+#define CHASSIS_MOVE_LOCK 1
+#endif
+
 #endif // CONFIG_SAFETY_H

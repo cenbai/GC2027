@@ -73,6 +73,46 @@ static float  gyr_bias = 0.0f;
 static double drift_sum = 0, drift_sq = 0;      // 静止漂移诊断窗（10s）
 static float  drift_min = 0, drift_max = 0, drift_roll_sum = 0, drift_pitch_sum = 0;
 static uint32_t drift_n = 0, drift_win_ms = 0;
+
+// ── 振动分桶统计（诊断；见 imu.h 声明处注释）──────────────────────────
+#define IMU_VIB_BUCKETS   80    // 80 桶 × 250ms = 最长 20s
+#define IMU_VIB_BUCKET_MS 250
+static uint32_t s_vib_end = 0;      // 0 = 未启动
+static uint32_t s_vib_t0 = 0;
+static uint16_t s_vib_n[IMU_VIB_BUCKETS];
+static float    s_vib_sum[IMU_VIB_BUCKETS];
+static float    s_vib_sq[IMU_VIB_BUCKETS];
+static float    s_vib_pk = 0.0f;
+
+void imu_vib_start(uint16_t ms) {
+    for (int i = 0; i < IMU_VIB_BUCKETS; i++) { s_vib_n[i] = 0; s_vib_sum[i] = 0; s_vib_sq[i] = 0; }
+    s_vib_pk = 0.0f;
+    s_vib_t0 = millis();
+    s_vib_end = s_vib_t0 + (ms == 0 ? 1000 : ms);
+}
+
+static void vib_sample(float rate, uint32_t now) {
+    if (s_vib_end == 0) return;
+    if (now >= s_vib_end) {
+        s_vib_end = 0;
+        double gsq = 0; uint32_t gn = 0; uint8_t used = 0;
+        Serial.print("[IV] 振动 rms(dps,250ms桶):");
+        for (int i = 0; i < IMU_VIB_BUCKETS; i++) {
+            if (s_vib_n[i] == 0) break;
+            Serial.printf(" %.2f", (double)sqrtf(s_vib_sq[i] / (float)s_vib_n[i]));
+            gsq += s_vib_sq[i]; gn += s_vib_n[i]; used++;
+        }
+        Serial.printf("\n[IV] 全程 rms=%.2f dps  峰值=%.2f dps  桶数=%u  样本=%lu\n",
+                      gn ? (double)sqrtf((float)(gsq / gn)) : 0.0,
+                      (double)s_vib_pk, (unsigned)used, (unsigned long)gn);
+        return;
+    }
+    uint8_t b = (uint8_t)((now - s_vib_t0) / IMU_VIB_BUCKET_MS);
+    if (b >= IMU_VIB_BUCKETS) b = IMU_VIB_BUCKETS - 1;
+    s_vib_sum[b] += rate; s_vib_sq[b] += rate * rate; s_vib_n[b]++;
+    const float a = fabsf(rate);
+    if (a > s_vib_pk) s_vib_pk = a;
+}
 static double bias_sum = 0.0;
 static float  bias_min = 0.0f, bias_max = 0.0f, bias_last = 0.0f, bias_jump = 0.0f;
 static bool   bias_last_valid = false;
@@ -230,6 +270,7 @@ void imu_update(void)
                 yaw_gyro_rad += rate * dt * IMU_DEG2RAD;   // 统一标度 1.0（防振动整流）
                 // ── 静止漂移诊断窗：对【实际积分的速率】做 10s 统计 ──
                 // mean×窗长=航向漂移量；rms/min/max 看量化与投影泄漏形态。
+                vib_sample(rate, millis());
                 drift_sum += rate; drift_sq += (double)rate * rate;
                 if (drift_n == 0 || rate < drift_min) drift_min = rate;
                 if (drift_n == 0 || rate > drift_max) drift_max = rate;

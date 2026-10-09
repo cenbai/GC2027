@@ -159,6 +159,17 @@ def pack_servo_us(servo_id, us):
     return struct.pack(">BBBH", STREAM, CMD_SERVO_US, sid, us)
 
 
+def pack_imu_vib(ms):
+    """0x14 IMU_VIB [ms/100 u8]：启动 ms 毫秒的 IMU 振动分桶统计。
+
+    固件按 250ms 分桶累计垂直轴角速度 rms，窗口结束打 1 行 [IV]（不逐样本打印）。
+    """
+    n = int(ms) // 100
+    if not 1 <= n <= 255:
+        raise ValueError("ms 需在 100..25500")
+    return struct.pack(">BBB", STREAM, 0x14, n)
+
+
 def pack_arm_pos(axis):
     """0x27 ARM_POS：请求单轴位置/状态遥测（应答 0x28）。
 
