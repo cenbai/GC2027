@@ -52,13 +52,17 @@ class Runtime:
             return tuple(t for t in self._threads if t.is_alive())
 
     def add(self, component: Component, rate_hz: float) -> "Runtime":
-        """注册一个组件，按 rate_hz 反复调用其 step()。"""
-        if rate_hz <= 0:
-            raise ValueError("rate_hz must be > 0")
+        """注册一个组件，按 rate_hz 反复调用其 step()。
+
+        rate_hz=0 ⇒ **不节流**（period=0，循环里不睡），跑到工作耗时允许的最快。
+        2026-10-10 用户定案：检测帧率不允许在任何地方被人为限制。
+        """
+        if rate_hz < 0:
+            raise ValueError("rate_hz must be >= 0（0 = 不节流）")
         with self._lock:
             if self._state != self._IDLE:
                 raise RuntimeError("cannot add components after Runtime setup has begun")
-            self._specs.append((component, 1.0 / float(rate_hz)))
+            self._specs.append((component, 0.0 if rate_hz == 0 else 1.0 / float(rate_hz)))
         return self
 
     def start(self) -> None:
@@ -105,7 +109,7 @@ class Runtime:
             self._state = self._RUNNING
 
     def _loop(self, component: Component, period: float) -> None:
-        """定频循环：调用 step，按剩余时间睡眠补足周期。"""
+        """循环：调用 step；period>0 时按剩余时间睡眠补足周期，period=0 不睡。"""
         next_t = time.monotonic()
         while not self._stop.is_set():
             try:
@@ -113,6 +117,8 @@ class Runtime:
             except Exception as exc:
                 print("[%s] step error: %r" % (
                     type(component).__name__, exc), flush=True)
+            if period <= 0.0:
+                continue          # 不节流：跑到工作耗时允许的最快
             next_t += period
             delay = next_t - time.monotonic()
             if delay > 0:

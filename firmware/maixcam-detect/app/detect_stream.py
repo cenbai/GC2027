@@ -63,6 +63,7 @@ class DetectOnly(Component):
             assoc_frac=params.DET_ASSOC_FRAC)
         self._detect_ms = 0.0
         self._detect_n = 0
+        self._frame_idx = 0          # 上屏节流计数（每 DISP_EVERY_N 帧推一次屏）
         self._last_log = 0.0
         # 极简防抖：就近配对 + EMA，无确认帧/无抑制（见 smoother.py 的设计取舍）
         self._smooth = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
@@ -246,25 +247,38 @@ class DetectOnly(Component):
                     balls = self._smooth_ball.update(balls)
                 self._detect_ms = ms
                 self._detect_n = len(rings)
-                # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
-                # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
-                draw_result(img, rings, balls, self._im)
                 if uplink:
                     self._upload(rings, balls)
             except Exception as exc:
                 print(f"[detect] 检测失败: {exc!r}", flush=True)
                 self._detect_ms = -1
-        # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
-        img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
-                      self._im.COLOR_RED, 2)
-        img.draw_string(self.BTN_X + 6, self.BTN_Y + 6, "退出",
-                        self._im.COLOR_RED, scale=1.2)
+        # ── 绘制 + 上屏：只在"该上屏的那一帧"做 ──────────────────────
+        # draw_result（逐目标画框 + 中文字体）与 show()（整帧提交）都**只为显示
+        # 服务**，闭环用的是当帧检测结果，与它们无关。之前每帧都画，白烧几 ms/帧。
+        # 快照请求时强制绘制一次，保证存下来的是带框画面。
+        try:
+            import os as _os
+            snap_want = _os.path.exists(SNAP_REQ)
+        except Exception:
+            snap_want = False
+        self._frame_idx += 1
+        disp_due = (self._disp is not None and
+                    (self._frame_idx % params.DISP_EVERY_N) == 0)
+        if disp_due or snap_want:
+            # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
+            # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
+            draw_result(img, rings, balls, self._im)
+            # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
+            img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
+                          self._im.COLOR_RED, 2)
+            img.draw_string(self.BTN_X + 6, self.BTN_Y + 6, "退出",
+                            self._im.COLOR_RED, scale=1.2)
+            if disp_due:
+                try:
+                    self._disp.show(img)
+                except Exception:
+                    pass
         self._check_touch()
-        if self._disp is not None:
-            try:
-                self._disp.show(img)
-            except Exception:
-                pass
 
         # ── 快照：存在触发文件就把当前带框画面存盘（见文件头 SNAP_* 说明）──
         try:
