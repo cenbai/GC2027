@@ -439,6 +439,29 @@ def make_server(bridge, panel, flash=None):
                                         "w_px/ring_no；状态名为固件语义"})
                 return
 
+            if self.path.startswith("/manip"):
+                # 0x20 MANIP_ACTION [action][param]：取放原子动作。
+                # ⚠ 结果**不是**这里的 ok：ok 只代表命令写进串口且固件给了 ACK。
+                #   真正的完成/失败由固件 0x29 ACTION_RESULT 事件上报，
+                #   轮询 GET /status 的 snapshot["action_result"] 取。
+                #   固件侧整条时序/安全网本地闭环（设计 §二/§四），桥不参与计算。
+                try:
+                    action = int(body["action"])
+                    param = int(body.get("param", 0))
+                    payload = protocol.pack_manip_action(action, param)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"action":1..6,"param":0..255}'
+                                         '（1 转盘取料 2 放环 3 码垛 4 收拢 5 回零'
+                                         ' 6 车载取料）：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "MANIP_ACTION(%d,%d)" % (action, param), payload)
+                self._reply_cmd("manip", written, acked, status,
+                                {"action": action, "param": param},
+                                "ESP32 拒绝（旧固件不支持 0x20？）")
+                return
+
             if self.path.startswith("/imu_vib"):
                 # 0x14 IMU_VIB：启动一段 IMU 振动分桶统计（诊断）。固件按 250ms 分桶
                 # 累计垂直轴角速度 rms，窗口结束只打 1 行 [IV] —— 用 /rawlog 读。

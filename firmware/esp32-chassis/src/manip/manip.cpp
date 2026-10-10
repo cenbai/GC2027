@@ -25,7 +25,22 @@ typedef enum {
     MANIP_STEP_LIFT   = 1,  // 抬臂到绝对脉冲
     MANIP_STEP_EXTEND = 2,  // 伸缩到绝对脉冲
     MANIP_STEP_WAIT   = 3,  // 纯延时（夹爪稳定等）
+    // 视觉对中并**记录**结果位姿（圆环位姿）。臂模块内部完成，本模块只
+    // 读 arm_vis_status()，不参与任何一步计算（与 arm_vis_start 同款收口）。
+    MANIP_STEP_VIS_CENTER = 4,
 } manip_step_type_t;
+
+// 视觉对中步的记录结果：对中 DONE 时抓下这一组位姿，供后续"原路返回"用。
+// 为什么必须运行时记录、不能在宏里写死：环位姿是**每次对中算出来的**，
+// 随物料/场地/初位姿变化，写死就没有意义。这也正是"返回圆环"不能用
+// 固定常量的原因。
+static int32_t s_ring_psi_deg = 0;
+static int32_t s_ring_z_counts = 0;
+static int32_t s_ring_d_counts = 0;
+static bool    s_ring_pose_valid = false;
+
+// ⚠ 步超时字段是 uint16_t，上限 65535ms。对中实测 9~12s，60s 裕量充足。
+#define MANIP_VIS_STEP_TIMEOUT_MS 60000  // 对中实测 9~12s；给 60s 裕量
 
 typedef struct {
     uint8_t  type;
@@ -91,6 +106,24 @@ static const manip_step_t s_tmpl_place[] = {
 #define PICK_STEP_TRAY_ANGLE 0   // s_tmpl_pick 中槽位角的步索引
 #define PLACE_STEP_LIFT      2   // s_tmpl_place 中放料高的步索引
 
+// PICK_ONBOARD：对中圆环并记录位姿 → 转 ψ → 升顶 → 伸到车载物料位
+//            → 原路返回（伸缩 → ψ → 升降）。
+// ⚠ 第 1 步的对中会把 ψ/升降/伸缩都摆到"环位姿"；随后三步去物料位；
+//   末三步按**第 1 步记录下来的**绝对计数与角度原路回来。
+// 回程顺序＝去程逆序，避免扫掠。
+static const manip_step_t s_tmpl_onboard[] = {
+    { MANIP_STEP_VIS_CENTER, 0, 0.0f, 0, MANIP_VIS_STEP_TIMEOUT_MS },   // 0 对中+记录
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ONBOARD_PSI_DEG,    SERVO_STEP_TIMEOUT_ROT_MS),  // 1
+    ST_LIFT(ARM_ONBOARD_LIFT_PULSES,                   ARM_STEP_TIMEOUT_MS),        // 2
+    ST_EXTEND(ARM_ONBOARD_EXTEND_PULSES,               ARM_STEP_TIMEOUT_MS),        // 3
+    ST_EXTEND(0 /*运行时填环位*/,                        ARM_STEP_TIMEOUT_MS),        // 4 回伸缩
+    ST_SERVO(SERVO_ARM_ROTATE, 0.0f /*运行时填环角*/,   SERVO_STEP_TIMEOUT_ROT_MS),  // 5 回 ψ
+    ST_LIFT(0 /*运行时填环位*/,                          ARM_STEP_TIMEOUT_MS),        // 6 回升降
+};
+#define ONBOARD_STEP_REST_EXT 4
+#define ONBOARD_STEP_REST_PSI 5
+#define ONBOARD_STEP_REST_LIFT 6
+
 // ── 状态机 ─────────────────────────────────────────────────
 static manip_step_t s_steps[MANIP_MAX_STEPS];
 static uint8_t  s_count = 0;
@@ -101,6 +134,12 @@ static bool     s_issued = false;      // 当前步命令是否已下发
 static uint8_t  s_step_fail = MANIP_RES_OK;  // 步下发即失败（臂离线等）
 static uint32_t s_step_start_ms = 0;
 static uint32_t s_deadline_ms = 0;
+static bool     s_step_settled = false;   // 本步到位后是否已进入稳定窗
+static uint32_t s_settle_ms = 0;          // 稳定窗起点
+
+// 步与步之间的稳定间隔。取 150ms：远大于 arm_servo_tick 周期（ARM_SERVO_TICK_MS）
+// 与主循环周期，足以让 arm 层的 servo_finish 清掉 active 标志。
+#define MANIP_STEP_SETTLE_MS 150
 static manip_result_cb_t s_cb = NULL;
 
 void manip_set_result_cb(manip_result_cb_t cb) { s_cb = cb; }
@@ -128,6 +167,13 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
         s_steps[PICK_STEP_TRAY_ANGLE].angle_deg = slot_deg;
         return sizeof s_tmpl_pick / sizeof s_tmpl_pick[0];
     }
+
+    case MANIP_ACT_PICK_ONBOARD:
+        // 每次启动都清记录：上一次的环位姿不能复用（物料/场地会变），
+        // 且必须在第 1 步对中 DONE 时被重新写入，否则回程步拿到脏值。
+        s_ring_pose_valid = false;
+        memcpy(s_steps, s_tmpl_onboard, sizeof s_tmpl_onboard);
+        return sizeof s_tmpl_onboard / sizeof s_tmpl_onboard[0];
 
     case MANIP_ACT_PLACE_RING:
         memcpy(s_steps, s_tmpl_place, sizeof s_tmpl_place);
@@ -159,6 +205,7 @@ bool manip_start(uint8_t action, uint8_t param) {
     s_idx = 0;
     s_action = action;
     s_issued = false;
+    s_step_settled = false;
     s_step_fail = MANIP_RES_OK;
     s_running = true;
     Serial.printf("[P] %s(param=%u) 启动，%u 步\n",
@@ -213,6 +260,13 @@ static void issue_step(const manip_step_t *st) {
         }
         break;
     }
+    case MANIP_STEP_VIS_CENTER:
+        // 对中由 arm 模块的视觉状态机跑，本模块只启动 + 轮询状态。
+        if (!arm_vis_start()) {
+            s_step_fail = MANIP_RES_ARM_ERR;
+            Serial.println("[P!] PICK_ONBOARD 第 1 步：视觉对中启动被拒（未校准/离线/轴忙）");
+        }
+        break;
     case MANIP_STEP_WAIT:
         break;   // 纯延时，无命令
     }
@@ -237,6 +291,31 @@ void manip_tick(void) {
 
     bool done = false;
     switch ((manip_step_type_t)st->type) {
+    case MANIP_STEP_VIS_CENTER: {
+        const arm_vis_status_t *vs = arm_vis_status();
+        const uint8_t stt = vs ? vs->state : ARM_VIS_IDLE;
+        if (stt == ARM_VIS_FAIL) {
+            Serial.printf("[P!] PICK_ONBOARD 视觉对中失败 reason=%u\n",
+                          vs ? (unsigned)vs->reason : 0);
+            fail_sequence(MANIP_RES_ARM_ERR);
+            return;
+        }
+        if (stt == ARM_VIS_DONE) {
+            // 记录环位姿，并回填回程三步（绝对计数/角度全部来自 arm 的实测值）
+            s_ring_psi_deg  = vs->psi_deg;
+            s_ring_z_counts = vs->z_counts;
+            s_ring_d_counts = vs->d_counts;
+            s_ring_pose_valid = true;
+            s_steps[ONBOARD_STEP_REST_PSI].angle_deg = (float)s_ring_psi_deg;
+            s_steps[ONBOARD_STEP_REST_EXT].pulses    = s_ring_d_counts;
+            s_steps[ONBOARD_STEP_REST_LIFT].pulses   = s_ring_z_counts;
+            Serial.printf("[P] 记录环位姿 psi=%ld z=%ld d=%ld\n",
+                          (long)s_ring_psi_deg, (long)s_ring_z_counts,
+                          (long)s_ring_d_counts);
+            done = true;
+        }
+        break;
+    }
     case MANIP_STEP_SERVO:
         done = !servo_busy((servo_id_t)st->servo);
         break;
@@ -253,7 +332,21 @@ void manip_tick(void) {
         break;
     }
 
+    // 到位后先过一道稳定窗再推进下一步。
+    // ⚠ 为什么必须要有：arm_move 的 "在动" 与 manip 判到的 "到位" 不是同一拍看
+    //   到的（manip_tick 与 arm_servo_tick 同在主循环，先后顺序决定可见性）。
+    //   当相邻两步目标非常接近时（实测第 3 步 55893 → 第 4 步回程 55504，只差
+    //   389 counts ≈ 0.7mm），第 3 步几乎不产生位移就判到位，第 4 步立刻下发就
+    //   撞上 "EXT 速度闭环进行中，新命令拒绝" ⇒ 序列假失败。
+    //   有了这个窗口，arm 层的 servo_finish 一定已经跑完、active 已清。
     if (done) {
+        if (!s_step_settled) {
+            s_step_settled = true;
+            s_settle_ms = millis();
+            return;
+        }
+        if ((int32_t)(millis() - s_settle_ms) < MANIP_STEP_SETTLE_MS) return;
+        s_step_settled = false;
         s_idx++;
         s_issued = false;
         if (s_idx >= s_count) finish(MANIP_RES_OK);
@@ -282,6 +375,7 @@ const char *manip_action_name(uint8_t action) {
     case MANIP_ACT_STACK:          return "STACK";
     case MANIP_ACT_STOW:           return "STOW";
     case MANIP_ACT_HOME:           return "HOME";
+    case MANIP_ACT_PICK_ONBOARD:   return "PICK_ONBOARD";
     default:                       return "?";
     }
 }

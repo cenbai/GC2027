@@ -68,6 +68,7 @@ class Bridge:
         self.arm_pos = None      # 臂轴回读（固件 0x28：位移 mm + 编码器计数）；None=尚未查询过
         self.arm_calib = None    # 完整校准结果（固件 0x30；/arm_calibrate 后即得）
         self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
+        self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -284,6 +285,12 @@ class Bridge:
                 self.arm_calib = dict(r); self.arm_calib["at"] = now
             elif r["kind"] == "arm_vis":
                 self.arm_vis = dict(r); self.arm_vis["at"] = now
+            elif r["kind"] == "action_result":
+                # 原子动作结果（0x29）：action=MANIP_ACTION 段，result 见固件
+                # manip_result_t（0=OK 1=TIMEOUT 2=ARM_ERR 3=BAD_PARAM 4=INTERNAL）。
+                # 这是事件不是同步 ACK —— /manip 回 ok 只代表命令写进去了。
+                self.action_result = {"action": r["action"], "result": r["result"],
+                                      "at": now}
             elif r["kind"] == "arm_pos":
                 # 臂轴回读（0x28）：位移 mm + 编码器计数 + 在线/运动/故障/已校准。
                 self.arm_pos = {"axis": r["axis"], "present": r["present"],
@@ -343,6 +350,7 @@ class Bridge:
                 self.arm_pos = None                 # 复位后臂位置跟踪作废（电机坐标保持性见标定项 B08）
                 self.arm_calib = None               # 复位后零点失效（X42S 无掉电记录）⇒ 校准结果作废
                 self.arm_vis = None                 # 复位后状态机回 IDLE
+                self.action_result = None           # 复位后序列状态无意义
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -441,6 +449,7 @@ class Bridge:
             arm_pos = dict(self.arm_pos) if self.arm_pos else None
             arm_calib = dict(self.arm_calib) if self.arm_calib else None
             arm_vis = dict(self.arm_vis) if self.arm_vis else None
+            action_result = dict(self.action_result) if self.action_result else None
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -463,6 +472,7 @@ class Bridge:
         snap["arm_pos"] = arm_pos      # 臂轴回读（/arm_pos 或 /status 即得）
         snap["arm_calib"] = arm_calib  # 完整校准结果（/arm_calibrate）
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
+        snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

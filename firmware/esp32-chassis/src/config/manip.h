@@ -400,6 +400,23 @@
 #ifndef ARM_ROT_RING_DEG
 #define ARM_ROT_RING_DEG 255.0f    // 转臂对准圆环/码垛位
 #endif
+
+// ── 车载物料取料位姿（PICK_ONBOARD 用；2026-10-10 实机示教）──────────
+// 语义：车载物料位置**固定不变** ⇒ 取料走开环示教，不做视觉闭环
+//       （用户定案：车载抓取用闭环只徒增复杂度和时间消耗）。
+// 臂端相机的闭环只服务于位置不固定的目标（场地圆环对中）。
+// 示教方法：升顶 → 转 ψ → 截图，用红色阈值质心把物料对到画面中心；实测
+//   红块质心 (163.9,163.1) vs 画面中心 (160,160) ⇒ 偏差 (+3.9,+3.1) px 已对准。
+// 升降零点＝收拢端限位 ⇒ 取料观察位就是 z=0（顶）。
+#ifndef ARM_ONBOARD_PSI_DEG
+#define ARM_ONBOARD_PSI_DEG 45.0f
+#endif
+#ifndef ARM_ONBOARD_LIFT_PULSES
+#define ARM_ONBOARD_LIFT_PULSES 0       // 0 = 升到顶（零点）
+#endif
+#ifndef ARM_ONBOARD_EXTEND_PULSES
+#define ARM_ONBOARD_EXTEND_PULSES 55893 // 伸缩 105.19mm（实测 55893 counts）
+#endif
 #ifndef TRAY_SLOT1_DEG
 #define TRAY_SLOT1_DEG 30.0f
 #endif

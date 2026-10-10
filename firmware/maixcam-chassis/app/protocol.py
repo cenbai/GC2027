@@ -51,8 +51,10 @@ CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 
 CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
 CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式（A5 按需接入）
 CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态
+CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全网全在固件内闭环）
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
+RPT_ACTION_RESULT = 0x29  # 上行：0xFE 0x29 [action][result]（原子动作完成/失败事件）
 RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 
@@ -220,6 +222,22 @@ def pack_arm_move_mm(dir_id, mm):
     return struct.pack(">BBBH", STREAM, CMD_ARM_MOVE_MM, dir_id, mm)
 
 
+def pack_manip_action(action, param=0):
+    """0x20 MANIP_ACTION [action][param]：取放原子动作。
+
+    动作语义与参数、以及整条时序/安全网都在固件本地闭环（设计 §二/§四），
+    桥只做结构性校验、不参与任何一步计算。结果由固件 0x29 事件上报
+    （=> snapshot["action_result"]），不是同步 ACK。
+    """
+    action = int(action)
+    param = int(param)
+    if not 1 <= action <= 255:
+        raise ValueError("action 需 >=1（见固件 manip_action_t）")
+    if not 0 <= param <= 255:
+        raise ValueError("param 需 0..255")
+    return struct.pack(">BBBB", STREAM, CMD_MANIP_ACTION, action, param)
+
+
 def pack_arm_calibrate():
     """0x25 ARM_CALIBRATE：完整校准（升降回零→转臂舵机回0→伸缩回零→双轴编码器归零）。
 
@@ -280,7 +298,7 @@ def split_reports_ex(buf):
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_ARM_CALIB, RPT_ARM_VIS)]
+                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT)]
     while True:
         i = -1
         for tag in tags:
@@ -329,6 +347,9 @@ def parse_report(frame):
                 "present": bool(flags & 1), "busy": bool(flags & 2),
                 "failed": bool(flags & 4), "calibrated": bool(flags & 8),
                 "pos_mm": mm100 / 100.0, "pos": pos}
+    if cmd == RPT_ACTION_RESULT:
+        # payload(4) = FE 29 action result（见 app/chassis_events.cpp）
+        return {"kind": "action_result", "action": frame[4], "result": frame[5]}
     if cmd == RPT_ARM_VIS:
         # payload(13) = FE 31 state reason n_rings iters u_i16 v_i16 w_u16 ring_no
         return {"kind": "arm_vis",

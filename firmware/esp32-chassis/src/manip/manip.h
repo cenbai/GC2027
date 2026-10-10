@@ -22,7 +22,12 @@ typedef enum {
     MANIP_ACT_STACK          = 3,  // param = 码垛层 1..3
     MANIP_ACT_STOW           = 4,  // param 忽略（收拢）
     MANIP_ACT_HOME           = 5,  // param 忽略（回零 + 收拢）
-    MANIP_ACT_COUNT          = 5
+    // 车载物料取料（param 忽略）：视觉对中圆环 → 记录环位姿 → 转 ψ/升顶/伸出
+    // 到车载物料取料位 → 按记录的环位姿**原路返回**。
+    // 为什么是原子动作而不是上位机拼：绝对计数、去程/回程量必须收在模块内
+    // （用户红线：arm_move 的绝对目标不对外），外部只发动作号、只收 0x29。
+    MANIP_ACT_PICK_ONBOARD   = 6,
+    MANIP_ACT_COUNT          = 6
 } manip_action_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置）
