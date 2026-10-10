@@ -44,6 +44,12 @@ typedef struct {
 
 static bool s_calibrated = false;   // arm_calibrate() 成功后置位（本次上电可信）
 
+// 校准完成回调（0x30 上报）：0x25 手动校准与上电自动校准**都要**上报，
+// 否则上位机看不到臂的校准状态（桥 arm_calib 恒 None）。声明放文件头是因为
+// arm_tick() 里的自动校准路径要用它，而 arm_calibrate() 定义在其后。
+static arm_calib_cb_t s_calib_cb = NULL;
+void arm_set_calib_cb(arm_calib_cb_t cb) { s_calib_cb = cb; }
+
 typedef struct {
     zdt_addr_t  addr;
     const char *name;
@@ -186,6 +192,19 @@ static bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
     arm_servo_t *sv = &s_srv[axis];
+    // ⛔ 校准闸门（2026-10-10 补，用户指出的设计漏洞）
+    // 为什么必须有：校准之前 st->pos 只是**编码器原始读数**（arm_calibrate 的
+    // zdt_zero_current_position 还没执行），而 st->min/max_pulses 是**相对校准
+    // 零点**定义的常量（升降 0=收拢端定位块、伸缩 0=伸长端硬限位）。拿无意义的
+    // 读数去比这组限位 ⇒ 限位判据完全失效 ⇒ 臂可能被开过真实机械极限，
+    // 顶死堵转=大电流（本日底盘相机因大电流失联三次，就是这个模式）。
+    // 实测事故：复位后（arm_calib 为空）发 0x26 收缩 30mm **被接受并执行了**，
+    // 仅因编码器原始读数恰好落在 [0, 268563] 内 —— 纯粹巧合。
+    // 校准自身走 arm_soft_home()→zdt_set_speed（不经本函数），故不受影响。
+    if (!s_calibrated) {
+        Serial.printf("[A!] %s 运动拒绝：未校准（先 0x25），零点不可信\n", st->name);
+        return false;
+    }
     if (!st->present) {
         Serial.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
         return false;
@@ -240,6 +259,9 @@ bool arm_servo_velocity(arm_axis_t axis, float mm_s) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
     arm_servo_t *sv = &s_srv[axis];
+    // 校准闸门：同 servo_begin。连续速度模式同样依赖可信零点做软限位每拍判。
+    // 静默返回（本函数在视觉闭环里每拍调用，不能打印）。
+    if (!s_calibrated) return false;
     if (!st->present) return false;
     if (sv->active && !sv->vel_mode) return false;   // 有目标位置的运动在跑，别抢
     const float per_mm = (axis == ARM_AXIS_LIFT) ? ARM_LIFT_COUNTS_PER_MM
@@ -777,6 +799,33 @@ void arm_tick(void) {
             zdt_read_heartbeat_timeout(s_ax[i].addr);
         }
     }
+
+#if ARM_CAL_AUTO_EN
+    // ── 上电自动完整校准（只尝试一次）──────────────────────────────
+    // 零点只在 arm_calibrate() 里建立；X42S 无掉电记录 ⇒ 每次上电必须重标，
+    // 否则 st->pos 是编码器原始读数，软限位（相对零点定义）判据失效。
+    // 放在 arm 模块内是本分：机械臂器件的唯一对外入口就是这里（模块设计 §三）。
+    // 只试一次：离线/忙时跳过，不反复重试（避免总线恢复后突然顶臂）。
+    static bool s_auto_cal_tried = false;
+    if (!s_auto_cal_tried && millis() >= ARM_CAL_AUTO_DELAY_MS) {
+        s_auto_cal_tried = true;
+        if (!s_calibrated) {
+            if (!arm_is_present()) {
+                Serial.println("[A!] 上电自动校准跳过：有轴离线（可用 0x25 手动重试）");
+            } else if (arm_is_busy()) {
+                Serial.println("[A!] 上电自动校准跳过：有轴在运动（可用 0x25 手动重试）");
+            } else {
+                Serial.println("[A] 上电自动完整校准开始（同步阻塞，最长 ~90s）");
+                arm_calib_result_t ar = {};
+                const bool executed = arm_calibrate(&ar);
+                Serial.printf("[A] 上电自动完整校准结束：zeroed=0x%02X elapsed=%lums\n",
+                              (unsigned)ar.zeroed, (unsigned long)ar.elapsed_ms);
+                // 上报 0x30：自动校准同样要让上位机看到状态（否则桥 arm_calib 恒 None）
+                if (s_calib_cb) s_calib_cb(executed, &ar);
+            }
+        }
+    }
+#endif
 }
 // ══ 对外接口（收敛后）═══════════════════════════════════════════════
 // ① 完整校准（唯一校准入口）：升降回零 → 转臂舵机回 0 → 伸缩回零 → 两轴编码器归零。

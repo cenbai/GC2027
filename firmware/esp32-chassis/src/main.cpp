@@ -80,6 +80,31 @@ static bool nav_gate(const char *what) {
     return false;
 }
 
+// ── 0x30 校准结果上报（13 字节 payload）────────────────────
+//   FE 30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
+//   flags bit0=已执行 bit1=升降命中 bit2=舵机OK bit3=伸缩命中 bit4=双轴已归零
+// 抽成函数是因为有**两个**触发点：0x25 手动校准、以及 arm 模块内的上电自动校准
+// （经 arm_set_calib_cb 回调到这里）。少一个，上位机就会看到臂"未标定"。
+static void app_send_calib_report(bool executed, const arm_calib_result_t *res) {
+    if (!res) return;
+    uint8_t out[13];
+    out[0] = 0xFE; out[1] = 0x30;
+    out[2] = (uint8_t)((executed ? 1 : 0) |
+                       (res->lift_hit ? 2 : 0) |
+                       (res->rot_ok ? 4 : 0) |
+                       (res->ext_hit ? 8 : 0) |
+                       (res->zeroed == 0x03 ? 16 : 0));
+    out[3] = res->lift_reason;
+    out[4] = res->ext_reason;
+    const int32_t lp = arm_get_pos(ARM_AXIS_LIFT);
+    const int32_t ep = arm_get_pos(ARM_AXIS_EXTEND);
+    out[5] = (uint8_t)(lp >> 24); out[6] = (uint8_t)(lp >> 16);
+    out[7] = (uint8_t)(lp >> 8);  out[8] = (uint8_t)lp;
+    out[9] = (uint8_t)(ep >> 24); out[10] = (uint8_t)(ep >> 16);
+    out[11] = (uint8_t)(ep >> 8); out[12] = (uint8_t)ep;
+    link_tx_usb(out, sizeof out);
+}
+
 // ── 命令分发（链路层完整帧回调，语义层）────────────────────
 static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     if (len < 2 || d[0] != 0xFE) {
@@ -382,27 +407,11 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         if (len == 2 && exec_manip_allowed()) {
             arm_calib_result_t res;
             const bool executed = arm_calibrate(&res);
-            uint8_t out[13];
-            out[0] = 0xFE; out[1] = 0x30;
-            out[2] = (uint8_t)((executed ? 1 : 0) |
-                               (res.lift_hit ? 2 : 0) |
-                               (res.rot_ok ? 4 : 0) |
-                               (res.ext_hit ? 8 : 0) |
-                               (res.zeroed == 0x03 ? 16 : 0));
-            out[3] = res.lift_reason;
-            out[4] = res.ext_reason;
-            const int32_t lp = arm_get_pos(ARM_AXIS_LIFT);
-            const int32_t ep = arm_get_pos(ARM_AXIS_EXTEND);
-            out[5] = (uint8_t)(lp >> 24); out[6] = (uint8_t)(lp >> 16);
-            out[7] = (uint8_t)(lp >> 8);  out[8] = (uint8_t)lp;
-            out[9] = (uint8_t)(ep >> 24); out[10] = (uint8_t)(ep >> 16);
-            out[11] = (uint8_t)(ep >> 8); out[12] = (uint8_t)ep;
-            link_tx_usb(out, sizeof out);
+            app_send_calib_report(executed, &res);
             link_ack(executed ? 1 : 0);
         } else link_ack(0);
         break;
     }
-
     // （0x2B 原始软接触参数 / 0x2C 实时遥测 / 0x2D 校准中止 三条标定期通道已剔除：
     //   软接触判据、遥测读取与置零全部下沉进 arm_calibrate()，对外只剩 0x25。）
 
@@ -470,6 +479,7 @@ void setup() {
 
     // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
     // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
+    arm_set_calib_cb(app_send_calib_report);   // 上电自动校准也要上报 0x30
     Serial.println(arm_init() ? "[A] Arm(5/6) 心跳写入 OK"
                    : "[A] Arm(5/6) 心跳写入 FAIL（臂电机未上总线？）");
 

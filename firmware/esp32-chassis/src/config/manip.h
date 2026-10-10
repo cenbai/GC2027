@@ -459,6 +459,21 @@
 #define MANIP_MAX_STEPS 16       // 单条原子动作的最大步数（含运行时展开的参数步）
 #endif
 
+// ── 上电自动完整校准 ─────────────────────────────────────────────────
+// 为什么必须有：ZDT X42S **硬件无掉电记录**（docs/机械臂模块设计.md §9.5/§10），
+// 每次上电/烧录零点都失效 ⇒ 不重标的话 st->pos 只是编码器原始读数，
+// 软限位（相对零点定义）判据失效，臂可能被开过真实机械极限。
+// 由 arm 模块自己在 arm_tick() 里触发（机械臂器件唯一对外入口，见模块设计 §三）。
+// ⚠ arm_calibrate() 是**同步阻塞**的（最长 ~90s，期间 loop 不转）：上电那一下
+//    桥会看到 ESP32 短暂无响应，属预期。
+// ⚠ 前置：两轴在线且空闲（arm_calibrate 自带判据）。臂离线时跳过，不反复重试。
+#ifndef ARM_CAL_AUTO_EN
+#define ARM_CAL_AUTO_EN 1
+#endif
+#ifndef ARM_CAL_AUTO_DELAY_MS
+#define ARM_CAL_AUTO_DELAY_MS 3000   // 与底盘地图自动标定同量级（MAP_DEFAULT_CALIB 3s）
+#endif
+
 #endif // CONFIG_MANIP_H
 
 

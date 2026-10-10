@@ -75,6 +75,12 @@ typedef struct {
 
 bool arm_calibrate(arm_calib_result_t *out);
 
+// 校准完成回调（0x30 上报用）。**无论调用方是谁**（0x25 手动 / 上电自动），
+// 校准一结束就必须上报一次，否则上位机看不到臂的校准状态（桥 arm_calib 恒 None）。
+// 与 manip_set_result_cb 同款：arm 不直接碰链路层，由 main 注册发送函数。
+typedef void (*arm_calib_cb_t)(bool executed, const arm_calib_result_t *res);
+void arm_set_calib_cb(arm_calib_cb_t cb);
+
 // ── 臂端转臂舵机（SERVO_ARM_ROTATE）的唯一入口：归属臂模块 ──────────────
 // 上电时【不驱动】该路舵机（config/manip.h：SERVO_BOOT_EN_ARM_ROT=0）；
 // 上电后到完整校准之前，本函数一律拒绝——**臂端舵机的第一个信号只能是
