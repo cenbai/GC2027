@@ -504,8 +504,10 @@
 
 // ── 目标与判据 ─────────────────────────────────────────────────
 #define ARM_VIS_TARGET_W_PX   150.0f  // 抓取工作距离对应的框宽（待 B07 标定）
-#define ARM_VIS_RANGE_TOL_PX  6.0f    // 测距判据：|w − 目标宽| ≤ 此值
-#define ARM_VIS_DZ_PX         10.0f   // 精定心死区（已覆盖实测 ψ 回差 ≈5px）
+#define ARM_VIS_RANGE_TOL_PX  1.0f    // 测距判据：|w − 目标宽| ≤ 此值（同样按像素级收紧）
+// ⛔ 验收带＝任务误差本身。要求是"圆环框落在画面正中央"，所以这里只能给到
+//    像素级；给 10px 就等于接受 10px 的偏心（2026-10-10 用户指出：任何放宽都是加大任务误差）。
+#define ARM_VIS_DZ_PX         1.0f    // 验收带：|u|、|v| 都必须 ≤ 1px 才算居中
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
 #define ARM_VIS_N_HOLD        5       // 连续 N 帧落在死区内才算稳
 #define ARM_VIS_MIN_SCORE     40      // 有效环最低置信度（0..100）
@@ -597,10 +599,9 @@
 #define ARM_VIS_V_Z_MAX       25.0f
 #define ARM_VIS_V_Z_EXCL_MM_S 8.0f    // 排他段固定下降速度（慢，边降边数环）
 
-// 停带（速度给 0 的阈值）与验收带（判合格的阈值）**分开**：
-// 只用一个带的话，速度律一进带就停，稳定点必然贴在带的上沿——
-// 实测 v_err 三次都停在 +9px（DZ=10 的上沿），不是"到中心"。
-// 水平停带卡在 ψ 实测回差(≈5px)之上：再紧就是在回差里来回蹭。
-#define ARM_VIS_V_STOP_U_PX   6.0f    // 水平停带（px）
-#define ARM_VIS_V_STOP_V_PX   4.0f    // 垂直停带（px；伸缩无回差，可收紧）
-#define ARM_VIS_RANGE_STOP_PX 3.0f    // 测距停带（px；验收仍用 ARM_VIS_RANGE_TOL_PX）
+// 停带＝速度给 0 的阈值。**必须与验收带同量级**：给宽了，稳定点就贴在带的上沿
+// （实测 v_err 三次都停在 +9px = 旧 DZ 的上沿），永远到不了中心。
+// 2026-10-10 用户定案：要求是正中央，停带一律收到 1px。
+#define ARM_VIS_V_STOP_U_PX   1.0f    // 水平停带（px）
+#define ARM_VIS_V_STOP_V_PX   1.0f    // 垂直停带（px；伸缩无回差）
+#define ARM_VIS_RANGE_STOP_PX 1.0f    // 测距停带（px）
