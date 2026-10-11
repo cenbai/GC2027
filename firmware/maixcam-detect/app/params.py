@@ -9,6 +9,9 @@
 CAM_WIDTH  = 320
 CAM_HEIGHT = 320
 
+# 板载白光LED默认常开：应用setup在打开相机之前执行，不跟数据上行模式开关。
+ILLUMINATION_ALWAYS_ON = True
+
 # ═══════════════════════════════════════════════════════════════════
 #  检测（V4 两级：YOLO ring/ball/num + 分类器读环号）
 # ═══════════════════════════════════════════════════════════════════
@@ -37,7 +40,7 @@ DET_ASSOC_FRAC = 1.3
 DET_SMOOTH_ENABLE = True
 
 # EMA 系数（本次观测的权重）：越小越平滑、滞后越大。0.5 约 1 帧收敛。
-DET_SMOOTH_ALPHA = 0.5
+DET_SMOOTH_ALPHA = 0.25
 
 # 中心位移超过此值视为新目标，不参与平滑（像素）
 DET_SMOOTH_MAX_MOVE = 20

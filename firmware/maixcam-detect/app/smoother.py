@@ -22,7 +22,7 @@ class SimpleSmoother:
         # alpha 为本次观测的权重：越小越平滑、滞后越大；0.5 约 1 帧收敛
         self.alpha = float(alpha)
         self.max_move = float(max_move)   # 中心位移超过此值视为新目标，不参与平滑
-        self.prev = []                    # 上一帧输出 [(x, y, w, h)]
+        self.prev = []                    # 浮点EMA状态，不回灌整数输出防止取整粘滞
 
     @staticmethod
     def _center(box):
@@ -32,6 +32,7 @@ class SimpleSmoother:
         """boxes: [(x, y, w, h, score, ring_no)] -> 同构列表（score/ring_no 原样透传）。"""
         used = set()
         out = []
+        next_state = []
         a = self.alpha
         for (x, y, w, h, s, num) in boxes:
             cx, cy = self._center((x, y, w, h))
@@ -46,13 +47,21 @@ class SimpleSmoother:
             if best is not None:
                 used.add(best[1])
                 p = best[2]
-                x = int(round(a * x + (1.0 - a) * p[0]))
-                y = int(round(a * y + (1.0 - a) * p[1]))
-                w = int(round(a * w + (1.0 - a) * p[2]))
-                h = int(round(a * h + (1.0 - a) * p[3]))
-            out.append((x, y, w, h, s, num))
-        self.prev = [(o[0], o[1], o[2], o[3]) for o in out]
+                x = a * x + (1.0 - a) * p[0]
+                y = a * y + (1.0 - a) * p[1]
+                w = a * w + (1.0 - a) * p[2]
+                h = a * h + (1.0 - a) * p[3]
+            next_state.append((float(x), float(y), float(w), float(h)))
+            # 环心单独量化，重建框起点；避免x和w分别round后中心额外抖/偏半像素。
+            ow, oh = int(round(w)), int(round(h))
+            ocx, ocy = int(round(x + w * 0.5)), int(round(y + h * 0.5))
+            out.append((ocx - ow // 2, ocy - oh // 2, ow, oh, s, num))
+        self.prev = next_state
         return out
+
+    def centers(self):
+        """与当前输出一一对应的浮点环心；仅输出精度提高，不增加延时。"""
+        return [(x + w * 0.5, y + h * 0.5) for x, y, w, h in self.prev]
 
     def reset(self):
         self.prev = []

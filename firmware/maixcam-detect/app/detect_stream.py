@@ -10,6 +10,7 @@ import time
 from fw import Component
 from . import arm_uart, params
 from .smoother import SimpleSmoother
+from .vision_trace import VisionTrace
 from .ring_detector_v4 import RingDigitDetector
 
 
@@ -63,8 +64,10 @@ class DetectOnly(Component):
             assoc_frac=params.DET_ASSOC_FRAC)
         self._detect_ms = 0.0
         self._detect_n = 0
+        self._ring_centers = []
         self._frame_idx = 0          # 上屏节流计数（每 DISP_EVERY_N 帧推一次屏）
         self._last_log = 0.0
+        self._trace = VisionTrace()
         # 极简防抖：就近配对 + EMA，无确认帧/无抑制（见 smoother.py 的设计取舍）
         self._smooth = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
                                       max_move=params.DET_SMOOTH_MAX_MOVE)
@@ -105,6 +108,9 @@ class DetectOnly(Component):
             print("[detect] 中文字体加载失败: %r" % (exc,), flush=True)
 
     def setup(self, bus):
+        if params.ILLUMINATION_ALWAYS_ON:
+            from .illumination import ensure_on
+            ensure_on()  # 不重复占相机、不sleep、不限制检测率；失败明确阻断启动
         from maix import camera, display, image, touchscreen
         self._im = image
         self._load_font()
@@ -191,17 +197,17 @@ class DetectOnly(Component):
         W, H = self._w, self._h
         m = params.DET_EDGE_MARGIN_PX
         items = []
-        for (x, y, bw, bh, score, ring_no) in sorted(
-                rings, key=lambda r: r[2] * r[3], reverse=True):
+        ring_centers=self._ring_centers
+        if len(ring_centers)!=len(rings):ring_centers=[(r[0]+r[2]*0.5,r[1]+r[3]*0.5) for r in rings]
+        for (x, y, bw, bh, score, ring_no), (cx,cy) in sorted(
+                zip(rings,ring_centers), key=lambda pair: pair[0][2]*pair[0][3], reverse=True):
             fl = arm_uart.IF_VALID
             if ring_no is not None:
                 fl |= arm_uart.IF_RING_NO_CLS
-            if x <= m or y <= m or x + bw >= W - m or y + bh >= H - m:
-                fl |= arm_uart.IF_BOX_AT_EDGE
+            fl |= arm_uart.box_edge_flags(x, y, bw, bh, W, H, m)
             items.append(arm_uart.pack_item(
-                x + bw // 2, y + bh // 2, bw, bh,
-                int(round(float(score) * 100.0)),
-                0, int(ring_no) if ring_no else 0, fl))
+                cx,cy,bw,bh,int(round(float(score)*100.0)),
+                0,int(ring_no) if ring_no else 0,fl,center_q4=True))
         for (x, y, bw, bh, score, _no) in sorted(
                 balls, key=lambda b: b[2] * b[3], reverse=True):
             if len(items) >= arm_uart.MAX_ITEMS:
@@ -209,10 +215,10 @@ class DetectOnly(Component):
             items.append(arm_uart.pack_item(
                 x + bw // 2, y + bh // 2, bw, bh,
                 int(round(float(score) * 100.0)), 0, 0,
-                arm_uart.IF_VALID | arm_uart.IF_IS_BALL))
+                arm_uart.IF_VALID | arm_uart.IF_IS_BALL, center_q4=True))
         # ⚠ dx/dy/x/y（臂系毫米）本阶段留 0：它需要"观测位姿"下的外参（§7.4），
         #   在 P4 接入臂位姿回显后由相机侧换算；本地闭环用 cu/cv（像素），不依赖它。
-        body = arm_uart.pack_vision_result(items)
+        body = arm_uart.pack_vision_result(items, center_q4=True)
         if self._uart.send(arm_uart.MSG_VISION_RESULT, body):
             self._tx_frames += 1
             if on_demand:
@@ -242,9 +248,14 @@ class DetectOnly(Component):
         if self._detector is not None:
             try:
                 rings, balls, ms = self._detector.detect(img)
+                raw_rings = list(rings)
                 if params.DET_SMOOTH_ENABLE:
                     rings = self._smooth.update(rings)
                     balls = self._smooth_ball.update(balls)
+                    self._ring_centers=self._smooth.centers()
+                else:
+                    self._ring_centers=[(r[0]+r[2]*0.5,r[1]+r[3]*0.5) for r in rings]
+                self._trace.sample(raw_rings, rings, self._frame_idx, ms, centers=self._ring_centers)
                 self._detect_ms = ms
                 self._detect_n = len(rings)
                 if uplink:

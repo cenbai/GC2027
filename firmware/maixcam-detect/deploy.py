@@ -48,6 +48,8 @@ PRODUCTION_FILES = frozenset({
     'app/__init__.py',
     'app/__main__.py',
     'app/params.py',
+    'app/illumination.py',
+    'app/vision_trace.py',
     'app/run.py',
     'app/detect_stream.py',
     'app/arm_uart.py',

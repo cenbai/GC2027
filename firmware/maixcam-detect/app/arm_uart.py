@@ -42,12 +42,27 @@ CAP_ON_DEMAND = 2
 HDR_LEN   = 13
 ITEM_LEN  = 18     # 单项字节数（§7.3：14 基础 + cu/cv 像素中心）
 MAX_ITEMS = 6      # body_len <= 114，每项 18 字节 ⇒ 单帧最多 6 项
+BODY_F_POSE_ECHO = 0x01
+BODY_F_CENTER_Q4 = 0x02  # cu/cv有符号Q4像素，18字节项长度保持；旧帧没有此位为整数像素
 
 # item.flags 位（§7.3）
 IF_VALID       = 0x01
 IF_RING_NO_CLS = 0x02
 IF_IS_BALL     = 0x04
 IF_BOX_AT_EDGE = 0x08
+IF_EDGE_LEFT   = 0x10
+IF_EDGE_RIGHT  = 0x20
+IF_EDGE_TOP    = 0x40
+IF_EDGE_BOTTOM = 0x80
+
+def box_edge_flags(x, y, w, h, image_w, image_h, margin):
+    """保留原始框近边预警方向；ESP结合边距/形状判截断，不在相机侧过滤。"""
+    flags = 0
+    if x <= margin: flags |= IF_EDGE_LEFT
+    if x + w >= image_w - margin: flags |= IF_EDGE_RIGHT
+    if y <= margin: flags |= IF_EDGE_TOP
+    if y + h >= image_h - margin: flags |= IF_EDGE_BOTTOM
+    return flags | IF_BOX_AT_EDGE if flags else 0
 
 
 def crc8_atm(data):
@@ -74,20 +89,21 @@ def build_frame(msg_type, body=b"", flags=0, dst=SRC_ESP32, seq=0, ts_ms=None):
 
 
 def pack_item(cu_px, cv_px, w_px, h_px, score_pct, target_slot, ring_no, flags,
-              dx_0p1mm=0, dy_0p1mm=0, x_0p1mm=0, y_0p1mm=0):
+              dx_0p1mm=0, dy_0p1mm=0, x_0p1mm=0, y_0p1mm=0, center_q4=False):
     """一项 = 18 字节（§7.3）。cu/cv 是外接框中心（画面坐标），是本地闭环的直接测量。"""
     return struct.pack(">hhhhBBBBBBhh",
                        int(dx_0p1mm), int(dy_0p1mm), int(x_0p1mm), int(y_0p1mm),
-                       int(w_px) & 0xFF, int(h_px) & 0xFF, int(score_pct) & 0xFF,
+                       max(0, min(255, int(w_px))), max(0, min(255, int(h_px))), int(score_pct) & 0xFF,
                        int(target_slot) & 0xFF, int(ring_no) & 0xFF, int(flags) & 0xFF,
-                       int(cu_px), int(cv_px))
+                       int(round(float(cu_px) * 16)) if center_q4 else int(cu_px),
+                       int(round(float(cv_px) * 16)) if center_q4 else int(cv_px))
 
 
-def pack_vision_result(items, pose_echo=None):
+def pack_vision_result(items, pose_echo=None, center_q4=False):
     """body = [n u8][flags u8][items...][可选 lift/extend ÷16 各 u16]（§7.3/§7.4）。"""
     if len(items) > MAX_ITEMS:
         items = items[:MAX_ITEMS]
-    flags = 0x01 if pose_echo else 0x00
+    flags = (BODY_F_POSE_ECHO if pose_echo else 0) | (BODY_F_CENTER_Q4 if center_q4 else 0)
     body = struct.pack(">BB", len(items), flags) + b"".join(items)
     if pose_echo:
         body += struct.pack(">HH", int(pose_echo[0]) & 0xFFFF, int(pose_echo[1]) & 0xFFFF)
