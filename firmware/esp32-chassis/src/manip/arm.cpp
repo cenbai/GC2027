@@ -220,6 +220,17 @@ static bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
                       (long)st->min_pulses, (long)st->max_pulses);
         return false;
     }
+    // ⛔ ψ<100° 时夹爪在底盘上方：大行程下降必须先转臂（用户 2026-10-11 口径）。
+    // 放在这里而不是调用方：这是机械几何约束，任何入口（0x26/点动/视觉）都绕不过去。
+    if (axis == ARM_AXIS_LIFT && target > ARM_LIFT_PSI_GUARD_COUNTS) {
+        const float psi = servo_get_deg(SERVO_ARM_ROTATE);
+        if (psi < ARM_LIFT_PSI_GUARD_DEG) {
+            Serial.printf("[A!] %s 下降拒绝：转臂当前 %.1f°<%.0f°，夹爪在底盘上方，"
+                          "先转臂再下降（目标 %ld counts）\n",
+                          st->name, (double)psi, (double)ARM_LIFT_PSI_GUARD_DEG, (long)target);
+            return false;
+        }
+    }
     st->fail = false;             // 新命令清除故障锁存（允许重试）
     st->target = target;
     const int32_t err = target - st->pos;

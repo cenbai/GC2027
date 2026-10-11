@@ -335,6 +335,12 @@
 // 未码垛的场地物料操作高度：2026-10-10放料示教，用户确认原料区/加工区抓取释放通用。
 // 原始升降回读239924 counts，桥显示144.81mm；以计数作为唯一执行真值。
 #ifndef ARM_LIFT_GROUND_CONTACT_COUNTS
+// ⛔ 安全红线（2026-10-11 用户实测口径）：转臂 ψ<100° 时夹爪在底盘正上方，
+// 升降可下降空间受限，大行程下降会撞底盘。所以"抬离上端定位块"以上、超过
+// ARM_LIFT_PSI_GUARD_COUNTS 的下降，必须先让 ψ 越过 ARM_LIFT_PSI_GUARD_DEG。
+#define ARM_LIFT_PSI_GUARD_DEG     100.0f
+#define ARM_LIFT_PSI_GUARD_COUNTS  30000   // ≈18mm；收拢抬离位 15000 在保护线以内
+
 #define ARM_LIFT_GROUND_CONTACT_COUNTS 239924
 #endif
 #ifndef ARM_LIFT_PICK_PULSES
@@ -505,11 +511,31 @@
 #define ARM_VIS_K_Z_PCT    0.467f   // 下降 1mm ⇒ 框宽 +0.467%（k_z = w×0.467/100 px/mm）
 
 // ── 预置位（S2）─────────────────────────────────────────────────
-#define ARM_VIS_PSI_OUT_DEG   180.0f  // 转臂"外侧"观测角（B01 观测位姿）
+// 快速对中预置（2026-10-11 用户硬指标：对中 ≤5s）。不再绕 60mm 观察高度+下降排他：
+// 直接到示教位姿（转臂172.2°/伸缩54012/升降239924，即放置示教那一位姿），
+// 圆环在那里 w≈254px、示教300帧单环，检测条件本来就成立。
+// 预置分两步：先摆到示教角+3°（高侧），再**减角**回到示教角——复现放置示教当时的
+// 逼近方向（用户当时是 173.2→172.2 递减到位），否则转臂回差会让 v 偏出 7..8px，
+// 精修段要花两段伸缩脉冲去追（实测 t82：4.79s，其中 1.3s 就是这两段）。
+#define ARM_VIS_PSI_PRESET_DEG  175.2f // 高侧预置角 = 示教角 + 3°
+#define ARM_VIS_PSI_TARGET_DEG  172.2f // 放置示教当时的转臂命令角（参考点就在此位姿测得）
+#define ARM_VIS_PSI_SMALL_DEG    15.0f // 转臂离目标角这么近就免"抬离+大摆"（赛时上一动作多半已就位）
+#define ARM_VIS_COARSE_DAMP        0.70f // 粗段转臂步长阻尼：斜率模型±30%内，0.7步仍单调收敛；
+                                        // 0.35 在车身偏移时要把 110px 分成 6~8 步（实测 ~5s）
+#define ARM_VIS_COARSE_EXIT_PX      6.0f // 粗段退出带。试过收到 3px 想让精修只剩一步，
+                                         // 实测反而更差（t140~t143 全 FAIL，13~28 条命令）：
+                                         // 粗段步长本身就大于 3px，收窄只会让它自己churn。
+#define ARM_VIS_MULTI_HOLD_MS      400   // 多环持续这么久才退回下降；瞬时闪烁只停轴等下一帧
+// 低位剔除小环：另一个检出的宽、高**都**比本帧最大框小这么多像素 ⇒ 不是同一个环。
+// 只在最大框已达测量尺度时启用（高位误检框又大又不稳，不能在那里用这条）。
+#define ARM_VIS_DROP_SMALL_PX       15
+#define ARM_VIS_D_PRESET_COUNTS 54012  // 示教伸缩位（与 ARM_LIFT_GROUND_CONTACT_COUNTS 同源）
+#define ARM_VIS_PSI_OUT_DEG   180.0f  // 旧"外侧"观测角；仅保留给 B01 增益换算
 // 伸缩预置＝行程中点：零点在伸长端硬限位，取中才换来 ±62.5mm 双向行程。
 // 66419 counts(125.0mm) / 2 = 33209 counts(62.5mm)。
 #define ARM_VIS_D_MID_COUNTS  33209
-#define ARM_VIS_Z_ACQUIRE_MM  60.0f // 高位安全转臂完成后先下降到可信观测；296帧目标完整检出
+// 观察高度已取消：预置直接到工作高度（示教位姿）。旧值60.0mm仅留作历史记录。
+#define ARM_VIS_Z_ACQUIRE_MM  144.81f // = ARM_LIFT_GROUND_CONTACT_COUNTS/1656.8
 #define ARM_VIS_Z_START_MM    (ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM) // 已验证卸载余量15000 counts；不压顶端保持
 
 // ── 目标与判据 ─────────────────────────────────────────────────
@@ -521,7 +547,7 @@
 #define ARM_VIS_DZ_PX         2.0f    // |u|、|v| 同时≤2px才累计最终稳态
 #define ARM_VIS_COARSE_V_PX   10.0f // 下降前纵向保视带；下降中持续纠偏
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
-#define ARM_VIS_N_HOLD        5       // 连续 N 帧落在死区内才算稳
+#define ARM_VIS_N_HOLD        3       // 连续 N 帧落在死区内才算稳
 #define ARM_VIS_MIN_SCORE     25      // 有效环最低置信度（0..100）
 #define ARM_VIS_EXCL_MIN_RINGS 1      // 排他要满足的"画面内环数"
 // 完整圆环几何防御：大小双轴判，长宽比max/min；阈值为待实机核验起值，不放宽中心验收。
@@ -530,20 +556,24 @@
 #define ARM_VIS_IMAGE_W_PX       320
 #define ARM_VIS_IMAGE_H_PX       320
 #define ARM_VIS_EDGE_MARGIN_PX   8.0f // 近边预警/下降保视，不直接判截断
-#define ARM_VIS_CLIP_MARGIN_PX   1.0f // 真正触边恢复阈值，当前精准框左距2..4px
+// 真正"被画面切掉"的阈值：框边**越出/贴到**画面边界才算截断。
+// 参考点在 129.65（偏左），框宽 255 时 u=0 处左距只有 2.15px——1.0px 阈值会把
+// 验收带 |u|≤2 里的落点判成截断，精修与粗修来回踢（实测 t99 白耗 ~2s）。
+// 被切掉一半的环，其框是从 x=0 起算的（l=0），这条依然拦得住。
+#define ARM_VIS_CLIP_MARGIN_PX   0.0f
 #define ARM_VIS_BOX_MAX_PX       255.0f // u8最大可表达尺寸，当前252..256源框饱和到255
 #define ARM_VIS_EDGE_PSI_DEG     2.0f  // 方向恢复的一条完整角度命令，非精修最小步长
 #define ARM_VIS_EDGE_D_MM_S      8.0f  // 方向恢复伸缩速度，正常arm限位/TTL继续生效
 
 // ── 时序 ───────────────────────────────────────────────────────
 #define ARM_VIS_TICK_MS       20      // 控制律 50Hz
-#define ARM_VIS_CMD_HOLD_MS   150     // 下发动作后的最小静默（等机构动起来）
+#define ARM_VIS_CMD_HOLD_MS    60     // 下发动作后的最小静默；命令后另有观察窗兜住
 #define ARM_VIS_ACQUIRE_FULL_MS 500   // 首批残框不立即锁定，先等完整可信目标
 #define ARM_VIS_ACQUIRE_MIN_PX  64      // 首选完整框两边至少64px，其他仍计入环数
 #define ARM_VIS_ACQ_MS        3000    // 等首帧 / 等目标出现
-#define ARM_VIS_SETTLE_MS     400     // 终态稳定观察窗
-#define ARM_VIS_TOTAL_MS      35000   // 全过程超时：实测预设+粗保视+下降已占~16s，精修每段~3s
-                                      // （精度判据不放宽；这是时间预算，不是验收放宽）
+#define ARM_VIS_SETTLE_MS     250     // 终态稳定观察窗（5s指标下按新帧数保证，不靠时长）
+#define ARM_VIS_TOTAL_MS      12000   // 全过程超时：正常位姿≤5s（硬指标）；车身大幅偏移这类
+                                      // 异常初始条件允许更久，但绝不允许靠加超时掩盖正常路径慢
 #define ARM_VIS_MAX_ITERS     60      // 单次对中最大迭代次数
 
 
@@ -558,9 +588,12 @@
 #define ARM_SERVO_ACCEL          0        // ZDT 加速度档：0=直接（速度曲线由本层规划）
 // 限速用物理量（mm/s），再按各轴 counts/mm 折算——两轴齿条导程差 3 倍，
 // 用同一个 rpm 会让两轴的实际线速度差 3 倍。这个值同时是心跳兜底的最坏冲程：
-// 30mm/s × 0.5s(ARM_HEARTBEAT_MS) = 15mm。
-#define ARM_SERVO_VMAX_MM_S      30.0f
-#define ARM_SERVO_DECEL_C2       200000.0f // 规划减速度 counts/s²（满速停住约 6k counts）
+// 120mm/s × 0.5s(ARM_HEARTBEAT_MS) = 60mm —— 上电时轴若在行程中段，心跳失联的
+// 最坏冲程相应变大，软限位余量(ARM_SERVO_VEL_MARGIN_C2)与停止余量必须一起看。
+// 2026-10-11：对中要进 5s，位置模式这一段是主要瓶颈（z 行程 144.8mm）。30→120mm/s
+// 后 z 满程约 1.2s。减速常数同步抬高，否则规划减速度会让它在目标前 60mm 就开始减速。
+#define ARM_SERVO_VMAX_MM_S      120.0f
+#define ARM_SERVO_DECEL_C2       1500000.0f // 规划减速度 counts/s²：满速(120mm/s)停住≈8mm(LIFT)
 #define ARM_SERVO_VMIN_C2        4000     // 起步最小速度 counts/s，防死区外爬不动
 #define ARM_SERVO_DEAD_COUNTS    260      // 到位死区（LIFT 0.16mm / EXT 0.49mm）
 #define ARM_SERVO_FB_TIMEOUT_MS  120      // 位置回读失联 ⇒ 停车（最内层兜底）
@@ -581,27 +614,72 @@
 #define ARM_VIS_TRACK_GATE_PX     80.0f  // 同一目标的帧间最近邻门；失配停车、不换环
 #define ARM_VIS_PSI_STEP_MAX_DEG  10.0f  // 固定高度精修单条上限
 #define ARM_VIS_PSI_COARSE_MAX_DEG 30.0f // 粗保视单条上限，不拆成软件斜坡
-#define ARM_VIS_PSI_OBSERVE_MS    400    // 命令后等待内部运动，再检查连续新帧稳定
+// 命令后观察窗。按链路延迟算只需 ~110ms（曝光+检出14~17ms、UART+一拍20ms、
+// EMA 4帧≈68ms），但**机械余振这一项没算进去**：实测压到 120ms 后
+// t222~t227 只 1/6 DONE（vs 保留 250ms 时 5/6），失败形态全是"测量取在余振里→
+// 修正方向被带偏"。所以这 250ms 是在等臂停下来，不是无意义等待。
+#define ARM_VIS_PSI_OBSERVE_MS    250
+#define ARM_VIS_PSI_SETTLE_CAP_MS  900    // 观察窗硬上限：结构余振让漂移判据不过时也放行，
+                                          // 否则精修段会在一次转臂后空等数秒（实测 t96 等了3.5s）
 #define ARM_VIS_CAL_W_PX         148.0f // B01增益对应尺度
 #define ARM_VIS_PSI_NORMALIZE_BIAS_DEG 0.9f // 当前dec→inc同角落点约7px；仅首次方向归一化
-#define ARM_VIS_PSI_APPROACH_DEG  3.0f // 当前高频阶跃可辨响应；固定正向最终逼近，非软件斜坡
-#define ARM_VIS_PSI_RESPONSE_TIMEOUT_MS 2500
-#define ARM_VIS_PSI_WINDOW_MS      800 // 真实响应后整个水平窗口（漂移判据是速率量，与窗长无关）
+// 高侧预置量。实测（t158/t159）：低位一次 1.2° 预置摆动，会让落点整体挪 13~14px
+// （≈40px/°的等效跳变，是齿系回差+结构柔度的合力），而验收带只有 ±2px。
+// 结论：**预置在低位是有害的**，步进必须直接下发给目标角，靠"每步同向小步"保持落点一致。
+// 设 1.2 的版本实测 2/4，设 0 的版本 3/4。不是软件斜坡。
+#define ARM_VIS_PSI_APPROACH_DEG  0.0f
+#define ARM_VIS_PSI_RESPONSE_TIMEOUT_MS 1200
+#define ARM_VIS_PSI_WINDOW_MS      320 // 真实响应后整个水平窗口（漂移判据是速率量，与窗长无关）
 #define ARM_VIS_PSI_DRIFT_PX_S      0.5f // 窗口两半中心均值的最大漂移速度
 #define ARM_VIS_PSI_STABLE_SD_PX    0.8f // 已录静止Q4水平噪声约0.2..0.5px
 // 低位精修：先伸缩做出纵向余量，再固定伸缩用转臂逼近；终止判据与验收带一致。
 // 旧判据 mean+2.5σ≤2px 在当前静止抖动（σ≈0.4..0.7px）下无解 ⇒ 实测 t43/t45/t47/t56/t57
 // 终态已在±2px内仍30s超时。现在窗口均值进入"半格带"即停稳，逐帧±2px仍由SETTLE判。
-#define ARM_VIS_FINE_WINDOW_MS     600  // 静止至少600ms，24个独立目标样本估计中心及抖动
+#define ARM_VIS_FINE_WINDOW_MS     100  // 静止窗下限；真正的门是"独立新帧数"（见 FINE_SAMPLES）
+#define ARM_VIS_FINE_SAMPLES        10  // 窗口**独立新帧**数：10帧@58.9FPS ≈ 170ms
+#define ARM_VIS_PSI_MIN_SAMPLES     9   // 水平稳定窗最少样本（30Hz 下 9 帧≈300ms）
 #define ARM_VIS_FINE_SETTLE_PX     1.2f // 交SETTLE前窗口均值上限：留0.8px给抖动
                                         // （0.8 会为 -0.85px 这种已达标的落点再发一段逼近，t61/t66即此超时）
 #define ARM_VIS_FINE_SIGMA_MAX_PX  1.0f // 窗口样本σ上限：只挡"还没停稳"，不当精度门
 #define ARM_VIS_FINE_ACCEPT_PX     1.4f // 已到最优可执行档位时不再重发，交SETTLE逐帧判
-#define ARM_VIS_FINE_V_ACT_PX      1.2f // 纵向超过此值才动伸缩；也是停稳带的纵向闸（防"不达标又不动作"死循环）
+// 纵向动作门 = 验收带本身(2px)。取 1.2px 时每个伸缩脉冲都会把 v 顶出带外再回来，
+// 实测 t243 在带内来回发了 14 条伸缩脉冲（d 在 38124~38958 间振荡），纯属自激。
+#define ARM_VIS_FINE_V_ACT_PX      2.0f
                                         // 最小一段脉冲已≈0.7px，门限低于它只会来回推（t68七个脉冲即此）
 #define ARM_VIS_FINE_IMPROVE_PX    0.4f // 一次逼近把|u|改善不到这么多就算"没改善"
 #define ARM_VIS_FINE_D_PULSE_MS    150  // 伸缩脉冲下限：太短电机不动（旧120ms×0.8mm/s≈0.06px）
-#define ARM_VIS_FINE_D_PULSE_MAX_MS 280 // 上限必须<ARM_SERVO_VEL_TTL_MS=300：调用方停更会被底层自动停车
+#define ARM_VIS_FINE_D_PULSE_MAX_MS 280
+#define ARM_VIS_FINE_D_DAMP        0.7f // 低位伸缩脉冲阻尼：kd 实测 2.6..3.9px/mm 会跳，满量必过冲
+#define ARM_VIS_FINE_PSI_DAMP      0.7f // 低位转臂落点插值阻尼：饱和框落点噪声大，插值零点易过头
+#define ARM_VIS_FINE_PSI_MAX_TRIES 6    // 低位转臂逼近次数上限
+// 跟踪关联里"尺寸差"相对"位置差"的权重：1px 尺寸差 ≈ 0.5px 位置差（0.25 = 0.5²）。
+// 软代价：抖动只是代价略增，不会硬拒；但能压住"同帧两个框来回抢目标身份"。
+// 2026-10-11 A/B：0.25 实测 3/6 DONE（t188~t193），0.0（只按中心距离）实测 5/6（t182~t187）。
+// 同为 n=6，噪声范围内，但既然没有证据支持就取更简单的那条。
+// 粗修单步的**视野位移**上限（像素）：视野位移有界 ⇒ 相邻帧检出框可比 ⇒
+// 不会把"自己猛摆出来的新画面"当成新目标再折回去（用户 2026-10-11 观察到的自激振荡）。
+#define ARM_VIS_COARSE_MAX_PX       35.0f
+// 下降途中允许的偏心上限：超过它才折回粗修（否则下降的耦合会把 u/v 推过粗修带，
+// 形成 RANGE↔COARSE 自激）。水平对中留给低位精修。
+#define ARM_VIS_DESCEND_U_MAX_PX    22.0f
+// 无对应命令时，粗修认为"测量跳变需先确认"的门限（px）。
+#define ARM_VIS_COARSE_JUMP_PX      8.0f
+#define ARM_VIS_DESCEND_V_MAX_PX    25.0f
+// 精修扫描末段：|mu| 小于它就把步长收到 1 个 PWM 步（低位 ≈1.3px），
+// 否则固定 2 步(2.6px)会落在 ±2.6px，正好卡在验收带外。
+#define ARM_VIS_FINE_FINE_STEP_PX   4.0f
+// 实测割线相对模型的采信区间：污染时它会给出一半的斜率，步长翻倍就是猛摆的来源。
+#define ARM_VIS_COARSE_GAIN_LO      0.6f
+#define ARM_VIS_COARSE_GAIN_HI      1.6f
+#define ARM_VIS_ASSOC_SIZE_W       0.0f
+// 低位换向回差。实测口径：t204 一步 −1.73° 只换来 Δu=−4.72px（g=4.68 ⇒ 等效 −1.01°），
+// 即回差 ≈0.72°；原来取 1.2° 会多冲 ~2px，正好把落点顶出 ±2px 验收带。
+#define ARM_VIS_PSI_BACKLASH_DEG   0.7f // 低位转臂换向回差（实测落点跳 13~14px 等效 >1.2°）
+#define ARM_VIS_SETTLE_KICK_MS     400  // 终态持续出带这么久才退回精修；单帧抖动只重置计数
+#define ARM_VIS_PSI_FINE_STEP_MAX_DEG 3.0f // 精修单向扫描首步上限
+#define ARM_VIS_FINE_V_FAST_PX     3.0f // （保留）连续闭环阈值；实测因 EMA 滞后易过冲，当前不用
+#define ARM_VIS_FINE_V_STOP_PX     1.0f // 连续模式进带即停（再由窗口均值判是否达标）
+#define ARM_VIS_FINE_V_FAST_MAX_MS 600  // 连续模式最长驱动时间（防呆；正常 ~400ms 就进带） // 上限必须<ARM_SERVO_VEL_TTL_MS=300：调用方停更会被底层自动停车
 // 速度随残差缩放：底层速度量化到整数RPM（1RPM=2.05mm/s），固定8mm/s时最小一段就有0.93mm≈2.2px，
 // 会把 ±1px 的残差直接推过目标 ⇒ 只能来回。小残差用小速度，最小一段降到≈0.31mm≈0.7px。
 #define ARM_VIS_FINE_V_D_PER_PX    2.0f // 每px残差给多少mm/s
@@ -612,6 +690,11 @@
 // 两者差4倍，说明该增益随高度强非线性——所以起步给实测值，运行中再按真实位移更新。
 #define ARM_VIS_K_D_LOW_PX_PER_MM  2.70f
 #define ARM_VIS_PSI_MIN_STEP_DEG   0.17f // 一个PWM步（14位/50Hz、0..270°量程）
+#define ARM_VIS_SAT_EDGE_OK_PX      8.0f // 框宽饱和时允许多大的中心偏移不算"贴边假象"
+#define ARM_VIS_PSI_EDGE_MIN_DEG    0.7f // 贴边回收的最小步：必须高过舵机死区(≈0.3°)
+// 环计数只排除"明显不是环"的细长条（背景/边缘伪框，实测长短边比9.4）；
+// 半环≈2.0 仍计数，贴边/低分也仍计数——不是"过滤凑单环"。
+#define ARM_VIS_COUNT_ASPECT_MAX    2.5f
 // 低位实测 ∂u/∂ψ：t57=8.5、t65=6.16、t66=6.42/4.64/6.91 px/°，而 B01 尺度模型在 w=220 给 6.89，
 // 正落在实测区间中部 ⇒ 无实测落点对时直接用模型，不再放大（0.70 会让首次逼近少走 1/3 ⇒ t66 多耗两段）。
 // 让步长落在实测增益区间中点上：无实测落点对时用 k_psi()/0.87。样本 6.16/6.42/6.91/8.52/9.63，
@@ -622,7 +705,8 @@
 // 近边预警不等于截断；真实触边或近边形状异常才恢复。这些不是防碰传感器。
 #define ARM_VIS_MAX_W_PX         230.0f
 #define ARM_VIS_V_D_PER_PX         1.20f
-#define ARM_VIS_V_D_MAX           25.0f
+#define ARM_VIS_V_D_MAX           60.0f // 粗保视纵向回收速度：车身偏移时残差可达30mm+，
+                                        // 25mm/s 要1.2s；轴本身能到120mm/s，粗段不必保守到那个程度
 #define ARM_VIS_V_Z_PER_PX         1.00f
 #define ARM_VIS_V_Z_MAX           25.0f
 #define ARM_VIS_V_Z_EXCL_MM_S      8.0f
