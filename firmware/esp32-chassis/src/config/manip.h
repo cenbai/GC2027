@@ -669,6 +669,10 @@
 #define ARM_VIS_DESCEND_U_MAX_PX    22.0f
 // 无对应命令时，粗修认为"测量跳变需先确认"的门限（px）。
 #define ARM_VIS_COARSE_JUMP_PX      8.0f
+// 相机断流看门狗：超过它没有新帧就重发抓帧模式（臂端相机只在收到模式后才上行；
+// 那条命令一旦丢失/被吞，整轮会一直"尚未收到任何帧"直到超时——实测就是这个形态）。
+#define ARM_VIS_STREAM_WD_MS        700
+#define ARM_VIS_STREAM_WD_MAX       4
 #define ARM_VIS_DESCEND_V_MAX_PX    25.0f
 // 精修扫描末段：|mu| 小于它就把步长收到 1 个 PWM 步（低位 ≈1.3px），
 // 否则固定 2 步(2.6px)会落在 ±2.6px，正好卡在验收带外。

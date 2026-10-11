@@ -25,6 +25,7 @@ struct VisualContext {
     uint8_t fine_psi_tries;
     float fine_scan_dir, fine_mu_prev;   // 精修单向扫描：方向 + 上一窗 mu（判越零）
     uint32_t bad_center_ms, fine_last_frame;
+    uint8_t stream_wd_n;
     float coarse_cf_u; bool coarse_cf_have;
     uint32_t psi_center_since;
     uint8_t psi_center_frames;
@@ -904,6 +905,14 @@ void arm_vis_tick(void) {
         if (!arm_cam_vision_ready(ARM_CAM_FRAME_TTL_MS)) {
             stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
             if (s.state == ARM_VIS_SETTLE) s.t_state = now;
+        }
+        // 相机断流看门狗：臂端相机只在收到抓帧模式后才上行，若那条命令丢了/被吞，
+        // 整轮会一直"尚未收到任何帧"直到超时（实测就是这个形态）。这里主动重发模式。
+        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS) && s.stream_wd_n < ARM_VIS_STREAM_WD_MAX) {
+            ++s.stream_wd_n;
+            arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+            Serial.printf("[AV!] 相机断流 >%dms，重发抓帧模式 #%u\n",
+                          (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
         }
         if (now - s.last_target_ms > ARM_VIS_ACQ_MS) finish(ARM_VIS_R_NO_FRAME);
         publish(now); return;
