@@ -613,6 +613,9 @@ static bool fine_drive_extend(float mv){
                           ARM_VIS_FINE_D_MM_S_MIN,ARM_VIS_FINE_D_MM_S);
     const float ms=clampf(mm/sp*1000.0f,
                           ARM_VIS_FINE_D_PULSE_MS,ARM_VIS_FINE_D_PULSE_MAX_MS);
+    // ⚠ 2026-10-11 试过反号（据 t333 的 d/mv 序列推断"d 增大⇒v 更负"），实测 6/6 跑飞：
+    //    v 一路掉到 −22px、d 从 37k 冲到 41k 后超时。那条推断把 d 的变化错记在脉冲头上，
+    //    实际是粗段纵向回收在动 d。**本行符号是实测正确的，不要再按日志推断翻它。**
     if(!velocity(ARM_AXIS_EXTEND,mv>0?sp:-sp))return false;
     s.fine_drive_ms=millis();s.fine_drive_dur_ms=(uint32_t)ms;
     // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。
