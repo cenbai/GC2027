@@ -45,6 +45,8 @@ uint16_t servo_get_us(servo_id_t id);
 
 // 当前【命令】角；未激活（从未命令过）返回 -1。
 float servo_get_deg(servo_id_t id);
+// 只读输出量化映射，不把不同小数角当成不同PWM。
+float servo_quantized_deg(servo_id_t id, float deg);
 
 // 是否仍在运动：舵机无位置反馈，按 角度差/SERVO_SPEED_DPS 推算的到位时刻判定。
 bool servo_busy(servo_id_t id);

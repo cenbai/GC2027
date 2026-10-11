@@ -17,6 +17,19 @@
 #endif
 
 static arm_cam_stats_t s_st;
+static bool s_have_vision_stamp = false;
+static uint32_t s_vision_stamp = 0;
+struct VisionSnapshot { arm_cam_item_t items[ARM_CAM_MAX_ITEMS]; uint8_t n; uint32_t rx_ms, id; };
+static VisionSnapshot s_queue[8];
+static uint8_t s_q_read=0, s_q_count=0;
+void arm_cam_clear_queue(void){ s_q_read=0;s_q_count=0; }
+bool arm_cam_pop(arm_cam_item_t *out,uint8_t *n,uint32_t *age,uint32_t *id){
+    if(s_q_count==0)return false;
+    const VisionSnapshot &f=s_queue[s_q_read];
+    if(out)memcpy(out,f.items,f.n*sizeof(arm_cam_item_t));
+    if(n)*n=f.n;if(age)*age=millis()-f.rx_ms;if(id)*id=f.id;
+    s_q_read=(s_q_read+1)%8;--s_q_count;return true;
+}
 
 static inline int16_t be_i16(const uint8_t *p) {
     return (int16_t)(((uint16_t)p[0] << 8) | p[1]);
@@ -28,6 +41,8 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
     if (body_len < 2) { s_st.bad_len++; return; }
     const uint8_t n = body[0];
     const uint8_t bf = body[1];
+    if(bf & ~(ARM_CAM_BODY_F_POSE_ECHO | ARM_CAM_BODY_F_CENTER_Q4)){++s_st.bad_len;return;}
+    const float center_scale=(bf & ARM_CAM_BODY_F_CENTER_Q4) ? 1.0f/16.0f : 1.0f;
     uint16_t need = (uint16_t)2 + (uint16_t)n * ARM_CAM_ITEM_LEN;
     if (bf & ARM_CAM_BODY_F_POSE_ECHO) need += 4;
     if (need != (uint16_t)body_len) { s_st.bad_len++; return; }
@@ -46,13 +61,17 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
         it->target_slot = p[11];
         it->ring_no     = p[12];
         it->flags       = p[13];
-        it->cu_px       = be_i16(p + 14);
-        it->cv_px       = be_i16(p + 16);
+        it->cu_px       = be_i16(p + 14)*center_scale;
+        it->cv_px       = be_i16(p + 16)*center_scale;
     }
     s_st.n_items = keep;
     s_st.vision_items += keep;
     s_st.last_vision_ms = millis();
     s_st.vision++;
+    if(s_q_count==8){s_q_read=(s_q_read+1)%8;--s_q_count;} // 跳号仍由消费方重置验收
+    VisionSnapshot &f=s_queue[(s_q_read+s_q_count)%8];
+    f.n=keep;f.rx_ms=s_st.last_vision_ms;f.id=s_st.vision;
+    memcpy(f.items,s_st.items,keep*sizeof(arm_cam_item_t));++s_q_count;
 }
 
 // 单帧回调（已过 CRC）。仅做分派与缓存，不做运动。
@@ -63,9 +82,11 @@ static void on_frame(const uint8_t *payload, uint8_t len) {
         s_st.not_structured++;   // 文本诊断帧或残帧
         return;
     }
+    if (m.src != ARM_MSG_SRC_CAMERA || (m.dst != ARM_MSG_SRC_ESP32 && m.dst != 0xFF)) return;
     s_st.last_seq = m.seq;
     switch (m.type) {
     case ARM_MSG_HELLO: {
+        s_have_vision_stamp = false; // 相机重启的新发送时钟
         s_st.hello++;
         s_st.last_hello_ms = millis();
         // HELLO_ACK：body = [proto_ver u8]
@@ -76,9 +97,15 @@ static void on_frame(const uint8_t *payload, uint8_t len) {
     case ARM_MSG_VSYNC:
         s_st.vsync++;
         break;
-    case ARM_MSG_VISION_RESULT:
+    case ARM_MSG_VISION_RESULT: {
+        // 相机当前seq恒为0，发送ts_ms才是可用的消息身份；拒绝重复/逆序帧。
+        // 两设备时钟不同，不能把发送时间直接减本机millis充当端到端延迟。
+        if (s_have_vision_stamp && (int32_t)(m.ts_ms - s_vision_stamp) <= 0) break;
+        const uint32_t previous = s_st.vision;
         parse_items(m.body, m.body_len);
+        if (s_st.vision != previous) { s_have_vision_stamp = true; s_vision_stamp = m.ts_ms; }
         break;
+    }
     case ARM_MSG_EVENT:
         s_st.event++;
         break;
@@ -96,6 +123,8 @@ static void on_frame(const uint8_t *payload, uint8_t len) {
 
 bool arm_cam_init(void) {
     memset(&s_st, 0, sizeof(s_st));
+    s_have_vision_stamp = false;
+    arm_cam_clear_queue();
     arm_link_set_handler(on_frame);
     return arm_link_stats()->inited;
 }
@@ -127,8 +156,8 @@ void arm_cam_tick(void) {
                   (unsigned long)s_st.log);
     if (s_st.n_items > 0) {
         const arm_cam_item_t *it = &s_st.items[0];
-        Serial.printf("[AC] item0 cu=%d cv=%d w=%u h=%u score=%u no=%u fl=0x%02X\n",
-                      (int)it->cu_px, (int)it->cv_px, it->w_px, it->h_px,
+        Serial.printf("[AC] item0 cu=%.3f cv=%.3f w=%u h=%u score=%u no=%u fl=0x%02X\n",
+                      (double)it->cu_px, (double)it->cv_px, it->w_px, it->h_px,
                       it->score_pct, it->ring_no, it->flags);
     }
 #endif

@@ -13,11 +13,11 @@
 #include "map.h"              // map_nav_disarm
 
 bool exec_nav_allowed(void) {
-    return !manip_is_busy();   // 操纵序列执行中 → 运动命令排队等序列结束
+    return !manip_is_busy() && !arm_vis_active();   // 操纵序列执行中 → 运动命令排队等序列结束
 }
 
 bool exec_manip_allowed(void) {
-    return !nav_is_busy();     // 车在动 → 操纵命令拒绝（ACK=0）
+    return !nav_is_busy() && !arm_vis_active();     // 车在动 → 操纵命令拒绝（ACK=0）
 }
 
 bool exec_estop(void) {

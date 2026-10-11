@@ -24,20 +24,26 @@ extern "C" {
 //   [2..]   items[n]  × 18
 //   末尾    [lift_div16 u16][extend_div16 u16]  （仅 flags.bit0=1）
 #define ARM_CAM_BODY_F_POSE_ECHO  0x01
+#define ARM_CAM_BODY_F_CENTER_Q4  0x02 // 中心字段以1/16像素编码，解码为浮点；无标志的旧帧仍为整数像素
 
 // item.flags 位（§7.3）
 #define ARM_CAM_IF_VALID        0x01   // bit0
 #define ARM_CAM_IF_RING_NO_CLS  0x02   // bit1 ring_no 来自分类器
 #define ARM_CAM_IF_IS_BALL      0x04   // bit2 该项是物料球不是环
-#define ARM_CAM_IF_BOX_AT_EDGE  0x08   // bit3 外接框贴边（伪框嫌疑）
+#define ARM_CAM_IF_BOX_AT_EDGE  0x08   // bit3 8px近边预警；结合边距/形状判截断，不单独拒绝验收
+#define ARM_CAM_IF_EDGE_LEFT    0x10
+#define ARM_CAM_IF_EDGE_RIGHT   0x20
+#define ARM_CAM_IF_EDGE_TOP     0x40
+#define ARM_CAM_IF_EDGE_BOTTOM  0x80
+#define ARM_CAM_IF_EDGE_MASK    0xF0   // 位4..7提供触边方向，兼容仅bit3的帧
 
 typedef struct {
     int16_t dx_0p1mm;   // 臂系 x 偏差（0.1mm）
     int16_t dy_0p1mm;   // 臂系 y 偏差（0.1mm）
     int16_t x_0p1mm;    // 目标臂系绝对位置（0.1mm）
     int16_t y_0p1mm;
-    int16_t cu_px;      // 外接框中心 x（画面坐标）——本地闭环的直接测量
-    int16_t cv_px;      // 外接框中心 y
+    float cu_px;        // 解码后的像素环心，保留Q4精度，不来自整数显示框
+    float cv_px;
     uint8_t w_px;       // 外接框宽（原样像素）
     uint8_t h_px;
     uint8_t score_pct;  // 0..100
@@ -82,6 +88,9 @@ bool arm_cam_vision_ready(uint32_t ttl_ms);
 
 // 取最近一帧（拷贝）。返回 false = 还没收到过。
 bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms);
+// 顺序消费8帧有界队列；latest仍供只读快照。
+bool arm_cam_pop(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms, uint32_t *frame_id);
+void arm_cam_clear_queue(void);
 
 const arm_cam_stats_t *arm_cam_stats(void);
 

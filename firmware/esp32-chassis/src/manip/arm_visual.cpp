@@ -1,605 +1,676 @@
-// ── 视觉伺服对中：三器件实时联动（抓取前置动作）─────────────────────
-// 设计全文 docs/机械臂视觉伺服对中设计.md；对外声明见 manip/arm.h ④。
-//
-// 为什么是三条独立比例律而不是一个矩阵：
-//   B01 实机实测（2026-10-09，ψ=180°、z=5.1mm、d=0）给出
-//     ∂cu/∂ψ = +4.66 px/°      （转臂 ⇒ 画面水平移动；因为相机离转轴 ρ≈200mm）
-//     ∂cv/∂d = −0.65 px/mm     （收回 ⇒ 画面内容上移）
-//     ∂w/∂z  = +0.467 %/mm     （下降 ⇒ 目标变大）
-//   三个交叉项都≈0 ⇒ 三轴近乎解耦 ⇒ 不需要求逆，也不需要迭代辨识。
-//
-// 误差定义（像素，目标 − 画面中心）：
-//   u_err = cu − CX    水平：靠转臂 ψ 消除 ⇒ Δψ = −u_err / K_PSI
-//   v_err = cv − CY    垂直：靠伸缩 d 消除 ⇒ Δd(收回) = +v_err / K_D
-//   w_err = W目标 − w  测距：靠升降 z 消除 ⇒ Δz(下降) = w_err / (w·K_Z_PCT/100)
-//
-// 排他（画面内无其他圆环）：**只能用 z**。转臂只改视野指向、不改地面覆盖
-// （实测它把目标整体平移，不会把别的环挤出画面）；下降才是收缩地面足迹的手段。
-// 这也是为什么 z 同时是唯一的"尺度轴"和唯一的"排他轴"。
-
+// 视觉对中策略：保视粗定位 → 下降缩小视场/放大目标 → 固定高度精对中。
+// 计算与执行全在 arm 域；相机只测量，桥只启动/中止/读状态。
 #include <Arduino.h>
 #include <math.h>
 #include <string.h>
-
-#include "config/manip.h"
+#include "chassis_config.h"
 #include "link/arm_cam.h"
 #include "manip/arm.h"
 
-typedef struct {
-    uint8_t  state;
-    uint8_t  reason;
-    uint8_t  preset_step;
-    uint8_t  iters;
-    uint8_t  hold;
-    uint8_t  n_rings;
-    uint8_t  ring_no;
-    float    psi_deg;        // 软件积分的"理想角"（不代表已下发）
-    float    psi_cmd_deg;    // 最近一次**真正下发**给舵机的角
-    uint32_t psi_cmd_ms;     // 最近一次下发时刻
-    uint16_t psi_cmds;       // 下发次数（诊断：与 tick 数比能看出量化效果）
-    int16_t  u_err;
-    int16_t  v_err;
-    uint16_t w_px;
-    uint16_t h_px;
-    uint32_t t0;          // 本次运行起点
-    uint32_t t_state;     // 进入当前状态的时刻
-    uint32_t last_tick;
-    uint32_t cmd_ms;      // 最近一次下发动作的时刻
-    bool     saw_frame;   // 是否至少收到过一帧（区分 NO_FRAME / NO_RING）
-} arm_vis_ctx_t;
-
-static arm_vis_ctx_t s;
+struct VisualContext {
+    uint8_t state, reason, preset_step, hold, iters, n_rings, ring_no;
+    uint16_t w_px, h_px, psi_cmds;
+    float u, v, psi_deg;
+    int8_t psi_direction;
+    uint8_t edge_sides, preset_retries;
+    uint32_t t0, t_state, last_tick, command_ms, last_target_ms, frame_id;
+    bool saw_frame, have_target, target_edge, scale_ready;
+    float cu, cv;
+    bool psi_pending, psi_quick;
+    uint8_t psi_stable;
+    float stable_cu, stable_cv;
+    uint32_t psi_ms, quiet_ms, bad_shape_ms, fine_drive_ms, fine_drive_dur_ms;
+    uint32_t psi_center_since;
+    uint8_t psi_center_frames;
+    uint8_t approach_phase, fine_n;
+    bool fine_normalized, psi_seen;
+    float approach_goal;
+    // 逼近前的"稳定参考点"：用预置段实测的增益把这段修正算准（模型增益run-to-run差40%）。
+    float approach_u0, approach_psi0;
+    uint8_t land_n;
+    float land_deg[12],land_u[12];
+    uint16_t land_samples[12];
+    float fine_cu[24], fine_cv[24];
+    float psi_window_u[64];
+    uint32_t psi_window_ms[64],psi_stable_since;
+    uint8_t psi_window_n;
+    uint32_t fine_since;
+    bool fine_margin_ok;
+    // 低位伸缩增益必须实测：B01在w=133测0.65px/mm，w≈220实测2.5..2.9px/mm（差4倍），
+    // 按框宽线性外推会算大2.5倍脉冲 ⇒ 每次都在目标两侧来回。这里按"本窗vs上一窗"在线学。
+    float kd_est, kd_prev_mv;
+    int32_t kd_prev_d;
+    bool kd_have_prev;
+    // 落点不再改善 ⇒ 已到转臂分辨率/回差极限：停在验收带内交SETTLE，不再空转逼近（t68共10段）。
+    float fine_best_u;
+    uint8_t fine_stall;
+    bool fine_seen_u;
+};
+static VisualContext s;
 static arm_vis_status_t s_pub;
+static arm_cam_item_t s_frame_items[ARM_CAM_MAX_ITEMS];
+static uint8_t s_frame_n;
+static uint32_t s_frame_age;
+static arm_cam_item_t s_acq_log[12][ARM_CAM_MAX_ITEMS];
+static uint8_t s_acq_n[12],s_acq_count;
+static uint32_t s_acq_age[12];
 
-// ── 小工具 ────────────────────────────────────────────────────────
 static float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
-
-static void psi_log_dump(const char *tag);   // 定义在下方（收尾打 1 行）
-
-static void vis_fail(uint8_t reason) {
-    s.state = ARM_VIS_FAIL;
-    s.reason = reason;
-    psi_log_dump("FAIL");
-    arm_servo_release(ARM_AXIS_EXTEND);          // 连续速度模式必须显式退出
-    arm_servo_release(ARM_AXIS_LIFT);
-    // 出窗口就关**数据上行**（用户 2026-10-09 定案：ESP32 主动操控数据开关）。
-    // ⚠ 模式 0 只停上行，相机侧照常取帧/检测/上屏 —— 所以这里切回去不会再黑屏
-    //   （旧语义是"连帧都不取"，屏上停帧，看起来像 app 没启动）。
-    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
-    Serial.printf("[AV] ψ 下发 %u 次\n", (unsigned)s.psi_cmds);
-    Serial.printf("[AV!] 对中失败 reason=%u（iter=%u u=%d v=%d w=%u 环=%u t=%lums）\n",
-                  (unsigned)reason, (unsigned)s.iters, (int)s.u_err, (int)s.v_err,
-                  (unsigned)s.w_px, (unsigned)s.n_rings,
-                  (unsigned long)(millis() - s.t0));
-}
-
-// ── ψ 精修序列记录（**有界**：只在收尾打 1 行，绝不逐帧打印）────────────
-// 目的：分清"每次下发前的 u 是多少"，才能判断 10 条命令是**过冲**还是在
-// **追一个本身在抖的信号**。逐帧 printf 会把 ESP32 打复位（见技术债 §12.12），
-// 所以只记不印、收尾一次性输出。
-#define ARM_VIS_PSI_LOG_N 16
-static int16_t s_log_u[ARM_VIS_PSI_LOG_N];
-static int16_t s_log_w[ARM_VIS_PSI_LOG_N];
-static int16_t s_log_psi[ARM_VIS_PSI_LOG_N];   // 0.1° 为单位
-static uint8_t s_log_n = 0;
-
-static void psi_log_add(int u_px, int w_px, float psi_deg) {
-    if (s_log_n >= ARM_VIS_PSI_LOG_N) return;
-    s_log_u[s_log_n] = (int16_t)u_px;
-    s_log_w[s_log_n] = (int16_t)w_px;
-    s_log_psi[s_log_n] = (int16_t)lroundf(psi_deg * 10.0f);
-    s_log_n++;
-}
-
-static void psi_log_dump(const char *tag) {
-    if (s_log_n == 0) return;
-    Serial.printf("[AV] ψ精修序列 %s n=%u\n", tag, (unsigned)s_log_n);
-    Serial.print("[AV]   u :");
-    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %d", (int)s_log_u[i]);
-    Serial.print("\n[AV]   w :");
-    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %u", (unsigned)s_log_w[i]);
-    Serial.print("\n[AV]   ψ :");
-    for (uint8_t i = 0; i < s_log_n; i++) Serial.printf(" %.1f", (double)s_log_psi[i] / 10.0);
-    Serial.print("\n");
-}
-
-static void vis_done(void) {
-    s.state = ARM_VIS_DONE;
-    s.reason = ARM_VIS_R_OK;
-    psi_log_dump("DONE");
-    // 诊断：ψ 下发次数。量化前是"几乎每拍一次"（50Hz 微增量 ⇒ 舵机嗡+臂晃），
-    // 量化后应降到几十次量级。
-    Serial.printf("[AV] ψ 下发 %u 次（%.1f°→%.1f°）\n", (unsigned)s.psi_cmds,
-                  (double)ARM_VIS_PSI_OUT_DEG, (double)s.psi_deg);
-    arm_servo_release(ARM_AXIS_EXTEND);          // 到位即退出速度模式（速度 0 保持）
-    arm_servo_release(ARM_AXIS_LIFT);
-    arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // 关数据上行（理由见 vis_fail）
-    Serial.printf("[AV] 对中完成：u=%d v=%d w=%u 环=%u ring_no=%u iter=%u t=%lums\n",
-                  (int)s.u_err, (int)s.v_err, (unsigned)s.w_px, (unsigned)s.n_rings,
-                  (unsigned)s.ring_no, (unsigned)s.iters,
-                  (unsigned long)(millis() - s.t0));
-}
-
-static bool motion_idle(void) {
-    return !arm_axis_busy(ARM_AXIS_LIFT) && !arm_axis_busy(ARM_AXIS_EXTEND);
-}
-
-// 动作节拍闸：机构停稳 + 最短静默，才允许算下一步（防"命令叠命令"）
-static bool ready_to_step(uint32_t now) {
-    return motion_idle() && (now - s.cmd_ms) >= ARM_VIS_CMD_HOLD_MS;
-}
-
-// ── 取最近一帧，挑目标并算误差 ─────────────────────────────────────
-// 【两级判据】① 已经锁定目标 → 按"离上一拍目标最近"跟踪（最近邻，门 ARM_VIS_TRACK_GATE_PX）；
-//            ② 首次/跟丢 → 在有效环里取外接框面积最大者（最近代理；B08 尚未证单调）。
-//
-// ⚠ 为什么必须有 ①：原先每拍都按面积重挑，而 SELECT 段**没有任何东西把选择固定下来**
-//   ⇒ 臂下降时远处的环长大、画面边缘被截断的环也参与竞争，目标每拍都可能换人。
-//   实测（2026-10-09）目标在 w=120 与 w=17/47/66 之间乱跳、u 在 ±150px 之间甩，
-//   一次对中的 ψ 下发次数从 1 条涨到 16 条、通过率从 5/5 掉到 2/5。
-//   相机侧环号可能未分类（RING_NO_CLS），所以用空间最近邻而不是 ID。
-static bool s_have_tgt = false;
-static int16_t s_tgt_cu = 0, s_tgt_cv = 0;
-
-static bool read_target(void) {
-    arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
-    uint8_t n = 0;
-    uint32_t age = 0;
-    if (!arm_cam_latest(items, &n, &age)) return false;
-    s.saw_frame = true;
-    if (age > ARM_CAM_FRAME_TTL_MS) return false;
-
-    uint8_t n_ring = 0;
-    for (uint8_t i = 0; i < n; ++i) {
-        const arm_cam_item_t *it = &items[i];
-        if (!(it->flags & ARM_CAM_IF_VALID)) continue;
-        if (it->flags & ARM_CAM_IF_IS_BALL) continue;
-        if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
-        ++n_ring;
-    }
-    s.n_rings = n_ring;
-
-    int best = -1;
-    // ① 跟踪：离上一拍目标最近，且在门内
-    if (s_have_tgt) {
-        const int32_t gate2 = (int32_t)(ARM_VIS_TRACK_GATE_PX * ARM_VIS_TRACK_GATE_PX);
-        int32_t bestd = gate2;
-        for (uint8_t i = 0; i < n; ++i) {
-            const arm_cam_item_t *it = &items[i];
-            if (!(it->flags & ARM_CAM_IF_VALID)) continue;
-            if (it->flags & ARM_CAM_IF_IS_BALL) continue;
-            if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
-            const int32_t dx = (int32_t)it->cu_px - (int32_t)s_tgt_cu;
-            const int32_t dy = (int32_t)it->cv_px - (int32_t)s_tgt_cv;
-            const int32_t d2 = dx * dx + dy * dy;
-            if (d2 < bestd) { bestd = d2; best = (int)i; }
-        }
-    }
-    // ② 首帧/跟丢：按最大面积重挑。此处**排除贴边被截断的框**——截断框的中心
-    //    有系统偏差，拿它当目标会让闭环去追一个假误差。
-    if (best < 0) {
-        uint32_t best_area = 0;
-        for (uint8_t i = 0; i < n; ++i) {
-            const arm_cam_item_t *it = &items[i];
-            if (!(it->flags & ARM_CAM_IF_VALID)) continue;
-            if (it->flags & ARM_CAM_IF_IS_BALL) continue;
-            if (it->flags & ARM_CAM_IF_BOX_AT_EDGE) continue;
-            if (it->score_pct < ARM_VIS_MIN_SCORE) continue;
-            const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
-            if (best < 0 || area > best_area) { best = (int)i; best_area = area; }
-        }
-    }
-    if (best < 0) return false;
-
-    const arm_cam_item_t *t = &items[best];
-    s_tgt_cu = t->cu_px;
-    s_tgt_cv = t->cv_px;
-    s_have_tgt = true;
-    s.u_err = (int16_t)(t->cu_px - (int16_t)ARM_VIS_CX_PX);
-    s.v_err = (int16_t)(t->cv_px - (int16_t)ARM_VIS_CY_PX);
-    s.w_px = t->w_px;
-    s.h_px = t->h_px;
-    s.ring_no = t->ring_no;
-    return true;
-}
-
-// ── 三个轴的执行原语 ──────────────────────────────────────────────
-// 转臂是位置舵机（只能给目标角），所以"速度"要靠每拍积分成角度增量；
-// 升降/伸缩走 arm_servo_velocity()，直接给 mm/s——这才是真正的连续闭环。
-// ψ 的唯一下发口：**一条命令转到位，然后等它走完**。
-// ⚠ 绝不做"速度积分 + 每拍下发"：舵机内部自带斜坡，在斜坡中途改目标 = 打断重启
-//   = 一次抖动，反复改就叠成持续晃动（2026-10-09 用户实测：单条 180° 平滑，
-//   拆成 1.5° 小步反而剧烈晃）。位置舵机的正确用法就是"给目标 + 等到达"。
-// 发完一条命令后，必须**看到画面真的响应**（u 变化 ≥ RESP_PX）或超时才放行下一条。
-// ⚠ 不能只靠 arm_rot_busy()：它按 SERVO_SPEED_DPS 推算，而那个值不含舵机内部斜坡。
-//   实测 +4.2° 命令后 150ms 内 u 完全没动 —— 此时 busy 早就报"到位"，于是又发一条，
-//   两条叠加冲过头（u 从 −22 一路到 +11），然后往回找 ⇒ 这就是下发次数虚高的来源。
-static bool     s_psi_armed = false;
-static int16_t  s_psi_u0 = 0;
-static uint32_t s_psi_t0 = 0;
-
-static bool psi_ready(uint32_t now) {
-    if (arm_rot_busy()) return false;                       // 还在走：不许改目标
-    if (s_psi_armed) {
-        int du = (int)s.u_err - (int)s_psi_u0;
-        if (du < 0) du = -du;
-        if (du < ARM_VIS_PSI_RESP_PX &&
-            now - s_psi_t0 < ARM_VIS_PSI_RESP_TIMEOUT_MS) {
-            return false;              // 画面还没动 ⇒ 斜坡还没走完，绝不改目标
-        }
-        s_psi_armed = false;
-        s.psi_cmd_ms = now;            // 确认动了；稳定窗从此刻重新计
-        return false;
-    }
-    if (now - s.psi_cmd_ms < ARM_VIS_PSI_SETTLE_MS) return false;  // 稳定窗口
-    return true;
-}
-
-static void step_psi(float du_deg) {
-    if (du_deg == 0.0f) return;
-    const float want = clampf(s.psi_deg + du_deg, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG);
-    if (want == s.psi_deg) return;
-    if (!arm_rot_set_deg(want)) return;
-    s.psi_deg = want;
-    s.psi_cmd_deg = want;
-    s.psi_cmd_ms = millis();
-    s.psi_cmds++;
-    s_psi_armed = true;                // 进入"等画面响应"状态
-    s_psi_u0 = (int16_t)s.u_err;
-    s_psi_t0 = millis();
-}
-
-// 连续速度律：把像素误差直接映射成速度，每帧（≈25~40Hz）重算一次。
-// band_v 是**停带**（速度给 0 的阈值），不是验收带——见 config/manip.h 注释。
-static bool psi_trim(float band_u, uint32_t now);   // 定义在下方
-
-// ψ 与伸缩一起驱动：ψ 走 psi_trim（小角度闭环），伸缩走连续速度律。
-// ⚠ ψ 不能挪到后面单独做：水平对中同时决定"哪些环在画面内"（对准目标=把别的环转
-//   出画面），与排他判断**耦合**。实测把它挪到 d/z 收敛之后：三次对中全部 TIMEOUT，
-//   且都一路降到 w=216（目标 150）——相机歪着做排他，判断本身失真。
-static void drive_axes(float band_u, float band_v) {
-    psi_trim(band_u, millis());
-    const float v = (float)s.v_err;
-    // 垂直 → 伸缩：∂cv/∂d<0 ⇒ 目标偏下(v>0) 就收回(正速度)
-    const float vd = (fabsf(v) > band_v)
-                         ? clampf(v * ARM_VIS_V_D_PER_PX,
-                                  -ARM_VIS_V_D_MAX, ARM_VIS_V_D_MAX)
-                         : 0.0f;
-    arm_servo_velocity(ARM_AXIS_EXTEND, vd);
-}
-
-// ψ 小角度精修：**全流程唯一允许舵机闭环的地方**（2026-10-09 用户定案）。
-// 【为什么按幅度分工，而不是一套机制走到底】舵机的"斜坡"特性决定两种工况相反：
-//   · 大幅度定位（预置 0→180°）：**一条命令一步到位**，让舵机内部的斜坡完整走完。
-//     实测单条 180° 平滑；把它拆成小步反而剧烈晃（旧代码的错误做法）。
-//   · 小角度精修（对准后的水平残差，几度量级）：允许闭环，但仍是
-//     "一条命令 → 等 arm_rot_busy() 落 + 稳定窗 → 再量再发"，绝不在斜坡中途改目标。
-//   把这两者混成一套"速度积分 + 每拍下发"，就是在斜坡中途反复改目标 ⇒ 抖动累加。
-// 【为什么只在 SETTLE 调用】到这里 升降(RANGE) 与 伸缩(FINE) 都已收敛，机构是静的。
-//   d/z 还在动时闭环，等于控制对象本身在动，闭环只会把扰动放大。
-// 【幅度上限】ARM_VIS_PSI_STEP_MAX_DEG 必须远小于 30°：超过 30° 的移动一律走
-//   "一步到位"，禁止拆斜坡（实测那是纯自找晃动）。
-// 返回 true = 本次真的下发了一条命令。
-// 增益按画面尺度缩放：∂cu/∂ψ ∝ w。实测 w=179 时 5.45px/°，标定点(w=148) 4.66px/°，
-// 比值 1.17 vs 尺度比值 1.21 —— 吻合。用固定 4.66 在大尺度下就是增益偏低/偏高。
-static float k_psi_now(void) {
-    const float w = (float)s.w_px;
-    if (w < 32.0f) return ARM_VIS_K_PSI;
-    return ARM_VIS_K_PSI * w / ARM_VIS_CAL_W_PX;
-}
-
-// 返回 true = 本次真的下发了一条命令。
-// 【阻尼为什么必须有】"一次算清整步"(du=-u/K) 是无阻尼死拍控制：只要真实增益与模型
-// 不符、或反馈帧陈旧/目标被截断，就会等幅自激。实测 2026-10-09：SETTLE 段连发 12 条，
-// 角度在 179.4~198.0 之间来回摆（±9°、每 0.2s 一次），u 始终不收敛。
-static bool psi_trim(float band_u, uint32_t now) {
-    const float u = (float)s.u_err;
-    if (fabsf(u) <= band_u) return false;
-    if (!psi_ready(now)) return false;
-    const float k = k_psi_now();
-    float du = clampf(-u / k * ARM_VIS_PSI_TRIM_DAMP,
-                      -ARM_VIS_PSI_STEP_MAX_DEG, ARM_VIS_PSI_STEP_MAX_DEG);
-    psi_log_add((int)s.u_err, (int)s.w_px, s.psi_deg + du);
-    // ⚠ 最小步进必须**大于机械回差**：阻尼后的亚回差小步（如 0.77°）推不动机构，
-    //   u 不变 ⇒ 下一拍再发同一条 ⇒ 在停带边缘来回找，看着就是抖动。
-    if (fabsf(du) < ARM_VIS_PSI_MIN_STEP_DEG) {
-        du = (du >= 0.0f) ? ARM_VIS_PSI_MIN_STEP_DEG : -ARM_VIS_PSI_MIN_STEP_DEG;
-    }
-    step_psi(du);
-    return true;
-}
-
-// 两轴一起停（把伸缩从连续速度模式摘出来；升降由调用方按需给 0）
-static void stop_extend(void) { arm_servo_velocity(ARM_AXIS_EXTEND, 0.0f); }
-
-static void stop_all_axes(void) {
-    arm_servo_release(ARM_AXIS_EXTEND);
-    arm_servo_release(ARM_AXIS_LIFT);
-}
-
-// 升降还能不能继续下降（软限位余量）——排他段用它判"降不动了"
-static bool lift_can_descend(void) {
-    return (ARM_LIFT_MAX_PULSES - arm_get_pos(ARM_AXIS_LIFT)) > ARM_SERVO_VEL_MARGIN_C2;
-}
-
-static uint16_t quant(float mm) {
-    if (mm < 1.0f) return 1;
-    return (uint16_t)(mm + 0.5f);
-}
-
-// ── 状态机 ────────────────────────────────────────────────────────
-static void enter(uint8_t st) {
-    s.state = st;
-    s.t_state = millis();
-    s.hold = 0;
-}
-
-static void do_preset(uint32_t now) {
-    switch (s.preset_step) {
-        case 0:
-            // ① 转臂转至外侧观测角（相机按需接入已在 start() 打开）
-            s.psi_deg = ARM_VIS_PSI_OUT_DEG;
-            if (!arm_rot_set_deg(s.psi_deg)) { vis_fail(ARM_VIS_R_MOVE_FAIL); return; }
-            s.psi_cmd_deg = s.psi_deg;   // 已下发，别让量化逻辑再补发一次
-            s.psi_cmd_ms = millis();
-            Serial.printf("[AV] 预置① 转臂→%.1f°\n", (double)s.psi_deg);
-            s.cmd_ms = now;
-            s.preset_step = 1;
-            return;
-        case 1:
-            if (!ready_to_step(now)) return;
-            // ② 伸缩预置到行程中点：零点贴在伸长端硬限位，取中才有 ±62.5mm 双向行程。
-            if (!arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_MID_COUNTS, ARM_MOVE_RPM)) {
-                vis_fail(ARM_VIS_R_MOVE_FAIL);
-                return;
-            }
-            Serial.printf("[AV] 预置② 伸缩→行程中点 %d counts\n",
-                          (int)ARM_VIS_D_MID_COUNTS);
-            s.cmd_ms = now;
-            s.preset_step = 2;
-            return;
-        case 2: {
-            if (!ready_to_step(now)) return;
-            // ③ 升降回采集起始高度（0＝最高：视场最大，先看见再排他）
-            // ⚠ 用**绝对计数**目标，不要用 arm_move_mm：mm 是整数，四舍五入
-            //   会冲过软限位被拒（实测 58.52mm 舍成 59mm ⇒ 目标 -799 越下限，
-            //   第 2 次运行预置直接 MOVE_FAIL）。
-            const int32_t z_target =
-                (int32_t)(ARM_VIS_Z_START_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f);
-            const int32_t zdiff = arm_get_pos(ARM_AXIS_LIFT) - z_target;
-            if (zdiff > ARM_SERVO_DEAD_COUNTS &&
-                !arm_move(ARM_AXIS_LIFT, z_target, ARM_MOVE_RPM)) {
-                vis_fail(ARM_VIS_R_MOVE_FAIL);
-                return;
-            }
-            if (zdiff > ARM_SERVO_DEAD_COUNTS) {
-                Serial.printf("[AV] 预置③ 升降上升 %ld counts → %ld\n",
-                              (long)zdiff, (long)z_target);
-                s.cmd_ms = now;
-            }
-            s.preset_step = 3;
-            return;
-        }
-        default:
-            if (!ready_to_step(now)) return;
-            Serial.println("[AV] 预置完成，开始采集");
-            enter(ARM_VIS_ACQUIRE);
-            return;
-    }
-}
-
-static void do_acquire(uint32_t now) {
-    if (read_target() && s.n_rings >= 1) { enter(ARM_VIS_SELECT); return; }
-    if (now - s.t_state < ARM_VIS_ACQ_MS) return;
-    vis_fail(s.saw_frame ? ARM_VIS_R_NO_RING : ARM_VIS_R_NO_FRAME);
-}
-
-static void do_select(void) {
-    Serial.printf("[AV] 选中目标 ring_no=%u 框=%ux%u 面积代理 画面内环=%u\n",
-                  (unsigned)s.ring_no, (unsigned)s.w_px, (unsigned)s.h_px,
-                  (unsigned)s.n_rings);
-    enter(ARM_VIS_COARSE);
-}
-
-static void do_coarse(uint32_t now) {
-    (void)now;
-    if (!read_target()) {
-        if (millis() - s.t_state > ARM_VIS_ACQ_MS) vis_fail(ARM_VIS_R_NO_RING);
-        return;
-    }
-    if (fabsf((float)s.u_err) <= ARM_VIS_COARSE_PX &&
-        fabsf((float)s.v_err) <= ARM_VIS_COARSE_PX) {
-        stop_extend();
-        enter(ARM_VIS_FINE);
-        return;
-    }
-    drive_axes(ARM_VIS_COARSE_PX, ARM_VIS_COARSE_PX);
-}
-
-static void do_fine(uint32_t now) {
-    (void)now;
-    if (!read_target()) {
-        if (millis() - s.t_state > ARM_VIS_ACQ_MS) vis_fail(ARM_VIS_R_NO_RING);
-        return;
-    }
-    if (fabsf((float)s.u_err) <= ARM_VIS_V_STOP_U_PX &&
-        fabsf((float)s.v_err) <= ARM_VIS_V_STOP_V_PX) {
-        stop_extend();                 // 进停带：立刻给 0，不再给速度
-        if (++s.hold >= ARM_VIS_N_HOLD) enter(ARM_VIS_RANGE);
-        return;
-    }
-    s.hold = 0;
-    drive_axes(ARM_VIS_V_STOP_U_PX, ARM_VIS_V_STOP_V_PX);
-}
-
-static void do_range(uint32_t now) {
-    (void)now;
-    if (!read_target()) {
-        if (millis() - s.t_state > ARM_VIS_ACQ_MS) vis_fail(ARM_VIS_R_NO_RING);
-        return;
-    }
-    const float w = (float)s.w_px;
-    if (fabsf(w - ARM_VIS_TARGET_W_PX) <= ARM_VIS_RANGE_STOP_PX) {
-        arm_servo_velocity(ARM_AXIS_LIFT, 0.0f);
-        enter(ARM_VIS_EXCLUSIVE);
-        return;
-    }
-    // z 只调尺度、不改 u/v（三轴解耦），但下降过程中目标可能漂 ⇒
-    // 偏出粗定位带就先回粗定位，别在错的位置上把框调到工作距离。
-    if (fabsf((float)s.u_err) > ARM_VIS_COARSE_PX ||
-        fabsf((float)s.v_err) > ARM_VIS_COARSE_PX) {
-        arm_servo_velocity(ARM_AXIS_LIFT, 0.0f);
-        enter(ARM_VIS_COARSE);
-        return;
-    }
-    const float dz = clampf((ARM_VIS_TARGET_W_PX - w) * ARM_VIS_V_Z_PER_PX,
-                            -ARM_VIS_V_Z_MAX, ARM_VIS_V_Z_MAX);
-    if (dz > 0.0f && !lift_can_descend()) {
-        arm_servo_velocity(ARM_AXIS_LIFT, 0.0f);
-        vis_fail(s.n_rings > ARM_VIS_EXCL_MIN_RINGS ? ARM_VIS_R_MULTI_RING
-                                                    : ARM_VIS_R_MOVE_FAIL);
-        return;
-    }
-    arm_servo_velocity(ARM_AXIS_LIFT, dz);   // 下降为正
-    drive_axes(ARM_VIS_COARSE_PX, ARM_VIS_COARSE_PX);   // 尺度段的定心漂移一起修
-}
-
-static void do_exclusive(uint32_t now) {
-    (void)now;
-    read_target();   // 只为刷新 s.n_rings（无目标时也要知道画面里有几个环）
-    if (s.n_rings <= ARM_VIS_EXCL_MIN_RINGS) {
-        arm_servo_velocity(ARM_AXIS_LIFT, 0.0f);
-        enter(ARM_VIS_SETTLE);
-        return;
-    }
-    if (!lift_can_descend()) {
-        arm_servo_velocity(ARM_AXIS_LIFT, 0.0f);
-        vis_fail(ARM_VIS_R_MULTI_RING);
-        return;
-    }
-    arm_servo_velocity(ARM_AXIS_LIFT, ARM_VIS_V_Z_EXCL_MM_S);
-}
-
-static void do_settle(uint32_t now) {
-    if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
-    if (!read_target()) { vis_fail(ARM_VIS_R_NO_RING); return; }
-    if (s.n_rings > ARM_VIS_EXCL_MIN_RINGS) { enter(ARM_VIS_EXCLUSIVE); return; }
-    if (fabsf((float)s.u_err) > ARM_VIS_DZ_PX ||
-        fabsf((float)s.v_err) > ARM_VIS_DZ_PX) {
-        if (++s.iters > ARM_VIS_MAX_ITERS) { vis_fail(ARM_VIS_R_TIMEOUT); return; }
-        enter(ARM_VIS_FINE);   // 测距/排他过程中偏了，回精定位
-        return;
-    }
-    vis_done();
-}
-
-// ── 对外 ──────────────────────────────────────────────────────────
-bool arm_vis_start(void) {
-    if (s.state != ARM_VIS_IDLE && s.state != ARM_VIS_DONE && s.state != ARM_VIS_FAIL) {
-        Serial.println("[AV!] 启动被拒：已在运行");
-        return false;
-    }
-    if (!arm_is_calibrated()) {
-        Serial.println("[AV!] 启动被拒：未校准（先 0x25）");
-        return false;
-    }
-    if (!arm_is_present()) {
-        Serial.println("[AV!] 启动被拒：臂电机离线");
-        return false;
-    }
-    if (arm_is_busy()) {
-        Serial.println("[AV!] 启动被拒：轴忙");
-        return false;
-    }
-    arm_servo_release(ARM_AXIS_EXTEND);   // 清掉可能残留的连续速度模式
-    arm_servo_release(ARM_AXIS_LIFT);
-    memset(&s, 0, sizeof(s));
-    s.state = ARM_VIS_PRESET;
-    s.preset_step = 0;
-    s_log_n = 0;
-    s_psi_armed = false;
-    s_have_tgt = false;      // 新一次对中重新选目标（跟踪状态必须清）
-
-    s.psi_deg = ARM_CAL_ROT_DEG;   // 校准序第二步已把转臂舵机停在 0°
-    s.psi_cmd_deg = s.psi_deg;
-    s.psi_cmd_ms = 0;
-    s.t0 = millis();
-    s.t_state = s.t0;
-    s.cmd_ms = s.t0;
-    // 进窗口：开数据上行（用户 2026-10-09 定案：ESP32 主动操控数据开关）。
-    // 相机侧本来就一直在检测，这一发只是让它开始发 VISION_RESULT。
-    arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
-    Serial.printf("[AV] 启动对中：ψ=%.1f° d=%d z=%.1fmm 目标宽=%.0fpx\n",
-                  (double)ARM_VIS_PSI_OUT_DEG, (int)arm_get_pos(ARM_AXIS_EXTEND),
-                  (double)arm_get_pos_mm(ARM_AXIS_LIFT), (double)ARM_VIS_TARGET_W_PX);
-    return true;
-}
-
-void arm_vis_abort(void) {
-    if (s.state == ARM_VIS_IDLE || s.state == ARM_VIS_DONE || s.state == ARM_VIS_FAIL) return;
-    arm_servo_release(ARM_AXIS_EXTEND);
-    arm_servo_release(ARM_AXIS_LIFT);
-    arm_stop_all();
-    vis_fail(ARM_VIS_R_ABORTED);
-}
-
-bool arm_vis_active(void) {
-    return !(s.state == ARM_VIS_IDLE || s.state == ARM_VIS_DONE || s.state == ARM_VIS_FAIL);
-}
-
-void arm_vis_tick(void) {
-    if (!arm_vis_active()) return;
-    const uint32_t now = millis();
-    if (now - s.t0 > ARM_VIS_TOTAL_MS) { vis_fail(ARM_VIS_R_TIMEOUT); return; }
-    if (now - s.last_tick < ARM_VIS_TICK_MS) return;
-    s.last_tick = now;
-
-    switch (s.state) {
-        case ARM_VIS_PRESET:    do_preset(now); break;
-        case ARM_VIS_ACQUIRE:   do_acquire(now); break;
-        case ARM_VIS_SELECT:    do_select(); break;
-        case ARM_VIS_COARSE:    do_coarse(now); break;
-        case ARM_VIS_FINE:      do_fine(now); break;
-        case ARM_VIS_RANGE:     do_range(now); break;
-        case ARM_VIS_EXCLUSIVE: do_exclusive(now); break;
-        case ARM_VIS_SETTLE:    do_settle(now); break;
-        default: break;
-    }
-
-    // 只读快照
-    s_pub.state = s.state;
-    s_pub.reason = s.reason;
-    s_pub.n_rings = s.n_rings;
-    s_pub.iters = s.iters;
-    s_pub.hold = s.hold;
-    s_pub.psi_deg = (uint8_t)(s.psi_deg + 0.5f);
-    s_pub.u_err = s.u_err;
-    s_pub.v_err = s.v_err;
-    s_pub.w_px = s.w_px;
-    s_pub.h_px = s.h_px;
-    s_pub.ring_no = s.ring_no;
+static void publish(uint32_t now) {
+    s_pub.state = s.state; s_pub.reason = s.reason;
+    s_pub.n_rings = s.n_rings; s_pub.ring_no = s.ring_no;
+    s_pub.hold = s.hold; s_pub.iters = s.iters;
+    s_pub.u_err = (int16_t)lroundf(s.u); s_pub.v_err = (int16_t)lroundf(s.v);
+    s_pub.w_px = s.w_px; s_pub.h_px = s.h_px;
+    s_pub.psi_deg = (uint8_t)lroundf(s.psi_deg); // 仅兼容显示，不作为执行反馈
     s_pub.d_counts = arm_get_pos(ARM_AXIS_EXTEND);
     s_pub.z_counts = arm_get_pos(ARM_AXIS_LIFT);
     s_pub.elapsed_ms = now - s.t0;
 }
+static void stop_velocity(void) {
+    arm_servo_release(ARM_AXIS_EXTEND);
+    arm_servo_release(ARM_AXIS_LIFT);
+}
+static void finish(uint8_t reason) {
+    stop_velocity();
+    // 失败还要停止预置的绝对目标运动；不能只摘连续速度模式。
+    if (reason != ARM_VIS_R_OK) arm_stop_all();
+    if (reason == ARM_VIS_R_OK &&
+        (arm_axis_failed(ARM_AXIS_LIFT) || arm_axis_failed(ARM_AXIS_EXTEND))) {
+        reason = ARM_VIS_R_MOVE_FAIL; arm_stop_all();
+    }
+    s.reason = reason;
+    s.state = reason == ARM_VIS_R_OK ? ARM_VIS_DONE : ARM_VIS_FAIL;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+    publish(millis());
+    for(uint8_t i=0;i<s.land_n;++i)Serial.printf("[AL] psi=%.3f u=%.3f\n",(double)s.land_deg[i],(double)s.land_u[i]);
+    for(uint8_t j=0;j<s_acq_count;++j){
+        Serial.printf("[AQ] f%u age%lu",j,(unsigned long)s_acq_age[j]);
+        for(uint8_t i=0;i<s_acq_n[j];++i){const auto &v=s_acq_log[j][i];
+            Serial.printf(" (%.3f,%.3f,%u,%u,s%u,no%u,f%02x)",(double)v.cu_px,(double)v.cv_px,v.w_px,v.h_px,v.score_pct,v.ring_no,v.flags);}
+        Serial.println();
+    }
+    Serial.printf("[AV] %s reason=%u u=%.1f v=%.1f w=%u 环=%u psi=%.2f cmds=%u z=%ld d=%ld t=%lums\n",
+                  reason == ARM_VIS_R_OK ? "DONE" : "FAIL", reason,
+                  (double)s.u, (double)s.v, s.w_px, s.n_rings, (double)s.psi_deg,
+                  s.psi_cmds, (long)s_pub.z_counts, (long)s_pub.d_counts,
+                  (unsigned long)s_pub.elapsed_ms);
+}
+static void enter(uint8_t state) {
+    s.state = state; s.t_state = millis(); s.hold = 0; s.quiet_ms = 0; s.fine_n = 0; s.fine_since=0; s.fine_drive_ms = 0; s.fine_drive_dur_ms = 0;
+    if(state!=ARM_VIS_SETTLE)s.fine_margin_ok=false;
+    Serial.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
+                  arm_vis_state_name(state), (double)s.u, (double)s.v,
+                  s.w_px, s.n_rings, (long)arm_get_pos(ARM_AXIS_LIFT));
+}
+static bool velocity(arm_axis_t axis, float mm_s) {
+    if(mm_s!=0){s.fine_margin_ok=false;s.fine_n=0;s.fine_since=0;}
+    if (arm_servo_velocity(axis, mm_s)) return true;
+    Serial.printf("[AV!] @velocity axis=%d %.2fmm/s u=%.1f v=%.1f\n",(int)axis,(double)mm_s,(double)s.u,(double)s.v);
+    finish(ARM_VIS_R_MOVE_FAIL);
+    return false;
+}
+static bool lift_can_descend(void) {
+    return arm_get_pos(ARM_AXIS_LIFT) < ARM_LIFT_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2;
+}
+static float k_psi(void) {
+    return ARM_VIS_K_PSI * (float)s.w_px / ARM_VIS_CAL_W_PX;
+}
+// 每次只给一个完整角度目标。没有最小 1.5° 强推，也没有固定三次后收手。
+static bool command_psi(float delta, bool visual, bool quick = false) {
+    const float want = s.psi_deg + delta;
+    if (want < ARM_ROT_MIN_DEG || want > ARM_ROT_MAX_DEG ||
+        !arm_rot_set_deg(want)) { Serial.printf("[AV!] @command_psi want=%.2f cur=%.2f cal=%d\n",(double)want,(double)s.psi_deg,(int)arm_is_calibrated()); finish(ARM_VIS_R_MOVE_FAIL); return false; }
+    s.psi_direction = delta > 0.0f ? 1 : (delta < 0.0f ? -1 : s.psi_direction);
+    s.psi_deg = want; s.psi_cmds++; s.command_ms = millis();
+    s.psi_pending = visual; s.psi_quick = quick; s.psi_ms = millis(); s.psi_stable = 0; s.psi_seen = false;
+    s.psi_center_since=0;s.psi_center_frames=0;s.fine_margin_ok=false;
+    s.psi_window_n=0;s.psi_stable_since=0;
+    s.stable_cu = s.cu; s.stable_cv = s.cv;
+    if (visual) ++s.iters;
+    return true;
+}
+static bool single_large(void);
+static bool centered(void);
+static void record_landing(float mu);
+static float gain_psi_use(void);
+static float learned_gain_psi(void);
+// busy仅模型估计；实际响应+逐帧合格稳定窗可提前完成最终观察，绝不以均值放行。
+static bool psi_ready(uint32_t now) {
+    if (!s.psi_pending) return !arm_rot_busy();
+    // 固定方向逼近的"高侧预置"只是给最终减角一个同向起点：等伺服把绝对目标走完即可，
+    // 结构余振不影响落点，没必要再套一整段稳定窗（每段省~1.5s，实测精修常卡在这里）。
+    if (s.psi_quick) {
+        if (now - s.psi_ms < ARM_VIS_PSI_OBSERVE_MS) return false;
+        s.psi_pending = false; return true;
+    }
+    if ((s.cu-s.stable_cu)*s.psi_direction >= 2) s.psi_seen=true;
+    if (!s.psi_seen && now-s.psi_ms>ARM_VIS_PSI_RESPONSE_TIMEOUT_MS) {
+        finish(ARM_VIS_R_MOVE_FAIL);return false;
+    }
+    if(arm_rot_busy() || !s.psi_seen || now-s.psi_ms<ARM_VIS_PSI_OBSERVE_MS){
+        s.psi_window_n=0;s.psi_stable_since=0;return false;
+    }
+    const uint32_t sample_ms=now-s_frame_age; // 接收时间，不把FIFO补消费时刻当独立采样时间
+    while(s.psi_window_n && sample_ms-s.psi_window_ms[0]>ARM_VIS_PSI_WINDOW_MS+100){
+        --s.psi_window_n;
+        memmove(s.psi_window_u,s.psi_window_u+1,s.psi_window_n*sizeof(float));
+        memmove(s.psi_window_ms,s.psi_window_ms+1,s.psi_window_n*sizeof(uint32_t));
+    }
+    if(s.psi_window_n==64){
+        --s.psi_window_n;
+        memmove(s.psi_window_u,s.psi_window_u+1,s.psi_window_n*sizeof(float));
+        memmove(s.psi_window_ms,s.psi_window_ms+1,s.psi_window_n*sizeof(uint32_t));
+    }
+    s.psi_window_u[s.psi_window_n]=s.cu;s.psi_window_ms[s.psi_window_n++]=sample_ms;
+    if(s.psi_window_n<20 || sample_ms-s.psi_window_ms[0]<ARM_VIS_PSI_WINDOW_MS)return false;
+    const uint32_t mid=s.psi_window_ms[0]+(sample_ms-s.psi_window_ms[0])/2;
+    float left=0,right=0,sum=0,sq=0;uint8_t nl=0,nr=0;
+    for(uint8_t i=0;i<s.psi_window_n;++i){
+        const float u=s.psi_window_u[i];sum+=u;sq+=u*u;
+        if(s.psi_window_ms[i]<mid){left+=u;++nl;}else{right+=u;++nr;}
+    }
+    if(nl<8 || nr<8)return false;
+    const float mean=sum/s.psi_window_n;
+    const float sd=sqrtf(fmaxf(0,sq/s.psi_window_n-mean*mean));
+    const float drift=fabsf(left/nl-right/nr)*2000.0f/(sample_ms-s.psi_window_ms[0]);
+    if(drift>ARM_VIS_PSI_DRIFT_PX_S || sd>ARM_VIS_PSI_STABLE_SD_PX){s.psi_stable_since=0;return false;}
+    if(s.psi_stable_since==0)s.psi_stable_since=now;
+    if(now-s.psi_stable_since<ARM_VIS_SETTLE_MS)return false;
+    s.psi_pending=false;return true;
+}
+static bool shape_ok(uint16_t w, uint16_t h) {
+    if (w == 0 || h == 0) return false;
+    return (float)(w > h ? w : h) <= (float)(w < h ? w : h) * ARM_VIS_BOX_ASPECT_MAX;
+}
+// 8px是近边预警；1px硬触边或近边形状异常才恢复，不能移动已精准示教的完整框。
+static uint8_t edge_sides(const arm_cam_item_t &it) {
+    const uint8_t hint = it.flags & ARM_CAM_IF_EDGE_MASK;
+    uint8_t near = hint, clipped = 0;
+    const float half_w = it.w_px * 0.5f, half_h = it.h_px * 0.5f;
+    const float l = it.cu_px - half_w, r = it.cu_px + half_w;
+    const float t = it.cv_px - half_h, b = it.cv_px + half_h;
+    if (l <= ARM_VIS_EDGE_MARGIN_PX) near |= ARM_CAM_IF_EDGE_LEFT;
+    if (r >= ARM_VIS_IMAGE_W_PX - ARM_VIS_EDGE_MARGIN_PX) near |= ARM_CAM_IF_EDGE_RIGHT;
+    if (t <= ARM_VIS_EDGE_MARGIN_PX) near |= ARM_CAM_IF_EDGE_TOP;
+    if (b >= ARM_VIS_IMAGE_H_PX - ARM_VIS_EDGE_MARGIN_PX) near |= ARM_CAM_IF_EDGE_BOTTOM;
+    if (l <= ARM_VIS_CLIP_MARGIN_PX) clipped |= ARM_CAM_IF_EDGE_LEFT;
+    if (r >= ARM_VIS_IMAGE_W_PX - ARM_VIS_CLIP_MARGIN_PX) clipped |= ARM_CAM_IF_EDGE_RIGHT;
+    if (t <= ARM_VIS_CLIP_MARGIN_PX) clipped |= ARM_CAM_IF_EDGE_TOP;
+    if (b >= ARM_VIS_IMAGE_H_PX - ARM_VIS_CLIP_MARGIN_PX) clipped |= ARM_CAM_IF_EDGE_BOTTOM;
+    // 饱和大框可能无法靠编码尺寸还原双对边；源端双边预警不可据中心猜向。
+    if ((near & (ARM_CAM_IF_EDGE_LEFT | ARM_CAM_IF_EDGE_RIGHT)) ==
+                (ARM_CAM_IF_EDGE_LEFT | ARM_CAM_IF_EDGE_RIGHT) ||
+        (near & (ARM_CAM_IF_EDGE_TOP | ARM_CAM_IF_EDGE_BOTTOM)) ==
+                (ARM_CAM_IF_EDGE_TOP | ARM_CAM_IF_EDGE_BOTTOM)) return near;
+    return shape_ok(it.w_px, it.h_px) ? clipped : (uint8_t)(near | clipped);
+}
+static bool is_ring(const arm_cam_item_t &it) {
+    return (it.flags & ARM_CAM_IF_VALID) && !(it.flags & ARM_CAM_IF_IS_BALL);
+}
+// 只在新 VISION_RESULT 上调用。计数包含贴边/低分的其他有效环，不靠过滤凑单环。
+// 首选完整大框；只有贴边框时允许粗保视，不允许拿截断中心精修。
+// 一旦锁定，丢失时停车等待原目标，绝不自动改追另一环。
+static bool read_target(void) {
+    const arm_cam_item_t *items=s_frame_items;const uint8_t n=s_frame_n;
+    if(s_frame_age>ARM_CAM_FRAME_TTL_MS)return false;
+    s.saw_frame = true; s.n_rings = 0;
+    int best = -1; float best_dist = ARM_VIS_TRACK_GATE_PX * ARM_VIS_TRACK_GATE_PX;
+    uint32_t area_max = 0; bool full_found = false;
+    for (uint8_t i = 0; i < n; ++i) {
+        const arm_cam_item_t &it = items[i];
+        if (!is_ring(it)) continue;
+        ++s.n_rings;
+        if (it.score_pct < ARM_VIS_MIN_SCORE || it.w_px == 0 || it.h_px == 0) continue;
+        if (s.have_target) {
+            // 正常逐帧尺度变化很小；不能把邻近的小框认作刚才的大目标。
+            // 半环收回视野时短边会恢复近2倍，不能按完整框尺度门把原目标跟丢。
+            const bool recovering = s.target_edge;
+            // 新候选贴边不等于原目标正在恢复；完整框不能突然长到1.6..3倍换成背景。
+            const float low = recovering ? 0.35f : 0.5f, high = recovering ? 3.0f : 1.30f;
+            if (it.w_px < s.w_px * low || it.w_px > s.w_px * high ||
+                it.h_px < s.h_px * low || it.h_px > s.h_px * high) continue;
+            const float dx = it.cu_px-s.cu, dy=it.cv_px-s.cv;
+            const float d2=dx*dx+dy*dy;
+            if (d2 < best_dist) { best_dist = d2; best = i; }
+        } else {
+            const bool full = edge_sides(it) == 0 && shape_ok(it.w_px, it.h_px) &&
+                              it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX;
+            const uint32_t area = (uint32_t)it.w_px * it.h_px;
+            if ((full && !full_found) || (full == full_found && (best < 0 || area > area_max))) {
+                best = i; area_max = area; full_found = full;
+            }
+        }
+    }
+    if (best < 0) return false;
+    if(s.state==ARM_VIS_ACQUIRE && !s.have_target && !full_found && millis()-s.t_state<ARM_VIS_ACQUIRE_FULL_MS) return false;
+    const arm_cam_item_t &t = items[best];
+    if (edge_sides(t) == 0 && !shape_ok(t.w_px, t.h_px)) {
+        // 非截断的异常大框不能改写可信跟踪锚；否则原目标恢复后被尺寸门拒绝。
+        return false; // 丢失窗口统一停轴/限时，不逐帧打印
+    }
+    s.have_target = true; s.cu = t.cu_px; s.cv = t.cv_px;
+    s.u = (float)t.cu_px - ARM_VIS_CX_PX; s.v = (float)t.cv_px - ARM_VIS_CY_PX;
+    s.w_px = t.w_px; s.h_px = t.h_px; s.ring_no = t.ring_no;
+    s.edge_sides = edge_sides(t);
+    s.target_edge = s.edge_sides != 0; // bit3仅近边预警，不能单独否定完整精准框
+    s.last_target_ms = millis();
+    return true;
+}
+static float coarse_u_band(void) {
+    // 下降前按预期大框预留左右余量；参考点偏左，不能照搬对称40px窗口。
+    const float half = fmaxf((float)s.w_px, ARM_VIS_TARGET_W_PX) * 0.5f;
+    return fmaxf(2.0f, fminf(ARM_VIS_COARSE_PX,
+        fminf(ARM_VIS_CX_PX - half - ARM_VIS_EDGE_MARGIN_PX,
+              ARM_VIS_IMAGE_W_PX - ARM_VIS_CX_PX - half - ARM_VIS_EDGE_MARGIN_PX)));
+}
+static bool coarse_needed(void) {
+    return s.target_edge || fabsf(s.u) > coarse_u_band() || fabsf(s.v) > ARM_VIS_COARSE_V_PX;
+}
+static bool single_large(void) {
+    const float min_side = ARM_VIS_TARGET_W_PX * ARM_VIS_BOX_MIN_FRAC;
+    return s.n_rings == 1 && !s.target_edge && shape_ok(s.w_px, s.h_px) &&
+           (s.scale_ready || s.w_px >= ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX) &&
+           s.w_px >= min_side && s.h_px >= min_side &&
+           s.w_px <= ARM_VIS_BOX_MAX_PX && s.h_px <= ARM_VIS_BOX_MAX_PX;
+}
+static bool centered(void) {
+    return fabsf(s.u) <= ARM_VIS_DZ_PX && fabsf(s.v) <= ARM_VIS_DZ_PX;
+}
+static bool drive_extend(float band, float gain = ARM_VIS_V_D_PER_PX) {
+    const float vd = fabsf(s.v) <= band ? 0.0f :
+        clampf(s.v * gain, -ARM_VIS_V_D_MAX, ARM_VIS_V_D_MAX);
+    return velocity(ARM_AXIS_EXTEND, vd);
+}
+static void do_preset(uint32_t now) {
+    // 只核对本轮已发轴的故障；新预置命令由arm清除其旧锁存，允许显式重试。
+    if ((s.preset_step >= 1 && arm_axis_failed(ARM_AXIS_LIFT)) ||
+        (s.preset_step >= 3 && arm_axis_failed(ARM_AXIS_EXTEND))) {
+        finish(ARM_VIS_R_MOVE_FAIL); return;
+    }
+    if (arm_axis_busy(ARM_AXIS_LIFT) || arm_axis_busy(ARM_AXIS_EXTEND) || arm_rot_busy() ||
+        now - s.command_ms < ARM_VIS_CMD_HOLD_MS) return;
+    switch (s.preset_step) {
+    case 0: {
+        // 高处转臂：先升到采集高度，再一次下发180°，最后伸缩取中。
+        const int32_t z = (int32_t)lroundf(ARM_VIS_Z_START_MM * ARM_LIFT_COUNTS_PER_MM);
+        if (!arm_move(ARM_AXIS_LIFT, z, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
+        s.command_ms = now; ++s.preset_step;
+        Serial.printf("[AV] 预置① z=%ld\n", (long)z); break;
+    }
+    case 1:
+        if (!command_psi(ARM_VIS_PSI_OUT_DEG - s.psi_deg, false)) return;
+        ++s.preset_step; Serial.println("[AV] 预置② psi=180 一次到位"); break;
+    case 2:
+        if (now - s.command_ms < ARM_VIS_PSI_OBSERVE_MS) return;
+        if (!arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_MID_COUNTS, ARM_MOVE_RPM)) {
+            finish(ARM_VIS_R_MOVE_FAIL); return;
+        }
+        s.command_ms = now; ++s.preset_step;
+        Serial.printf("[AV] 预置③ d=%ld\n", (long)ARM_VIS_D_MID_COUNTS); break;
+    case 3:
+        // 高位完成大转臂后下降到实测可信观察高度，再开启视觉，避免在小环/背景伪框下锁目标。
+        if(!arm_move(ARM_AXIS_LIFT,(int32_t)lroundf(ARM_VIS_Z_ACQUIRE_MM*ARM_LIFT_COUNTS_PER_MM),ARM_MOVE_RPM)){finish(ARM_VIS_R_MOVE_FAIL);return;}
+        s.command_ms=now;++s.preset_step;
+        Serial.printf("[AV] 预置④ 观察高度 %.2fmm\n",(double)ARM_VIS_Z_ACQUIRE_MM);break;
+    default:
+        // 真正核对两个方向的残差，不因 busy=false 就跳过未到位预置。
+        const int32_t z_target = (int32_t)lroundf(ARM_VIS_Z_ACQUIRE_MM * ARM_LIFT_COUNTS_PER_MM);
+        const bool ext_out = abs(arm_get_pos(ARM_AXIS_EXTEND) - ARM_VIS_D_MID_COUNTS) > ARM_SERVO_DEAD_COUNTS;
+        const bool lift_out = abs(arm_get_pos(ARM_AXIS_LIFT) - z_target) > ARM_SERVO_DEAD_COUNTS;
+        if (ext_out || lift_out) {
+            if (s.preset_retries >= 2) { finish(ARM_VIS_R_MOVE_FAIL); return; }
+            ++s.preset_retries;
+            Serial.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
+                          (long)arm_get_pos(ARM_AXIS_LIFT), (long)arm_get_pos(ARM_AXIS_EXTEND));
+            if ((lift_out && !arm_move(ARM_AXIS_LIFT, z_target, ARM_MOVE_RPM)) ||
+                (ext_out && !arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_MID_COUNTS, ARM_MOVE_RPM))) {
+                finish(ARM_VIS_R_MOVE_FAIL); return;
+            }
+            s.command_ms = now; return;
+        }
+        arm_cam_clear_queue();
+        s.frame_id = arm_cam_stats()->vision; // 预置前缓存不能成为首帧
+        if (!arm_cam_set_capture_mode(ARM_CAP_PERIODIC)) { finish(ARM_VIS_R_NO_FRAME); return; }
+        s.last_target_ms = now; enter(ARM_VIS_ACQUIRE); break;
+    }
+}
+static void do_coarse(uint32_t now) {
+    // 粗定位仅保留目标：单条大修正，绝不做精修探测/斜坡拆分。
+    if (!psi_ready(now)) { stop_velocity(); return; }
+    if (!coarse_needed()) { stop_velocity(); enter(ARM_VIS_RANGE); return; }
+    if (s.target_edge) {
+        arm_servo_release(ARM_AXIS_LIFT); s.scale_ready = false;
+        const bool left = s.edge_sides & ARM_CAM_IF_EDGE_LEFT;
+        const bool right = s.edge_sides & ARM_CAM_IF_EDGE_RIGHT;
+        const bool top = s.edge_sides & ARM_CAM_IF_EDGE_TOP;
+        const bool bottom = s.edge_sides & ARM_CAM_IF_EDGE_BOTTOM;
+        if ((left && right) || (top && bottom) || s.edge_sides == 0) {
+            finish(ARM_VIS_R_NO_RING); return; // 双对边/无方向不能盲猜
+        }
+        if (left || right) {
+            // 右贴边→视野右移→内容左移→ψ减；左贴边反之。角落先水平，之后纵向。
+            arm_servo_release(ARM_AXIS_EXTEND);
+            if (s.iters >= ARM_VIS_MAX_ITERS) { finish(ARM_VIS_R_TIMEOUT); return; }
+            command_psi(right ? -ARM_VIS_EDGE_PSI_DEG : ARM_VIS_EDGE_PSI_DEG, true);
+        } else {
+            // 下贴边→d缩回让内容上移；上贴边→d伸出。不用截断框中心算速度。
+            velocity(ARM_AXIS_EXTEND, bottom ? ARM_VIS_EDGE_D_MM_S : -ARM_VIS_EDGE_D_MM_S);
+        }
+        return;
+    }
+    if (!drive_extend(ARM_VIS_COARSE_V_PX)) return;
+    if (fabsf(s.u) > coarse_u_band()) {
+        if (fabsf(s.u) > ARM_VIS_DZ_PX) {
+            stop_velocity();
+            // 粗保视在高处，实测增益与B01模型接近（t59记录4.6px/°，模型4.8），直接用模型。
+            // 不进落点记录：粗保视指令方向不定，混进精修的"同向逼近"落点会把零点插值带偏。
+            float goal=s.psi_deg+clampf(-s.u/k_psi(),
+                                        -ARM_VIS_PSI_COARSE_MAX_DEG,ARM_VIS_PSI_COARSE_MAX_DEG);
+            if(fabsf(arm_rot_quantized_deg(goal)-arm_rot_quantized_deg(s.psi_deg))<0.01f)
+                goal=s.psi_deg+(s.u>0?-ARM_VIS_PSI_MIN_STEP_DEG:ARM_VIS_PSI_MIN_STEP_DEG);
+            command_psi(goal-s.psi_deg,true);
+        }
+    }
+}
+static void do_descend(uint32_t now) {
+    // 已到低位的舵机修正必须先观察完，不能因短暂多环而插入粗修覆盖目标。
+    if (!psi_ready(now)) { stop_velocity(); return; }
+    // 下降只满足最小测量尺度+单环；排他降得更低后绝不反向升回固定框宽。
+    if (coarse_needed()) { stop_velocity(); enter(ARM_VIS_COARSE); return; }
+    if (single_large()) { s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false; stop_velocity(); enter(ARM_VIS_FINE); return; }
+    // 已完整且单环的大框可验收；230只阻止未达标时继续下降，不能否定当前示教位置。
+    if (!lift_can_descend() || s.w_px >= ARM_VIS_MAX_W_PX || s.h_px >= ARM_VIS_MAX_W_PX) {
+        Serial.printf("[AV!] @descend_limit can=%d w=%u h=%u rings=%u z=%ld\n",(int)lift_can_descend(),s.w_px,s.h_px,s.n_rings,(long)arm_get_pos(ARM_AXIS_LIFT));
+        finish(s.n_rings > 1 ? ARM_VIS_R_MULTI_RING : ARM_VIS_R_MOVE_FAIL); return;
+    }
+    if (!drive_extend(ARM_VIS_V_STOP_V_PX)) return;
+    const float remain = ARM_VIS_TARGET_W_PX - (float)s.w_px;
+    const float vz = remain > ARM_VIS_RANGE_TOL_PX ?
+        clampf(remain * ARM_VIS_V_Z_PER_PX, ARM_VIS_V_Z_EXCL_MM_S, ARM_VIS_V_Z_MAX) :
+        ARM_VIS_V_Z_EXCL_MM_S;
+    if (s.state == ARM_VIS_RANGE && remain <= ARM_VIS_RANGE_TOL_PX) enter(ARM_VIS_EXCLUSIVE);
+    velocity(ARM_AXIS_LIFT, vz);
+}
+static bool begin_approach(float goal) {
+    goal=arm_rot_quantized_deg(goal);
+    const float preload=fmaxf(goal,s.psi_deg)+ARM_VIS_PSI_APPROACH_DEG;
+    if (goal < ARM_ROT_MIN_DEG || preload > ARM_ROT_MAX_DEG) {
+        Serial.printf("[AV!] @approach goal=%.2f preload=%.2f\n",(double)goal,(double)preload);
+        finish(ARM_VIS_R_MOVE_FAIL); return false;
+    }
+    s.approach_goal=goal;s.approach_phase=1;s.fine_n=0;
+    s.approach_u0=s.u;s.approach_psi0=s.psi_deg;
+    stop_velocity();
+    return command_psi(preload-s.psi_deg,true,true); // 预置段快速放行；两段都有>=2°完整行程
+}
 
+// ── 低位精修判据（策略核心，2026-10-11 重写）────────────────────────
+// 终止判据 = 窗口均值进"半格带"且抖动不大；不再用 mean+k·σ≤DZ：静止σ本身
+// 0.4..0.7px，该式对均值的要求会变成负数，实测终态已在±2px内仍空转到30s。
+static bool fine_window_ok(float mu,float mv,float su,float sv){
+    // 纵向闸用"动作门限"同一个值：否则会出现"不达标但又不动作"的死循环。
+    return fabsf(mu)<=ARM_VIS_FINE_SETTLE_PX && fabsf(mv)<=ARM_VIS_FINE_V_ACT_PX &&
+           su<=ARM_VIS_FINE_SIGMA_MAX_PX && sv<=ARM_VIS_FINE_SIGMA_MAX_PX;
+}
+// 纵向像素↔伸缩位移：B01在w=133测得0.65px/mm，按当前框宽线性换算。
+static float k_d_px_per_mm(void){
+    return s.kd_est>0.1f ? s.kd_est : ARM_VIS_K_D*(float)s.w_px/ARM_VIS_K_D_CAL_W_PX;
+}
+// 低位伸缩：按残差换算位移、一次有界脉冲后停车重测。
+// 旧实现 gain×px×120ms ≈ 0.06px，等于没动，纵向残差永远消不掉。
+static bool fine_drive_extend(float mv){
+    const float mm=fabsf(mv)/k_d_px_per_mm();
+    const float sp=clampf(fabsf(mv)*ARM_VIS_FINE_V_D_PER_PX,
+                          ARM_VIS_FINE_D_MM_S_MIN,ARM_VIS_FINE_D_MM_S);
+    const float ms=clampf(mm/sp*1000.0f,
+                          ARM_VIS_FINE_D_PULSE_MS,ARM_VIS_FINE_D_PULSE_MAX_MS);
+    if(!velocity(ARM_AXIS_EXTEND,mv>0?sp:-sp))return false;
+    s.fine_drive_ms=millis();s.fine_drive_dur_ms=(uint32_t)ms;
+    // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。
+    Serial.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld\n",(double)mv,
+                  (double)k_d_px_per_mm(),(double)sp,(unsigned long)ms,mv>0?"缩回":"伸出",
+                  (long)arm_get_pos(ARM_AXIS_EXTEND));
+    return true;
+}
+// 记录"本档位实测落点"；同一档位多次测量取平均，供下次选角度。
+static void record_landing(float mu){
+    if(s.land_n==0 || fabsf(s.land_deg[s.land_n-1]-s.psi_deg)>0.005f){
+        if(s.land_n<12){s.land_deg[s.land_n]=s.psi_deg;s.land_u[s.land_n]=mu;s.land_samples[s.land_n]=1;++s.land_n;}
+    }else{const int j=s.land_n-1;s.land_u[j]=(s.land_u[j]*s.land_samples[j]+mu)/(s.land_samples[j]+1);++s.land_samples[j];}
+}
+// 实测局部增益：用最近两次"角度差足够大"的落点求斜率；没有就返回0。
+static float learned_gain_psi(void){
+    for(int i=s.land_n-1;i>=1;--i)
+        for(int j=i-1;j>=0;--j){
+            const float dd=s.land_deg[i]-s.land_deg[j],du=s.land_u[i]-s.land_u[j];
+            if(fabsf(dd)>0.25f && fabsf(du)>1.0f){
+                const float g=du/dd;
+                if(g>1.0f && g<20.0f)return g;
+            }
+        }
+    return 0.0f;
+}
+// 用于决策的增益：有实测就用实测；只有模型时先除以先验阻尼（模型偏低约30%）。
+static float gain_psi_use(void){
+    const float g=learned_gain_psi();
+    return g>0.0f ? g : k_psi()/ARM_VIS_PSI_PRIOR_DAMP;
+}
+// 目标角：两侧落点都有就线性内插过零点，否则按局部增益一步修正。
+static float psi_goal_from_records(float mu){
+    int neg=-1,pos=-1;
+    for(int i=0;i<s.land_n;++i){
+        if(s.land_u[i]<=0 && (neg<0 || fabsf(s.land_u[i])<fabsf(s.land_u[neg])))neg=i;
+        if(s.land_u[i]>0  && (pos<0 || fabsf(s.land_u[i])<fabsf(s.land_u[pos])))pos=i;
+    }
+    if(neg>=0 && pos>=0 && fabsf(s.land_deg[pos]-s.land_deg[neg])>0.05f){
+        const float lo=s.land_deg[neg],hi=s.land_deg[pos];
+        return lo+(hi-lo)*(0.0f-s.land_u[neg])/(s.land_u[pos]-s.land_u[neg]);
+    }
+    return s.psi_deg-mu/gain_psi_use();
+}
+static void do_fine(uint32_t now) {
+    if (!single_large()) { stop_velocity(); s.fine_n=0; enter(ARM_VIS_RANGE); return; }
+    arm_servo_release(ARM_AXIS_LIFT);
+    if (!psi_ready(now)) { arm_servo_release(ARM_AXIS_EXTEND); return; }
+    if (s.approach_phase == 1) {
+        // ⛔ 不能用"预置段实测增益"重算最终目标：预置是加角（上向），最终段是减角（下向），
+        //    实测两者斜率差~50%（t73：上向4.25px/°、下向6.7px/°）⇒ 会把目标算过头。
+        //    有意义的实测增益只能来自同向（减角）落点，即下方 record/割线那一套。
+        s.approach_phase=2;
+        command_psi(s.approach_goal-s.psi_deg,true);return; // 完整高侧预置后固定减角一条到最终目标
+    }
+    if (s.approach_phase == 2) {
+        s.approach_phase=0;s.fine_normalized=true;s.fine_n=0;s.quiet_ms=now;
+        return;
+    }
+    // EXT不因单帧出带永久抢占水平：一次有界位移脉冲后停车采样，再决策。
+    if (s.fine_drive_ms != 0) {
+        if (now-s.fine_drive_ms < s.fine_drive_dur_ms) return;
+        arm_servo_release(ARM_AXIS_EXTEND);s.fine_drive_ms=0;s.fine_drive_dur_ms=0;s.quiet_ms=now;s.fine_n=0;return;
+    }
+    arm_servo_release(ARM_AXIS_EXTEND);
+    if(s.quiet_ms==0)s.quiet_ms=now;
+    if(now-s.quiet_ms<ARM_VIS_CMD_HOLD_MS)return;
+    if(s.fine_n==0)s.fine_since=now;
+    if(s.fine_n==24){
+        memmove(s.fine_cu,s.fine_cu+1,23*sizeof(float));
+        memmove(s.fine_cv,s.fine_cv+1,23*sizeof(float));s.fine_n=23;
+    }
+    s.fine_cu[s.fine_n]=s.u;s.fine_cv[s.fine_n]=s.v;
+    if(++s.fine_n<24 || now-s.fine_since<ARM_VIS_FINE_WINDOW_MS)return;
+    float mu=0,mv=0;for(int i=0;i<24;++i){mu+=s.fine_cu[i];mv+=s.fine_cv[i];}
+    mu/=24;mv/=24;
+    float vu=0,vv=0;for(int i=0;i<24;++i){vu+=(s.fine_cu[i]-mu)*(s.fine_cu[i]-mu);vv+=(s.fine_cv[i]-mv)*(s.fine_cv[i]-mv);}
+    const float su=sqrtf(vu/24),sv=sqrtf(vv/24);
+    s.fine_n=0;s.fine_since=0;
+    // 实测伸缩增益：只有本窗与上一窗之间确实动过伸缩才算，Δd足够大才有信噪比。
+    const int32_t d_now=arm_get_pos(ARM_AXIS_EXTEND);
+    if(s.kd_have_prev){
+        const float dd_mm=(float)(d_now-s.kd_prev_d)/ARM_EXTEND_COUNTS_PER_MM;
+        if(fabsf(dd_mm)>0.5f){ // 位移太小则信噪比不足，宁可不更新（t63曾把2.6估成4.1）
+            const float kd=fabsf((mv-s.kd_prev_mv)/dd_mm);
+            if(kd>0.3f && kd<8.0f) s.kd_est=clampf(0.7f*s.kd_est+0.3f*kd,0.3f,8.0f);
+        }
+    }
+    s.kd_prev_d=d_now;s.kd_prev_mv=mv;s.kd_have_prev=true;
+    // 记录"最好落点/连续无改善次数"：转臂在小角度上可能根本不动，反复逼近只是空耗时间。
+    const float au=fabsf(mu);
+    if(au < s.fine_best_u - ARM_VIS_FINE_IMPROVE_PX){s.fine_best_u=au;s.fine_stall=0;}
+    else if(s.fine_seen_u){if(s.fine_stall<200)++s.fine_stall;}
+    s.fine_seen_u=true;
+    // 统计只决定"该动谁"；最终放行仍是SETTLE逐新帧±2px+单环+几何，不用均值代替验收。
+    s.fine_margin_ok=fine_window_ok(mu,mv,su,sv);
+    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f %s d=%ld z=%ld\n",(double)mu,(double)mv,
+                  (double)su,(double)sv,s.fine_margin_ok?"->SETTLE":"->动作",
+                  (long)arm_get_pos(ARM_AXIS_EXTEND),(long)arm_get_pos(ARM_AXIS_LIFT));
+    // ① 已进半格带：停稳交SETTLE判定（每帧±2px、单环、宽高比、贴边仍全部成立）。
+    if(s.fine_margin_ok && centered()){stop_velocity();enter(ARM_VIS_SETTLE);return;}
+    // ② 纵向优先：按残差换算伸缩位移，一次有界脉冲后重测，再交给转臂。
+    if(fabsf(mv)>ARM_VIS_FINE_V_ACT_PX){fine_drive_extend(mv);return;}
+    // ③ 水平：记录本档位实测落点→选下一个可执行档位；已是最优档不原地重发。
+    if(fabsf(mu)>ARM_VIS_FINE_SETTLE_PX){
+        if(s.iters>=ARM_VIS_MAX_ITERS){finish(ARM_VIS_R_TIMEOUT);return;}
+        // 已在验收带内、且上一段逼近没能改善落点 ⇒ 到机构极限，交SETTLE逐帧判，不再空转。
+        if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
+        // 连续多段逼近都改不动落点：转臂回差/分辨率到极限，快速失败，不空耗到总超时。
+        if(s.fine_stall>=3){
+            Serial.printf("[AV!] 逼近停滞 mu=%.2f stall=%u\n",(double)mu,(unsigned)s.fine_stall);
+            finish(ARM_VIS_R_MOVE_FAIL);return;
+        }
+        record_landing(mu);
+        const float cur=arm_rot_quantized_deg(s.psi_deg);
+        float goal=arm_rot_quantized_deg(psi_goal_from_records(mu));
+        if(fabsf(goal-cur)<0.01f){
+            // 目标量化回本档：若已在验收带内就地交SETTLE；否则只推进一个PWM步。
+            if(fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
+            goal=arm_rot_quantized_deg(s.psi_deg+(mu>0 ? -ARM_VIS_PSI_MIN_STEP_DEG : ARM_VIS_PSI_MIN_STEP_DEG));
+            if(fabsf(goal-cur)<0.01f){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
+        }
+        begin_approach(goal);return;
+    }
+    // ④ 两轴都已进带（上面兜底；不同时动两个轴）。
+    if(centered()){stop_velocity();enter(ARM_VIS_SETTLE);}
+}
+static void do_settle(uint32_t now) {
+    stop_velocity();
+    if (!single_large()) { enter(ARM_VIS_RANGE); return; }
+    if (!centered() || !s.fine_margin_ok) { enter(ARM_VIS_FINE); return; }
+    if (arm_rot_busy() || s.psi_pending) return;
+    // 每拍都检验，中间超差立即重置；时间窗之后还需连续N个独立新帧。
+    if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
+    if (++s.hold >= ARM_VIS_N_HOLD) finish(ARM_VIS_R_OK);
+}
+
+bool arm_vis_start(void) {
+    if (arm_vis_active() || !arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
+    stop_velocity(); memset(&s, 0, sizeof(s));s_acq_count=0;
+    s.state = ARM_VIS_PRESET; s.t0 = s.t_state = s.command_ms = s.last_target_ms = millis();
+    s.psi_deg = arm_rot_command_deg(); // 命令角不是测量角，不假定每轮从校准0°开始
+    s.kd_est = ARM_VIS_K_D_LOW_PX_PER_MM; // 低位实测初值；每窗按真实位移再更新
+    s.kd_have_prev = false;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+    arm_cam_clear_queue();
+    publish(s.t0);
+    Serial.printf("[AV] 启动 v2026-10-11a（精修带%.2fpx/伸缩脉冲换算）：先保视下降，单环+宽>=%.0f后精对中，参考=(%.1f,%.1f)\n",
+                  (double)ARM_VIS_FINE_SETTLE_PX,(double)ARM_VIS_TARGET_W_PX,
+                  (double)ARM_VIS_CX_PX, (double)ARM_VIS_CY_PX);
+    return true;
+}
+void arm_vis_abort(void) { if (arm_vis_active()) finish(ARM_VIS_R_ABORTED); }
+bool arm_vis_active(void) {
+    return s.state != ARM_VIS_IDLE && s.state != ARM_VIS_DONE && s.state != ARM_VIS_FAIL;
+}
+void arm_vis_tick(void) {
+    if (!arm_vis_active()) return;
+    const uint32_t now = millis();
+    if (now - s.t0 > ARM_VIS_TOTAL_MS) { finish(ARM_VIS_R_TIMEOUT); return; }
+    if (now - s.last_tick < ARM_VIS_TICK_MS) return;
+    s.last_tick = now;
+    // 速度脉冲到期必须按本机时间停车，不能等下一帧到来才停。
+    if(s.fine_drive_ms && now-s.fine_drive_ms>=s.fine_drive_dur_ms){
+        arm_servo_release(ARM_AXIS_EXTEND);s.fine_drive_ms=0;s.fine_drive_dur_ms=0;s.fine_n=0;s.quiet_ms=now;
+    }
+    if (!arm_is_present()) { finish(ARM_VIS_R_OFFLINE); return; }
+    if (s.state == ARM_VIS_PRESET) { do_preset(now); publish(now); return; }
+    if (arm_axis_failed(ARM_AXIS_LIFT) || arm_axis_failed(ARM_AXIS_EXTEND)) {
+        Serial.printf("[AV!] @axis_failed lift=%d ext=%d\n",(int)arm_axis_failed(ARM_AXIS_LIFT),(int)arm_axis_failed(ARM_AXIS_EXTEND));
+        finish(ARM_VIS_R_MOVE_FAIL); return;
+    }
+    uint32_t frame_id=0;
+    if (!arm_cam_pop(s_frame_items,&s_frame_n,&s_frame_age,&frame_id)) {
+        // 新帧间保持上一条速度，但绝不拿同一帧重复决策或累计稳态。
+        if (!arm_cam_vision_ready(ARM_CAM_FRAME_TTL_MS)) {
+            stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
+            if (s.state == ARM_VIS_SETTLE) s.t_state = now;
+        }
+        if (now - s.last_target_ms > ARM_VIS_ACQ_MS) finish(ARM_VIS_R_NO_FRAME);
+        publish(now); return;
+    }
+    if ((uint32_t)(frame_id - s.frame_id) != 1) {
+        // 最新缓存跨过了未检查的消息，不能把中间未知样本算作连续稳定。
+        s.hold = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.quiet_ms = 0; s.fine_n = 0;s.fine_since=0;s.fine_margin_ok=false;
+        if (s.state == ARM_VIS_SETTLE) s.t_state = now;
+    }
+    s.frame_id = frame_id;
+    if(s.state==ARM_VIS_ACQUIRE && s_acq_count<12){
+        s_acq_n[s_acq_count]=s_frame_n;s_acq_age[s_acq_count]=s_frame_age;
+        memcpy(s_acq_log[s_acq_count],s_frame_items,s_frame_n*sizeof(arm_cam_item_t));++s_acq_count;
+    }
+    if (!read_target()) {
+        stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
+        if (s.state == ARM_VIS_SETTLE) s.t_state = now;
+        if (now - s.last_target_ms > ARM_VIS_ACQ_MS) finish(s.saw_frame ? ARM_VIS_R_NO_RING : ARM_VIS_R_NO_FRAME);
+        publish(now); return;
+    }
+    if(!single_large() || !centered()){s.psi_center_since=0;s.psi_center_frames=0;}
+    // 触边方向恢复优先于中心/形状/尺度出口。半环形状不合格仍允许先回收完整视野。
+    if (s.state != ARM_VIS_ACQUIRE && s.state != ARM_VIS_SELECT) {
+        if (s.target_edge) {
+            arm_servo_release(ARM_AXIS_LIFT); s.hold = 0; s.quiet_ms = 0;
+            if (s.state != ARM_VIS_COARSE) {
+                s.approach_phase=0;s.fine_normalized=false;
+                enter(ARM_VIS_COARSE);
+            }
+            do_coarse(now); publish(now); return;
+        }
+        if (!shape_ok(s.w_px, s.h_px)) {
+            stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
+            if (s.state == ARM_VIS_SETTLE) s.t_state = now;
+            if (s.bad_shape_ms == 0) {
+                s.bad_shape_ms = now;
+                Serial.printf("[AV] 暂停异常形状 w=%u h=%u cu=%.3f cv=%.3f\n", s.w_px, s.h_px, (double)s.cu, (double)s.cv);
+            }
+            if (now - s.bad_shape_ms > ARM_VIS_ACQ_MS) finish(ARM_VIS_R_NO_RING);
+            publish(now); return; // 异常帧不行动、不累计；不拿旧误差填零
+        }
+        s.bad_shape_ms = 0;
+        if (s.w_px > ARM_VIS_BOX_MAX_PX || s.h_px > ARM_VIS_BOX_MAX_PX) {
+            finish(ARM_VIS_R_MOVE_FAIL); return;
+        }
+    }
+    switch (s.state) {
+    case ARM_VIS_ACQUIRE: enter(ARM_VIS_SELECT); break;
+    case ARM_VIS_SELECT: enter(ARM_VIS_COARSE); break;
+    case ARM_VIS_COARSE: do_coarse(now); break;
+    case ARM_VIS_RANGE:
+    case ARM_VIS_EXCLUSIVE: do_descend(now); break;
+    case ARM_VIS_FINE: do_fine(now); break;
+    case ARM_VIS_SETTLE: do_settle(now); break;
+    default: break;
+    }
+    publish(now);
+}
 const arm_vis_status_t *arm_vis_status(void) { return &s_pub; }
-
 const char *arm_vis_state_name(uint8_t st) {
     switch (st) {
-        case ARM_VIS_IDLE:      return "IDLE";
-        case ARM_VIS_PRESET:    return "PRESET";
-        case ARM_VIS_ACQUIRE:   return "ACQUIRE";
-        case ARM_VIS_SELECT:    return "SELECT";
-        case ARM_VIS_COARSE:    return "COARSE";
-        case ARM_VIS_FINE:      return "FINE";
-        case ARM_VIS_RANGE:     return "RANGE";
-        case ARM_VIS_EXCLUSIVE: return "EXCL";
-        case ARM_VIS_SETTLE:    return "SETTLE";
-        case ARM_VIS_DONE:      return "DONE";
-        case ARM_VIS_FAIL:      return "FAIL";
-        default:                return "?";
+    case ARM_VIS_IDLE: return "IDLE"; case ARM_VIS_PRESET: return "PRESET";
+    case ARM_VIS_ACQUIRE: return "ACQUIRE"; case ARM_VIS_SELECT: return "SELECT";
+    case ARM_VIS_COARSE: return "COARSE"; case ARM_VIS_RANGE: return "RANGE";
+    case ARM_VIS_EXCLUSIVE: return "EXCL"; case ARM_VIS_FINE: return "FINE";
+    case ARM_VIS_SETTLE: return "SETTLE"; case ARM_VIS_DONE: return "DONE";
+    case ARM_VIS_FAIL: return "FAIL"; default: return "?";
     }
 }

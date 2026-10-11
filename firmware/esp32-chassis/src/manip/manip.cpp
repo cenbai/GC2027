@@ -34,7 +34,7 @@ typedef enum {
 // 为什么必须运行时记录、不能在宏里写死：环位姿是**每次对中算出来的**，
 // 随物料/场地/初位姿变化，写死就没有意义。这也正是"返回圆环"不能用
 // 固定常量的原因。
-static int32_t s_ring_psi_deg = 0;
+static float s_ring_psi_deg = 0.0f; // 保存完整命令角，不能读整度遥测用于回程
 static int32_t s_ring_z_counts = 0;
 static int32_t s_ring_d_counts = 0;
 static bool    s_ring_pose_valid = false;
@@ -301,16 +301,16 @@ void manip_tick(void) {
             return;
         }
         if (stt == ARM_VIS_DONE) {
-            // 记录环位姿，并回填回程三步（绝对计数/角度全部来自 arm 的实测值）
-            s_ring_psi_deg  = vs->psi_deg;
+            // 两轴为编码器回读，转臂为完整精度命令角（不是机械实测角）。
+            s_ring_psi_deg  = arm_rot_command_deg();
             s_ring_z_counts = vs->z_counts;
             s_ring_d_counts = vs->d_counts;
             s_ring_pose_valid = true;
             s_steps[ONBOARD_STEP_REST_PSI].angle_deg = (float)s_ring_psi_deg;
             s_steps[ONBOARD_STEP_REST_EXT].pulses    = s_ring_d_counts;
             s_steps[ONBOARD_STEP_REST_LIFT].pulses   = s_ring_z_counts;
-            Serial.printf("[P] 记录环位姿 psi=%ld z=%ld d=%ld\n",
-                          (long)s_ring_psi_deg, (long)s_ring_z_counts,
+            Serial.printf("[P] 记录环位姿 psi=%.2f z=%ld d=%ld\n",
+                          (double)s_ring_psi_deg, (long)s_ring_z_counts,
                           (long)s_ring_d_counts);
             done = true;
         }

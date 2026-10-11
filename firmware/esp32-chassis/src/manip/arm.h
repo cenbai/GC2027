@@ -93,6 +93,9 @@ bool arm_rot_set_deg(float deg);
 // 反复改就抖成持续晃动（2026-10-09 用户实测：单条 180° 平滑，拆成小步反而剧烈晃）。
 // 所以 ψ 的规则是"一步到位下发 → 等它走完 → 再量下一步"。
 bool arm_rot_busy(void);
+// 只读最近命令角（不是机械实测角）；视觉状态机不能假定每次都从0°开始。
+float arm_rot_command_deg(void);
+float arm_rot_quantized_deg(float deg);
 
 // ── ② 唯一的运动入口：四个语义动作，单位 mm ─────────────────────────
 // 底层自己完成：mm→编码器计数（ARM_*_COUNTS_PER_MM）、软限位预判（越限
@@ -148,12 +151,12 @@ void arm_stop_all(void);
 
 typedef enum {
     ARM_VIS_IDLE = 0,    // 未运行
-    ARM_VIS_PRESET,      // 预置位：ψ→外侧角、d→行程中点、z→采集高度
+    ARM_VIS_PRESET,      // 预置位：先z卸载高度→ψ外侧角→d行程中点
     ARM_VIS_ACQUIRE,     // 等视觉帧 + 等到有效环
     ARM_VIS_SELECT,      // 选目标（外接框面积最大＝最近）
     ARM_VIS_COARSE,      // 粗定心（大步长）
     ARM_VIS_FINE,        // 精定心（死区 + 连续 N 帧）
-    ARM_VIS_RANGE,       // 测距：用 z 把框宽调到工作距离
+    ARM_VIS_RANGE,       // 下降：用z达到最小测量尺度，不反向拉回固定框宽
     ARM_VIS_EXCLUSIVE,   // 排他：继续下降直到画面内只剩目标环
     ARM_VIS_SETTLE,      // 终态稳定观察窗
     ARM_VIS_DONE,        // 成功（终态，可通过 arm_vis_status 读）

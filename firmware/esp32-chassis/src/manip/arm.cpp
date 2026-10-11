@@ -920,6 +920,8 @@ bool arm_calibrate(arm_calib_result_t *out) {
 // 臂端转臂舵机唯一入口：未校准一律拒绝（见 arm.h）。校准本身走 arm_calibrate()
 // 内部的 servo_set_deg 直通——那是"第一个信号=校准回0"的落点。
 bool arm_rot_busy(void) { return servo_busy(SERVO_ARM_ROTATE); }
+float arm_rot_command_deg(void) { return servo_get_deg(SERVO_ARM_ROTATE); }
+float arm_rot_quantized_deg(float deg) { return servo_quantized_deg(SERVO_ARM_ROTATE,deg); }
 
 bool arm_rot_set_deg(float deg) {
     if (!s_calibrated) {

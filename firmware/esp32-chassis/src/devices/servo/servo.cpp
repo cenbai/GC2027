@@ -57,6 +57,13 @@ static uint32_t deg_to_duty(const servo_chan_t *c, float deg) {
     return (uint32_t)lroundf(us / SERVO_PERIOD_US * (float)SERVO_DUTY_MAX);
 }
 
+float servo_quantized_deg(servo_id_t id, float deg) {
+    if(id<0 || id>=SERVO_COUNT)return deg;
+    const servo_chan_t *c=&s_ch[id];
+    const float us=(float)deg_to_duty(c,deg)*SERVO_PERIOD_US/(float)SERVO_DUTY_MAX;
+    return c->min_deg+(us-c->min_us)*(c->max_deg-c->min_deg)/(c->max_us-c->min_us);
+}
+
 static void write_deg(servo_chan_t *c, float deg) {
     ledcWrite(c->ch, deg_to_duty(c, deg));
     c->cur_deg = deg;

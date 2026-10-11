@@ -250,7 +250,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
         // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
         // 组合动作（取放序列）由 manip 模块以同一驱动编排。
-        if (len == 5 && d[2] < SERVO_COUNT) {
+        if (len == 5 && d[2] < SERVO_COUNT && exec_manip_allowed()) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
             // 转臂（id 0）归属臂模块：未校准前拒绝任何角度信号（上电后该路舵机的
             // 第一个信号必须是 0x25 校准的回 0）。量程标定仍走 0x2A 脉宽直控。
@@ -360,7 +360,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         if (len != 3) { link_ack(0); break; }
         const uint8_t sub = d[2];
         if (sub == 0) {
-            const bool ok = exec_manip_allowed() && arm_vis_start();
+            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_vis_start();
             link_ack(ok ? 1 : 0);
         } else if (sub == 1) {
             arm_vis_abort();
@@ -388,7 +388,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     //   sub=0：抓帧模式 arg=0 STANDBY / 1 PERIODIC / 2 ON_DEMAND（§7.8）
     //   统计回读走 arm_cam_tick() 的 1Hz 日志行，不另开上报命令。
     case 0x2F:
-        if (len == 4 && d[2] == 0) {
+        if (len == 4 && d[2] == 0 && !arm_vis_active()) {
             // sub=0：数据开关（0=不上行 1=上行 2=按需）
             link_ack(arm_cam_set_capture_mode(d[3]) ? 1 : 0);
         } else link_ack(0);
@@ -499,6 +499,8 @@ void setup() {
 
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
+    // 固件身份：烧录后先核对这一行，再谈任何实机结论（技术债 §12.13 的教训）。
+    Serial.println("[M] FW build 2026-10-11a arm_vis=fine-band+ext-pulse");
     Serial.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）
