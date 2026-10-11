@@ -67,6 +67,7 @@ typedef struct {
     uint32_t last_vision_ms; // 最近一帧 VISION_RESULT 时刻（0=从未）
     uint32_t last_hello_ms;
     uint32_t pose_echo_bad;  // 位姿回显与本地不符的次数（消费方判定，见 §7.4）
+    uint32_t stale_drop;     // 消费时丢弃的过期积压帧数（只取最新帧，见 arm_cam_pop）
     uint16_t last_seq;
     uint8_t  n_items;        // 最近一帧的项数
     uint8_t  last_cap_mode;  // 最近一次下发的抓帧模式（0/1/2）

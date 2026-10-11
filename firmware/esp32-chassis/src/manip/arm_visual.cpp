@@ -743,8 +743,9 @@ static void do_fine(uint32_t now) {
     s.fine_seen_u=true;
     // 统计只决定"该动谁"；最终放行仍是SETTLE逐新帧±2px+单环+几何，不用均值代替验收。
     s.fine_margin_ok=fine_window_ok(mu,mv,su,sv);
-    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f %s d=%ld z=%ld\n",(double)mu,(double)mv,
-                  (double)su,(double)sv,s.fine_margin_ok?"->SETTLE":"->动作",
+    // age = 帧到达本机(中断收帧)到被本拍消费的毫秒数，用来实测"链路+排队"时延。
+    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
+                  (double)su,(double)sv,(unsigned)s_frame_age,s.fine_margin_ok?"->SETTLE":"->动作",
                   (long)arm_get_pos(ARM_AXIS_EXTEND),(long)arm_get_pos(ARM_AXIS_LIFT));
     // ① 已进半格带：停稳交SETTLE判定（每帧±2px、单环、宽高比、贴边仍全部成立）。
     if(s.fine_margin_ok && centered()){stop_velocity();enter(ARM_VIS_SETTLE);return;}
