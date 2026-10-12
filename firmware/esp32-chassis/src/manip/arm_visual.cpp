@@ -35,10 +35,12 @@ struct VisualContext {
     bool fine_step_stale;                // 上一条水平步之后插过纵向脉冲：其落点不能用于"是否有效"判据
     float fine_step_b;                   // 上一条水平步里含的回差量：只有 >0 的步才能反解 b
     float psi_run;                       // 精修段本轮同向命令的累积角度：剩余回差 = max(b−psi_run,0)
+    uint32_t fine_prev_t;                // 上一个精修窗的时刻：打印 dt，量化每窗实际耗时
     float fine_step_run;                 // 发该步之前已累积的同向命令：反解 b 要用
     float fine_horiz_u0;                 // 上一条水平步发出时的 |mu|：停滞只按水平步判
     bool fine_horiz_pending;
     uint32_t bad_center_ms, fine_last_frame;
+    uint8_t settle_bad_count;             // SETTLE累计越带新帧数；离群帧不踢，反复越带及时复测
     uint8_t stream_wd_n;
     float coarse_cf_u; bool coarse_cf_have;
     uint32_t psi_center_since;
@@ -121,6 +123,7 @@ static void finish(uint8_t reason) {
 }
 static void enter(uint8_t state) {
     s.state = state; s.t_state = millis(); s.hold = 0; s.quiet_ms = 0; s.fine_n = 0; s.fine_since=0; s.fine_drive_ms = 0; s.fine_drive_dur_ms = 0;
+    if(state==ARM_VIS_SETTLE) s.settle_bad_count=0;
     if(state!=ARM_VIS_SETTLE)s.fine_margin_ok=false;
     Serial.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
                   arm_vis_state_name(state), (double)s.u, (double)s.v,
@@ -574,7 +577,7 @@ static void do_descend(uint32_t now) {
     //    只有"目标快出画"才值得打断下降；水平对中留给低位精修（阶段顺序：先降到位再精对中）。
     const bool far_out = fabsf(s.u) > ARM_VIS_DESCEND_U_MAX_PX || fabsf(s.v) > ARM_VIS_DESCEND_V_MAX_PX;
     if (s.target_edge || far_out) { stop_velocity(); enter(ARM_VIS_COARSE); return; }
-    if (single_large()) { s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false; s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; stop_velocity(); enter(ARM_VIS_FINE); return; }
+    if (single_large()) { s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false; s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0; stop_velocity(); enter(ARM_VIS_FINE); return; }
     // 还能继续下降时就直接降（排他本来就是靠下降缩小视场），不必先等闪烁确认；
     // 只有"已经降到不能再降"时才需要区分"多环是真的"还是"边缘伪框闪了一下"。
     const bool can_desc = lift_can_descend() && s.w_px < ARM_VIS_MAX_W_PX && s.h_px < ARM_VIS_MAX_W_PX;
@@ -596,13 +599,16 @@ static void do_descend(uint32_t now) {
 static bool begin_approach(float goal) {
     goal=arm_rot_quantized_deg(goal);
     s.approach_goal=goal;
-    // 已经在足够高的位置（预置角就在示教角上方3°）：直接减角到位，
-    // 不再多一次"上摆+回落"。同向性由预置段保证，省一段完整逼近（≈0.5s）。
-    if (s.psi_deg >= goal + ARM_VIS_PSI_APPROACH_DEG) {
+    // 精修的起/续/折返可能向任一方向；每步必须仅下发一条有位移的命令。
+    // ARM_VIS_PSI_APPROACH_DEG=0 时，向上精修原本先发 goal，后发零增量 goal：
+    // 两次都走 250ms 观察闸。t491 的慢轮水平窗间隔约 800ms；
+    // 单条直发后的 t492/t493 多数约 500ms。连续新帧窗和终态门仍分别检查。
+    // 非精修段的下向步仍保持原先的直发语义。
+    if (s.state == ARM_VIS_FINE || s.psi_deg >= goal + ARM_VIS_PSI_APPROACH_DEG) {
         s.approach_phase=0; s.fine_n=0;
         s.approach_u0=s.u; s.approach_psi0=s.psi_deg;
         stop_velocity();
-        return command_psi(goal-s.psi_deg,true,true); // 直接一条，快速观察（精度由随后精修窗负责）
+        return command_psi(goal-s.psi_deg,true,true); // 一条到位；落点精度由随后的精修窗负责
     }
     const float preload=fmaxf(goal,s.psi_deg)+ARM_VIS_PSI_APPROACH_DEG;
     if (goal < ARM_ROT_MIN_DEG || preload > ARM_ROT_MAX_DEG) {
@@ -821,20 +827,25 @@ static void do_fine(uint32_t now) {
     // 记录"最好落点/连续无改善次数"：转臂在小角度上可能根本不动，反复逼近只是空耗时间。
     const float au=fabsf(mu);
     if(au < s.fine_best_u) s.fine_best_u = au;
-    // 停滞**只记在水平步头上**：纵向脉冲窗不该给转臂记过。
-    // 实测 t441_1：两条 EXT 脉冲把 u 从 −1.30 耦合到 −2.55，停滞被记到 3 直接判死，
-    // 而转臂那一侧只试过一次（起 1.67° 被回差吃掉）。
+    // 停滞只记水平步；越过零点时即使两侧 |u| 相近，也确实移动了。
+    // t493_6: -2.75→+2.65px 走了 5.4px，原判据却记作第四次停滞并失败。
+    // 此时交给后面的折返分支；水平修正次数和总超时仍有上限。
     if(s.fine_horiz_pending){
         s.fine_horiz_pending=false;
-        if(au < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX) s.fine_stall=0;
+        const bool crossed = (mu > 0.0f) != (s.fine_step_mu > 0.0f) &&
+                             fabsf(mu - s.fine_step_mu) >= ARM_VIS_FINE_IMPROVE_PX;
+        if(au < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX || crossed) s.fine_stall=0;
         else if(s.fine_stall<200) ++s.fine_stall;
     }
     s.fine_seen_u=true;
     // 统计只决定"该动谁"；最终放行仍是SETTLE逐新帧±2px+单环+几何，不用均值代替验收。
     s.fine_margin_ok=fine_window_ok(mu,mv,su,sv);
     // age = 帧到达本机(中断收帧)到被本拍消费的毫秒数，用来实测"链路+排队"时延。
-    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
-                  (double)su,(double)sv,(unsigned)s_frame_age,s.fine_margin_ok?"->SETTLE":"->动作",
+    // dt = 上一窗到本窗的间隔。省时间的第一步是知道每个 0.4~0.5s 花在哪，而不是继续猜参数。
+    const uint32_t wdt = s.fine_prev_t ? (now - s.fine_prev_t) : 0;
+    s.fine_prev_t = now;
+    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums dt=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
+                  (double)su,(double)sv,(unsigned)s_frame_age,(unsigned)wdt,s.fine_margin_ok?"->SETTLE":"->动作",
                   (long)arm_get_pos(ARM_AXIS_EXTEND),(long)arm_get_pos(ARM_AXIS_LIFT));
     // ① 已进半格带：停稳交SETTLE判定（每帧±2px、单环、宽高比、贴边仍全部成立）。
     if(s.fine_margin_ok && centered()){stop_velocity();enter(ARM_VIS_SETTLE);return;}
@@ -898,7 +909,7 @@ static void do_fine(uint32_t now) {
                 // 越过零点。⛔ 不能直接交 SETTLE：SETTLE 发现不居中会踢回 FINE，而 FINE 一进来
                 //    又判"越零"→ 死循环（实测 t173 就是这样耗到失败的）。
                 // 已经在验收带内才交 SETTLE；否则反向回来半步（换向要补回差），继续收敛。
-                if (fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+0.6f){
+                if (fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+0.6f && centered()){
                     Serial.printf("[AV] 精修扫描越零 mu=%.2f（上一步 %.2f）交SETTLE\n",(double)mu,(double)s.fine_mu_prev);
                     s.fine_margin_ok=true; stop_velocity(); enter(ARM_VIS_SETTLE); return;
                 }
@@ -984,14 +995,18 @@ static void do_settle(uint32_t now) {
     // 终态在验收带边缘抖动时，单帧出带就踢回精修会让 FINE↔SETTLE 互相踢到超时
     // （实测 t174：u=0.5 却跑了 21 条命令 12s）。单帧出带只重置计数，持续才回精修。
     if (!centered() || !s.fine_margin_ok) {
-        // 偶发单帧超差**退一格**而不是清零重来：相机侧 EMA 关掉后单帧噪声 su≈1.0~1.5px，
-        // 清零重来会让 SETTLE 永远攒不满 N 个连续帧，被反复踢回精修
-        // （实测 t321：mu 一直在 0~0.85、mv 在 −1.3~−1.8，却横跳 4 次，精修段占 3.3s/6.2s）。
-        // 验收口径不变：仍是每帧 ±2px、单环、几何；只是不再让一个离群帧推翻整段。
+        // 单帧越带不能验收，但也不能让真实偏心在 SETTLE 里无限重攒：
+        // t494_3 已进 SETTLE，却因 u 在 -1..-3px 反复越带停了 4.1s。
         s.hold = 0;
+        if (s.settle_bad_count < 255) ++s.settle_bad_count;
         if (s.bad_center_ms == 0) s.bad_center_ms = now;
-        if (now - s.bad_center_ms < ARM_VIS_SETTLE_KICK_MS) return;
-        s.bad_center_ms = 0; enter(ARM_VIS_FINE); return;
+        // 至少观察 800ms、累计 8 个独立越带帧后再判落点偏置，避免正常量化抖动
+        // 被过早踢回精修。原有连续 400ms 出带路径继续兜底。
+        if ((s.settle_bad_count < 8 || now - s.t_state < 800) &&
+            now - s.bad_center_ms < ARM_VIS_SETTLE_KICK_MS) return;
+        s.bad_center_ms = 0;
+        s.fine_scan_dir=0.0f; s.psi_run=0.0f; s.fine_step_pending=false;
+        enter(ARM_VIS_FINE); return;
     }
     s.bad_center_ms = 0;
     if (arm_rot_busy() || s.psi_pending) return;
