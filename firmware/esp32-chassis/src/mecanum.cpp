@@ -76,7 +76,7 @@ static uint32_t residual_rescues = 0;    // 空闲残留速度自动补停次数
 static uint8_t  residual_streak[MECANUM_WHEEL_COUNT] = {0};  // 空闲连续在动周期数
 static uint32_t last_stop_ms = 0;        // 最近一次停车命令时刻（残留判定宽限）
 
-// 停全部四轮（带重试）。返回是否四轮全部确认收到停止帧。
+// 停四轮（有限TX重试），返回入队结果；不等于电机ACK或物理静止。
 static bool stop_all_motors(void) {
     bool ok = true;
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
@@ -433,8 +433,7 @@ void mecanum_log_safety_stats(void) {
 bool mecanum_nav_speed(int32_t vx_mm_s, int32_t vy_mm_s, float omega_deg_s) {
     if (vx_mm_s == 0 && vy_mm_s == 0 && omega_deg_s == 0.0f) {
         chassis_moving = false;
-        stop_all_motors();   // 带重试与失败日志（丢一条停止帧 = 该轮永久巡航）
-        return true;
+        return stop_all_motors(); // 投递失败向上报告，不谎称零速成功
     }
     chassis_moving = true;
 

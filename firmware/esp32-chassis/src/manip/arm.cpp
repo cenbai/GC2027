@@ -4,15 +4,17 @@
 // 事件流：CAN RX → zdt_handle_can_rx → app_zdt_event（main 注册）
 //         → arm_handle_zdt_event（本模块，按地址 5/6 过滤）。
 //
-// 到位判据：REACHED 事件（地址匹配）置 moving=false；
-// 失败判据：单轴命令超 ARM_AXIS_TIMEOUT_MS 无 REACHED、运动中出现
-// 堵转保护/过流过温标志、离线后仍被命令。失败锁存到 fail，
+// 到位由速度闭环目标残差判定；累计耗时不判失败。
+// 故障依据：反馈失联、非零驱动无编码器进展、软限位、
+// 电机故障、离线或发送失败。故障锁存到fail，
 // 下一次 arm_move 自动清除重试。
 
 #include "arm.h"
 
 #include <Arduino.h>
 #include <stdlib.h>
+#include <atomic>
+#include "arm_feedback.h"
 
 #include "chassis_config.h"   // config/manip.h 经统一入口引入
 #include "devices/servo/servo.h"  // 完整校准第 ② 步：转臂舵机回 ARM_CAL_ROT_DEG
@@ -136,7 +138,7 @@ typedef struct {
     uint16_t rpm_max;       // 本条运动的限速（rpm，已含安全上限）
     uint32_t start_ms;
     uint32_t progress_ms;   // 最近一次"位置有进展"
-    uint32_t pos_ms;        // 最近一次位置回读
+    uint32_t pos_ms;        // 启动初值；反馈时钟使用原子s_feedback_ms
     int32_t  pos_ref;       // 进展判定基准
     int32_t  cmd_rpm;       // 最近下发的带符号转速
     bool     vel_mode;      // 连续速度模式（视觉闭环专用）：没有目标位置
@@ -149,6 +151,51 @@ typedef struct {
 } arm_servo_t;
 
 static arm_servo_t s_srv[ARM_AXIS_COUNT];
+static std::atomic<uint32_t> s_feedback_ms[ARM_AXIS_COUNT];
+static std::atomic<uint32_t> s_stop_ack[ARM_AXIS_COUNT];
+static std::atomic<bool> s_motor_fault[ARM_AXIS_COUNT];
+struct ArmStopPending {
+    bool pending, enqueued;
+    uint32_t ack_before, last_tx_ms, last_log_ms;
+};
+static ArmStopPending s_stop[ARM_AXIS_COUNT];
+static bool send_pending_stop(int i) {
+    ArmStopPending &stop=s_stop[i];
+    const uint32_t now=millis();
+    stop.last_tx_ms=now;
+    const bool ok=zdt_stop(s_ax[i].addr,false);
+    stop.enqueued=stop.enqueued || ok;
+    // 首轮只发停止，不打印阻塞；诊断在后续补停拍限流输出。
+    return ok;
+}
+static bool request_stop(int i) {
+    ArmStopPending &stop=s_stop[i];
+    if(!stop.pending) {
+        stop.pending=true;stop.enqueued=false;
+        stop.ack_before=s_stop_ack[i].load();stop.last_log_ms=0;
+    }
+    return send_pending_stop(i);
+}
+static void service_pending_stops(void) {
+    for(int i=0;i<ARM_AXIS_COUNT;++i) {
+        ArmStopPending &stop=s_stop[i];
+        if(!stop.pending)continue;
+        if(stop.enqueued && s_stop_ack[i].load()!=stop.ack_before) {
+            stop.pending=false;
+            Serial.printf("[A] %s 停止命令已ACK（非机械静止反馈）\n",s_ax[i].name);
+        } else if(millis()-stop.last_tx_ms>=ARM_SERVO_TICK_MS) {
+            send_pending_stop(i); // 幂等FE停止，ACK未确认持续补发。
+        }
+    }
+    for(int i=0;i<ARM_AXIS_COUNT;++i) {
+        ArmStopPending &stop=s_stop[i];
+        if(stop.pending && (stop.last_log_ms==0 || millis()-stop.last_log_ms>=1000)) {
+            stop.last_log_ms=millis();
+            Serial.printf("[A!] %s 待停：停止ACK未确认，持续补发（TX入队=%d）\n",
+                          s_ax[i].name,(int)stop.enqueued);
+        }
+    }
+}
 
 static int32_t servo_rpm_of(int32_t counts_per_s) {
     int32_t rpm = counts_per_s / 1092;          // 65536 counts/rev ÷ 60s
@@ -156,10 +203,13 @@ static int32_t servo_rpm_of(int32_t counts_per_s) {
     return rpm;
 }
 
-static void servo_send(arm_axis_state_t *st, int32_t signed_rpm) {
-    const uint16_t mag = (uint16_t)(signed_rpm < 0 ? -signed_rpm : signed_rpm);
-    zdt_set_speed(st->addr, (signed_rpm >= 0) ? ZDT_CW : ZDT_CCW, mag,
-                  ARM_SERVO_ACCEL, false);
+static bool servo_send(arm_axis_state_t *st, int32_t signed_rpm) {
+    const int i=(int)(st-s_ax);
+    if(signed_rpm!=0 && s_stop[i].pending)return false;
+    const uint16_t mag=(uint16_t)(signed_rpm<0 ? -signed_rpm : signed_rpm);
+    const bool ok=zdt_set_speed(st->addr,(signed_rpm>=0)?ZDT_CW:ZDT_CCW,mag,ARM_SERVO_ACCEL,false);
+    if(!ok && signed_rpm==0)request_stop(i);
+    return ok;
 }
 
 static void servo_finish(int i, bool fault, const char *why) {
@@ -171,15 +221,23 @@ static void servo_finish(int i, bool fault, const char *why) {
     sv->cmd_mm_s = 0.0f;
     st->moving = false;
     if (fault) st->fail = true;
-    servo_send(st, 0);        // 速度 0：保持使能 + 闭环保持位置
+    if(fault) {
+        request_stop(i);
+        // 另一轴先停再打印，不等视觉下一拍或日志输出。
+        for(int j=0;j<ARM_AXIS_COUNT;++j)if(j!=i && s_srv[j].active)arm_stop_axis((arm_axis_t)j);
+    } else if(!servo_send(st,0)) {
+        st->fail=true;
+        for(int j=0;j<ARM_AXIS_COUNT;++j)if(j!=i && s_srv[j].active)arm_stop_axis((arm_axis_t)j);
+    } // 零速TX失败转待停
     const long err = (long)(sv->target - st->pos);
-    if (fault) {
+    if (fault || st->fail) {
         Serial.printf("[A!] %s 速度闭环停车：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
-                      "目标=%ld 残差=%ld %lums）\n",
-                      st->name, why, (long)sv->pos_start, (long)st->pos,
+                      "目标=%ld 残差=%ld %lums 反馈龄=%lums）\n",
+                      st->name, fault ? why : "零速TX失败", (long)sv->pos_start, (long)st->pos,
                       (long)sv->pos_lo, (long)sv->pos_hi,
                       (long)sv->target, err,
-                      (unsigned long)(millis() - sv->start_ms));
+                      (unsigned long)(millis() - sv->start_ms),
+                      (unsigned long)arm_feedback_age_ms(millis(),s_feedback_ms[i].load()));
     } else {
         Serial.printf("[A] %s 到位 %ld（残差 %ld counts，%lums）\n",
                       st->name, (long)st->pos, err,
@@ -209,6 +267,9 @@ static bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
         Serial.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
         return false;
     }
+    if(s_stop[axis].pending) {
+        Serial.printf("[A!] %s 拒绝新运动：停止未确认\n",st->name);return false;
+    }
     if (sv->active) {
         Serial.printf("[A!] %s 速度闭环进行中，新命令拒绝\n", st->name);
         return false;
@@ -235,7 +296,7 @@ static bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     st->target = target;
     const int32_t err = target - st->pos;
     if (labs(err) <= ARM_SERVO_DEAD_COUNTS) {
-        servo_send(st, 0);
+        if(!servo_send(st,0)) {st->fail=true;return false;}
         return true;              // 已在死区内：不启动闭环
     }
     // 限速＝min(调用方 rpm, 安全上限)。安全上限按各轴 counts/mm 折算，
@@ -249,6 +310,7 @@ static bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     sv->active = true;
     sv->target = target;
     sv->start_ms = sv->progress_ms = sv->pos_ms = millis();
+    s_feedback_ms[axis].store(sv->pos_ms);
     sv->pos_ref = st->pos;
     sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
     sv->cmd_rpm = 0;
@@ -273,7 +335,7 @@ bool arm_servo_velocity(arm_axis_t axis, float mm_s) {
     // 校准闸门：同 servo_begin。连续速度模式同样依赖可信零点做软限位每拍判。
     // 静默返回（本函数在视觉闭环里每拍调用，不能打印）。
     if (!s_calibrated) return false;
-    if (!st->present) return false;
+    if (!st->present || s_stop[axis].pending) return false;
     if (sv->active && !sv->vel_mode) return false;   // 有目标位置的运动在跑，别抢
     const float per_mm = (axis == ARM_AXIS_LIFT) ? ARM_LIFT_COUNTS_PER_MM
                                                  : ARM_EXTEND_COUNTS_PER_MM;
@@ -287,6 +349,7 @@ bool arm_servo_velocity(arm_axis_t axis, float mm_s) {
         sv->target = st->pos;
         sv->rpm_max = 0;
         sv->start_ms = sv->progress_ms = sv->pos_ms = now;
+        s_feedback_ms[axis].store(now);
         sv->pos_ref = st->pos;
         sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
         sv->cmd_rpm = 0;
@@ -306,7 +369,9 @@ bool arm_servo_velocity(arm_axis_t axis, float mm_s) {
     const int32_t v = (int32_t)(mm_s * per_mm);
     const int32_t rpm = (v == 0) ? 0 : servo_rpm_of(v);
     if (rpm != sv->cmd_rpm) {
-        servo_send(st, rpm);
+        if(!servo_send(st,rpm)) {
+            servo_finish((int)axis,true,"速度命令TX失败");return false;
+        }
         sv->cmd_rpm = rpm;
     }
     return true;
@@ -338,12 +403,13 @@ static void servo_abort(int i) {
 // 位置回读事件 → 闭环新鲜度（由 arm_handle_zdt_event 调用）
 static void servo_note_pos(arm_axis_state_t *st) {
     const int i = (int)(st - s_ax);
-    if (i >= 0 && i < ARM_AXIS_COUNT) s_srv[i].pos_ms = millis();
+    if (i >= 0 && i < ARM_AXIS_COUNT) s_feedback_ms[i].store(millis());
 }
 
 // 50Hz 闭环：位置回读 → 梯形限速 → 下发转速。由 arm_tick 调用。
 void arm_servo_tick(void) {
     static uint32_t last_ms = 0;
+    service_pending_stops();
     const uint32_t now = millis();
     if (now - last_ms < ARM_SERVO_TICK_MS) return;
     last_ms = now;
@@ -353,13 +419,18 @@ void arm_servo_tick(void) {
         if (!sv->active) continue;
         arm_axis_state_t *st = &s_ax[i];
 
+        if(s_motor_fault[i].exchange(false)) {
+            servo_finish(i,true,"电机故障位");continue;
+        }
         zdt_read_position(st->addr);       // 闭环反馈（只在运动期加频）
         if (st->pos < sv->pos_lo) sv->pos_lo = st->pos;
         if (st->pos > sv->pos_hi) sv->pos_hi = st->pos;
 
         // 公共兜底 ①：位置回读失联（两种模式都要）
-        if (now - sv->pos_ms > ARM_SERVO_FB_TIMEOUT_MS) {
-            servo_finish(i, true, "位置回读失联");
+        const uint32_t feedback_ms=s_feedback_ms[i].load();
+        const uint32_t feedback_age=arm_feedback_age_ms(millis(),feedback_ms);
+        if (feedback_age > ARM_SERVO_FB_TIMEOUT_MS) {
+            servo_finish(i, true, "位置回读失联"); // 先发两轴停止，再诊断
             continue;
         }
         // 公共兜底 ②：软限位每拍判（带允许越界带，见 config/manip.h）
@@ -386,8 +457,7 @@ void arm_servo_tick(void) {
         }
 
         // ── 连续速度模式：速度由调用方给，本层只做保护 ──────────────
-        // ⚠ 这里必须在"单条运动超时"之前 continue：那个 8s 超时是给**有目标位置**
-        //   的一次性运动设的，长时间闭环段（测距/排他）会被它误杀。
+        // 连续速度由调用方控制；累计运行时间不作为故障依据。
         if (sv->vel_mode) {
             // 命令新鲜度：调用方停更 ⇒ 自动停车（不判故障：这是正常收尾/间隔，
             // 但绝不能一直冲）
@@ -416,11 +486,6 @@ void arm_servo_tick(void) {
         }
 
         // ── 目标位置模式 ────────────────────────────────────────────
-        if (now - sv->start_ms > ARM_SERVO_TIMEOUT_MS) {
-            servo_finish(i, true, "单条运动超时");
-            continue;
-        }
-
         const int32_t err = sv->target - st->pos;
         const int32_t aerr = labs(err);
         int32_t v = 0;
@@ -441,7 +506,9 @@ void arm_servo_tick(void) {
         }
         const int32_t rpm = servo_rpm_of(v);
         if (rpm != sv->cmd_rpm) {
-            servo_send(st, rpm);
+            if(!servo_send(st,rpm)) {
+                servo_finish(i,true,"速度命令TX失败");continue;
+            }
             sv->cmd_rpm = rpm;
         }
     }
@@ -482,7 +549,7 @@ int32_t arm_get_target(arm_axis_t axis) {
 // ⛔ 曾经误用 0x06 0x45（编码器线性化校准：电机会正转一圈再反转一圈）——
 //    那是"会动的校准"，既会撞机械端点，又把"置零"这件本该干净的事污染成动作。
 bool arm_home(arm_axis_t axis) {
-    if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    if (axis < 0 || axis >= ARM_AXIS_COUNT || s_stop[axis].pending) return false;
     arm_axis_state_t *st = &s_ax[axis];
     if (!zdt_zero_current_position(st->addr)) {
         Serial.printf("[A!] %s 置零命令 TX FAIL\n", st->name);
@@ -501,12 +568,13 @@ bool arm_home(arm_axis_t axis) {
 bool arm_stop_axis(arm_axis_t axis) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
-    // 速度模式下的急停＝把闭环摘掉 + 发 0 速度 + 电机侧停止命令（三重）
+    // 摘掉运动闭环，FE停止持续补发至ACK；未确认仍对外busy。
     s_srv[axis].active = false;
     s_srv[axis].cmd_rpm = 0;
     st->moving = false;
-    servo_send(st, 0);
-    return zdt_stop(st->addr, false);
+    s_srv[axis].vel_mode=false;
+    s_srv[axis].cmd_mm_s=0;
+    return request_stop((int)axis);
 }
 
 void arm_stop_all(void) {
@@ -515,7 +583,7 @@ void arm_stop_all(void) {
 
 bool arm_axis_busy(arm_axis_t axis) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
-    return s_srv[axis].active;
+    return s_srv[axis].active || s_stop[axis].pending;
 }
 
 bool arm_axis_failed(arm_axis_t axis) {
@@ -525,7 +593,7 @@ bool arm_axis_failed(arm_axis_t axis) {
 
 bool arm_is_busy(void) {
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-        if (s_srv[i].active) return true;
+        if (s_srv[i].active || s_stop[i].pending) return true;
     }
     return false;
 }
@@ -715,6 +783,10 @@ void arm_handle_zdt_event(const zdt_event_t *event) {
     st->last_resp_ms = millis();
     st->present = true;
 
+    const int index=(int)(st-s_ax);
+    if(event->type==ZDT_EVENT_ACK && event->function==0xFE) {
+        s_stop_ack[index].fetch_add(1);return;
+    }
     switch (event->type) {
     case ZDT_EVENT_SYSTEM_STATE: {
         // 0x3A 系统状态：一次带回"实时转速 + 相电流"，正是软接触回零的判据量。
@@ -759,10 +831,7 @@ void arm_handle_zdt_event(const zdt_event_t *event) {
     case ZDT_EVENT_MOTOR_STATUS: {
         const uint8_t f = event->value.flags;
         if (st->moving && (f & 0x08 || f & 0x80)) {  // 堵转保护 / 过流过温
-            st->fail = true;
-            Serial.printf("[A!] %s 故障：STATUS=0x%02X（堵转保护=%d 过流过温=%d）\n",
-                          st->name, f, (f & 0x08) ? 1 : 0, (f & 0x80) ? 1 : 0);
-            servo_finish((int)(st - s_ax), true, "电机故障位");
+            s_motor_fault[index].store(true); // 主循环停轴，RX回调不阻塞发送/打印
         }
         break;
     }
@@ -783,6 +852,8 @@ void arm_tick(void) {
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         arm_axis_state_t *st = &s_ax[i];
 
+        // 停止未ACK前不发普通查询，避免挤占停止帧和喂心跳。
+        if(s_stop[i].pending)continue;
         // 位置/状态回读：喂心跳（读命令也算喂狗，见 chassis_config.h L1 注）
         // + 位置跟踪 + 运动期故障标志监视。
         zdt_read_position(st->addr);
@@ -807,7 +878,7 @@ void arm_tick(void) {
     if (now - last_hb_ms >= ARM_HB_READBACK_MS) {
         last_hb_ms = now;
         for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-            zdt_read_heartbeat_timeout(s_ax[i].addr);
+            if(!s_stop[i].pending)zdt_read_heartbeat_timeout(s_ax[i].addr);
         }
     }
 

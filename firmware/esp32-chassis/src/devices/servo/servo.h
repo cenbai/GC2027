@@ -12,9 +12,9 @@ extern "C" {
 // 设计全文见 docs/操纵子系统设计.md §六。
 // 参数（引脚/脉宽/角度区间）全在 config/manip.h，可 -D 覆盖。
 //
-// 所有角度命令一律【直写】目标脉宽（无斜坡）。舵机是位置舵机，自身以固定速度
-// 转向目标，软件限速不改变到达时间、只是徒增状态；"是否还在动"由 servo_busy()
-// 按 SERVO_SPEED_DPS 推算。
+// 所有角度命令一律【一次直写完整目标】（无软件斜坡），包括大动作和对中小修正。
+// 不按当前角度或角度差切换限速，不拆分同一运动；servo_busy() 仅按
+// SERVO_SPEED_DPS 估算到位等待，不负责推进角度，也不代表位置反馈。
 
 typedef enum {
     SERVO_ARM_ROTATE = 0,  // 转臂舵机（机械臂 SIG）；**归属臂模块**：上电不驱动，
@@ -29,7 +29,7 @@ typedef enum {
 // （转臂那路 SERVO_BOOT_EN_ARM_ROT=0 ⇒ 上电不驱动＝松轴）。返回 false = LEDC 资源分配失败。
 bool servo_init(void);
 
-// 设目标角（度）：限幅到该路 [min_deg, max_deg] 后直写脉宽。id 越界返回 false。
+// 设目标角（度）：越该路 [min_deg, max_deg] 或 id 越界返回 false；合法目标一次直写脉宽。
 bool servo_set_deg(servo_id_t id, float deg);
 
 // ── 脉宽直控（量程标定专用，2026-10-08 新增）─────────────────────────
@@ -55,7 +55,7 @@ bool servo_busy(servo_id_t id);
 // 依赖位姿的功能（尤其雷达外参）要求对应那路在"已知默认位"上。
 // ⚠ 转臂那路是例外：上电【不驱动】（避免直写 0° 撞机），臂模块完整校准前位姿未知
 //   ⇒ 校准前本函数必然返回 false，属预期（雷达外参判据实际用 mast_state_known()）。
-// 返回 true = 四路都已激活到确定位且不在斜坡中。
+// 返回 true = 四路都已激活且到位估算等待结束（无实测位置反馈）。
 bool servo_state_known(void);
 // 指定路是否已确定（激活且不忙）。id 越界返回 false。
 bool servo_known(servo_id_t id);

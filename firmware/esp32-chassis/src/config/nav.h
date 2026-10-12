@@ -10,9 +10,7 @@
 #ifndef MAP_NAV_SETTLE_MS
 #define MAP_NAV_SETTLE_MS 150  // 四轮全部 REACHED 后再静止确认的时间（等机械/惯性停稳）
 #endif
-#ifndef MAP_NAV_WATCHDOG_MS
-#define MAP_NAV_WATCHDOG_MS 15000  // 位置命令到位看门狗：超时发 ARRIVED(timeout)，禁止宿主永久等待
-#endif
+// NAV不按累计耗时判失败；无实际进展与场地边界保护仍生效。
 #ifndef NAV_STALL_TIMEOUT_MS
 #define NAV_STALL_TIMEOUT_MS 2000  // 停滞检测：位置/航向连续无变化超时即停（堵转/odom失效）
 #endif

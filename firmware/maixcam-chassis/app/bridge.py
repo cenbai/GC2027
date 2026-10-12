@@ -40,6 +40,7 @@ class Bridge:
         self._stop = threading.Event()
         self._ser = None
         self._maintenance = False      # 维护态：串口让给烧录，reader 停止抢读/重开
+        self._sequence_epoch = 0        # STOP/BOOT/维护/退出使执行上下文失效
         self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
         self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
@@ -86,7 +87,13 @@ class Bridge:
         self._thread.start()
         self.log("桥启动：HTTP :%d，串口 %d baud" % (params.HTTP_PORT, params.SERIAL_BAUD))
 
+    def sequence_epoch(self):
+        with self._lock:
+            return self._sequence_epoch
+
     def stop(self):
+        with self._lock:
+            self._sequence_epoch += 1
         self._stop.set()
         self._drop_serial()
 
@@ -169,6 +176,7 @@ class Bridge:
         with self._lock:
             if not self._maintenance and self._ser is None:
                 return False
+            self._sequence_epoch += 1
             self._maintenance = True
             self.link["maintenance"] = True
             self.link["open"] = False            # 句柄即将关闭：对外状态同步如实
@@ -344,6 +352,8 @@ class Bridge:
                               "at": now}
                 self._radar_batch = []
             elif r["kind"] == "boot":
+                self._sequence_epoch += 1
+                self.arrived = None
                 self.boot = {"reason": r["reason"], "seq": r["seq"], "at": now}
                 self.status["calibrated"] = False   # 复位后坐标系/标定全丢
                 self.radar = None                   # 复位后雷达结果作废（外参依旧，但坐标基准没了）
@@ -365,38 +375,53 @@ class Bridge:
                     r["x"], r["y"], r["yaw_deg"]))
 
     # ── 命令 ──────────────────────────────────────────────
-    def send(self, name, payload, timeout=None):
+    def send(self, name, payload, timeout=None, expected_sequence_epoch=None):
         """写命令并等 ACK。返回 (written, acked, status)；status 1=执行 0=拒绝。"""
         timeout = params.CMD_TIMEOUT_S if timeout is None else timeout
+        is_stop = len(payload) >= 2 and payload[1] == protocol.CMD_STOP
+        if is_stop:
+            with self._lock:
+                self._sequence_epoch += 1
         with self._cmd_lock:
             with self._lock:
+                if expected_sequence_epoch is not None and expected_sequence_epoch != self._sequence_epoch:
+                    return False, False, "cancelled"
+                send_epoch = self._sequence_epoch
                 if self._maintenance:
                     self.cmds["last"] = "%s → 串口维护中（烧录）" % name
                     self.cmds["last_ts"] = time.time()
                     return False, False, "maintenance"
+            write_error = None
             with self._ser_lock:
                 ser = self._ser
-                if ser is None:
-                    with self._lock:
-                        self.cmds["last"] = "%s → 串口未连接" % name
-                        self.cmds["last_ts"] = time.time()
-                    return False, False, None
-                with self._ack_lock:
-                    self._ack = None
-                try:
-                    ser.write(protocol.wrap(payload))
-                except Exception as exc:
-                    with self._lock:
-                        self.link["last_error"] = repr(exc)
-                    self.log("写串口失败：%r" % (exc,))
-                    self._drop_serial()
-                    return False, False, None
+                if ser is not None:
+                    with self._ack_lock:
+                        self._ack = None
+                    try:
+                        frame = protocol.wrap(payload)
+                        if ser.write(frame) != len(frame):
+                            raise IOError("short serial write")
+                    except Exception as exc:
+                        write_error = exc
+            if ser is None:
+                with self._lock:
+                    self.cmds["last"] = "%s → 串口未连接" % name
+                    self.cmds["last_ts"] = time.time()
+                return False, False, None
+            if write_error is not None:
+                with self._lock:
+                    self.link["last_error"] = repr(write_error)
+                self.log("写串口失败：%r" % (write_error,))
+                self._drop_serial()  # 锁外关闭，避免重取_ser_lock死锁
+                return False, False, None
             with self._lock:
                 self.cmds["sent"] += 1
 
             t0 = time.time()
             status = None
             while time.time() - t0 < timeout:
+                if not is_stop and self.sequence_epoch() != send_epoch:
+                    return True, False, "cancelled"
                 with self._ack_lock:
                     status = self._ack
                 if status is not None:

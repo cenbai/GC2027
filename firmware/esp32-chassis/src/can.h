@@ -22,7 +22,7 @@ void can_set_rx_callback(can_rx_cb_t cb);
 void can_start_rx_task(void);
 
 // 检查 TWAI 总线状态：若处于 BUS-OFF（总线扰动后 ESP-IDF 不会自动
-// 恢复），主动 initiate_recovery + 重新 start。返回 true 表示总线可用。
+// 恢复），按状态非阻塞initiate_recovery/start，RECOVERING返回false。
 bool can_check_and_recover(void);
 
 #ifdef __cplusplus

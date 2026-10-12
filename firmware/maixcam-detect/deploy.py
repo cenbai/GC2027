@@ -210,7 +210,7 @@ def run_app(ssh):
     while time.monotonic() < deadline:
         pids = _app_pids(ssh)
         log = _read_log(ssh)
-        if pids and ('V4 模型加载完成' in log or '退化为纯预览' in log):
+        if pids and 'V4 模型加载完成' in log:
             print('[运行] app 已就绪 (PID %s)' % pids[0])
             if '退化为纯预览' in log:
                 print('[运行] 注意：模型加载失败，当前是纯预览模式')

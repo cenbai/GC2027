@@ -10,7 +10,7 @@
   2) 回读 /status 校验航向 ≈ 期望（不通过立即中止，绝不带着坏基准跑）；
   3) 逐条执行 steps 里的 turn/move：【原样下发】，不量化/不改向/不插值/不加动作，
      每条等 ESP32 的 ARRIVED 再发下一条；
-  4) 任一步失败或看门狗(reason=2) → 立即中止并如实回报（不继续跑剩下的）。
+  4) 累计等待不退出；真实故障(reason=2)/拒绝/STOP/BOOT/维护停止续发，回传未完成步骤。
 
 边界（必须由调用方负责，无法由软件自查）：车的【物理摆放】。
 重置的语义是"把车当前朝向定义为 heading"——摆错了就是定义错了。
@@ -51,7 +51,7 @@ def _mdist(ax, ay, bx, by):
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
 
 
-def _send(bridge, name, payload, retries=None):
+def _send(bridge, name, payload, retries=None, context=None):
     """下发一条命令并判定"是否被固件接纳"。
 
     ⚠ 语义要点（2026-10-07 实机事故后修正）：
@@ -78,7 +78,13 @@ def _send(bridge, name, payload, retries=None):
     """
     tries = (params.CMD_ACK_RETRY + 1) if retries is None else retries
     for attempt in range(tries):
-        written, acked, status = bridge.send(name, payload)
+        _check_context(bridge, context)
+        if context is not None:
+            written, acked, status = bridge.send(name, payload, expected_sequence_epoch=context)
+        else:
+            written, acked, status = bridge.send(name, payload)
+        if status == "cancelled":
+            raise SeqError("STOP/BOOT/维护使序列上下文失效，不自动续发")
         if status == "maintenance":
             raise SeqError("串口维护中（正在烧录），%s 未执行" % name)
         if not written:
@@ -94,15 +100,19 @@ def _send(bridge, name, payload, retries=None):
     return None     # 受理状态未知：由调用方以"实际是否到位"为准
 
 
-def _wait_arrival(bridge, since, timeout):
-    """等一条【新】ARRIVED（at > since）。返回事件 dict；超时返回 None。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def _check_context(bridge, context):
+    if context is not None and bridge.sequence_epoch() != context:
+        raise SeqError("STOP/BOOT/维护使执行上下文失效，不自动续发")
+
+
+def _wait_arrival(bridge, since, context=None):
+    """等新ARRIVED，不按累计时长丢步骤；STOP/BOOT显式取消，不盲重发。"""
+    while True:
+        _check_context(bridge, context)
         a = bridge.last_arrived()
         if a and a.get("at", 0.0) > since:
             return a
         time.sleep(0.05)
-    return None
 
 
 def _preflight_guard(bridge, plan_id):
@@ -171,12 +181,13 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
     res = {"ok": False, "zone": zone, "reset": None, "steps": [],
            "elapsed_s": 0.0, "failed_step": None, "error": None}
     t_all = time.time()
+    context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
 
     try:
         # ── 1) 入口重置：航向 + odom（这是本接口存在的理由；reset=False 时跳过）──
         if reset:
             _send(bridge, "CALIBRATE(zone%d)" % zone,
-                  protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))))
+                  protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))), context=context)
             time.sleep(params.SEQ_RESET_WAIT_S)
             snap = bridge.snapshot()
             herr = _norm180(snap["heading_deg"] - heading)
@@ -214,7 +225,7 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
             if "turn" in st:
                 tgt = float(st["turn"])
                 accepted = _send(bridge, "TURN_TO(%.2f°)" % tgt,
-                                 protocol.pack_turn_to(int(round(tgt * 100)))) is not None
+                                 protocol.pack_turn_to(int(round(tgt * 100))), context=context) is not None
                 kind, want = "turn", tgt
             elif "move" in st:
                 mv = st["move"]
@@ -224,12 +235,12 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
                     raise SeqError("第 %d 条 move 需为 [tx, ty]，得到 %r" % (i, mv))
                 spd = int(st.get("speed", default_speed))
                 accepted = _send(bridge, "MOVE_TO(%d,%d)@%d" % (tx, ty, spd),
-                                 protocol.pack_move_to(tx, ty, spd)) is not None
+                                 protocol.pack_move_to(tx, ty, spd), context=context) is not None
                 kind, want = "move", (tx, ty)
             else:
                 raise SeqError("第 %d 条既无 turn 也无 move：%r" % (i, st))
 
-            arr = _wait_arrival(bridge, since, params.SEQ_STEP_TIMEOUT_S)
+            arr = _wait_arrival(bridge, since, context)
             snap = bridge.snapshot()
             rec = {"i": i, "kind": kind, "target": want,
                    "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
@@ -240,21 +251,13 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
                 rec["err_deg"] = round(_norm180(snap["heading_deg"] - want), 3)
             else:
                 rec["err_mm"] = round(_mdist(snap["x"], snap["y"], want[0], want[1]), 1)
-            if arr is None:
-                rec["reason"] = None
-                rec["error"] = "等待 ARRIVED 超时（%.0fs）" % params.SEQ_STEP_TIMEOUT_S
-                res["steps"].append(rec)
-                res["failed_step"] = i
-                res["error"] = "第 %d 条 %s 未在 %.0fs 内到位" % (
-                    i, kind, params.SEQ_STEP_TIMEOUT_S)
-                res["elapsed_s"] = round(time.time() - t_all, 2)
-                return res
             rec["reason"] = arr.get("reason")
             res["steps"].append(rec)
             if arr.get("reason") == 2:
                 res["failed_step"] = i
-                res["error"] = "第 %d 条 %s 触发看门狗超时（reason=2）" % (i, kind)
+                res["error"] = "第 %d 条 %s 触发反馈/边界安全停车（reason=2）" % (i, kind)
                 res["elapsed_s"] = round(time.time() - t_all, 2)
+                res["remaining_steps"] = steps[i-1:]
                 return res
 
         res["ok"] = True
@@ -270,4 +273,5 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
         #   现在无条件补位：只要还没记过 failed_step，就取"下一步"。
         if res["failed_step"] is None:
             res["failed_step"] = len(res["steps"]) + 1
+        res["remaining_steps"] = steps[max(0, res["failed_step"]-1):]
         return res

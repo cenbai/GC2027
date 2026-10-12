@@ -122,7 +122,8 @@ def main():
     check(r["ok"] is False, "整体 ok=False")
     check(r["failed_step"] == 1, "失败步=1")
     check(len(b.calls) == 2, "只发了 重置+第1步（共2条），第2步未下发")
-    check("看门狗" in (r["error"] or ""), "错误信息说明看门狗超时")
+    check("安全停车" in (r["error"] or ""), "错误信息说明真实安全停车")
+    check(len(r["remaining_steps"]) == 2, "失败步与剩余步回传，不默默丢弃")
 
     print("== 4) 参数错误 ==")
     for zone, steps, desc in ((9, [{"turn": 90}], "未知启停区"),

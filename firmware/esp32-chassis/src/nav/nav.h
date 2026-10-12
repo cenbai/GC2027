@@ -24,7 +24,7 @@ void nav_tick(void);
 
 // 速度闭环平移/转向提交（map_move_to/map_turn_to 的委托实现）。
 // 支持命令排队：nav 忙时排队，当前命令完成后自动执行下一条
-// （解决"连续下发时后一条静默失败"的时序问题）。
+// 单个待执行槽；满槽返回false，不覆盖已受理命令。
 bool nav_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s);
 bool nav_turn_to(int32_t target_c);
 

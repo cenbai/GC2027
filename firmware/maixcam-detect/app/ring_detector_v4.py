@@ -65,8 +65,10 @@ class RingDigitDetector:
     # ── 生命周期 ────────────────────────────────────────────────
     def load(self):
         """加载两个模型（幂等）。缺模型文件时抛异常，由调用方决定降级策略。"""
-        if self._det is not None:
+        if self._det is not None and self._cls is not None and self._digit_labels is not None:
             return self
+        self._det = self._cls = None # 半加载失败不可用旧det伪装完整模型
+        self._digit_labels = None
         from maix import nn
         for path in (DET_MUD, CLS_MUD):
             if not os.path.isfile(path):

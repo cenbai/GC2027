@@ -9,6 +9,7 @@
 
 static bool g_can_ok = false;
 static bool g_rx_task_started = false;
+static bool g_recovered_since_tx = false; // 恢复完成才解除发送快失败
 static can_rx_cb_t g_rx_cb = NULL;
 static uint32_t g_tx_no_ack_cnt = 0;  // 诊断：TX_FAILED(无 ACK) 累计次数
 
@@ -102,7 +103,10 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     #define CAN_TX_DOWN_STREAK 5
     #define CAN_TX_PROBE_MS    1000
 
-    if (s_bus_down && (millis() - s_probe_ms < CAN_TX_PROBE_MS)) return false;
+    if(g_recovered_since_tx) {
+        g_recovered_since_tx=false;s_bus_down=false;s_tx_fail_streak=0;
+    }
+    if(s_bus_down && millis()-s_probe_ms<CAN_TX_PROBE_MS)return false;
     s_probe_ms = millis();
 
     twai_message_t msg = {0};
@@ -169,15 +173,15 @@ bool can_check_and_recover(void) {
 
     twai_status_info_t info;
     if (twai_get_status_info(&info) != ESP_OK) return false;
-    if (info.state != TWAI_STATE_BUS_OFF) return true;
-
-    // 总线进入 BUS-OFF 后 ESP-IDF 不会自动恢复（未配置自动恢复），
-    // 需主动 initiate_recovery 等驱动回到 stopped，再重新 start。
-    if (twai_initiate_recovery() != ESP_OK) return false;
-    for (int i = 0; i < 100; i++) {
-        if (twai_get_status_info(&info) != ESP_OK) return false;
-        if (info.state == TWAI_STATE_STOPPED) break;
-        vTaskDelay(pdMS_TO_TICKS(10));
+    if(info.state==TWAI_STATE_RUNNING)return true;
+    // 非阻塞恢复，RECOVERING不等于可用；下一拍STOPPED再start。
+    if(info.state==TWAI_STATE_BUS_OFF) {
+        twai_initiate_recovery();
+        return false;
     }
-    return twai_start() == ESP_OK;
+    if(info.state==TWAI_STATE_STOPPED) {
+        if(twai_start()!=ESP_OK)return false;
+        g_recovered_since_tx=true;return true;
+    }
+    return false;
 }

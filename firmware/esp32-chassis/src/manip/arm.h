@@ -47,7 +47,7 @@ typedef enum {
 bool arm_init(void);
 
 // 主循环周期入口：内部按 ARM_POLL_MS 节流——位置/状态回读（喂狗 + 到位
-// 跟踪 + 离线计数）、单轴命令超时判失败、心跳周期回读。
+// 跟踪 + 离线计数）、反馈/进展/限位保护、心跳周期回读。
 void arm_tick(void);
 
 // ZDT 事件路由入口：main 的事件回调（app_zdt_event）转发给本函数。
@@ -120,8 +120,8 @@ bool arm_move_mm(arm_move_dir_t dir, uint16_t mm);
 bool arm_is_calibrated(void);            // 本次上电是否已完整校准（零点是否可信）
 int32_t arm_get_pos(arm_axis_t axis);    // 编码器计数（零点为基准）
 float arm_get_pos_mm(arm_axis_t axis);   // 折算位移 mm（按标定比）
-bool arm_axis_busy(arm_axis_t axis);     // 命令已提交未到位
-bool arm_axis_failed(arm_axis_t axis);   // 故障锁存（超时/堵转保护/过流/离线）
+bool arm_axis_busy(arm_axis_t axis);     // 运动未完成，或停止ACK尚未确认
+bool arm_axis_failed(arm_axis_t axis);   // 故障锁存（失联/无进展/限位/电机故障/TX）
 bool arm_axis_present(arm_axis_t axis);  // 单轴在线（响应级判据）
 bool arm_is_busy(void);
 bool arm_is_present(void);
@@ -132,6 +132,7 @@ const char *arm_axis_name(arm_axis_t axis);
 // ⚠ manip.h 里的 ARM_*_PULSES 目标值尚未按新口径重标（占位），且会被行程宏钳住。
 bool arm_move(arm_axis_t axis, int32_t target_counts, uint16_t rpm);
 bool arm_home(arm_axis_t axis);          // 把当前位置写成电机零点（不产生运动）
+// 返回值仅表示停止帧入队；busy持续到停止ACK，ACK不代表机械静止。
 bool arm_stop_axis(arm_axis_t axis);
 void arm_stop_all(void);
 
@@ -173,7 +174,7 @@ typedef enum {
     ARM_VIS_R_NO_RING,         // 没有有效环
     ARM_VIS_R_MULTI_RING,      // 排不掉：降到 z 上限仍有多环
     ARM_VIS_R_MOVE_FAIL,       // 动作被拒（软限位/轴故障）
-    ARM_VIS_R_TIMEOUT,         // 全过程超时
+    ARM_VIS_R_TIMEOUT,         // 历史数值保留兼容；现行对中不按累计时间发此原因
     ARM_VIS_R_ABORTED          // 被 arm_vis_abort() 中止
 } arm_vis_reason_t;
 

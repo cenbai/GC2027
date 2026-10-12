@@ -2,7 +2,7 @@
 // 50Hz / 14 位：周期 20000us → 1 步 ≈ 1.22us，优于常见舵机机械死区（>1us）。
 // S3 的 LEDC 共 8 通道，本驱动占通道 0-3（与 servo_id_t 一一对应）。
 // 排障注意：舵机动作异常先量供电与信号脚（引脚按原理图登记、未电学验证），
-// 别先怀疑驱动——本模块只有"脉宽映射 + 斜坡"两件事，没有状态机。
+// 本模块只做脉宽映射、完整目标直写和到位时间估算，不做软件斜坡或小角度拆步。
 
 #include "servo.h"
 #include "chassis_config.h"   // config/manip.h 经统一入口引入
@@ -121,9 +121,10 @@ bool servo_set_deg(servo_id_t id, float deg) {
     const float from = c->active ? c->tgt_deg : c->cur_deg;
     c->tgt_deg = deg;
     c->active = true;
-    write_deg(c, deg);   // 直写目标脉宽（无斜坡）
-    // 按本路角速度推算物理到位时刻：舵机自身以固定速度转到目标，
-    // 软件限速不改变到达时间，故只需算 角度差/速度。
+    // 大动作和对中小修正使用同一路径：完整目标一次直写，不按当前角度/角度差切换斜坡。
+    write_deg(c, deg);
+    // 以下仅估算到位等待时间，不延迟目标脉宽下发，也不产生中间角度命令。
+    // 舵机无位置反馈，角度差/标称速度不是实测到位。
     float d = deg - from;
     if (d < 0) d = -d;
     c->arrive_ms = millis() + (uint32_t)lroundf(d / SERVO_SPEED_DPS * 1000.0f);

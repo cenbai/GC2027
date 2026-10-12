@@ -79,7 +79,10 @@
 #define ARM_ROT_BOOT_DEG 0.0f         // 转臂"上电位"记录值（当前开关=0，不生效；开回去前先读上面红线）
 #endif
 #ifndef TRAY_BOOT_DEG
-#define TRAY_BOOT_DEG 0.0f            // 转盘：默认 0°（槽位 1 的基准由 TRAY_SLOT*_DEG 定义）
+#define TRAY_BOOT_DEG 7.0f            // 转盘：上电默认 7°（2026-10-12 用户定案）。
+                                     // ⚠ 这是脉宽映射值，不是标定过的机械零点：转盘舵机开环、无角度回读，
+                                     //   且该路用通用 500/2500us<->0/180° 映射（见上方"未按此验证"说明）。
+                                     //   槽位角 TRAY_SLOT1/2/3_DEG 的基准仍是各自绝对值，不随本值平移。
 #endif
 #ifndef GRIPPER_BOOT_DEG
 #define GRIPPER_BOOT_DEG 90.0f        // 夹爪：默认 90°（= 张开侧，安全，且不入镜）。⛔ 不要写夹取角（14°）：上电就夹紧会堵转
@@ -172,9 +175,6 @@
 // 适当放宽到 300 counts（≈1.6°）以吸收回读抖动与负载残差。待实测收紧。
 #ifndef ARM_REACHED_WINDOW_COUNTS
 #define ARM_REACHED_WINDOW_COUNTS 300
-#endif
-#ifndef ARM_AXIS_TIMEOUT_MS
-#define ARM_AXIS_TIMEOUT_MS 15000  // 单轴命令到位超时（无 REACHED 判失败）
 #endif
 #ifndef ARM_OFFLINE_MS
 #define ARM_OFFLINE_MS 3000      // 超过该时长无任何应答判离线（轮询 200ms 一次，3s=15 拍全丢）
@@ -339,7 +339,13 @@
 // 升降可下降空间受限，大行程下降会撞底盘。所以"抬离上端定位块"以上、超过
 // ARM_LIFT_PSI_GUARD_COUNTS 的下降，必须先让 ψ 越过 ARM_LIFT_PSI_GUARD_DEG。
 #define ARM_LIFT_PSI_GUARD_DEG     100.0f
-#define ARM_LIFT_PSI_GUARD_COUNTS  30000   // ≈18mm；收拢抬离位 15000 在保护线以内
+// ⚠ 2026-10-12 用户现场标定定案：105mm。
+//   含义：转臂 ψ<ARM_LIFT_PSI_GUARD_DEG(100°) 时，升降最深只允许降到 105mm（≈173964
+//   counts，按 1656.8 counts/mm）；超过就拒绝，必须先转臂越过 100°。
+//   背景：原值 30000(≈18mm) 把车载料位（ψ=40°、降 55.73mm）挡死，标定期曾临时放开；
+//   车载取料姿态实测落点 55.73mm，本值在其上有约 49mm 余量。
+//   要更深/更浅只改本值，不要再动角度阈值。
+#define ARM_LIFT_PSI_GUARD_COUNTS  173964
 
 #define ARM_LIFT_GROUND_CONTACT_COUNTS 239924
 #endif
@@ -369,23 +375,16 @@
 #define ARM_EXTEND_PLACE_PULSES 120000  // ⛔ 占位：新口径下＝缩回 120000，不是"伸出放料位"
 #endif
 
-// ── 舵机标定角（单位 °；夹爪已实机标定，其余仍是占位值）──────────
-// 【夹爪 2026-10-10 实机标定，用户口径】**14° = 夹取、60° = 张开**：
-//   2026-10-10 齿轮重新安装（并再次装紧）后，角度→爪位的对应关系与历史读数完全不同。
-//   实测过程：装紧前 3° 才吃住；装紧后逐档试夹 23→21→18→16→14，
-//     21° 起爪片内缘才贴上球面，14° 用户定案为"稳定可靠夹取角度"。
-//   张开位 90° 由用户定案（原 60°，因 60° 时爪片入镜干扰圆环识别而改），
-//   作为上电/收拢/失败回安全态的落点。
-// ⚠ 历史口径 0°=张开 / 38°=夹住 / 0°=闭合 均已作废（都是装配状态变化前的读数）。
-// ⚠ 待机/上电/失败回安全态一律 60°（张开）。去 14° 只发生在"确实要夹取"的那一刻。
-// ⚠ 装配一动（齿轮相位/松紧），本组角度全部作废，必须重新逐档试夹。
+// ── 舵机角（单位 °；夹爪10°单次完整取放实测成功，重复可靠性待验）──────────
+// 张开90°；夹取10°。仅夹取时闭合，上电/收拢使用张开位。
+// 齿轮相位/松紧改变后必须重新逐档试夹，软件角度不等于夹持力。
 #ifndef SERVO_GRIPPER_OPEN_DEG
 #define SERVO_GRIPPER_OPEN_DEG 90.0f    // 实机标定：90° = 张开（安全位）
                                         // ⚠ 2026-10-10：60° 时爪片会入镜、干扰臂端相机的圆环识别，
                                         //    用户定案安全角改 90°（张开更大、彻底退出视野）
 #endif
 #ifndef SERVO_GRIPPER_CLOSE_DEG
-#define SERVO_GRIPPER_CLOSE_DEG 14.0f   // 实机标定：14° = 稳定可靠夹取角（2026-10-10 装紧后逐档试夹定案）
+#define SERVO_GRIPPER_CLOSE_DEG 10.0f   // 单次全程及用户照片确认成功；装配/物料变化需复验
 #endif
 
 // ── 夹爪舵机：**180° 量程**（2026-10-08 用户定案）────────────────────
@@ -423,15 +422,29 @@
 // 示教方法：升顶 → 转 ψ → 截图，用红色阈值质心把物料对到画面中心；实测
 //   红块质心 (163.9,163.1) vs 画面中心 (160,160) ⇒ 偏差 (+3.9,+3.1) px 已对准。
 // 升降零点＝收拢端限位 ⇒ 取料观察位就是 z=0（顶）。
+// ── 车载物料夹取/放下姿态（2026-10-12 用户现场示教定案）──────────────────
+// 标定方法：手动逐轴逼近——伸缩 100mm → 转 ψ → 降 50mm（此时需放开 ψ 下降护栏）
+//          → 微调 ψ 40/41/42/41.5°、伸缩 ±5/10mm、升降 5/1mm → 目视对准。
+// 实测该姿态：ψ=40.0° / 升降 pos=92340（55.73mm）/ 伸缩 pos=55360（104.19mm）。
+// ⚠ 这是**同一个姿态同时用于夹取与放下**（用户明确口径）。
+// ⚠ 升降原点＝收拢端限位，所以取料观察位 z=0 与夹取位 z=92340 是两回事，
+//   不要再把 ARM_ONBOARD_LIFT_PULSES 当 0。
 #ifndef ARM_ONBOARD_PSI_DEG
-#define ARM_ONBOARD_PSI_DEG 45.0f
+#define ARM_ONBOARD_PSI_DEG 40.0f
 #endif
 #ifndef ARM_ONBOARD_LIFT_PULSES
-#define ARM_ONBOARD_LIFT_PULSES 0       // 0 = 升到顶（零点）
+#define ARM_ONBOARD_LIFT_PULSES 92340  // 55.73mm（2026-10-12 实测夹取/放下高度）
 #endif
 #ifndef ARM_ONBOARD_EXTEND_PULSES
-#define ARM_ONBOARD_EXTEND_PULSES 55893 // 伸缩 105.19mm（实测 55893 counts）
+#define ARM_ONBOARD_EXTEND_PULSES 55360 // 104.19mm（2026-10-12 实测）
 #endif
+// 横向转移高度：车载夹取位上升50mm，下降为正，安全位计数减小。
+#ifndef ARM_ONBOARD_CLEARANCE_MM
+#define ARM_ONBOARD_CLEARANCE_MM 50.0f
+#endif
+#define ARM_ONBOARD_CLEARANCE_COUNTS ((int32_t)(ARM_ONBOARD_CLEARANCE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+#define ARM_ONBOARD_TRANSFER_PULSES (ARM_ONBOARD_LIFT_PULSES - ARM_ONBOARD_CLEARANCE_COUNTS)
+
 #ifndef TRAY_SLOT1_DEG
 #define TRAY_SLOT1_DEG 30.0f
 #endif
@@ -469,7 +482,7 @@
 #define GRIP_SETTLE_MS 400       // 夹爪闭合后稳定等待
 #endif
 #ifndef MANIP_MAX_STEPS
-#define MANIP_MAX_STEPS 16       // 单条原子动作的最大步数（含运行时展开的参数步）
+#define MANIP_MAX_STEPS 24       // 车载定位→夹取→放置含17步
 #endif
 
 // ── 上电自动完整校准 ─────────────────────────────────────────────────
@@ -572,11 +585,9 @@
 #define ARM_VIS_CMD_HOLD_MS    60     // 下发动作后的最小静默；命令后另有观察窗兜住
 #define ARM_VIS_ACQUIRE_FULL_MS 500   // 首批残框不立即锁定，先等完整可信目标
 #define ARM_VIS_ACQUIRE_MIN_PX  64      // 首选完整框两边至少64px，其他仍计入环数
-#define ARM_VIS_ACQ_MS        3000    // 等首帧 / 等目标出现
+// 无帧/丢目标先停住等恢复；不按累计时长放弃本轮对中。
 #define ARM_VIS_SETTLE_MS     250     // 终态稳定观察窗（5s指标下按新帧数保证，不靠时长）
-#define ARM_VIS_TOTAL_MS      12000   // 全过程超时：正常位姿≤5s（硬指标）；车身大幅偏移这类
-                                      // 异常初始条件允许更久，但绝不允许靠加超时掩盖正常路径慢
-#define ARM_VIS_MAX_ITERS     60      // 单次对中最大迭代次数
+// 对中耗时仅作遥测/性能评价，不设累计时间失败门。
 
 
 // ═══════════════════════════════════════════════════════════════════
@@ -601,7 +612,7 @@
 #define ARM_SERVO_FB_TIMEOUT_MS  120      // 位置回读失联 ⇒ 停车（最内层兜底）
 #define ARM_SERVO_STALL_MS       900      // 位置长时间无进展 ⇒ 停车（顶硬端/堵转）
 #define ARM_SERVO_PROGRESS_C2    60       // 判"有进展"的最小位移 counts
-#define ARM_SERVO_TIMEOUT_MS     8000     // 单条速度运动最长时长
+// 目标位置运动不以绝对时长判故障；失联/无进展/限位保护在每拍执行。
 
 #define ARM_SERVO_VEL_TTL_MS     300     // 连续速度模式：调用方停更 ⇒ 自动停车
 #define ARM_SERVO_VEL_MARGIN_C2  3000    // 软限位前的停止余量（counts）
@@ -671,7 +682,6 @@
 #define ARM_VIS_FINE_V_BIG_PX      3.0f
 #define ARM_VIS_FINE_D_DAMP_BIG    1.0f // 大残差阻尼（最坏 kd=3.9 时过冲 ≈1.7px < 动作门 2px）
 #define ARM_VIS_FINE_PSI_DAMP      0.7f // 低位转臂落点插值阻尼：饱和框落点噪声大，插值零点易过头
-#define ARM_VIS_FINE_PSI_MAX_TRIES 6    // 低位转臂逼近次数上限
 // 跟踪关联里"尺寸差"相对"位置差"的权重：1px 尺寸差 ≈ 0.5px 位置差（0.25 = 0.5²）。
 // 软代价：抖动只是代价略增，不会硬拒；但能压住"同帧两个框来回抢目标身份"。
 // 2026-10-11 A/B：0.25 实测 3/6 DONE（t188~t193），0.0（只按中心距离）实测 5/6（t182~t187）。
@@ -687,7 +697,6 @@
 // 相机断流看门狗：超过它没有新帧就重发抓帧模式（臂端相机只在收到模式后才上行；
 // 那条命令一旦丢失/被吞，整轮会一直"尚未收到任何帧"直到超时——实测就是这个形态）。
 #define ARM_VIS_STREAM_WD_MS        700
-#define ARM_VIS_STREAM_WD_MAX       4
 #define ARM_VIS_DESCEND_V_MAX_PX    25.0f
 // 精修扫描末段：|mu| 小于它就把步长收到 1 个 PWM 步（低位 ≈1.3px），
 // 否则固定 2 步(2.6px)会落在 ±2.6px，正好卡在验收带外。

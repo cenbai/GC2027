@@ -60,7 +60,7 @@ ZONES = {
 # 发车朝向【不是启停区的属性】：它是"车怎么摆"的属性，跟车在哪个区无关。
 # 约定上电车头朝西（MAP_HEADING_DEG=180）；实际摆放不是朝西时必须显式传 heading_deg。
 RUN_DEFAULT_HEADING_DEG = 180.0
-SEQ_STEP_TIMEOUT_S = 30.0       # 单步等 ARRIVED 上限（固件自身看门狗 15s 更早触发）
+# ARRIVED等待无累计截止，STOP/BOOT/维护才使上下文失效。
 SEQ_RESET_WAIT_S = 0.4          # 重置后等状态帧刷新再回读校验
 SEQ_RESET_TOL_DEG = 1.0         # 重置后航向回读容差（超过即中止，不带坏基准跑）
 

@@ -28,7 +28,7 @@
 #define STATUS_REFRESH_MS 1000      // 屏幕状态页刷新周期
 #define BOOT_STATUS_DELAY_MS 2500   // 开机后切到状态页的延时
 #define MOTOR_POLL_MS 5000          // 电机健康巡检周期（重读 3A 状态）
-#define CAN_RECOVER_MS 1000         // CAN 总线 BUS-OFF 快速恢复检查周期
+#define CAN_RECOVER_MS 20           // 非阻塞BUS-OFF恢复，运动期不能同步等待1s
 #define BOOT_TASK_CODE "123456789012"  // 开机示例任务码，仅验证显示用
 
 // ── 统计（用于屏幕状态页）─────────────────────────────────
@@ -535,13 +535,17 @@ void loop() {
 
     while (Serial.available()) link_feed(&usb_p, Serial.read());
 
-    // CAN 总线健康检查：BUS-OFF 时自动恢复（周期 1s，缩短瘫痪窗口）。
+    // CAN总线健康检查：20ms非阻塞推进BUS-OFF恢复，不停更控制。
     // 实测 FF 广播触发过级联 BUS-OFF，恢复越快越好。
     static uint32_t last_can_recover_ms = 0;
     if (millis() - last_can_recover_ms >= CAN_RECOVER_MS) {
         last_can_recover_ms = millis();
         if (!can_check_and_recover()) {
-            Serial.println("[Z] CAN bus not operational");
+            static uint32_t last_can_down_log_ms=0;
+            if(millis()-last_can_down_log_ms>=1000) {
+                last_can_down_log_ms=millis();
+                Serial.println("[Z] CAN bus not operational（恢复中）");
+            }
         }
     }
 

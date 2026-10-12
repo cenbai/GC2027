@@ -589,7 +589,7 @@ def make_server(bridge, panel, flash=None):
                 elif status == 1:
                     self._json({"ok": True})
                 else:
-                    self._json({"ok": False, "error": "ESP32 拒绝 STOP"}, 403)
+                    self._json({"ok": False, "error": "STOP已处理取消，但停止帧未全部成功投递；物理停止未确认"}, 503)
                 return
 
             self._json({"error": "not found"}, 404)

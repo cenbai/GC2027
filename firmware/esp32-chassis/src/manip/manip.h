@@ -22,8 +22,9 @@ typedef enum {
     MANIP_ACT_STACK          = 3,  // param = 码垛层 1..3
     MANIP_ACT_STOW           = 4,  // param 忽略（收拢）
     MANIP_ACT_HOME           = 5,  // param 忽略（回零 + 收拢）
-    // 车载物料取料（param 忽略）：视觉对中圆环 → 记录环位姿 → 转 ψ/升顶/伸出
-    // 到车载物料取料位 → 按记录的环位姿**原路返回**。
+    // 车载物料取放（param 忽略）：张爪→车载位上方50mm→对中记录落点
+    // →安全高度返回夹取→安全高度搬运→记录落点放料→原位上升50mm。
+    // 失败停止并保留夹爪目标，不自动松爪或低位横摆。
     // 为什么是原子动作而不是上位机拼：绝对计数、去程/回程量必须收在模块内
     // （用户红线：arm_move 的绝对目标不对外），外部只发动作号、只收 0x29。
     MANIP_ACT_PICK_ONBOARD   = 6,
@@ -33,8 +34,8 @@ typedef enum {
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置）
 typedef enum {
     MANIP_RES_OK        = 0,  // 动作完成
-    MANIP_RES_TIMEOUT   = 1,  // 某步超时（舵机斜坡 / 臂 REACHED 未按时期到）
-    MANIP_RES_ARM_ERR   = 2,  // 臂故障（超时/堵转保护/过流过温/离线）
+    MANIP_RES_TIMEOUT   = 1,  // 历史协议码保留；现行序列不按累计时间发此结果
+    MANIP_RES_ARM_ERR   = 2,  // 臂真实故障（反馈失联/无进展/限位/电机故障/离线/TX）
     MANIP_RES_BAD_PARAM = 3,  // 参数非法（动作/槽位/层号）
     MANIP_RES_INTERNAL  = 4,  // 内部错误（步表溢出等）
 } manip_result_t;
@@ -47,7 +48,7 @@ void manip_set_result_cb(manip_result_cb_t cb);
 // 动作完成后经回调上报 0x29。
 bool manip_start(uint8_t action, uint8_t param);
 
-// 主循环周期入口：驱动序列状态机（步推进 / 到位与超时判定 / 失败回安全态）。
+// 主循环周期入口：等待完成/真实故障；视觉等待保留当前步骤，STOP冻结。
 void manip_tick(void);
 
 // 0x02 STOP 全机急停：冻结序列，**不**发 0x29。

@@ -1,9 +1,9 @@
 // ── 取放序列状态机实现（P3，docs/操纵子系统设计.md §二/§四）────────
 //
 // 非阻塞 tick 驱动：每步 = 下发命令（一次）→ 等到位/延时 → 推进。
-// 每步带超时；失败 → best-effort 回安全态 + 0x29 如实上报，禁止
-// 原地死循环。舵机步等到斜坡完成（servo_busy 转 false），臂步等
-// REACHED（arm_axis_busy 转 false），故障经 arm_axis_failed 上报。
+// 等待完成/真实故障，不按累计时长中断；视觉暂停保留本步，STOP冻结。
+// 舵机完整目标一次直写，等待估算到位；轴闭环完成由arm_axis_busy供给，
+// 真实故障经arm_axis_failed报告。
 //
 // 步表在动作启动时展开到 RAM（STACK 的层数、PICK 的槽位是运行时
 // 参数，需要代入计算目标脉冲/角度），模板本身是静态占位值——
@@ -21,7 +21,7 @@
 
 // ── 步定义 ─────────────────────────────────────────────────
 typedef enum {
-    MANIP_STEP_SERVO  = 0,  // 舵机到位等待（斜坡完成后才算到位）
+    MANIP_STEP_SERVO  = 0,  // 舵机一次直写目标后等待估算到位
     MANIP_STEP_LIFT   = 1,  // 抬臂到绝对脉冲
     MANIP_STEP_EXTEND = 2,  // 伸缩到绝对脉冲
     MANIP_STEP_WAIT   = 3,  // 纯延时（夹爪稳定等）
@@ -39,28 +39,19 @@ static int32_t s_ring_z_counts = 0;
 static int32_t s_ring_d_counts = 0;
 static bool    s_ring_pose_valid = false;
 
-// ⚠ 步超时字段是 uint16_t，上限 65535ms。对中实测 9~12s，60s 裕量充足。
-#define MANIP_VIS_STEP_TIMEOUT_MS 60000  // 对中实测 9~12s；给 60s 裕量
 
 typedef struct {
     uint8_t  type;
     uint8_t  servo;       // SERVO 步的舵机 id（servo_id_t）
     float    angle_deg;   // SERVO 步目标角
     int32_t  pulses;      // LIFT/EXTEND 目标（绝对脉冲）
-    uint16_t timeout_ms;  // 步超时
+    uint16_t wait_ms;     // 仅WAIT步延时；其他步为0，不设截止时间
 } manip_step_t;
 
-#define ST_SERVO(id, deg, to)  { MANIP_STEP_SERVO,  (id), (deg), 0, (to) }
-#define ST_LIFT(p, to)         { MANIP_STEP_LIFT,   0, 0.0f, (p), (to) }
-#define ST_EXTEND(p, to)       { MANIP_STEP_EXTEND, 0, 0.0f, (p), (to) }
+#define ST_SERVO(id, deg)      { MANIP_STEP_SERVO,  (id), (deg), 0, 0 }
+#define ST_LIFT(p)            { MANIP_STEP_LIFT,   0, 0.0f, (p), 0 }
+#define ST_EXTEND(p)          { MANIP_STEP_EXTEND, 0, 0.0f, (p), 0 }
 #define ST_WAIT(to)            { MANIP_STEP_WAIT,   0, 0.0f, 0, (to) }
-
-// 步超时起步值：舵机 180°/s 斜坡 1s 内必完成，4s 裕量充足；
-// 臂单轴由 ARM_AXIS_TIMEOUT_MS 在 arm 层把关，步超时取同量级裕量。
-#define SERVO_STEP_TIMEOUT_ROT_MS  4000
-#define SERVO_STEP_TIMEOUT_GRIP_MS 3000
-#define SERVO_STEP_TIMEOUT_TRAY_MS 3000
-#define ARM_STEP_TIMEOUT_MS        (ARM_AXIS_TIMEOUT_MS + 5000)
 
 // ── 动作模板（占位值，待实机标定；语义见 docs/操纵子系统设计.md）────
 // STOW/HOME：收拢 = 松爪 → 缩回 → 转回 → 升顶。
@@ -69,60 +60,76 @@ typedef struct {
 //    绝不允许"构建一个步骤表"这种副作用去悄悄重置零点。零点的建立只有一条入口——
 //    arm_soft_home（软接触顶到收拢极限后就地置零），单独下发、单独上报。
 static const manip_step_t s_tmpl_stow[] = {
-    ST_SERVO(SERVO_GRIPPER,    SERVO_GRIPPER_OPEN_DEG, SERVO_STEP_TIMEOUT_GRIP_MS),
-    ST_EXTEND(ARM_EXTEND_HOME_PULSES,                    ARM_STEP_TIMEOUT_MS),
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG,         SERVO_STEP_TIMEOUT_ROT_MS),
-    ST_LIFT(ARM_LIFT_STOW_PULSES,                        ARM_STEP_TIMEOUT_MS),
+    ST_SERVO(SERVO_GRIPPER,    SERVO_GRIPPER_OPEN_DEG),
+    ST_EXTEND(ARM_EXTEND_HOME_PULSES),
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG),
+    ST_LIFT(ARM_LIFT_STOW_PULSES),
 };
 
 // PICK_TURNTABLE(slot)：盘转槽位 → 转臂对准 → 预降 → 伸出 → 下探
 // → 闭爪 → 稳定 → 提起 → 缩回 → 转回（持料运输姿态）。
 static const manip_step_t s_tmpl_pick[] = {
-    ST_SERVO(SERVO_TRAY, 0.0f /*槽位角运行时代入*/,     SERVO_STEP_TIMEOUT_TRAY_MS),
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_TURNTABLE_DEG,   SERVO_STEP_TIMEOUT_ROT_MS),
-    ST_LIFT(ARM_LIFT_PREPICK_PULSES,                    ARM_STEP_TIMEOUT_MS),
-    ST_EXTEND(ARM_EXTEND_PICK_PULSES,                   ARM_STEP_TIMEOUT_MS),
-    ST_LIFT(ARM_LIFT_PICK_PULSES,                       ARM_STEP_TIMEOUT_MS),
-    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG,    SERVO_STEP_TIMEOUT_GRIP_MS),
+    ST_SERVO(SERVO_TRAY, 0.0f /*槽位角运行时代入*/),
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_TURNTABLE_DEG),
+    ST_LIFT(ARM_LIFT_PREPICK_PULSES),
+    ST_EXTEND(ARM_EXTEND_PICK_PULSES),
+    ST_LIFT(ARM_LIFT_PICK_PULSES),
+    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),
     ST_WAIT(GRIP_SETTLE_MS),
-    ST_LIFT(ARM_LIFT_CARRY_PULSES,                      ARM_STEP_TIMEOUT_MS),
-    ST_EXTEND(ARM_EXTEND_HOME_PULSES,                   ARM_STEP_TIMEOUT_MS),
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG,        SERVO_STEP_TIMEOUT_ROT_MS),
+    ST_LIFT(ARM_LIFT_CARRY_PULSES),
+    ST_EXTEND(ARM_EXTEND_HOME_PULSES),
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG),
 };
 
 // PLACE_RING / STACK(level)：转臂对准 → 伸出 → 降到放料高 → 松爪 →
 // 稳定 → 升顶 → 缩回 → 转回（空臂收拢姿态）。
 static const manip_step_t s_tmpl_place[] = {
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_RING_DEG,        SERVO_STEP_TIMEOUT_ROT_MS),
-    ST_EXTEND(ARM_EXTEND_PLACE_PULSES,                  ARM_STEP_TIMEOUT_MS),
-    ST_LIFT(0 /*放料高运行时代入*/,                       ARM_STEP_TIMEOUT_MS),
-    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG,     SERVO_STEP_TIMEOUT_GRIP_MS),
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_RING_DEG),
+    ST_EXTEND(ARM_EXTEND_PLACE_PULSES),
+    ST_LIFT(0 /*放料高运行时代入*/),
+    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG),
     ST_WAIT(GRIP_SETTLE_MS),
-    ST_LIFT(ARM_LIFT_STOW_PULSES,                       ARM_STEP_TIMEOUT_MS),
-    ST_EXTEND(ARM_EXTEND_HOME_PULSES,                   ARM_STEP_TIMEOUT_MS),
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG,        SERVO_STEP_TIMEOUT_ROT_MS),
+    ST_LIFT(ARM_LIFT_STOW_PULSES),
+    ST_EXTEND(ARM_EXTEND_HOME_PULSES),
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ROT_HOME_DEG),
 };
 
 #define PICK_STEP_TRAY_ANGLE 0   // s_tmpl_pick 中槽位角的步索引
 #define PLACE_STEP_LIFT      2   // s_tmpl_place 中放料高的步索引
 
-// PICK_ONBOARD：对中圆环并记录位姿 → 转 ψ → 升顶 → 伸到车载物料位
-//            → 原路返回（伸缩 → ψ → 升降）。
-// ⚠ 第 1 步的对中会把 ψ/升降/伸缩都摆到"环位姿"；随后三步去物料位；
-//   末三步按**第 1 步记录下来的**绝对计数与角度原路回来。
-// 回程顺序＝去程逆序，避免扫掠。
+// PICK_ONBOARD：张爪→车载夹取位上方50mm→对中记录→抬回横移安全高度
+// →恢复车载伸缩/转臂→下降夹取→闭爪稳定→抬回安全高度
+// →恢复本轮环伸缩/完整命令角→下降放料→张爪稳定→在落点上升50mm。
+// 横向转移先抬升完成；抓取后不再对中，避免带料遮挡相机重算落点。
 static const manip_step_t s_tmpl_onboard[] = {
-    { MANIP_STEP_VIS_CENTER, 0, 0.0f, 0, MANIP_VIS_STEP_TIMEOUT_MS },   // 0 对中+记录
-    ST_SERVO(SERVO_ARM_ROTATE, ARM_ONBOARD_PSI_DEG,    SERVO_STEP_TIMEOUT_ROT_MS),  // 1
-    ST_LIFT(ARM_ONBOARD_LIFT_PULSES,                   ARM_STEP_TIMEOUT_MS),        // 2
-    ST_EXTEND(ARM_ONBOARD_EXTEND_PULSES,               ARM_STEP_TIMEOUT_MS),        // 3
-    ST_EXTEND(0 /*运行时填环位*/,                        ARM_STEP_TIMEOUT_MS),        // 4 回伸缩
-    ST_SERVO(SERVO_ARM_ROTATE, 0.0f /*运行时填环角*/,   SERVO_STEP_TIMEOUT_ROT_MS),  // 5 回 ψ
-    ST_LIFT(0 /*运行时填环位*/,                          ARM_STEP_TIMEOUT_MS),        // 6 回升降
+    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG), // 0
+    ST_LIFT(ARM_ONBOARD_TRANSFER_PULSES),                // 1
+    { MANIP_STEP_VIS_CENTER, 0, 0.0f, 0, 0 },           // 2
+    ST_LIFT(ARM_ONBOARD_TRANSFER_PULSES),                // 3
+    ST_EXTEND(ARM_ONBOARD_EXTEND_PULSES),                // 4
+    ST_SERVO(SERVO_ARM_ROTATE, ARM_ONBOARD_PSI_DEG), // 5
+    ST_LIFT(ARM_ONBOARD_LIFT_PULSES),                    // 6
+    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),// 7
+    ST_WAIT(GRIP_SETTLE_MS),                                                 // 8
+    ST_LIFT(ARM_ONBOARD_TRANSFER_PULSES),                // 9
+    ST_EXTEND(0 /*本轮环位*/),                           // 10
+    ST_SERVO(SERVO_ARM_ROTATE, 0.0f /*本轮环角+高侧余量*/),// 11
+    ST_SERVO(SERVO_ARM_ROTATE, 0.0f /*本轮完整环角*/),// 12
+    ST_LIFT(0 /*本轮环位*/),                             // 13
+    ST_SERVO(SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG), // 14
+    ST_WAIT(GRIP_SETTLE_MS),                                                 // 15
+    ST_LIFT(0 /*本轮环位上方50mm*/),                      // 16
 };
-#define ONBOARD_STEP_REST_EXT 4
-#define ONBOARD_STEP_REST_PSI 5
-#define ONBOARD_STEP_REST_LIFT 6
+#define ONBOARD_STEP_REST_EXT 10
+#define ONBOARD_STEP_PRELOAD_PSI 11
+#define ONBOARD_STEP_REST_PSI 12
+#define ONBOARD_STEP_REST_LIFT 13
+#define ONBOARD_STEP_CLEAR_LIFT 16
+static_assert(sizeof s_tmpl_onboard / sizeof s_tmpl_onboard[0] <= MANIP_MAX_STEPS,
+              "PICK_ONBOARD exceeds step capacity");
+static_assert(ARM_ONBOARD_TRANSFER_PULSES > ARM_LIFT_MIN_PULSES &&
+              ARM_ONBOARD_TRANSFER_PULSES <= ARM_LIFT_PSI_GUARD_COUNTS,
+              "PICK_ONBOARD transfer height violates lift limits");
 
 // ── 状态机 ─────────────────────────────────────────────────
 static manip_step_t s_steps[MANIP_MAX_STEPS];
@@ -133,7 +140,6 @@ static bool     s_running = false;
 static bool     s_issued = false;      // 当前步命令是否已下发
 static uint8_t  s_step_fail = MANIP_RES_OK;  // 步下发即失败（臂离线等）
 static uint32_t s_step_start_ms = 0;
-static uint32_t s_deadline_ms = 0;
 static bool     s_step_settled = false;   // 本步到位后是否已进入稳定窗
 static uint32_t s_settle_ms = 0;          // 稳定窗起点
 
@@ -233,12 +239,25 @@ static void finish(uint8_t result) {
 }
 
 static void fail_sequence(uint8_t result) {
-    recover_safe();
+    if (s_action == MANIP_ACT_PICK_ONBOARD) {
+        // 带料/低位失败不盲目松爪或横摆：保留夹爪目标，只停轴和视觉。
+        arm_vis_abort();
+        arm_stop_all();
+        Serial.println("[P!] PICK_ONBOARD 失败：停止，保留夹爪与转臂目标，等待人工处理");
+    } else {
+        recover_safe();
+    }
     finish(result);
 }
 
 // 下发当前步命令。下发即失败（臂离线/TX 失败）记到 s_step_fail。
 static void issue_step(const manip_step_t *st) {
+    if (s_action == MANIP_ACT_PICK_ONBOARD && s_idx > 2 && !s_ring_pose_valid) {
+        s_step_fail = MANIP_RES_INTERNAL; return;
+    }
+    Serial.printf("[P] %s 步%u/%u type=%u psi=%.3f pos=%ld\n",
+                  manip_action_name(s_action), (unsigned)s_idx + 1, (unsigned)s_count,
+                  (unsigned)st->type, (double)st->angle_deg, (long)st->pulses);
     switch ((manip_step_type_t)st->type) {
     case MANIP_STEP_SERVO:
         // 臂端转臂舵机归属臂模块：必须走 arm_rot_set_deg（未校准一律拒绝，
@@ -280,7 +299,6 @@ void manip_tick(void) {
         s_issued = true;
         s_step_fail = MANIP_RES_OK;
         s_step_start_ms = millis();
-        s_deadline_ms = s_step_start_ms + st->timeout_ms;
         issue_step(st);
     }
 
@@ -300,20 +318,35 @@ void manip_tick(void) {
             fail_sequence(MANIP_RES_ARM_ERR);
             return;
         }
-        if (stt == ARM_VIS_DONE) {
+        if (stt == ARM_VIS_DONE && !s_ring_pose_valid) {
+            // 仅首次DONE锁存；150ms步间等待期间不重复记录/打印，避免日志风暴。
             // 两轴为编码器回读，转臂为完整精度命令角（不是机械实测角）。
             s_ring_psi_deg  = arm_rot_command_deg();
             s_ring_z_counts = vs->z_counts;
             s_ring_d_counts = vs->d_counts;
+            const int32_t clear_z = s_ring_z_counts - ARM_ONBOARD_CLEARANCE_COUNTS;
+            const float preload_psi = s_ring_psi_deg +
+                (ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG);
+            if (s_ring_psi_deg < ARM_LIFT_PSI_GUARD_DEG || s_ring_psi_deg > ARM_ROT_MAX_DEG || preload_psi > ARM_ROT_MAX_DEG ||
+                s_ring_z_counts < ARM_ONBOARD_TRANSFER_PULSES || s_ring_z_counts > ARM_LIFT_MAX_PULSES ||
+                s_ring_d_counts < ARM_EXTEND_MIN_PULSES || s_ring_d_counts > ARM_EXTEND_MAX_PULSES ||
+                clear_z < ARM_ONBOARD_TRANSFER_PULSES ||
+                arm_axis_busy(ARM_AXIS_LIFT) || arm_axis_busy(ARM_AXIS_EXTEND) ||
+                arm_axis_failed(ARM_AXIS_LIFT) || arm_axis_failed(ARM_AXIS_EXTEND)) {
+                Serial.println("[P!] PICK_ONBOARD 落点无效，拒绝继续夹取");
+                fail_sequence(MANIP_RES_ARM_ERR); return;
+            }
             s_ring_pose_valid = true;
+            s_steps[ONBOARD_STEP_CLEAR_LIFT].pulses = clear_z;
+            s_steps[ONBOARD_STEP_PRELOAD_PSI].angle_deg = preload_psi;
             s_steps[ONBOARD_STEP_REST_PSI].angle_deg = (float)s_ring_psi_deg;
             s_steps[ONBOARD_STEP_REST_EXT].pulses    = s_ring_d_counts;
             s_steps[ONBOARD_STEP_REST_LIFT].pulses   = s_ring_z_counts;
             Serial.printf("[P] 记录环位姿 psi=%.2f z=%ld d=%ld\n",
                           (double)s_ring_psi_deg, (long)s_ring_z_counts,
                           (long)s_ring_d_counts);
-            done = true;
         }
+        done = stt == ARM_VIS_DONE && s_ring_pose_valid;
         break;
     }
     case MANIP_STEP_SERVO:
@@ -328,7 +361,7 @@ void manip_tick(void) {
         done = !arm_axis_busy(ARM_AXIS_EXTEND);
         break;
     case MANIP_STEP_WAIT:
-        done = (int32_t)(millis() - s_step_start_ms) >= (int32_t)st->timeout_ms;
+        done = (uint32_t)(millis() - s_step_start_ms) >= st->wait_ms;
         break;
     }
 
@@ -351,13 +384,6 @@ void manip_tick(void) {
         s_issued = false;
         if (s_idx >= s_count) finish(MANIP_RES_OK);
         return;
-    }
-
-    if ((int32_t)(millis() - s_deadline_ms) >= 0) {
-        Serial.printf("[P!] %s 第 %u 步超时（>%ums 未到位）\n",
-                      manip_action_name(s_action), (unsigned)s_idx + 1,
-                      (unsigned)st->timeout_ms);
-        fail_sequence(MANIP_RES_TIMEOUT);
     }
 }
 

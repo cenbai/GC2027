@@ -10,9 +10,8 @@
 // ── 导航状态机（速度闭环内核）──────────────────────────────
 typedef enum { NAV_IDLE, NAV_MOVE, NAV_TURN, NAV_SETTLING } nav_state_t;
 static nav_state_t nav_state = NAV_IDLE;
-static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位 2=看门狗超时
+static uint8_t  nav_reason = 0;          // 0=平移到位 1=转向到位 2=反馈/边界/发送安全故障
 static uint32_t nav_armed_ms = 0;
-static uint32_t nav_watchdog_ms = MAP_NAV_WATCHDOG_MS;  // 动态看门狗（按距离缩放）
 static uint32_t nav_stall_ms = 0;         // 停滞检测：最近一次位置/航向变化时刻
 static int32_t  nav_last_pos_x = 0, nav_last_pos_y = 0;  // 停滞检测用
 static float    nav_stall_yaw_deg = 0.0f;  // 停滞检测：最近一次航向基准（度）
@@ -54,6 +53,7 @@ static float norm180_deg(float a) {
 // （"未标定拒绝"安全网在 map_move_to 包装层，本函数假设已标定。）
 bool nav_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     if (nav_state != NAV_IDLE) {               // 忙：排队待当前命令完成后执行
+        if(pending_cmd!=CMD_NONE)return false; // 满槽拒绝，不覆盖已受理命令
         pending_cmd = CMD_MOVE;
         pend_x = tx; pend_y = ty;
         pend_speed = (speed_mm_s == 0) ? 250 : speed_mm_s;
@@ -73,23 +73,13 @@ bool nav_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
     // 还有隐患：航向偏差 >45° 时会把车转错象限。此处只锁不修——转向的正确性
     // 由转向自己负责（NAV_SETTLING 的到位复核）。
     nav_yaw_target_c = hc;
-    // 看门狗按距离缩放：期望 = 距离/速度下限 ×3 + 3s，封顶 MAP_NAV_WATCHDOG_MS。
-    // 例：200mm → (200/20)×3+3 = 33s 封顶 15s；实际用 dist/期望速度更准：
-    // 期望 = dist/(限速或 max) + 6s。避免 15s 固定窗口下小距离堵转也等满 15s。
-    const int32_t dx_ = tx - mx, dy_ = ty - my;
-    const float dist_ = sqrtf((float)dx_ * dx_ + (float)dy_ * dy_);
-    const float spd = (nav_speed_limit > 0) ? (float)nav_speed_limit
-                                            : (float)NAV_MAX_SPEED_MM_S;
-    // 系数 3.0 曾致 600mm@1000 被误杀（2026-09-30：加速度档爬坡 + 速度下限的混合
-    // 窗口太紧），安全余量放宽到 4.5——这只是兜底超时，不是控制参数。
-    uint32_t wd = (uint32_t)(dist_ / spd * 1000.0f * 4.5f) + 3000;
-    nav_watchdog_ms = (wd > MAP_NAV_WATCHDOG_MS) ? MAP_NAV_WATCHDOG_MS : wd;
     nav_state = NAV_MOVE;
     nav_reason = 0;
     nav_armed_ms = millis();
     nav_stall_ms = nav_armed_ms;
-    nav_last_pos_x = mx; nav_last_pos_y = my;
-    nav_stall_yaw_deg = (float)hc / 100.0f;
+    mecanum_odom_t progress_origin; mecanum_get_odom(&progress_origin);
+    nav_last_pos_x=progress_origin.x;nav_last_pos_y=progress_origin.y;
+    nav_stall_yaw_deg=map_heading_deg(&progress_origin);
     nav_ctrl_last_ms = 0;                      // 下一 tick 立即控制
     return true;
 }
@@ -105,6 +95,7 @@ static int32_t quantize_heading_c(int32_t c) {
 // 的航向环驱动（ω = KP×yaw误差），误差进死区后锚定基准并确认到位。
 bool nav_turn_to(int32_t target_c) {
     if (nav_state != NAV_IDLE) {               // 忙：排队
+        if(pending_cmd!=CMD_NONE)return false; // 满槽拒绝，不覆盖已受理命令
         pending_cmd = CMD_TURN;
         pend_target_c = target_c;
         return true;
@@ -130,7 +121,6 @@ bool nav_turn_to(int32_t target_c) {
     nav_state = NAV_TURN;
     nav_reason = 1;
     nav_armed_ms = millis();
-    nav_watchdog_ms = MAP_NAV_WATCHDOG_MS;   // 转向用固定窗口（角度差≤180°，15s 足够）
     nav_stall_ms = nav_armed_ms;
     nav_stall_yaw_deg = map_heading_deg(&o);
     nav_ctrl_last_ms = 0;
@@ -226,6 +216,7 @@ void nav_tick(void) {
             if (nav_state != NAV_IDLE) {
                 nav_emit(2);
                 nav_state = NAV_IDLE;
+                pending_cmd = CMD_NONE; // 边界故障后不自动发旧队列
             }
             if (now - oob_last_ms >= 500) {
                 oob_last_ms = now;
@@ -314,8 +305,8 @@ void nav_tick(void) {
                 nav_stall_ms = now;                // 停滞窗口重新起算
                 nav_stall_yaw_deg = map_heading_deg(&o);
                 if (!nav_settle_turn) {
-                    nav_last_pos_x = mx;
-                    nav_last_pos_y = my;
+                    nav_last_pos_x = o.x;
+                    nav_last_pos_y = o.y;
                 }
             }
         }
@@ -327,39 +318,38 @@ void nav_tick(void) {
     if (now - nav_ctrl_last_ms < NAV_CTRL_PERIOD_MS) return;
     nav_ctrl_last_ms = now;
 
-    // 看门狗：长时间不到位（堵转/打滑/odom 失效）也要上报，禁止宿主永久等待。
-    // 双判据：
-    //  1) 动态超时（nav_watchdog_ms，按目标距离缩放，提交时算好）
-    //  2) 停滞检测：位置/航向持续 NAV_STALL_TIMEOUT_MS 无变化 → 反馈失效/堵转
-    if (now - nav_armed_ms > nav_watchdog_ms) {
-        mecanum_nav_speed(0, 0, 0.0f);
-        nav_emit(2);
-        nav_state = NAV_IDLE;
-        return;
-    }
+    // 累计耗时不证明故障；仅实际无进展/场地边界等保护可停车。
     mecanum_odom_t o;
     mecanum_get_odom(&o);
     // 停滞检测：MOVE 看位置（x,y），TURN 看航向（yaw_rel 变化）
     if (nav_state == NAV_MOVE) {
-        const int32_t pos_dx = (int32_t)o.x - nav_last_pos_x;
-        const int32_t pos_dy = (int32_t)o.y - nav_last_pos_y;
-        if (pos_dx * pos_dx + pos_dy * pos_dy >= NAV_STALL_MOVE_MM2) {
+        const double pos_dx = (double)o.x - nav_last_pos_x;
+        const double pos_dy = (double)o.y - nav_last_pos_y;
+        int32_t px,py;int16_t ph;map_get(&px,&py,&ph);
+        const double ex=(double)nav_target_x-px,ey=(double)nav_target_y-py;
+        const bool position_done=ex*ex+ey*ey <= (double)NAV_POS_DEAD_MM*NAV_POS_DEAD_MM;
+        // 位置已达标、只修航向时不要求产生平移；看实际航向进展。
+        const bool yaw_progress=fabsf(norm180_deg(map_heading_deg(&o)-nav_stall_yaw_deg)) >= (float)NAV_STALL_YAW_CDEG/100.0f;
+        if ((position_done && yaw_progress) || (!position_done && pos_dx * pos_dx + pos_dy * pos_dy >= NAV_STALL_MOVE_MM2)) {
+            nav_stall_yaw_deg=map_heading_deg(&o);
             nav_stall_ms = now;                 // 位置有实质变化：复位停滞计时
             nav_last_pos_x = (int32_t)o.x; nav_last_pos_y = (int32_t)o.y;
         } else if (now - nav_stall_ms > NAV_STALL_TIMEOUT_MS) {
             mecanum_nav_speed(0, 0, 0.0f);      // 堵转/打滑/odom 失效：立即停
             nav_emit(2);
             nav_state = NAV_IDLE;
+            pending_cmd = CMD_NONE;
             return;
         }
     } else if (nav_state == NAV_TURN) {
         // 航向变化停滞：当前显示航向与提交时差值 < NAV_STALL_YAW_CDEG 持续超时
-        const float stall_yaw_deg = fabsf(map_heading_deg(&o) - nav_stall_yaw_deg);
+        const float stall_yaw_deg = fabsf(norm180_deg(map_heading_deg(&o) - nav_stall_yaw_deg));
         if (stall_yaw_deg < (float)NAV_STALL_YAW_CDEG / 100.0f) {
             if (now - nav_stall_ms > NAV_STALL_TIMEOUT_MS) {
                 mecanum_nav_speed(0, 0, 0.0f);
                 nav_emit(2);
                 nav_state = NAV_IDLE;
+                pending_cmd = CMD_NONE;
                 return;
             }
         } else {
@@ -383,7 +373,7 @@ void nav_tick(void) {
             // 到位：不再锚定/重置基准（删除锚定——见 nav_turn_to 注释：
             // 锚定制造假航向导致位置环投影错、轨迹弧线、跑圈偏 15°）。
             // 显示角 = 标定角 − 真实陀螺仪累积转角，即真实物理航向。
-            mecanum_nav_speed(0, 0, 0.0f);
+            if(!mecanum_nav_speed(0, 0, 0.0f)) {nav_state=NAV_IDLE;pending_cmd=CMD_NONE;nav_emit(2);return;}
             nav_settle_turn = true;
             nav_state = NAV_SETTLING;
             nav_settle_ms = now;
@@ -407,7 +397,9 @@ void nav_tick(void) {
             }
         }
 #endif
-        mecanum_nav_speed(0, 0, omega);
+        if(!mecanum_nav_speed(0, 0, omega)) {
+            nav_state=NAV_IDLE;pending_cmd=CMD_NONE;nav_emit(2);
+        }
         return;
     }
 
@@ -424,7 +416,7 @@ void nav_tick(void) {
     // 0.2° 死区要靠慢振荡随机命中（到位延迟的隐藏来源），同 NAV_TURN 处理。
     if (dist <= (float)NAV_POS_DEAD_MM &&
         fabsf(yaw_err) <= (float)NAV_YAW_HOLD_CDEG / 100.0f) {
-        mecanum_nav_speed(0, 0, 0.0f);
+        if(!mecanum_nav_speed(0, 0, 0.0f)) {nav_state=NAV_IDLE;pending_cmd=CMD_NONE;nav_emit(2);return;}
         nav_settle_turn = false;
         nav_state = NAV_SETTLING;
         nav_settle_ms = now;
@@ -556,5 +548,7 @@ void nav_tick(void) {
     }
 #endif
 
-    mecanum_nav_speed((int32_t)lroundf(vx), (int32_t)lroundf(vy), omega);
+    if(!mecanum_nav_speed((int32_t)lroundf(vx), (int32_t)lroundf(vy), omega)) {
+        nav_state=NAV_IDLE;pending_cmd=CMD_NONE;nav_emit(2);
+    }
 }

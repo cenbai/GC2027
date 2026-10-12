@@ -22,7 +22,6 @@ struct VisualContext {
     uint32_t psi_ms, quiet_ms, bad_shape_ms, fine_drive_ms, fine_drive_dur_ms, bad_rings_ms, drop_log_ms;
     bool preset_swing, fine_drive_cont;
     float coarse_gain, coarse_u0, coarse_psi0; int32_t coarse_d0; bool coarse_have;
-    uint8_t fine_psi_tries;
     float fine_scan_dir, fine_mu_prev;   // 精修单向扫描：方向 + 上一窗 mu（判越零）
     // 换向回差的**轮内在线估计**：换向步落点 u1 = u0·(1−gt/g) − sign(u0)·gt·(b_used−b_true)，
     // 一次落点就能解出 (b_used−b_true)。先验偏大 ⇒ 每步都越零 ⇒ 每步都换向 ⇒ 极限环；
@@ -41,7 +40,8 @@ struct VisualContext {
     bool fine_horiz_pending;
     uint32_t bad_center_ms, fine_last_frame;
     uint8_t settle_bad_count;             // SETTLE累计越带新帧数；离群帧不踢，反复越带及时复测
-    uint8_t stream_wd_n;
+    uint16_t stream_wd_n;
+    uint32_t stream_retry_ms;
     float coarse_cf_u; bool coarse_cf_have;
     uint32_t psi_center_since;
     uint8_t psi_center_frames;
@@ -156,7 +156,7 @@ static bool command_psi(float delta, bool visual, bool quick = false) {
     s.psi_center_since=0;s.psi_center_frames=0;s.fine_margin_ok=false;
     s.psi_window_n=0;s.psi_stable_since=0;
     s.stable_cu = s.cu; s.stable_cv = s.cv;
-    if (visual) ++s.iters;
+    if (visual && s.iters < UINT8_MAX) ++s.iters; // 遥测计数饱和，不判失败
     return true;
 }
 static bool single_large(void);
@@ -175,7 +175,9 @@ static bool psi_ready(uint32_t now) {
     }
     if ((s.cu-s.stable_cu)*s.psi_direction >= 2) s.psi_seen=true;
     if (!s.psi_seen && now-s.psi_ms>ARM_VIS_PSI_RESPONSE_TIMEOUT_MS) {
-        finish(ARM_VIS_R_MOVE_FAIL);return false;
+        if(arm_rot_busy())return false; // 估算仍在运动时不得覆盖目标
+        // 小步视觉位移不足不能证明故障，继续测量/修正。
+        s.psi_pending=false; return true;
     }
     if(arm_rot_busy() || !s.psi_seen || now-s.psi_ms<ARM_VIS_PSI_OBSERVE_MS){
         s.psi_window_n=0;s.psi_stable_since=0;return false;
@@ -425,8 +427,7 @@ static void do_preset(uint32_t now) {
         const bool ext_out = abs(arm_get_pos(ARM_AXIS_EXTEND) - ARM_VIS_D_PRESET_COUNTS) > ARM_SERVO_DEAD_COUNTS;
         const bool lift_out = abs(arm_get_pos(ARM_AXIS_LIFT) - ARM_LIFT_GROUND_CONTACT_COUNTS) > ARM_SERVO_DEAD_COUNTS;
         if (ext_out || lift_out) {
-            if (s.preset_retries >= 2) { finish(ARM_VIS_R_MOVE_FAIL); return; }
-            ++s.preset_retries;
+            if (s.preset_retries < UINT8_MAX) ++s.preset_retries; // 仅统计
             Serial.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
                           (long)arm_get_pos(ARM_AXIS_LIFT), (long)arm_get_pos(ARM_AXIS_EXTEND));
             if ((lift_out && !arm_move(ARM_AXIS_LIFT, ARM_LIFT_GROUND_CONTACT_COUNTS, ARM_MOVE_RPM)) ||
@@ -437,7 +438,9 @@ static void do_preset(uint32_t now) {
         }
         arm_cam_clear_queue();
         s.frame_id = arm_cam_stats()->vision; // 预置前缓存不能成为首帧
-        if (!arm_cam_set_capture_mode(ARM_CAP_PERIODIC)) { finish(ARM_VIS_R_NO_FRAME); return; }
+        // 首次模式TX失败仍允许重发，无帧期间停止。
+        arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+        s.stream_retry_ms=now;
         s.last_target_ms = now; enter(ARM_VIS_ACQUIRE); break;
     }
 }
@@ -506,7 +509,7 @@ static void do_coarse(uint32_t now) {
         const bool top = s.edge_sides & ARM_CAM_IF_EDGE_TOP;
         const bool bottom = s.edge_sides & ARM_CAM_IF_EDGE_BOTTOM;
         if ((left && right) || (top && bottom) || s.edge_sides == 0) {
-            finish(ARM_VIS_R_NO_RING); return; // 双对边/无方向不能盲猜
+            stop_velocity(); return; // 方向不明确先停，等可信新帧
         }
         // 角落同时贴两条相邻边时，按"离画面中心更远的那一轴"先动，而不是无脑先水平：
         // 横向已经基本居中、纵向还差70px时，继续转臂永远回收不了（实测 t84 卡死）。
@@ -520,7 +523,6 @@ static void do_coarse(uint32_t now) {
         if (do_h) {
             // 右贴边→视野右移→内容左移→ψ减；左贴边反之。
             arm_servo_release(ARM_AXIS_EXTEND);
-            if (s.iters >= ARM_VIS_MAX_ITERS) { finish(ARM_VIS_R_TIMEOUT); return; }
             // 按"中心偏移"给成比例的大步：截断框中心有偏但方向可靠，够把目标拉回画面。
             // 固定2°一小步在车身偏移时要十几步（实测 t83：8s里只走了3步）。
             // 加阻尼：粗段的目标是单调收敛，不是一步到位。转臂在低位实测斜率随
@@ -585,8 +587,13 @@ static void do_descend(uint32_t now) {
     s.bad_rings_ms = 0;
     // 已完整且单环的大框可验收；230只阻止未达标时继续下降，不能否定当前示教位置。
     if (!can_desc) {
-        Serial.printf("[AV!] @descend_limit can=%d w=%u h=%u rings=%u z=%ld\n",(int)lift_can_descend(),s.w_px,s.h_px,s.n_rings,(long)arm_get_pos(ARM_AXIS_LIFT));
-        finish(s.n_rings > 1 ? ARM_VIS_R_MULTI_RING : ARM_VIS_R_MOVE_FAIL); return;
+        if(now-s.drop_log_ms>=ARM_VIS_STREAM_WD_MS){
+            s.drop_log_ms=now;
+            Serial.printf("[AV] 下降边界暂停 can=%d w=%u h=%u rings=%u z=%ld\n",
+                          (int)lift_can_descend(),s.w_px,s.h_px,s.n_rings,(long)arm_get_pos(ARM_AXIS_LIFT));
+        }
+        // 禁止继续下降，停住等待有效单环恢复；无累计截止。
+        stop_velocity(); return;
     }
     if (!drive_extend(ARM_VIS_V_STOP_V_PX)) return;
     const float remain = ARM_VIS_TARGET_W_PX - (float)s.w_px;
@@ -829,7 +836,7 @@ static void do_fine(uint32_t now) {
     if(au < s.fine_best_u) s.fine_best_u = au;
     // 停滞只记水平步；越过零点时即使两侧 |u| 相近，也确实移动了。
     // t493_6: -2.75→+2.65px 走了 5.4px，原判据却记作第四次停滞并失败。
-    // 此时交给后面的折返分支；水平修正次数和总超时仍有上限。
+    // 此时交给后面的折返分支；修正次数和耗时仅统计，不作为失败条件。
     if(s.fine_horiz_pending){
         s.fine_horiz_pending=false;
         const bool crossed = (mu > 0.0f) != (s.fine_step_mu > 0.0f) &&
@@ -854,29 +861,13 @@ static void do_fine(uint32_t now) {
     if(fabsf(mv)>ARM_VIS_FINE_V_ACT_PX){fine_drive_extend(mv);return;}
     // ③ 水平：记录本档位实测落点→选下一个可执行档位；已是最优档不原地重发。
     if(fabsf(mu)>ARM_VIS_FINE_SETTLE_PX){
-        if(s.iters>=ARM_VIS_MAX_ITERS){finish(ARM_VIS_R_TIMEOUT);return;}
-        // 转臂逼近次数硬上限：低位回差+饱和框的落点噪声就有 ±2px，逼近到后来只是
-        // 在噪声里打转（实测 t120 跑了 20 条命令 12s 还没收敛）。到顶就按最好落点交
-        // SETTLE 逐帧验收（±2px/单环/几何一帧都不放宽），或直接判失败。
-        if(s.fine_psi_tries>=ARM_VIS_FINE_PSI_MAX_TRIES){
-            if(fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+1.0f){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
-            Serial.printf("[AV!] 转臂逼近到顶 mu=%.2f tries=%u\n",(double)mu,(unsigned)s.fine_psi_tries);
-            finish(ARM_VIS_R_MOVE_FAIL);return;
-        }
+        // 修正次数/像素无改善不是物理故障：安全反馈正常时继续，无累计截止。
         // 已在验收带内、且上一段逼近没能改善落点 ⇒ 到机构极限，交SETTLE逐帧判，不再空转。
         if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
-        // 连续多段逼近都改不动落点：转臂回差/分辨率到极限，快速失败，不空耗到总超时。
-        if(s.fine_stall>=4){
-            Serial.printf("[AV!] 逼近停滞 mu=%.2f stall=%u\n",(double)mu,(unsigned)s.fine_stall);
-            finish(ARM_VIS_R_MOVE_FAIL);return;
-        }
+        // 像素无改善仅用于诊断，不等同于编码器堵转，不能截断修正。
         record_landing(mu);
-        ++s.fine_psi_tries;
-        // 单步单调逼近：一步 = 2 个 PWM 步（低位 ≈2.6px），只朝减小 |mu| 的方向走。
-        // 同向连续小步落在同一条回差支上，Δu 稳定可预测；不再用落点插值——饱和框下
-        // 插值零点噪声大，实测会出现 13~17 条命令在 ±3px 里打转（t128~t130）。
+        // 单向扫描沿用控制律，不改变步长/回差/验收参数。
         if (1) {
-            // ── 单向单调扫描（主要矛盾的正面打法）────────────────────────────
             // 回差是"方向确定"的，不是随机的：只要始终朝同一方向逼近，回差在第一次
             // 反向移动时被一次性吃掉，之后每步落点 = 角度 − 固定回差，可复现。
             // 实测（t158/t159）低位回差 >1.2°（≈10px@w=255），来回换向必然跳 13px，
@@ -1019,6 +1010,7 @@ bool arm_vis_start(void) {
     if (arm_vis_active() || !arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
     stop_velocity(); memset(&s, 0, sizeof(s));s_acq_count=0;
     s.state = ARM_VIS_PRESET; s.t0 = s.t_state = s.command_ms = s.last_target_ms = millis();
+    s.stream_retry_ms=s.t0; // 启动重试时钟，避免以系统运行时长触发立即重发
     s.psi_deg = arm_rot_command_deg(); // 命令角不是测量角，不假定每轮从校准0°开始
     s.kd_est = ARM_VIS_K_D_LOW_PX_PER_MM; // 低位实测初值；每窗按真实位移再更新
     s.fine_b_est = ARM_VIS_PSI_BACKLASH_DEG; // 换向回差先验（15 条换向步反解 1.33±0.09°），轮内在线修正
@@ -1027,10 +1019,9 @@ bool arm_vis_start(void) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();
     publish(s.t0);
-    Serial.printf("[AV] 启动 v2026-10-11b（快版：直达示教位姿 ψ%.1f°/d%d/z%d，精修带%.2fpx，总超时%ums）\n",
+    Serial.printf("[AV] 启动（直达示教位姿 ψ%.1f°/d%d/z%d，精修带%.2fpx，无累计时间失败门）\n",
                   (double)ARM_VIS_PSI_PRESET_DEG,(int)ARM_VIS_D_PRESET_COUNTS,
-                  (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX,
-                  (unsigned)ARM_VIS_TOTAL_MS);
+                  (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
     return true;
 }
 void arm_vis_abort(void) { if (arm_vis_active()) finish(ARM_VIS_R_ABORTED); }
@@ -1040,7 +1031,6 @@ bool arm_vis_active(void) {
 void arm_vis_tick(void) {
     if (!arm_vis_active()) return;
     const uint32_t now = millis();
-    if (now - s.t0 > ARM_VIS_TOTAL_MS) { finish(ARM_VIS_R_TIMEOUT); return; }
     if (now - s.last_tick < ARM_VIS_TICK_MS) return;
     s.last_tick = now;
     // 速度脉冲到期必须按本机时间停车，不能等下一帧到来才停。
@@ -1061,14 +1051,16 @@ void arm_vis_tick(void) {
             if (s.state == ARM_VIS_SETTLE) s.t_state = now;
         }
         // 相机断流看门狗：臂端相机只在收到抓帧模式后才上行，若那条命令丢了/被吞，
-        // 整轮会一直"尚未收到任何帧"直到超时（实测就是这个形态）。这里主动重发模式。
-        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS) && s.stream_wd_n < ARM_VIS_STREAM_WD_MAX) {
-            ++s.stream_wd_n;
+        // 无新帧时停住等待，按间隔重发模式，不按累计时长放弃。
+        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS) &&
+            now - s.stream_retry_ms >= ARM_VIS_STREAM_WD_MS) {
+            s.stream_retry_ms=now;
+            if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
             arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
             Serial.printf("[AV!] 相机断流 >%dms，重发抓帧模式 #%u\n",
                           (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
         }
-        if (now - s.last_target_ms > ARM_VIS_ACQ_MS) finish(ARM_VIS_R_NO_FRAME);
+        // 等待新帧并节流重发，不按3秒局部计时放弃。
         publish(now); return;
     }
     if ((uint32_t)(frame_id - s.frame_id) != 1) {
@@ -1077,6 +1069,7 @@ void arm_vis_tick(void) {
         if (s.state == ARM_VIS_SETTLE) s.t_state = now;
     }
     s.frame_id = frame_id;
+    s.stream_retry_ms=now;
     // ⚠ 试过按帧内实测提前放行沉降（连续 N 帧 |u| 抖动 < 阈值就结束等待）：三批都不如死等。
     //   QUIET_PX=0.35/5帧/120ms → 3.62s、5.62s（median 5.62，4/10<5s）；
     //   收紧到 0.20/6帧/150ms → median 4.67、6/10<5s。基线的死等 250ms 是 median 4.06、69%<5s。
@@ -1088,7 +1081,7 @@ void arm_vis_tick(void) {
     if (!read_target()) {
         stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
         if (s.state == ARM_VIS_SETTLE) s.t_state = now;
-        if (now - s.last_target_ms > ARM_VIS_ACQ_MS) finish(s.saw_frame ? ARM_VIS_R_NO_RING : ARM_VIS_R_NO_FRAME);
+        // 保留原目标关联，停住等待恢复，不按累计时长退出。
         publish(now); return;
     }
     if(!single_large() || !centered()){s.psi_center_since=0;s.psi_center_frames=0;}
@@ -1109,12 +1102,13 @@ void arm_vis_tick(void) {
                 s.bad_shape_ms = now;
                 Serial.printf("[AV] 暂停异常形状 w=%u h=%u cu=%.3f cv=%.3f\n", s.w_px, s.h_px, (double)s.cu, (double)s.cv);
             }
-            if (now - s.bad_shape_ms > ARM_VIS_ACQ_MS) finish(ARM_VIS_R_NO_RING);
             publish(now); return; // 异常帧不行动、不累计；不拿旧误差填零
         }
         s.bad_shape_ms = 0;
         if (s.w_px > ARM_VIS_BOX_MAX_PX || s.h_px > ARM_VIS_BOX_MAX_PX) {
-            finish(ARM_VIS_R_MOVE_FAIL); return;
+            stop_velocity(); s.hold=0; s.fine_n=0; s.fine_margin_ok=false;
+            if(s.state==ARM_VIS_SETTLE)s.t_state=now;
+            publish(now); return; // 不可信尺寸暂停，不当作机械故障
         }
     }
     switch (s.state) {

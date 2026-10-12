@@ -1,0 +1,220 @@
+{
+  "trial": "2026-10-12 single action6 grip10",
+  "firmware_bytes": 383648,
+  "firmware_sha256": "6fe877c8d9d884a7fefc629eb93d16be0462d1d9f32bffba28b752565938fe50",
+  "photo_sha256": "f66b00d990200798a99121549a0f45397eee80ad863f3acd0a275795cddb0c86",
+  "physical_result": "User confirmed 完美; photo shows upright green object near ring center",
+  "evidence_policy": "rawlog age_s is relative to bridge capture, not PC; PC/bridge clocks differ; no cross-host at comparison; selected rawlog window <30s covers this single action; older boot entries excluded",
+  "flash": {
+    "ok": true,
+    "esp": {
+      "phase": "done",
+      "ok": true,
+      "error": null,
+      "address": "0x10000",
+      "baud": 460800,
+      "progress": 100,
+      "started_at": 1791765379.5800767,
+      "finished_at": 1791765414.4574535,
+      "elapsed_s": 34.878270387649536,
+      "firmware": {
+        "path": "/maixapp/tmp/esp32-firmware.bin",
+        "bytes": 383648,
+        "sha256": "6fe877c8d9d884a7fefc629eb93d16be0462d1d9f32bffba28b752565938fe50",
+        "uploaded_at": 1791765379.5544536
+      },
+      "port": "/dev/ttyACM0",
+      "log_tail": [
+        "[esptool] Writing at 0x00069a1d [===========================>  ]  95.1% 212992/223921 bytes...",
+        "[esptool] Writing at 0x0006daa0 [==============================] 100.0% 223921/223921 bytes...",
+        "[esptool] Wrote 383648 bytes (223921 compressed) at 0x00010000 in 22.9 seconds (133.8 kbit/s).",
+        "[esptool] Verifying written data...",
+        "[esptool] Hash of data verified.",
+        "[esptool] Hard resetting via RTS pin...",
+        "[flash] 成功：Hash of data verified，ESP 已由 esptool 复位",
+        "[flash] 串口已交回桥，等待自动重连"
+      ],
+      "log_lines": 46,
+      "log_path": "/maixapp/tmp/esp_flash.log",
+      "firmware_path": "/maixapp/tmp/esp32-firmware.bin",
+      "bin_exists": true
+    }
+  },
+  "calibration": {
+    "kind": "arm_calib",
+    "executed": true,
+    "lift_hit": true,
+    "rot_ok": true,
+    "ext_hit": true,
+    "zeroed": true,
+    "lift_reason": 0,
+    "ext_reason": 0,
+    "lift_pos": 0,
+    "ext_pos": 0,
+    "at": 1791765448.175686
+  },
+  "prior_result": null,
+  "result": {
+    "action": 6,
+    "result": 0,
+    "at": 1791765482.4628086
+  },
+  "final_axes": [
+    {
+      "ok": true,
+      "axis": 0,
+      "arm_pos": {
+        "axis": 0,
+        "present": true,
+        "busy": false,
+        "failed": false,
+        "calibrated": true,
+        "pos": 151592,
+        "pos_mm": 91.5,
+        "at": 1791765506.2924404
+      },
+      "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"
+    },
+    {
+      "ok": true,
+      "axis": 1,
+      "arm_pos": {
+        "axis": 1,
+        "present": true,
+        "busy": false,
+        "failed": false,
+        "calibrated": true,
+        "pos": 43024,
+        "pos_mm": 80.97,
+        "at": 1791765506.3953674
+      },
+      "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"
+    }
+  ],
+  "rawlog_selected": [
+    {
+      "age_s": 16.66263699531555,
+      "text": "[P] PICK_ONBOARD(param=0) 启动，17 步"
+    },
+    {
+      "age_s": 16.66263699531555,
+      "text": "[P] PICK_ONBOARD 步1/17 type=0 psi=90.000 pos=0"
+    },
+    {
+      "age_s": 16.66263699531555,
+      "text": "[S] GRIP -> 90.0°"
+    },
+    {
+      "age_s": 16.560251712799072,
+      "text": "[P] PICK_ONBOARD 步2/17 type=1 psi=0.000 pos=9500"
+    },
+    {
+      "age_s": 16.254637718200684,
+      "text": "[P] PICK_ONBOARD 步3/17 type=4 psi=0.000 pos=0"
+    },
+    {
+      "age_s": 15.455337285995483,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 15.352935791015625,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 15.352935791015625,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 15.352935791015625,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 9.55617618560791,
+      "text": "[AV] DONE reason=0 u=0.4 v=-1.0 w=255 环=1 psi=175.92 cmds=7 z=239498 d=43074 t=6704ms"
+    },
+    {
+      "age_s": 9.55617618560791,
+      "text": "[P] 记录环位姿 psi=175.92 z=239498 d=43074"
+    },
+    {
+      "age_s": 9.453109741210938,
+      "text": "[P] PICK_ONBOARD 步4/17 type=1 psi=0.000 pos=9500"
+    },
+    {
+      "age_s": 7.872921466827393,
+      "text": "[P] PICK_ONBOARD 步5/17 type=2 psi=0.000 pos=55360"
+    },
+    {
+      "age_s": 7.4398112297058105,
+      "text": "[P] PICK_ONBOARD 步6/17 type=0 psi=40.000 pos=0"
+    },
+    {
+      "age_s": 6.991900682449341,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 6.991900682449341,
+      "text": "[P] PICK_ONBOARD 步7/17 type=1 psi=0.000 pos=92340"
+    },
+    {
+      "age_s": 6.890235662460327,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 6.04642128944397,
+      "text": "[P] PICK_ONBOARD 步8/17 type=0 psi=10.000 pos=0"
+    },
+    {
+      "age_s": 6.04642128944397,
+      "text": "[S] GRIP -> 10.0°"
+    },
+    {
+      "age_s": 5.606429576873779,
+      "text": "[P] PICK_ONBOARD 步9/17 type=3 psi=0.000 pos=0"
+    },
+    {
+      "age_s": 5.197835922241211,
+      "text": "[P] PICK_ONBOARD 步10/17 type=1 psi=0.000 pos=9500"
+    },
+    {
+      "age_s": 4.570242643356323,
+      "text": "[P] PICK_ONBOARD 步11/17 type=2 psi=0.000 pos=43074"
+    },
+    {
+      "age_s": 4.162417888641357,
+      "text": "[P] PICK_ONBOARD 步12/17 type=0 psi=178.917 pos=0"
+    },
+    {
+      "age_s": 3.6551966667175293,
+      "text": "[P] PICK_ONBOARD 步13/17 type=0 psi=175.917 pos=0"
+    },
+    {
+      "age_s": 3.54673433303833,
+      "text": "[P] PICK_ONBOARD 步14/17 type=1 psi=0.000 pos=239498"
+    },
+    {
+      "age_s": 3.3377904891967773,
+      "text": "[C!] ERR_PASSIVE no_ack=0"
+    },
+    {
+      "age_s": 2.0907323360443115,
+      "text": "[P] PICK_ONBOARD 步15/17 type=0 psi=90.000 pos=0"
+    },
+    {
+      "age_s": 2.0907323360443115,
+      "text": "[S] GRIP -> 90.0°"
+    },
+    {
+      "age_s": 1.7738823890686035,
+      "text": "[P] PICK_ONBOARD 步16/17 type=3 psi=0.000 pos=0"
+    },
+    {
+      "age_s": 1.2462303638458252,
+      "text": "[P] PICK_ONBOARD 步17/17 type=1 psi=0.000 pos=156658"
+    },
+    {
+      "age_s": 0.5324618816375732,
+      "text": "[P] PICK_ONBOARD → OK"
+    }
+  ]
+}

@@ -62,6 +62,11 @@ class DetectOnly(Component):
             conf_th=params.DET_CONF_TH,
             iou_th=params.DET_IOU_TH,
             assoc_frac=params.DET_ASSOC_FRAC)
+        self._detector_ready = False
+        self._next_model_retry = 0.0
+        self._next_link_retry = 0.0
+        self._hello_acked = False
+        self._last_hello = -10.0
         self._detect_ms = 0.0
         self._detect_n = 0
         self._ring_centers = []
@@ -77,7 +82,7 @@ class DetectOnly(Component):
         self._touch_was_pressed = False
         self._touch_debug = False
         self._disp_w = self._disp_h = 0
-        # ── 臂端相机链路（UART0）状态 ──
+        # 臂端相机链路状态
         self._uart = None
         self._cap_mode = int(params.UART_CAP_MODE_BOOT)      # 数据开关，见 params.py
         self._last_tx = 0.0
@@ -114,17 +119,7 @@ class DetectOnly(Component):
         from maix import camera, display, image, touchscreen
         self._im = image
         self._load_font()
-        if params.DETECT_ENABLE:
-            # 模型加载失败不阻断整个 app：退化成纯画面预览，并在日志里说清楚。
-            try:
-                t0 = time.monotonic()
-                self._detector.load()
-                print("[detect] V4 模型加载完成 %.2fs labels=%s" % (
-                    time.monotonic() - t0, self._detector.labels), flush=True)
-            except Exception as exc:
-                print("[detect] V4 模型加载失败，退化为纯预览: %r" % (exc,),
-                      flush=True)
-                self._detector = None
+        self._recover_detector()
         self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
         if self._show_display:
             self._disp = display.Display()
@@ -144,17 +139,40 @@ class DetectOnly(Component):
         self._open_link()
 
     # ── 臂端相机链路（UART0 → ESP32，协议 §7）────────────────────────
+    def _recover_detector(self):
+        if not params.DETECT_ENABLE or self._detector_ready:
+            return
+        now = time.monotonic()
+        if now < self._next_model_retry:
+            return
+        self._next_model_retry = now + 5.0  # 重试节流，非尝试额度/任务期限
+        try:
+            self._detector.load()
+            self._detector_ready = True
+            print("[detect] V4 模型加载完成 labels=%s" % self._detector.labels, flush=True)
+        except Exception as exc:
+            print("[detect] 模型不可用，保留预览并等待重试: %r" % (exc,), flush=True)
+
+    def _hello(self):
+        now = time.monotonic()
+        if self._uart is not None and not self._hello_acked and now-self._last_hello >= 1.0:
+            self._last_hello = now
+            self._uart.send(arm_uart.MSG_HELLO, b"\x01") # 丢HELLO/ACK持续重发
+
     def _open_link(self):
         if not params.UART_ENABLE:
             print("[uart] 链路关闭（params.UART_ENABLE=False）", flush=True)
             return
+        self._next_link_retry = time.monotonic() + 1.0
+        self._hello_acked = False
+        self._last_hello = -10.0
         try:
             self._uart = arm_uart.ArmUart(
                 dev=params.UART_DEV, baud=params.UART_BAUD,
                 on_msg=self._on_msg, log=lambda s: print(s, flush=True))
             self._uart.open()
-            # HELLO：上线握手，ESP32 回 HELLO_ACK（§7.2）
-            self._uart.send(arm_uart.MSG_HELLO, b"\x01")
+            # HELLO持续至ACK，不能一次丢包就永久拒新发送时钟。
+            self._hello()
             print("[uart] HELLO 已发，数据开关=%d（0=不上行 1=上行 2=按需）"
                   % self._cap_mode, flush=True)
         except Exception as exc:
@@ -174,6 +192,8 @@ class DetectOnly(Component):
             self._pending_verify = True
         elif msg_type in (arm_uart.MSG_HELLO_ACK, arm_uart.MSG_ACK):
             self._msg_ack += 1
+            if msg_type == arm_uart.MSG_HELLO_ACK:
+                self._hello_acked = True
 
     def _heartbeat(self):
         """1Hz VSYNC：仅在有活动模式下发（A5 要求 STANDBY 不上行）。"""
@@ -225,6 +245,10 @@ class DetectOnly(Component):
                 self._pending_verify = False
 
     def step(self, bus):
+        self._recover_detector()
+        if self._uart is None and params.UART_ENABLE and time.monotonic() >= self._next_link_retry:
+            self._open_link()
+        self._hello()
         # 下行优先：模式切换必须赶在"是否取帧"之前生效（公理 A5）
         if self._uart is not None:
             self._uart.poll()
@@ -245,7 +269,7 @@ class DetectOnly(Component):
         if img is None:
             return
         rings, balls = [], []
-        if self._detector is not None:
+        if self._detector_ready:
             try:
                 rings, balls, ms = self._detector.detect(img)
                 raw_rings = list(rings)

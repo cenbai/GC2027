@@ -13,7 +13,7 @@
 #include "map.h"              // map_nav_disarm
 
 bool exec_nav_allowed(void) {
-    return !manip_is_busy() && !arm_vis_active();   // 操纵序列执行中 → 运动命令排队等序列结束
+    return !manip_is_busy() && !arm_vis_active();   // 操纵/视觉忙 → 运动入口拒绝ACK0，不替上层排队
 }
 
 bool exec_manip_allowed(void) {

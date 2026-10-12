@@ -28,7 +28,7 @@
   - **底盘相机**（车体底盘上，192.168.100.104）= 决策方，自带底盘相机（扫二维码、维护航点表、任务状态机、**下发任务序列**）。它**不涉足地图**、**不进执行环**。
   - **臂端相机**（机械臂伸缩段随动板上，192.168.100.105）= 末端/俯视视觉（色环、物料、圆环、码垛验证），输出**臂坐标系偏差**；**偏差由 ESP32 本地消费，不回传底盘相机**（A3）。
 - **ESP32-S3 = 唯一运动执行者**：底盘 PID/里程计、SCARA+Z+夹爪、IMU、传感器、本地取放子状态。
-- **双执行域互锁（`src/exec/`，以代码为准）**：`exec.cpp` 只有**两把真值锁**——运动命令（0x01/0x04/0x07/0x08）要求 `!manip_is_busy()`；操纵命令（0x20/0x21/0x23/0x24/0x25/0x26）要求 `!nav_is_busy()`（NAV_SETTLING 也算忙）；`0x02 STOP` = 全机急停（停轮+停臂+冻结序列，无 ARRIVED/0x29）。**"臂未收拢（stowed）拒绝运动"判据与 `MANIP_INTERLOCK_EN` 宏在固件源码中均不存在**（全仓 grep 0 命中），故纯底盘调试（`script/` 跑圈、`POST /run`）**不会被臂侧拒绝**；文档里"上电 stowed=未收拢"等口径已失效。臂离线看响应不看 TX（>3s 无应答 → 序列快速失败 0x29 ARM_ERR）。**`0x06 CALIBRATE` 目前没有任何闸门**（nav 忙也能重播种）——修法与"定标观察窗 0x25"见 `docs/机械臂模块设计.md` §8.4。
+- **双执行域互锁（`src/exec/`，以代码为准）**：运动要求 `!manip_is_busy() && !arm_vis_active()`，操纵要求 `!nav_is_busy() && !arm_vis_active()`（NAV_SETTLING也算忙）；`0x02 STOP`停轮+停臂+冻结序列，无ARRIVED/0x29。无stowed门，但**台架底盘锁 `CHASSIS_MOVE_LOCK=1` 默认开启**，不可未经授权解除；轴未确认停止属于busy，禁止新运动/校准/置零。`0x06 CALIBRATE`仍无忙门。实测及未修边界见[取放实测](docs/实测/2026-10-12取放实测.md)、[全链审计](docs/全执行链任务中断审计.md)。
 - **地图唯一维护者 = ESP32 `map.cpp`**：坐标系基准、里程计→场地系换算、位置/航向推算、标定重播种、状态帧。**相机侧只下发目标值、只读状态帧，绝不持有/推算位置、绝不换算场地系坐标**（`docs/机械臂设计公理.md` A2）。其中"臂系偏差→场地系修正量"的换算与重播种**在 ESP32 本地完成**（A3），不由相机下发标定值。
 - 链路：底盘 MaixCAM ↔ ESP32 = **USB CDC 115200 唯一上位机链路**（2026-09-30 定案：PC 烧录与调试桥共用原生 USB，分时插拔；历史 UART1 备用通道已删除让出给 IMU）；**臂端 MaixCAM ↔ ESP32 = UART0 = GPIO43(TX)/44(RX) 115200**。成帧+CRC-8/ATM 在 `src/link/arm_link.{h,cpp}`，消息层（VISION_RESULT 缓存/抓帧模式/统计）在 `src/link/arm_cam.{h,cpp}`，相机侧对端 `firmware/maixcam-detect/app/arm_uart.py`；与 USB 链路**分离**的两条独立 0xAA 链路。协议全文 `docs/机械臂模块设计.md` §7；调试命令 `0x2F ARM_CAM_CTL`（桥 `POST /arm_cam {"mode":0|1|2}`）是**公理 A5 按需接入**的对外开关，默认 STANDBY。**臂端相机→底盘相机 不存在视觉回传链路**（臂端相机偏差由 ESP32 本地消费，见 A3；不要新增该回传）。
 - **串口资源分配（pins.h 为唯一引脚表）**：UART1=IMU（GPIO15/16）、UART2=雷达（RX=GPIO6 ← 雷达Tx / M_CTR PWM=GPIO7；**2026-10-06 边沿探针定案，推翻 09-30 的 7/6 对调**）、UART0=臂端相机（43/44，**已实现**，见上；⚠ MaixCAM 侧 UART0 默认被系统 maix comm protocol 占用，须 `[comm] method=none`，否则整帧被吞）。CAN=GPIO17/18（TWAI 不占 UART）。
@@ -50,13 +50,13 @@
 - **航向源 = 纯陀螺 Z 轴积分**（`imu.cpp imu_yaw_gyro_rad()`，开机永不重置；方向相关标度 `GYRO_SCALE_CW`/`GYRO_SCALE_CCW` 宏初值 1.0，**IWT603 尚未实机标定**，到货后走 0x12 在线通道逐轮物理整定写回宏；积分当前用统一标度 1.0，cw/ccw 只存不用——非对称逐样本标度会把振动整流成航向漂，架构梳理与技术债.md §7.3 实证）。
 - **禁用磁力计融合**：实测车体固有磁场（电机磁钢/电池/金属）永久扭曲 9 轴（静止 30s 漂 18.3° vs 6 轴 0.000°），本车磁场下磁力计航向不可用。不要再用模块融合 euler yaw 或尝试引入磁力计。
 - **odom = 世界系累积**（绝对陀螺角把车体系增量旋转到世界系），不是"纯车体系标量累加"——后者转向后数学失效（历史跑飞根因，见 `架构梳理与技术债.md`）。
-- **执行链 = NAV 速度闭环**（位置环 `NAV_POS_KP=1.2` + 航向环 `NAV_YAW_KP=1.5`，20Hz；位置死区 5mm、航向死区 **0.2°**=NAV_YAW_DEAD_CDEG 20、到位稳定 200ms、看门狗动态超时+停滞检测）。旧 ZDT 位置模式执行链已废弃（0x01/0x04 已改走 NAV），不要再切回位置模式。
+- **执行链 = NAV 速度闭环**（位置环 `NAV_POS_KP=1.2` + 航向环 `NAV_YAW_KP=1.5`，20Hz；位置死区 5mm、航向死区 **0.2°**=NAV_YAW_DEAD_CDEG 20、到位稳定 200ms、无累计耗时失败门，保留实际进展/边界/TX故障保护）。旧 ZDT 位置模式执行链已废弃（0x01/0x04 已改走 NAV），不要再切回位置模式。
 
 ## 协议帧（0xAA [len] 0xFE [cmd] ...，`main.cpp` / `跑图方案.md` §三）
 
 - 命令：`0x12 SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]`（×10000，运行时改标度，见下航向红线）、`0x06 CALIBRATE [map_x_i32][map_y_i32]([heading_c_i32])`、`0x07 MOVE_TO [tx_i32][ty_i32][speed_u16]`、`0x08 TURN_TO [target_deg_c_i32]`、`0x02 STOP`（**全机急停**：停轮+停臂+冻结取放序列，清队列不回 ARRIVED/0x29）、`0x01 MOVE`/`0x04 TURN`（相对，走 NAV）、`0x11 IMU_GYRO_CALIB`、`0x13 SET_RADAR_DUTY [pct]`（雷达 M_CTR 占空比，只存 RAM；**转速与单圈轮廓密度反向**，见技术债 §9.31）、`0x10 RAW_TO_ADDR`。
 - 操纵命令（0x20 段，帧格式/result 码全文 `docs/操纵子系统设计.md` §四）：`0x20 MANIP_ACTION [action][param]`、`0x23 TRAY_SET`、`0x24 MAST_SET`、`0x21 SERVO_SET`、`0x25 ARM_CALIBRATE`（完整校准）、`0x26 ARM_MOVE_MM [dir][mm_u16]`（臂唯一运动入口）、`0x27 ARM_POS [axis]`（只读，答复 `0x28`）。`0x21 SERVO_SET` 的 id 0=转臂/1=雷达/2=物料盘/3=夹爪，调试通道地位等同 0x10；**id0 转臂归属臂模块、未校准拒绝**。臂模块全文见 `docs/机械臂模块设计.md` §11。
-- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=看门狗）、动作结果 `0x29 ACTION_RESULT [action][result]`（STOP 冻结不发）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、雷达障碍物 `0x2C`（场地系，每条一帧）、雷达统计 `0x2D`（雷达位姿 + 点云/近场剔除/保留/簇计数；换算与聚类都在 ESP32 `radar_obst.cpp`，见技术债 §9.30）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
+- 上报：状态帧 `0x05`（x,y,yaw 0.01°,flags bit0=moving bit1=calibrated）、到位事件 `0x09 ARRIVED [reason][x][y][yaw]`（reason 0=平移 1=转向 2=进展/边界/TX安全故障）、动作结果 `0x29 ACTION_RESULT [action][result]`（STOP 冻结不发）、BOOT 事件 `0x0A`（复位后必上报，防"复位后上位机按旧坐标乱发"）、雷达障碍物 `0x2C`（场地系，每条一帧）、雷达统计 `0x2D`（雷达位姿 + 点云/近场剔除/保留/簇计数；换算与聚类都在 ESP32 `radar_obst.cpp`，见技术债 §9.30）、陀螺标度回读 `0x0B [cw][ccw][coarse]`（×10000，改完/每 5s/每次 BOOT 上报 → 桥 `/status.gyro_scale`）。
 - 安全网：**未标定（calib_done=false）时 MOVE_TO/TURN_TO 一律拒绝**，桥返回 403+明确错误，不得静默放行。
 - **标定红线（勿混）**：`0x06` 两参数（`map_calibrate`）= 只播位置 + 重置显示基准，**不重定义"当前朝向=哪个场地方向"**；带航向三参数（`map_calibrate_heading`）= 把车当前朝向定义为 θ。搬车/ESP32 单独复位后只发两参数 → 固定航向偏差（实测整体偏 ~90°、车乱转）。**运动前必须读 `/status` 确认 yaw ≈ 期望朝向。**
 
@@ -66,8 +66,8 @@
 - **烧录**：通过技能 `maixcam-esp-flash`（脚本 `.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py`）。**烧录走桥**（`POST /esp/firmware` + `POST /esp/flash`）：桥自己让出串口 → 跑 `python3 -m esptool` → 收回并自动重连，**不停桥、不重启 MaixCAM**（实测 56s 完成，桥全程存活）。备用 `--via ssh` 仅在桥不可用时用。烧录是对硬件的更改，未获明确授权只检查不烧录。**ESP 直连 PC**：`pio run -t upload --upload-port <COM>`（原生 USB 口自动复位可用；CH343 只能烧录看 ROM 日志——应用层 `Serial`/0xAA 主链路走原生 USB，不接看不到应用输出）。
 - **移动/转向试验统一走 `POST /run`**（桥入口，见桥 README「标定序列」）：`{"zone":1|2,"steps":[...],"reset"?:true}` —— 入口自动做带航向重置（航向+odom），只对基础命令做包装、不加多余动作。`reset:false`=不重置、从当前已标定位姿续跑（逐段下发用）。调试地图 `web/index.html` 已融合路径规划+联合跑（规划→整条/逐段下发实车，执行策略 B：转向对准行进方向+直行到拐角、共线合并一步到位、平移 500mm/s；`web/path-planning.html` 仍为离线规划器）。**不要再用裸 `/turn` `/move` 拼序列试验**：锚定基准会随时间漂移（实测静止约 20 分钟漂 8°），绝对航向命令会整体偏且遥测看不出来。
 - **实机跑图前标定顺序**：车摆进启停区、车头朝西（朝向暂存区）→ `POST /run {"zone":1,...}`（或用 `/calibrate {"x","y","heading_deg"}`）→ 读 `/status` 确认 `yaw≈180.00` 且 `calibrated=true` → 才发运动命令。
-- **MaixCAM**：SSH `root / root`（技能 `maixcam-ssh`；地址随热点漂移，**必须用环境变量 `MAIXCAM_HOST`**——脚本读的是这个名字；设成 `MAIXCAM_IP` 会静默落到默认 `10.42.0.1`，表现为"SSH 连不上 / 读不到 banner"，极易误判成相机卡死）；桥 = `/maixapp/apps/chassis_bridge` app（HTTP `:8080` ↔ `/dev/ttyACM*`，屏上是调试信息 + 左上角退出按钮，拉屏截图 `deploy.py --shot`）；`index.html` 本地浏览器打开、`?host=IP:8080` 指向桥。
-- **没有单元测试/CI**；"验证" = 实机跑。改完行为必须实机回归（先直线、再口字形逐步验证），不要只靠静态分析下结论。
+- **MaixCAM**：SSH `root / root`（技能 `maixcam-ssh`；地址随热点漂移，通用SSH脚本用 `MAIXCAM_HOST`；底盘deploy显式 `--host 192.168.100.104`；臂detect deploy仍硬编码旧HOST，本次通过模块HOST覆盖为 `192.168.100.105`，不支持上述环境变量。读取具体工具，勿把地址选择失败误判成设备故障）；桥 = `/maixapp/apps/chassis_bridge` app（HTTP `:8080` ↔ `/dev/ttyACM*`，屏上是调试信息 + 左上角退出按钮，拉屏截图 `deploy.py --shot`）；`index.html` 本地浏览器打开、`?host=IP:8080` 指向桥。
+- **本地回归**：`python firmware/esp32-chassis/tests/host/run.py --cxx g++`（真实源码故障注入，无硬件）；桥 `tests/test_*.py` 按脚本入口运行；相机 `tools/test_recovery.py`。构建/回归不等于物理验收，动作需授权；单次取放已实测成功，导航修改未实机跑图。
 - 固件 `platformio.ini` 默认 `CAN_RX_VERBOSE`/`ZDT_EVENT_VERBOSE` 关闭（防 printf 风暴把 MaixCAM 打崩），**日常构建不要打开**。
 
 ## 实机调试纪律（最高优先级，源自血泪教训）
