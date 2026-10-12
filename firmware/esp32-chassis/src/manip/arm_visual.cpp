@@ -451,6 +451,10 @@ static void coarse_learn(void) {
     const float g = (s.u - s.coarse_u0) / dpsi;
     if (g > 1.0f && g < 25.0f)
         s.coarse_gain = s.coarse_gain > 0.0f ? (0.5f * s.coarse_gain + 0.5f * g) : g;
+    // ⚠ 试过用粗段步标定精修回差（b = |Δψ| − Δu·sign(Δψ)/gt）：不可用。粗段那些大角度
+    //   步恰好发生在"框被画面边裁掉"时（贴边回收），此时上报的 u 有偏，反解出的 b 在
+    //   0.63~2.21° 之间乱跳（t486 实测 14 次），比固定先验 1.35° 更差：
+    //   t486 11/12 DONE 但只有 6/11 <5s、median 4.92s（基线 median 4.06s）。
 }
 // 实测割线只在"模型附近"才采信。实测污染时它会给出 2.4px/° 这种一半的斜率，
 // 步长直接翻倍 → 视野剧变 → 检出框剧变 → 策略再把剧变当新误差折回去。
@@ -467,6 +471,9 @@ static float coarse_damp(void) { return s.coarse_gain > 0.0f ? 0.9f : ARM_VIS_CO
 static float coarse_step_deg(float u) {
     const float k = coarse_k();
     const float lim = ARM_VIS_COARSE_MAX_PX / k;
+    // ⚠ 试过"大误差走满量+补回差"（ARM_VIS_COARSE_BIG_PX 档）：coarse 段确实从 1350ms
+    //   降到 1207ms，但 FINE 从 1600ms 涨到 2390ms，整体没赚（t481~t484 40 轮 75%<5s
+    //   vs 改动前 69%，但 median 4.45s 反而比 4.06s 差）。已回退，不要重复这一改。
     return coarse_damp() * clampf(-u / k, -lim, lim);
 }
 static void coarse_arm(void) {
@@ -784,9 +791,11 @@ static void do_fine(uint32_t now) {
                 nb = clampf(span + du * su0 / gt, 0.3f, 2.5f);
             } else {
                 // 基本没动 ⇒ 只得到下界。
-                // ⚠ 曾试过加"已啮合就不更新"的闸门与"单步最多抬 0.5°"的限幅，两批实测都更差
-                //   （t474 7/10、t470 4/9<5s），而保持本式不动时 t464~t468 是 48/50 DONE、
-                //   41/48 <5s。不要凭推理再动这里。
+                // ⚠ 这里试过的四种改法全部实测更差，不要再动：
+                //   · "已啮合就不更新"闸门      → t474 7/10 DONE
+                //   · 单步限幅 0.5°             → t470 4/9 <5s
+                //   · 判据改成"相对期望位移<10%" → t485 1/10 <5s（median 5.67s）
+                //   · 大误差粗段走满量           → FINE 1600→2390ms，整体更差
                 nb = clampf(fmaxf(s.fine_b_est, span + ARM_VIS_PSI_SLIP_MARGIN_DEG), 0.3f, 2.5f);
             }
             (void)along;
@@ -1053,6 +1062,10 @@ void arm_vis_tick(void) {
         if (s.state == ARM_VIS_SETTLE) s.t_state = now;
     }
     s.frame_id = frame_id;
+    // ⚠ 试过按帧内实测提前放行沉降（连续 N 帧 |u| 抖动 < 阈值就结束等待）：三批都不如死等。
+    //   QUIET_PX=0.35/5帧/120ms → 3.62s、5.62s（median 5.62，4/10<5s）；
+    //   收紧到 0.20/6帧/150ms → median 4.67、6/10<5s。基线的死等 250ms 是 median 4.06、69%<5s。
+    //   原因："帧间几乎不动"在机构还在缓慢回弹时同样成立，提前采信等于把回弹中的落点当终值。
     if(s.state==ARM_VIS_ACQUIRE && s_acq_count<12){
         s_acq_n[s_acq_count]=s_frame_n;s_acq_age[s_acq_count]=s_frame_age;
         memcpy(s_acq_log[s_acq_count],s_frame_items,s_frame_n*sizeof(arm_cam_item_t));++s_acq_count;
