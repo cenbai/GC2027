@@ -24,6 +24,20 @@ struct VisualContext {
     float coarse_gain, coarse_u0, coarse_psi0; int32_t coarse_d0; bool coarse_have;
     uint8_t fine_psi_tries;
     float fine_scan_dir, fine_mu_prev;   // 精修单向扫描：方向 + 上一窗 mu（判越零）
+    // 换向回差的**轮内在线估计**：换向步落点 u1 = u0·(1−gt/g) − sign(u0)·gt·(b_used−b_true)，
+    // 一次落点就能解出 (b_used−b_true)。先验偏大 ⇒ 每步都越零 ⇒ 每步都换向 ⇒ 极限环；
+    // 先验偏小 ⇒ 首步欠冲不越零 ⇒ 后续同向续步（不付回差）一步到位。所以在线修正只往下调也安全。
+    float fine_b_est, fine_step_mu, fine_step_psi0;
+    bool fine_step_pending, fine_step_rev;
+    float fine_prev_u;                   // （保留）上一窗 |mu|
+    int8_t ext_dir;                      // 伸缩轴上一次运动方向（+1/-1/0=未知）：精修脉冲判换向
+    uint8_t fine_d_n;                    // 本轮精修已发的纵向脉冲数：空程只在第 1 条补偿
+    bool fine_step_stale;                // 上一条水平步之后插过纵向脉冲：其落点不能用于"是否有效"判据
+    float fine_step_b;                   // 上一条水平步里含的回差量：只有 >0 的步才能反解 b
+    float psi_run;                       // 精修段本轮同向命令的累积角度：剩余回差 = max(b−psi_run,0)
+    float fine_step_run;                 // 发该步之前已累积的同向命令：反解 b 要用
+    float fine_horiz_u0;                 // 上一条水平步发出时的 |mu|：停滞只按水平步判
+    bool fine_horiz_pending;
     uint32_t bad_center_ms, fine_last_frame;
     uint8_t stream_wd_n;
     float coarse_cf_u; bool coarse_cf_have;
@@ -113,7 +127,10 @@ static void enter(uint8_t state) {
                   s.w_px, s.n_rings, (long)arm_get_pos(ARM_AXIS_LIFT));
 }
 static bool velocity(arm_axis_t axis, float mm_s) {
-    if(mm_s!=0){s.fine_margin_ok=false;s.fine_n=0;s.fine_since=0;}
+    if(mm_s!=0){
+        s.fine_margin_ok=false;s.fine_n=0;s.fine_since=0;
+        if(axis==ARM_AXIS_EXTEND) s.ext_dir = mm_s>0.0f?1:-1;   // 供精修脉冲判"是否换向"
+    }
     if (arm_servo_velocity(axis, mm_s)) return true;
     Serial.printf("[AV!] @velocity axis=%d %.2fmm/s u=%.1f v=%.1f\n",(int)axis,(double)mm_s,(double)s.u,(double)s.v);
     finish(ARM_VIS_R_MOVE_FAIL);
@@ -550,7 +567,7 @@ static void do_descend(uint32_t now) {
     //    只有"目标快出画"才值得打断下降；水平对中留给低位精修（阶段顺序：先降到位再精对中）。
     const bool far_out = fabsf(s.u) > ARM_VIS_DESCEND_U_MAX_PX || fabsf(s.v) > ARM_VIS_DESCEND_V_MAX_PX;
     if (s.target_edge || far_out) { stop_velocity(); enter(ARM_VIS_COARSE); return; }
-    if (single_large()) { s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false; s.bad_rings_ms=0; stop_velocity(); enter(ARM_VIS_FINE); return; }
+    if (single_large()) { s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false; s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; stop_velocity(); enter(ARM_VIS_FINE); return; }
     // 还能继续下降时就直接降（排他本来就是靠下降缩小视场），不必先等闪烁确认；
     // 只有"已经降到不能再降"时才需要区分"多环是真的"还是"边缘伪框闪了一下"。
     const bool can_desc = lift_can_descend() && s.w_px < ARM_VIS_MAX_W_PX && s.h_px < ARM_VIS_MAX_W_PX;
@@ -606,9 +623,21 @@ static float k_d_px_per_mm(void){
 // 低位伸缩：按残差换算位移、一次有界脉冲后停车重测。
 // 旧实现 gain×px×120ms ≈ 0.06px，等于没动，纵向残差永远消不掉。
 static bool fine_drive_extend(float mv){
+    s.fine_step_stale=true;   // 脉冲会耦合改 u，之后不能再用旧落点判水平步有效性
     // 阻尼 0.7：实测 kd 在 2.6..3.9px/mm 之间跳，满量修正必然过冲（t98 振荡→停滞失败）；
     // 0.7 让每段只走七成残差，2~3 段单调收敛，比来回振荡快。
-    const float mm=ARM_VIS_FINE_D_DAMP*fabsf(mv)/k_d_px_per_mm();
+    // 大残差（>3px）用满量修正：脉冲本身受"最小 150ms + 斜坡"限制会欠交付，
+    // 0.7 阻尼下 t420_1 花了三段（−3.88→−2.08→−0.53）；kd 实测 2.6~3.9，
+    // 满量在最坏 3.9 时也只过冲 ~1.7px，仍在动作门 2px 内。
+    const float damp = (fabsf(mv) > ARM_VIS_FINE_V_BIG_PX) ? ARM_VIS_FINE_D_DAMP_BIG : ARM_VIS_FINE_D_DAMP;
+    // 进精修后的**第一条**纵向脉冲补一次空程：伸缩轴实测 ≈0.62mm 空程（t441_6：第一条
+    // 0.677mm 脉冲只换来 0.20px，同向第二条 0.248mm 换来 0.85px ⇒ 空程≈0.62mm）。
+    // ⛔ 只在第一条补，不能按"每次换向"补：那 0.62mm 是进精修时齿系一次性的重新啮合，
+    //    不是每条换向脉冲都要付的回差。按换向补会让纵向来回振荡 −2.38→+2.32→−2.38
+    //    （t462_2/t462_6 各烧掉 4 条脉冲，每次过冲 0.6·kd≈2.2px 正好又触发下一次动作）。
+    const bool rev = (s.fine_d_n==0 && s.ext_dir!=0);
+    const float slack = rev ? ARM_VIS_FINE_D_SLACK_MM : 0.0f;
+    const float mm=damp*fabsf(mv)/k_d_px_per_mm() + slack;
     const float sp=clampf(fabsf(mv)*ARM_VIS_FINE_V_D_PER_PX,
                           ARM_VIS_FINE_D_MM_S_MIN,ARM_VIS_FINE_D_MM_S);
     const float ms=clampf(mm/sp*1000.0f,
@@ -617,11 +646,12 @@ static bool fine_drive_extend(float mv){
     //    v 一路掉到 −22px、d 从 37k 冲到 41k 后超时。那条推断把 d 的变化错记在脉冲头上，
     //    实际是粗段纵向回收在动 d。**本行符号是实测正确的，不要再按日志推断翻它。**
     if(!velocity(ARM_AXIS_EXTEND,mv>0?sp:-sp))return false;
+    ++s.fine_d_n;
     s.fine_drive_ms=millis();s.fine_drive_dur_ms=(uint32_t)ms;
     // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。
-    Serial.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld\n",(double)mv,
+    Serial.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld%s\n",(double)mv,
                   (double)k_d_px_per_mm(),(double)sp,(unsigned long)ms,mv>0?"缩回":"伸出",
-                  (long)arm_get_pos(ARM_AXIS_EXTEND));
+                  (long)arm_get_pos(ARM_AXIS_EXTEND), rev?" 含空程补偿":"");
     return true;
 }
 // 记录"本档位实测落点"；同一档位多次测量取平均，供下次选角度。
@@ -726,6 +756,47 @@ static void do_fine(uint32_t now) {
         s.fine_n=0;s.fine_since=0;return;
     }
     s.fine_n=0;s.fine_since=0;
+    // 换向回差在线标定（先于本轮决策）：用上一条换向步的落点残差反解 b。
+    // gt 取模型的 ARM_VIS_FINE_GT_FRAC 倍（实机量到 7.2px/° vs 模型 8.03）。
+    if (s.fine_step_pending) {
+        s.fine_step_pending = false;
+        const float dpsi = s.psi_deg - s.fine_step_psi0;
+        const float du = mu - s.fine_step_mu;
+        // 通用换向步恒等式（run=发步前已累积的同向命令，m=本步角度）：
+        //   run+m > b_true 时 Δu = −sign(u0)·gt·(run+m−b_true)  ⇒  b_true = run+m+Δu·sign(u0)/gt
+        // ・起/折返 run=0；・续步 run=psi_run。
+        // 两条分支，判据是 |Δu|：
+        //  · >0.15px ⇒ 已穿透回差，用恒等式直接解出 b_true。阈值必须小：起步常只挪
+        //    0.15~0.3px，卡 0.3 就不更新，b 停在旧值 1.35，下一步按 1.35 补回差一步冲出
+        //    10px（t463_2/t463_9 都是这条链）。
+        //  · ≤0.15px ⇒ 只说明 run+m ≲ b_true，解不出真值，只能把**下界**抬到 span+0.4。
+        // ⛔ 不要把下界分支的阈值抬高到 0.5px 去"接住噪声"：0.15~0.5px 的续步本来可以
+        //    解出真值（常常是 b 偏小的方向），改判成下界会把 b 一路顶到 2.5 上限，
+        //    随后一步过冲（t469 加了这条：9 轮里 3 轮 >5s）。
+        if (!s.fine_step_stale && fabsf(dpsi) > 0.05f) {
+            const float span = s.fine_step_run + fabsf(dpsi);
+            const float gt = k_psi() * ARM_VIS_FINE_GT_FRAC;
+            const float su0 = (s.fine_step_mu > 0.0f) ? 1.0f : -1.0f;
+            const float along = -du * su0;   // >0 = 朝减小 |mu| 的方向移动
+            float nb = s.fine_b_est;
+            if (fabsf(du) > 0.15f) {
+                // 落点对得上方向 ⇒ 用恒等式直接解 b_true（含换向步与已啮合的续步）。
+                nb = clampf(span + du * su0 / gt, 0.3f, 2.5f);
+            } else {
+                // 基本没动 ⇒ 只得到下界。
+                // ⚠ 曾试过加"已啮合就不更新"的闸门与"单步最多抬 0.5°"的限幅，两批实测都更差
+                //   （t474 7/10、t470 4/9<5s），而保持本式不动时 t464~t468 是 48/50 DONE、
+                //   41/48 <5s。不要凭推理再动这里。
+                nb = clampf(fmaxf(s.fine_b_est, span + ARM_VIS_PSI_SLIP_MARGIN_DEG), 0.3f, 2.5f);
+            }
+            (void)along;
+            if (fabsf(nb - s.fine_b_est) > 0.03f)
+                Serial.printf("[AV] 回差在线 b=%.2f→%.2f (mu %.2f→%.2f 步%.2f°%s)\n",
+                              (double)s.fine_b_est,(double)nb,(double)s.fine_step_mu,(double)mu,(double)dpsi,
+                              fabsf(du) > 0.15f ? "" : " 下界");
+            s.fine_b_est = nb;
+        }
+    }
     // 实测伸缩增益：只有本窗与上一窗之间确实动过伸缩才算，Δd足够大才有信噪比。
     const int32_t d_now=arm_get_pos(ARM_AXIS_EXTEND);
     if(s.kd_have_prev){
@@ -740,10 +811,15 @@ static void do_fine(uint32_t now) {
     s.kd_prev_d=d_now;s.kd_prev_mv=mv;s.kd_have_prev=true;
     // 记录"最好落点/连续无改善次数"：转臂在小角度上可能根本不动，反复逼近只是空耗时间。
     const float au=fabsf(mu);
-    // 只有"真的变差"才计停滞。落点噪声本身就有 ±2px（饱和框+回差），
-    // 把"没改善"也算停滞会让噪声直接判死整轮（实测 t116/t117）。
-    if(au < s.fine_best_u - ARM_VIS_FINE_IMPROVE_PX){s.fine_best_u=au;s.fine_stall=0;}
-    else if(s.fine_seen_u && au > s.fine_best_u + ARM_VIS_FINE_IMPROVE_PX){if(s.fine_stall<200)++s.fine_stall;}
+    if(au < s.fine_best_u) s.fine_best_u = au;
+    // 停滞**只记在水平步头上**：纵向脉冲窗不该给转臂记过。
+    // 实测 t441_1：两条 EXT 脉冲把 u 从 −1.30 耦合到 −2.55，停滞被记到 3 直接判死，
+    // 而转臂那一侧只试过一次（起 1.67° 被回差吃掉）。
+    if(s.fine_horiz_pending){
+        s.fine_horiz_pending=false;
+        if(au < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX) s.fine_stall=0;
+        else if(s.fine_stall<200) ++s.fine_stall;
+    }
     s.fine_seen_u=true;
     // 统计只决定"该动谁"；最终放行仍是SETTLE逐新帧±2px+单环+几何，不用均值代替验收。
     s.fine_margin_ok=fine_window_ok(mu,mv,su,sv);
@@ -770,7 +846,7 @@ static void do_fine(uint32_t now) {
         // 已在验收带内、且上一段逼近没能改善落点 ⇒ 到机构极限，交SETTLE逐帧判，不再空转。
         if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
         // 连续多段逼近都改不动落点：转臂回差/分辨率到极限，快速失败，不空耗到总超时。
-        if(s.fine_stall>=3){
+        if(s.fine_stall>=4){
             Serial.printf("[AV!] 逼近停滞 mu=%.2f stall=%u\n",(double)mu,(unsigned)s.fine_stall);
             finish(ARM_VIS_R_MOVE_FAIL);return;
         }
@@ -785,17 +861,27 @@ static void do_fine(uint32_t now) {
             // 反向移动时被一次性吃掉，之后每步落点 = 角度 − 固定回差，可复现。
             // 实测（t158/t159）低位回差 >1.2°（≈10px@w=255），来回换向必然跳 13px，
             // 这就是"固定步长/自适应步长都在噪声里打转"的根因。
-            const float g=(s.coarse_gain>0.0f)?s.coarse_gain:k_psi();
+            // 精修一律用**模型**增益，不用被污染的实测割线：割线被回差/耦合压到 0.6×模型以下
+            // （t400 实测 g=4.74~4.94），而模型 k=4.66·w/148 在 w=255 给 8.03px/°，
+            // 实机直接量到 gt≈7.2px/°（与 15 条换向步反解一致）。取模型 ⇒ 每步略欠冲、不越零；
+            // 只有越零才触发换向，换向才付回差——回差用大了就是 t400 的 ±3~5px 极限环。
+            const float g=k_psi();
             const float want_dir=(mu>0.0f)?-1.0f:1.0f;
             if (s.fine_scan_dir==0.0f) {
                 s.fine_scan_dir=want_dir; s.fine_mu_prev=mu;
+                // 首步是否补回差按 psi_direction 判：同向说明回差多半已被粗段吃掉，补了就是过冲。
+                // （一律补 b 会在 b 真值≈0.3° 的批次里把 1.5px 的误差打成 13px，见 t455_1。）
                 float mag=fabsf(mu)/g;
                 const bool reverse=(s.psi_direction!=0 && (float)s.psi_direction!=want_dir);
-                if (reverse) mag+=ARM_VIS_PSI_BACKLASH_DEG;   // 换向：先把回差吃掉
+                if (reverse) mag+=s.fine_b_est;   // 换向：先把回差吃掉
                 mag=clampf(mag,ARM_VIS_PSI_MIN_STEP_DEG*2.0f,ARM_VIS_PSI_FINE_STEP_MAX_DEG);
                 const float dpsi=want_dir*mag;
-                Serial.printf("[AV] 精修扫描起 mu=%.2f g=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)g,
-                              (double)dpsi,(double)(mag*g),reverse?" 含回差补偿":"");
+                s.psi_run=dpsi; s.fine_step_run=0.0f;
+                s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=reverse; s.fine_step_pending=true;
+                s.fine_step_b=reverse?s.fine_b_est:0.0f;
+                s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
+                Serial.printf("[AV] 精修扫描起 mu=%.2f g=%.2f b=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)g,
+                              (double)s.fine_b_est,(double)dpsi,(double)(mag*g),reverse?" 含回差补偿":"");
                 begin_approach(arm_rot_quantized_deg(s.psi_deg+dpsi));
                 return;
             }
@@ -809,9 +895,13 @@ static void do_fine(uint32_t now) {
                 }
                 s.fine_scan_dir=-s.fine_scan_dir;
                 s.fine_mu_prev=mu;
-                const float mag=clampf(fabsf(s.fine_mu_prev)/g+ARM_VIS_PSI_BACKLASH_DEG,
+                const float mag=clampf(fabsf(s.fine_mu_prev)/g+s.fine_b_est,
                                        ARM_VIS_PSI_MIN_STEP_DEG*2.0f,ARM_VIS_PSI_FINE_STEP_MAX_DEG);
-                Serial.printf("[AV] 精修扫描折返 mu=%.2f 步=%.2f°\n",(double)mu,(double)(s.fine_scan_dir*mag));
+                s.psi_run=s.fine_scan_dir*mag; s.fine_step_run=0.0f;   // 换向 ⇒ 同向累积命令清零重算
+                s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=true; s.fine_step_pending=true;
+                s.fine_step_b=s.fine_b_est;
+                s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
+                Serial.printf("[AV] 精修扫描折返 mu=%.2f b=%.2f 步=%.2f°\n",(double)mu,(double)s.fine_b_est,(double)(s.fine_scan_dir*mag));
                 begin_approach(arm_rot_quantized_deg(s.psi_deg+s.fine_scan_dir*mag));
                 return;
             }
@@ -821,9 +911,35 @@ static void do_fine(uint32_t now) {
             // 实测 t199/t202 两次失败都停在 |u|=2.3~2.6px。
             // 最小步固定 2 个 PWM 步(0.34°≈1.8px)：1 步(0.17°)在低位**低于转臂分辨率**，
             // 实测 t243 连发 6 次 0.17° 而 mu 纹丝不动（-4.16→-3.76→-3.30→-3.81→-4.00），纯空耗。
-            const float nstep=2.0f;
-            const float dpsi=s.fine_scan_dir*ARM_VIS_PSI_MIN_STEP_DEG*nstep;
-            Serial.printf("[AV] 精修扫描续 mu=%.2f 步=%.2f°(≈%.1fpx)\n",(double)mu,(double)dpsi,(double)(fabsf(dpsi)*g));
+            // 同向续步**不付回差**（回差在换向那一步已被吃掉），落点 = gt·Δψ，
+            // 所以直接按 |mu|/g 一步到位，比固定 2 个 PWM 步(0.34°≈2.4px)少走几步。
+            // ⚠ "回差已被吃掉"只是个假设：从粗段/下降段进精修时，转臂上次命令的方向与
+            //   实际齿系啮合方向未必一致。t430_6 实测：起 0.34° 落点纹丝不动（−2.35→−2.55），
+            //   再一条 0.34° 却一次跳 5.9px。所以先看**上一步实际挪了多少**：
+            //   几乎没挪 ⇒ 回差还没吃掉 ⇒ 这次把它补上（补上之后才是真续步）。
+            // 只有"上一步是同向续步、且这一步确实没怎么动"才补回差。两个排除项都是实测踩出来的：
+            //  · 换向步本来就欠冲一个 b（落点差 b·gt≈10~16px），拿它当"没动"会再加一次 b，
+            //    一步冲出 2b·gt：t451_1 的续步 2.00° 把 u 从 −1.90 直接打到 +14.25。
+            //  · 纵向脉冲会通过轴间耦合改 u，脉冲之后的落点不能拿来判水平步是否有效：
+            //    t451_5 的续步因此被判"没动"，加了 b 后从 1.30 冲到 −8.90。
+            // 回差按**同向累积命令**算，不按"上一步动没动"。落点对回差是不敏感的：
+            // 回差刚好吃满时位移也只有 0.2~0.3px，与"回差远大于估计"从落点上看一模一样。
+            // 实测 t459_2：起 1.73°→0.30px，续 0.38°→0.15px，第三条续 1.76°→11.9px；
+            // 唯一自洽的解释是"累积 3.82° 刚好过掉 b≈2.1°"，而"上次没动就补 b"的写法会在
+            // 第二条就补 1.35°，总命令同样 3.82° 但落点多冲一截，随即 stall 判死。
+            // psi_run = 本轮同向累积命令 ⇒ 剩余回差 = max(b − psi_run, 0)，构造上不会多补。
+            const float dir=s.fine_scan_dir;
+            const float run_before=(s.psi_run*dir>0.0f)?fabsf(s.psi_run):0.0f;
+            float add=fmaxf(s.fine_b_est-run_before,0.0f);
+            float mag=fabsf(mu)/g+add;
+            const float cont=clampf(mag,ARM_VIS_PSI_MIN_STEP_DEG*2.0f,ARM_VIS_FINE_CONT_STEP_MAX_DEG);
+            const float dpsi=dir*cont;
+            s.fine_step_run=run_before;
+            s.psi_run=(run_before>0.0f)?s.psi_run+dpsi:dpsi;
+            s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=(add>0.0f); s.fine_step_pending=true;
+            s.fine_step_b=add;
+            s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
+            Serial.printf("[AV] 精修扫描续 mu=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)dpsi,(double)(fabsf(dpsi)*g),add>0.0f?" 补回差":"");
             begin_approach(arm_rot_quantized_deg(s.psi_deg+dpsi));
             return;
         }
@@ -831,7 +947,9 @@ static void do_fine(uint32_t now) {
         float goal=arm_rot_quantized_deg(psi_goal_from_records(mu));
         // 定步长下限：一步小于两个PWM步（≈0.33°≈2.6px）时落点根本改不动，
         // 会被"逼近停滞"判死。饱和框下插值零点常常正好落在这个区间里（实测 t103/t107）。
-        const float minstep=ARM_VIS_PSI_MIN_STEP_DEG*2.0f;
+        // 最小步必须**大于换向回差**，否则整步被回差吃掉、u 纹丝不动：
+        // t358 连发 −1.51°+0.34°+0.34°（2.19°）u 只动 0.15px，空耗到停滞。
+        const float minstep=fmaxf(ARM_VIS_PSI_MIN_STEP_DEG*2.0f,ARM_VIS_PSI_BACKLASH_DEG+0.3f);
         if(fabsf(goal-cur)<minstep){
             // 已在验收带内就地交SETTLE；否则至少推两个PWM步，保证每一步都"动得了"。
             if(fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
@@ -841,7 +959,10 @@ static void do_fine(uint32_t now) {
         begin_approach(goal);return;
     }
     // ④ 两轴都已进带（上面兜底；不同时动两个轴）。
-    if(centered()){stop_velocity();enter(ARM_VIS_SETTLE);}
+    // ⚠ 必须同时把 fine_margin_ok 置真：SETTLE 的判据是 !centered() || !fine_margin_ok，
+    //   从这条路径进 SETTLE 时窗口均值未必达标（t420_6：mu=−1.10 但 sv=1.40>σ门），
+    //   留着 false 就保证 400ms 后被踢回精修，白跑一个来回（实测 0.83s）。
+    if(centered()){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);}
 }
 static void do_settle(uint32_t now) {
     stop_velocity();
@@ -854,6 +975,10 @@ static void do_settle(uint32_t now) {
     // 终态在验收带边缘抖动时，单帧出带就踢回精修会让 FINE↔SETTLE 互相踢到超时
     // （实测 t174：u=0.5 却跑了 21 条命令 12s）。单帧出带只重置计数，持续才回精修。
     if (!centered() || !s.fine_margin_ok) {
+        // 偶发单帧超差**退一格**而不是清零重来：相机侧 EMA 关掉后单帧噪声 su≈1.0~1.5px，
+        // 清零重来会让 SETTLE 永远攒不满 N 个连续帧，被反复踢回精修
+        // （实测 t321：mu 一直在 0~0.85、mv 在 −1.3~−1.8，却横跳 4 次，精修段占 3.3s/6.2s）。
+        // 验收口径不变：仍是每帧 ±2px、单环、几何；只是不再让一个离群帧推翻整段。
         s.hold = 0;
         if (s.bad_center_ms == 0) s.bad_center_ms = now;
         if (now - s.bad_center_ms < ARM_VIS_SETTLE_KICK_MS) return;
@@ -872,6 +997,8 @@ bool arm_vis_start(void) {
     s.state = ARM_VIS_PRESET; s.t0 = s.t_state = s.command_ms = s.last_target_ms = millis();
     s.psi_deg = arm_rot_command_deg(); // 命令角不是测量角，不假定每轮从校准0°开始
     s.kd_est = ARM_VIS_K_D_LOW_PX_PER_MM; // 低位实测初值；每窗按真实位移再更新
+    s.fine_b_est = ARM_VIS_PSI_BACKLASH_DEG; // 换向回差先验（15 条换向步反解 1.33±0.09°），轮内在线修正
+    s.fine_prev_u = 1e9f; s.fine_seen_u = false;
     s.kd_have_prev = false;
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();

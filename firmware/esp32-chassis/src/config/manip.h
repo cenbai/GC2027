@@ -623,6 +623,8 @@
 // 观察窗只需覆盖相机侧管线（曝光+检出14~17ms、EMA 4帧≈68ms、UART≈4ms）≈90ms + 余振余量。
 // 相机侧 DET_SMOOTH_ENABLE 关掉后管线只剩 ≈25ms，但仍实测 150ms 不够：
 // 6 轮 3/6 DONE（同配置 250ms 时 15/15）⇒ 卡住观察窗的是**机械余振**，不是链路。
+// 命令后机械沉降等待。两处实测边界：去掉(0ms) ⇒ 6 轮只 1 轮 DONE；收到 180ms ⇒
+// 10 轮里 9 轮 >5s（median 7.01s，机构还没停稳就被采信，落点噪声把扫描带偏）。保持 250。
 #define ARM_VIS_PSI_OBSERVE_MS    250
 #define ARM_VIS_PSI_SETTLE_CAP_MS  900    // 观察窗硬上限：结构余振让漂移判据不过时也放行，
                                           // 否则精修段会在一次转臂后空等数秒（实测 t96 等了3.5s）
@@ -653,8 +655,21 @@
                                         // 最小一段脉冲已≈0.7px，门限低于它只会来回推（t68七个脉冲即此）
 #define ARM_VIS_FINE_IMPROVE_PX    0.4f // 一次逼近把|u|改善不到这么多就算"没改善"
 #define ARM_VIS_FINE_D_PULSE_MS    150  // 伸缩脉冲下限：太短电机不动（旧120ms×0.8mm/s≈0.06px）
-#define ARM_VIS_FINE_D_PULSE_MAX_MS 280
+#define ARM_VIS_FINE_D_PULSE_MAX_MS 320
+// 伸缩轴换向空程（实测 0.62mm：t441_6 第一条 0.677mm 脉冲只换来 0.20px，
+// 同向第二条 0.248mm 换来 0.85px ⇒ kd≈3.4px/mm）。不补则纵向永远要两段脉冲。
+#define ARM_VIS_FINE_D_SLACK_MM    0.6f
+// 水平步"完全没动"时，把 b 的下界抬到"已累积命令 + 本步 + 余量"。
+#define ARM_VIS_PSI_SLIP_MARGIN_DEG 0.4f
+// 单个"没动"样本最多把回差下界抬这么多：防止一步顶到 2.5° 上限后全线过冲。
+#define ARM_VIS_PSI_B_STEP_MAX_DEG  0.5f
 #define ARM_VIS_FINE_D_DAMP        0.7f // 低位伸缩脉冲阻尼：kd 实测 2.6..3.9px/mm 会跳，满量必过冲
+// 超过它算大残差：脉冲下限 150ms + 斜坡必然欠交付，改用满量。
+// ⚠ 必须 > 动作门(ARM_VIS_FINE_V_ACT_PX=2.0)：等于门限时，恰好 2px 的残差走满量，
+//   kd 一低估就过冲到反侧 2.1~2.4px（> 门）→ 再触发一次反向脉冲，形成 ±2.1px 极限环
+//   （t465_4/t465_10 各烧掉 4 条脉冲，单轮 8.2s）。留 3.0 让这一档走 0.7 阻尼。
+#define ARM_VIS_FINE_V_BIG_PX      3.0f
+#define ARM_VIS_FINE_D_DAMP_BIG    1.0f // 大残差阻尼（最坏 kd=3.9 时过冲 ≈1.7px < 动作门 2px）
 #define ARM_VIS_FINE_PSI_DAMP      0.7f // 低位转臂落点插值阻尼：饱和框落点噪声大，插值零点易过头
 #define ARM_VIS_FINE_PSI_MAX_TRIES 6    // 低位转臂逼近次数上限
 // 跟踪关联里"尺寸差"相对"位置差"的权重：1px 尺寸差 ≈ 0.5px 位置差（0.25 = 0.5²）。
@@ -681,11 +696,18 @@
 #define ARM_VIS_COARSE_GAIN_LO      0.6f
 #define ARM_VIS_COARSE_GAIN_HI      1.6f
 #define ARM_VIS_ASSOC_SIZE_W       0.0f
-// 低位换向回差。实测口径：t204 一步 −1.73° 只换来 Δu=−4.72px（g=4.68 ⇒ 等效 −1.01°），
-// 即回差 ≈0.72°；原来取 1.2° 会多冲 ~2px，正好把落点顶出 ±2px 验收带。
-#define ARM_VIS_PSI_BACKLASH_DEG   0.7f // 低位转臂换向回差（实测落点跳 13~14px 等效 >1.2°）
+// 低位转臂换向回差（等效单向偏移）。标定口径：换向步落点 u1 = u0·(1−gt/g) − sign(u0)·gt·(b_used−b_true)，
+// 用 15 条换向步（t400_1/3/5/6）反解 b_true：均值 1.33°、标准差 0.09°（gt 取实机量到的 7.2px/°@w=255）。
+// 关键不对称：b 用大 ⇒ 每步都冲过零点 ⇒ 必然再换向 ⇒ 极限环（实测 t400_1 在 ±3~5px 无限折返到停滞）；
+// b 用小 ⇒ 首步欠冲不越零 ⇒ 后续同向续步（不付回差）一步到位。故先验取实测均值，并在轮内按落点残差在线修正。
+#define ARM_VIS_PSI_BACKLASH_DEG   1.35f // 低位转臂换向回差（15 条换向步反解：1.33±0.09°）
 #define ARM_VIS_SETTLE_KICK_MS     400  // 终态持续出带这么久才退回精修；单帧抖动只重置计数
 #define ARM_VIS_PSI_FINE_STEP_MAX_DEG 3.0f // 精修单向扫描首步上限
+// 精修一律用**模型**增益：实测割线（coarse_gain）被回差/耦合污染到 0.6×模型以下（t400 实测 g=4.74~4.94），
+// 而模型 k=4.66·w/148 在 w=255 给 8.03px/°，实机直接量到 gt≈7.2px/°（与 15 条换向步反解一致）。
+// 取模型（略大于真值）⇒ 首步欠冲、绝不越零；只有越零才触发换向，换向才付回差。
+#define ARM_VIS_FINE_GT_FRAC       0.9f  // 实测真值/模型 = 7.2/8.03，在线修正回差时用
+#define ARM_VIS_FINE_CONT_STEP_MAX_DEG 2.0f // 同向续步上限（续步不付回差，落点 = gt·Δψ）
 #define ARM_VIS_FINE_V_FAST_PX     3.0f // （保留）连续闭环阈值；实测因 EMA 滞后易过冲，当前不用
 #define ARM_VIS_FINE_V_STOP_PX     1.0f // 连续模式进带即停（再由窗口均值判是否达标）
 #define ARM_VIS_FINE_V_FAST_MAX_MS 600  // 连续模式最长驱动时间（防呆；正常 ~400ms 就进带） // 上限必须<ARM_SERVO_VEL_TTL_MS=300：调用方停更会被底层自动停车
