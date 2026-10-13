@@ -33,6 +33,7 @@ RPT_BOOT = 0x0A
 RPT_GYRO_SCALE = 0x0B
 RPT_OBST = 0x2C        # 障碍物（场地系），每条一帧
 RPT_RADAR = 0x2D       # 雷达统计（雷达位姿 + 点云/剔除/簇计数），每次更新一帧
+RPT_ARM_SCAN = 0x39    # 连续扫描状态（发现器）：state/reason/psi/步数/环数/几何残差/三环角
 
 CMD_MOVE = 0x01
 CMD_STOP = 0x02
@@ -50,12 +51,16 @@ CMD_ARM_CALIBRATE = 0x25  # 唯一校准入口：升降回零→转臂舵机0→
 CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 N mm（底层换算+软限位）
 CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
 CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式（A5 按需接入）
-CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态
+CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态 3 带目标角启动
+CMD_ARM_SCAN = 0x38           # 连续扫描（发现器）：0 启动 1 中止 2 读状态（答 0x39）
+CMD_ARM_RELEASE = 0x37    # 维护态失能/恢复：[state] 1=ZDT广播松轴+舵机脉宽0 0=恢复
 CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全网全在固件内闭环）
+CMD_ONBOARD_BATCH = 0x33  # [槽1目标环][槽2目标环][槽3目标环]
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
 RPT_ACTION_RESULT = 0x29  # 上行：0xFE 0x29 [action][result]（原子动作完成/失败事件）
 RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
+RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
@@ -198,17 +203,63 @@ def pack_arm_cam_ctl(sub, arg):
     return struct.pack(">BBBB", STREAM, CMD_ARM_CAM_CTL, sub, arg)
 
 
-def pack_arm_visual_center(sub):
+def pack_arm_release(state):
+    """0x37 ARM_RELEASE [state]：维护态失能/恢复（人工摆位）。
+
+    state=1：ZDT 广播失能（#5/#6 与四轮一起松轴）+ 四路舵机脉宽归 0 ⇒ 人手可自由搬动；
+    state=0：四轮重新使能 + 舵机回到失能前目标角（臂两轴仍须 0x25 校准才可信）。
+    失能期间 0x21/0x25/0x26 一律被固件拒绝（命令锁，避免命令被接受但人按着机构的假象）。
+    """
+    state = int(state)
+    if state not in (0, 1):
+        raise ValueError("state 只能是 0（恢复）/1（失能）")
+    return struct.pack(">BBB", STREAM, CMD_ARM_RELEASE, state)
+
+
+def pack_arm_visual_center(sub, psi_target_cdeg=None):
     """0x2E ARM_VISUAL_CENTER [sub]：视觉伺服对中（抓取前置动作）。
 
-    sub：0=启动（非阻塞）1=中止 2=读状态（应答 0x31 RPT_ARM_VIS）。
+    sub：0=启动（非阻塞，用固件宏里的示教目标角）1=中止 2=读状态（应答 0x31 RPT_ARM_VIS）
+         3=带参启动：payload 追加目标转臂命令角（0.01°），见 docs/机械臂连续扫描设计.md
+           （扫描只负责“发现”，发现后按当前臂角把对中叫起来精定位——没有这个参数，
+            固件每次都先拉回示教角，会抓错环）。
     语义/状态机/判据全文 docs/机械臂视觉伺服对中设计.md；
     控制律与增益全部在固件里（B01 实测），桥只做转发，不参与任何计算。
     """
     sub = int(sub)
+    if sub == 3:
+        if psi_target_cdeg is None:
+            raise ValueError("sub=3 需要 psi_target_cdeg（目标转臂命令角，0.01°）")
+        return struct.pack(">BBBh", STREAM, CMD_ARM_VISUAL_CENTER, 3, int(psi_target_cdeg))
     if sub not in (0, 1, 2):
         raise ValueError("sub 只能是 0/1/2")
     return struct.pack(">BBB", STREAM, CMD_ARM_VISUAL_CENTER, sub)
+
+
+def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direction=None):
+    """0x38 ARM_SCAN：连续扫描（发现器，只做“发现”，不做任何 u/v 收敛）。
+
+    sub=0 启动：payload 追加 [psi_lo 0.01°][psi_hi 0.01°][step 0.1°][dir i8][rsv]。
+      区间必须由调用方按**已实测安全区间**给出；区间外固件不转。
+      dir=+1 递增 / -1 递减；扫描方向必须单调（实测回程会把同一环重复计数）。
+    sub=1 中止（停臂 + 相机回 STANDBY）；sub=2 读状态 ⇒ 应答 0x39。
+    设计全文 docs/机械臂连续扫描设计.md。
+    """
+    sub = int(sub)
+    if sub == 0:
+        if None in (psi_lo_cdeg, psi_hi_cdeg, step_ddeg, direction):
+            raise ValueError("sub=0 需要 psi_lo_cdeg/psi_hi_cdeg/step_ddeg/direction")
+        # 固件要求 payload 恰 11 字节：FE/CMD/sub/lo i16/hi i16/step u16/dir i8/rsv，
+        # 与 main.cpp case 0x38 的 len==11 及 d[3..10] 逐字节对齐。
+        # 固件要求 payload 恰 11 字节（main.cpp case 0x38 的 len==11）:
+        #   FE | CMD | sub | lo_i16 | hi_i16 | step_u16 | dir_i8 | rsv
+        return struct.pack(">BBBhhHbB", STREAM, CMD_ARM_SCAN, 0,
+                           int(psi_lo_cdeg), int(psi_hi_cdeg),
+                           int(step_ddeg), int(direction), 0)
+
+    if sub not in (1, 2):
+        raise ValueError("sub 只能是 0/1/2")
+    return struct.pack(">BBB", STREAM, CMD_ARM_SCAN, sub)
 
 
 def pack_arm_move_mm(dir_id, mm):
@@ -236,6 +287,15 @@ def pack_manip_action(action, param=0):
     if not 0 <= param <= 255:
         raise ValueError("param 需 0..255")
     return struct.pack(">BBBB", STREAM, CMD_MANIP_ACTION, action, param)
+
+
+def pack_onboard_batch(ring_for_slot):
+    """每槽对应环号1..3，必须互不重复；ESP32本地逐件执行。"""
+    if not isinstance(ring_for_slot, (list, tuple)) or len(ring_for_slot) != 3:
+        raise ValueError("ring_for_slot必须是三个环号的数组")
+    if any(type(v) is not int or v not in (1, 2, 3) for v in ring_for_slot) or set(ring_for_slot) != {1, 2, 3}:
+        raise ValueError("槽1/2/3对应的环号必须是1/2/3的排列")
+    return bytes((STREAM, CMD_ONBOARD_BATCH, *ring_for_slot))
 
 
 def pack_arm_calibrate():
@@ -298,7 +358,8 @@ def split_reports_ex(buf):
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT)]
+                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
+                      RPT_ARM_SCAN)]
     while True:
         i = -1
         for tag in tags:
@@ -347,6 +408,8 @@ def parse_report(frame):
                 "present": bool(flags & 1), "busy": bool(flags & 2),
                 "failed": bool(flags & 4), "calibrated": bool(flags & 8),
                 "pos_mm": mm100 / 100.0, "pos": pos}
+    if cmd == RPT_BATCH_PROGRESS:
+        return {"kind": "batch_progress", "slot": frame[4], "ring": frame[5]}
     if cmd == RPT_ACTION_RESULT:
         # payload(4) = FE 29 action result（见 app/chassis_events.cpp）
         return {"kind": "action_result", "action": frame[4], "result": frame[5]}
@@ -359,6 +422,15 @@ def parse_report(frame):
                 "v_err": struct.unpack(">h", frame[10:12])[0],
                 "w_px": struct.unpack(">H", frame[12:14])[0],
                 "ring_no": frame[14]}
+    if cmd == RPT_ARM_SCAN:
+        # payload(13) = FE 39 state reason psi steps seen ok rel100 psi0 psi1 psi2 sec rsv rsv
+        return {"kind": "arm_scan",
+                "state": frame[4], "reason": frame[5],
+                "psi_cmd": frame[6], "steps": frame[7],
+                "rings_seen": frame[8], "rings_ok": frame[9],
+                "rel_dev": frame[10] / 100.0,
+                "ring_psi": [frame[11], frame[12], frame[13]],
+                "elapsed_s": frame[14]}
     if cmd == RPT_STATUS:
         x, y = struct.unpack(">ii", frame[4:12])
         yaw_c = struct.unpack(">h", frame[12:14])[0]

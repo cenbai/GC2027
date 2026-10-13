@@ -46,6 +46,11 @@ void app_send_action_result(uint8_t action, uint8_t result) {
     link_tx_usb(f, sizeof f);
 }
 
+void app_send_batch_progress(uint8_t slot, uint8_t ring) {
+    uint8_t f[13] = {0xFE, 0x32, slot, ring, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    link_tx_usb(f, sizeof f);
+}
+
 // ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
 // 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"。此前复位
 // 静默，上位机继续按旧坐标发命令导致跑飞撞墙（实测 2026-08-16：复位后

@@ -1,0 +1,60 @@
+#ifndef MANIP_ARM_SCAN_H
+#define MANIP_ARM_SCAN_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// ── 连续扫描状态机：单向步进 + 逐帧记录剔除 + 三环几何判据 ──────────────
+// 设计全文 docs/机械臂连续扫描设计.md。定位：**发现器**，不做任何 u/v 收敛；
+// 每步只有“转一步 / 看一眼 / 记一笔”，精度全部交给对中。
+//
+// 实测依据（2026-10-13，z≈238236、d≈36834，998 帧真实相机帧）：
+//   · 单向 ψ220→145 记录剔除后得 3 个不同环；含回程会数成 4 个 ⇒ **方向必须单调**；
+//   · 同一命令角重复经过时，同一环回到同一像素位置（205° 两次都是 (76,175)+(287,273)）。
+//
+// 安全约束（不从视觉推断）：只允许在调用方给定的 [psi_lo, psi_hi] 内单向步进，
+// 区间外一律不发转臂命令；任一步轴 failed/离线即保护性停止并如实上报剩余步骤。
+
+typedef enum {
+    ARM_SCAN_IDLE = 0,
+    ARM_SCAN_STEP,     // 下发一步转臂
+    ARM_SCAN_SETTLE,   // 等舵机走完 + 取若干帧
+    ARM_SCAN_DONE,     // 三环齐（reason=0）或走到边界（reason=1）
+    ARM_SCAN_FAIL
+} arm_scan_state_t;
+
+typedef enum {
+    ARM_SCAN_R_OK = 0,
+    ARM_SCAN_R_BOUNDARY,        // 扫到区间端点，未凑齐三环
+    ARM_SCAN_R_NOT_CALIBRATED,
+    ARM_SCAN_R_BUSY,
+    ARM_SCAN_R_BAD_RANGE,       // 区间/步长非法
+    ARM_SCAN_R_OFFLINE,
+    ARM_SCAN_R_MOVE_FAIL,       // 转臂命令被拒/轴故障
+    ARM_SCAN_R_ABORTED
+} arm_scan_reason_t;
+
+typedef struct {
+    uint8_t  state;
+    uint8_t  reason;
+    float    psi_cmd;      // 当前命令角
+    float    psi_lo, psi_hi;
+    float    step_deg;
+    uint8_t  steps;        // 已走步数
+    uint8_t  rings_seen;   // 记录到的不同环数
+    uint8_t  rings_ok;     // 通过近似共线等间距判据的环数（0 或 3）
+    float    rel_dev;      // 相对对称残差（判据输出）
+    float    ring_psi[3];  // 三个环确认时的命令角
+    int32_t  z_counts, d_counts;
+    uint32_t elapsed_ms;
+} arm_scan_status_t;
+
+// 启动（非阻塞）。false = 当场拒绝（未校准/轴忙/区间或步长非法）。
+// dir>0 表示 psi 递增方向；扫描区间由调用方按已实测安全区间给出。
+bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir);
+void arm_scan_abort(void);
+void arm_scan_tick(void);          // 由 arm_tick() 调用
+bool arm_scan_active(void);
+const arm_scan_status_t *arm_scan_status(void);
+
+#endif

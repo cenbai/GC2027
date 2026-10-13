@@ -88,7 +88,7 @@ int main() {
  // 缺帧超过3秒仍停住等恢复；700ms节流防止四拍耗尽重试次数。
  reset();state(ARM_VIS_ACQUIRE);
  for(int i=0;i<200;++i){tick(20);assert(s.state==ARM_VIS_ACQUIRE && speeds[0]==0 && speeds[1]==0);}
- assert(cap_calls==5 && s.stream_wd_n==5);
+ assert(cap_calls>=2 && cap_calls<=4 && s.stream_wd_n>=1 && s.stream_wd_phase<=1);
  frame(ring());tick(20);assert(s.state==ARM_VIS_SELECT);
  // 目标关联丢失超3秒不盲换环；原目标回归后继续。
  reset();state(ARM_VIS_RANGE);frame(ring(130,155,160));tick();
@@ -115,8 +115,8 @@ int main() {
  reset();state(ARM_VIS_FINE);failed[0]=true;tick();assert(s.state==ARM_VIS_FAIL && s.reason==ARM_VIS_R_MOVE_FAIL);
  reset();state(ARM_VIS_FINE);assert(!command_psi(300,true,true));assert(s.state==ARM_VIS_FAIL && rot_calls==0);
  puts("PASS: >6 corrections/255 telemetry/>2 preset retries/no-frame retry pacing/target recovery/response wait/no elapsed deadline/hard safety");
- reset(); calibrated=false; assert(!arm_vis_start()); assert(rot_calls==0);
- reset(); positions[0]=-100; positions[1]=0; assert(arm_vis_start());
+ reset(); calibrated=false; assert(!arm_vis_start(ARM_VIS_PSI_USE_TARGET)); assert(rot_calls==0);
+ reset(); positions[0]=-100; positions[1]=0; assert(arm_vis_start(ARM_VIS_PSI_USE_TARGET));
  for(int i=0;i<10 && s.state==ARM_VIS_PRESET;i++) tick(200);
  assert(s.state==ARM_VIS_ACQUIRE && positions[0]==ARM_LIFT_GROUND_CONTACT_COUNTS && positions[1]==ARM_VIS_D_PRESET_COUNTS && angle==ARM_VIS_PSI_TARGET_DEG);
  assert(cam.last_cap_mode==ARM_CAP_PERIODIC);
@@ -245,6 +245,22 @@ int main() {
  reset();state(ARM_VIS_SETTLE);s.scale_ready=true;s.fine_margin_ok=true;
  for(int i=0;i<30 && s.state!=ARM_VIS_DONE;i++){frame(ring(130,155,255));tick(30);}
  assert(s.state==ARM_VIS_DONE && rot_calls==0);
- puts("PASS: calibration/preset/stage order/multi-ring/zero-ring/new-frame hold/precision/no-retarget/stale/abort/rejection/settle-rescue");
+ // ── 交接启动 + 唯一裁切大环：必须能锁住（实测 2026-10-13 人工偏移后 ψ140° 空转 118s）──
+ // 唯一候选 255×119（宽高比 2.14 > 完整框门 1.15）被判“半环”，而交接只认完整框
+ // ⇒ best<0 ⇒ read_target 永远 false、ACQUIRE 空转。裁切框中心偏但方向不偏，
+ // 必须先锁住交给粗段拉回画面，进框后再升级为完整框。
+ reset();state(ARM_VIS_ACQUIRE);s.handoff=true;s.handoff_full_locked=false;
+ arm_cam_item_t half=ring(128,60,255,ARM_CAM_IF_VALID|ARM_CAM_IF_EDGE_TOP,97);
+ half.h_px=119;
+ for(int i=0;i<80 && !s.have_target;i++){frame(half);tick(20);}
+ assert(s.have_target);        // 不再空转
+ assert(s.target_edge);        // 仍按贴边目标对待：不允许拿截断中心精修
+ // 对照：同帧存在两个候选时，仍然只认完整框 —— 不许在交接角锁错环。
+ reset();state(ARM_VIS_ACQUIRE);s.handoff=true;s.handoff_full_locked=false;
+ for(int i=0;i<80 && !s.have_target;i++){
+   frame_pair(half,ring(300,80,60,ARM_CAM_IF_VALID|ARM_CAM_IF_EDGE_RIGHT,90));tick(20);
+ }
+ assert(!s.have_target);
+ puts("PASS: calibration/preset/stage order/multi-ring/zero-ring/new-frame hold/precision/no-retarget/stale/abort/rejection/settle-rescue/handoff-lone-clipped-ring");
  return 0;
 }

@@ -79,10 +79,8 @@
 #define ARM_ROT_BOOT_DEG 0.0f         // 转臂"上电位"记录值（当前开关=0，不生效；开回去前先读上面红线）
 #endif
 #ifndef TRAY_BOOT_DEG
-#define TRAY_BOOT_DEG 7.0f            // 转盘：上电默认 7°（2026-10-12 用户定案）。
-                                     // ⚠ 这是脉宽映射值，不是标定过的机械零点：转盘舵机开环、无角度回读，
-                                     //   且该路用通用 500/2500us<->0/180° 映射（见上方"未按此验证"说明）。
-                                     //   槽位角 TRAY_SLOT1/2/3_DEG 的基准仍是各自绝对值，不随本值平移。
+#define TRAY_BOOT_DEG 0.0f            // 用户定义槽1=0°固定抓取位；上电输出开环命令角。
+                                     // ⚠ 0/120/240°按三等分推导，槽2/3方向和安全路径均未实测。
 #endif
 #ifndef GRIPPER_BOOT_DEG
 #define GRIPPER_BOOT_DEG 90.0f        // 夹爪：默认 90°（= 张开侧，安全，且不入镜）。⛔ 不要写夹取角（14°）：上电就夹紧会堵转
@@ -445,14 +443,28 @@
 #define ARM_ONBOARD_CLEARANCE_COUNTS ((int32_t)(ARM_ONBOARD_CLEARANCE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 #define ARM_ONBOARD_TRANSFER_PULSES (ARM_ONBOARD_LIFT_PULSES - ARM_ONBOARD_CLEARANCE_COUNTS)
 
+// 车载三物料呈120°均布：以用户指定槽1=0°为固定抓取位推算另外两槽。
+// 舵机为270°行程；实际旋转方向、端点与线束避让待逐槽实机核验。
 #ifndef TRAY_SLOT1_DEG
-#define TRAY_SLOT1_DEG 30.0f
+#define TRAY_SLOT1_DEG 0.0f
 #endif
 #ifndef TRAY_SLOT2_DEG
-#define TRAY_SLOT2_DEG 90.0f
+#define TRAY_SLOT2_DEG 120.0f
 #endif
 #ifndef TRAY_SLOT3_DEG
-#define TRAY_SLOT3_DEG 150.0f
+#define TRAY_SLOT3_DEG 240.0f
+#endif
+#ifndef TRAY_MIN_US
+#define TRAY_MIN_US 500
+#endif
+#ifndef TRAY_MAX_US
+#define TRAY_MAX_US 2500
+#endif
+#ifndef TRAY_MIN_DEG
+#define TRAY_MIN_DEG 0.0f
+#endif
+#ifndef TRAY_MAX_DEG
+#define TRAY_MAX_DEG 270.0f
 #endif
 #ifndef MAST_UP_DEG
 #define MAST_UP_DEG 90.0f
@@ -530,7 +542,7 @@
 // 预置分两步：先摆到示教角+3°（高侧），再**减角**回到示教角——复现放置示教当时的
 // 逼近方向（用户当时是 173.2→172.2 递减到位），否则转臂回差会让 v 偏出 7..8px，
 // 精修段要花两段伸缩脉冲去追（实测 t82：4.79s，其中 1.3s 就是这两段）。
-#define ARM_VIS_PSI_PRESET_DEG  175.2f // 高侧预置角 = 示教角 + 3°
+#define ARM_VIS_PSI_PRESET_DEG  175.2f // 高侧预置角 = 示教目标角 + 3°（缺省值；0x2E sub=3 可运行期指定目标角）
 #define ARM_VIS_PSI_TARGET_DEG  172.2f // 放置示教当时的转臂命令角（参考点就在此位姿测得）
 #define ARM_VIS_PSI_SMALL_DEG    15.0f // 转臂离目标角这么近就免"抬离+大摆"（赛时上一动作多半已就位）
 #define ARM_VIS_COARSE_DAMP        0.70f // 粗段转臂步长阻尼：斜率模型±30%内，0.7步仍单调收敛；
@@ -542,7 +554,7 @@
 // 低位剔除小环：另一个检出的宽、高**都**比本帧最大框小这么多像素 ⇒ 不是同一个环。
 // 只在最大框已达测量尺度时启用（高位误检框又大又不稳，不能在那里用这条）。
 #define ARM_VIS_DROP_SMALL_PX       15
-#define ARM_VIS_D_PRESET_COUNTS 54012  // 示教伸缩位（与 ARM_LIFT_GROUND_CONTACT_COUNTS 同源）
+#define ARM_VIS_D_PRESET_COUNTS 38072  // 示教伸缩位再**伸长 30mm**（54012 − 30×531.35）；原 54012 在斜角位形下随动板贴底盘，2026-10-13 实机撞底盘后改
 #define ARM_VIS_PSI_OUT_DEG   180.0f  // 旧"外侧"观测角；仅保留给 B01 增益换算
 // 伸缩预置＝行程中点：零点在伸长端硬限位，取中才换来 ±62.5mm 双向行程。
 // 66419 counts(125.0mm) / 2 = 33209 counts(62.5mm)。
@@ -625,6 +637,13 @@
 
 // ── 阶段内控制参数（所有行为由 arm 域消费）────────────────────────
 #define ARM_VIS_TRACK_GATE_PX     80.0f  // 同一目标的帧间最近邻门；失配停车、不换环
+// 交接入口（0x2E sub=3，带目标角启动）**锁定首个可信框**：连续扫描“发现→交接”时，
+// 上一环的残框与刚发现的邻环可能同帧（窗口 50° > 环间距 37.25°）。实测 2026-10-13：
+// 不锁定时 n_rings 在 1↔2 反复、COARSE↔RANGE 打 131s/36 条命令不收敛；锁定后两次复验
+// n_rings 全程=1。规则：先锁第一个可信框 → 来了完整框就升级 → 同级别只看“离参考点最近”，
+// 且一旦锁到完整框只升不降；关联仍用常规 80px 门（门只管“别改选另一环”，
+// 不能用来卡锁定目标自身的帧间跳动，否则贴边目标一跳就丢、退回死等）。
+#define ARM_VIS_HANDOFF_LOCK       1
 #define ARM_VIS_PSI_STEP_MAX_DEG  10.0f  // 固定高度精修单条上限
 #define ARM_VIS_PSI_COARSE_MAX_DEG 30.0f // 粗保视单条上限，不拆成软件斜坡
 // 命令后观察窗。
@@ -697,6 +716,10 @@
 // 相机断流看门狗：超过它没有新帧就重发抓帧模式（臂端相机只在收到模式后才上行；
 // 那条命令一旦丢失/被吞，整轮会一直"尚未收到任何帧"直到超时——实测就是这个形态）。
 #define ARM_VIS_STREAM_WD_MS        700
+// 断流恢复的 STANDBY 停留时间。实测 2026-10-13：700ms 级快速来回（149 次/144s）**几乎无效**，
+// 相机要停一会儿才重新开始上行；桥侧那条能成功的恢复路径中间也隔了 ~0.5s 且期间状态机已中止。
+// 取 1500ms 先落 STANDBY，再回 PERIODIC。
+#define ARM_VIS_STREAM_DWELL_MS    1500
 #define ARM_VIS_DESCEND_V_MAX_PX    25.0f
 // 精修扫描末段：|mu| 小于它就把步长收到 1 个 PWM 步（低位 ≈1.3px），
 // 否则固定 2 步(2.6px)会落在 ±2.6px，正好卡在验收带外。
@@ -741,6 +764,34 @@
 // 取 7.9px/° 使最大相对误差 ±22%（用 6.89 时对 9.63 那轮会多走 1/3 ⇒ 首次落点 +3.2px，t72）。
 #define ARM_VIS_PSI_PRIOR_DAMP     0.87f
 #define ARM_VIS_PSI_TRIM_DAMP      1.0f // 按尺度修正后的残差目标，一条下发
+// 指定环（三槽批任务）的重新捕获门：连续新帧里没有任何可信目标达这么久，
+// 就抬到横移安全高度扫视找回，而不是原地停等。相机断流不计入本计时。
+#ifndef ARM_VIS_REACQUIRE_MS
+#define ARM_VIS_REACQUIRE_MS      2000
+
+// ── 环表勘测（模型驱动，不是固定梯子）────────────────────────────────────
+// 观测位单帧 FOV≈320px÷k_psi(=4.66·w/148，w≈220 ⇒ 6.93px/°)≈46°，实测环距 12°，
+// 故步长取 12°（≈2.3 倍重叠、不漏环），缺环未定号时按 6° 细分补测。
+#define ARM_VIS_SURVEY_STEP_DEG     12.0f  // 勘测步长（=实测环距）
+#define ARM_VIS_SURVEY_STEP_MIN_DEG  6.0f  // 细分步长
+#define ARM_VIS_SURVEY_ARC_MIN_DEG 120.0f  // 勘测弧下限（已在实机验证过的转臂区间内）
+#define ARM_VIS_SURVEY_ARC_MAX_DEG 228.0f  // 勘测弧上限
+#define ARM_VIS_SURVEY_FRAMES         6    // 单站累计新帧数；不足不判决
+#define ARM_VIS_SURVEY_SETTLE_MS    250    // 到站静置窗（与 PSI_OBSERVE 同量级）
+#define ARM_VIS_SURVEY_MIN_FRAMES     2    // 聚类成立所需帧数：单帧不写表
+#define ARM_VIS_SURVEY_CLUSTER_DEG   4.0f  // 站内同一环的聚类门
+#define ARM_VIS_SURVEY_ASSOC_DEG     6.0f  // 环表关联门（pitch 未知时的默认值）
+#define ARM_VIS_MODEL_MAX              6   // 环表条目上限
+#define ARM_VIS_MODEL_VOTE_MIN         2   // 定号所需最少票（单帧标签没有否决权也没有决定权）
+#define ARM_VIS_MODEL_CONFIRM_N        1   // 条目可用所需完整框观测次数
+#define ARM_VIS_AIM_GATE_DEG         6.0f  // 按号直取/采纳的方位窗（≈pitch/2，不追邻环）
+#define ARM_VIS_SURVEY_D_STEP       5400   // 勘测第3趟起交替改变的伸缩量（≈10.2mm，换观察距离再测）
+#endif
+// 兜底：目标两侧相反边同时贴边（无法对中）持续这么久就丢弃锚点重新识别。
+// 只用来防止"方向不明"变成无恢复路径的死等，不是失败门、不结束任务。
+#ifndef ARM_VIS_AMBIG_MS
+#define ARM_VIS_AMBIG_MS          1000
+#endif
 // 自动下降尺度上限230；最终几何验收上限独立为BOX_MAX=255，不误挡操作高度大框。
 // 近边预警不等于截断；真实触边或近边形状异常才恢复。这些不是防碰传感器。
 #define ARM_VIS_MAX_W_PX         230.0f

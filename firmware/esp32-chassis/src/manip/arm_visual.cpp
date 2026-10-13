@@ -11,6 +11,9 @@ struct VisualContext {
     uint8_t state, reason, preset_step, hold, iters, n_rings, ring_no;
     uint16_t w_px, h_px, psi_cmds;
     float u, v, psi_deg;
+    float psi_target_deg, psi_preset_deg;   // 本轮目标角/高侧预置角（运行期，可由 0x2E sub=3 指定）
+    bool  handoff;                          // 本轮是“交接”启动（指定目标角）：首个可信框一次性锁定
+    bool  handoff_full_locked;              // 交接轮是否已锁到过完整框（只升不降，避免被残框替换）
     int8_t psi_direction;
     uint8_t edge_sides, preset_retries;
     uint32_t t0, t_state, last_tick, command_ms, last_target_ms, frame_id;
@@ -41,6 +44,8 @@ struct VisualContext {
     uint32_t bad_center_ms, fine_last_frame;
     uint8_t settle_bad_count;             // SETTLE累计越带新帧数；离群帧不踢，反复越带及时复测
     uint16_t stream_wd_n;
+    uint8_t stream_wd_phase;   // 断流重试的边沿相位：0=该落 STANDBY、1=该回 PERIODIC
+    uint32_t stream_wd_edge_ms; // 落 STANDBY 的时刻（dwell 计时）
     uint32_t stream_retry_ms;
     float coarse_cf_u; bool coarse_cf_have;
     uint32_t psi_center_since;
@@ -273,15 +278,17 @@ static bool read_target(void) {
     // ⛔ 只在低位（最大框已达测量尺度）启用：高位误检率大幅上升，那时剔除规则会被
     //    大误检框带着跑，反而更危险。
     uint16_t maxw = 0, maxh = 0;
+    uint8_t n_ringish = 0;   // 本帧环类候选个数：判断“是不是只剩它一个”
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
         if (!is_ring(it)) continue;
+        ++n_ringish;
         if (it.w_px > maxw) maxw = it.w_px;
         if (it.h_px > maxh) maxh = it.h_px;
     }
     const bool drop_small = maxw >= (uint16_t)(ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX);
     uint8_t dropped = 0;
-    int best = -1; float best_dist = ARM_VIS_TRACK_GATE_PX * ARM_VIS_TRACK_GATE_PX;
+    int best = -1; float best_dist = 1.0e9f;
     uint32_t area_max = 0; bool full_found = false;
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
@@ -306,7 +313,29 @@ static bool read_target(void) {
             const float dx = it.cu_px-s.cu, dy=it.cv_px-s.cv;
             const float dw = (float)it.w_px-(float)s.w_px, dh = (float)it.h_px-(float)s.h_px;
             const float cost = dx*dx + dy*dy + ARM_VIS_ASSOC_SIZE_W*(dw*dw + dh*dh);
-            if (cost < best_dist) { best_dist = cost; best = i; }
+            // 关联用常规门（不因交接而收紧）：门只用来拦“改选到另一环”，
+            // 若拿它去卡本轮已锁定目标的帧间跳动，贴边目标一跳就丢、退回“停车等原目标”的死等。
+            const float gate = ARM_VIS_TRACK_GATE_PX;
+            if (cost < best_dist && cost <= gate * gate) { best_dist = cost; best = i; }
+        } else if (s.handoff && ARM_VIS_HANDOFF_LOCK) {
+            // 交接启动：**只按“完整框”锁定，且只认第一个**，绝不按“离参考点最近”选。
+            // 截图实测（temp/scan_facts/snap_*.jpg）：交接角常同时看到两个环的完整框，
+            // 而“离参考点最近”会锁到**上一轮刚对过的那个环**（它在交接角恰好更靠近参考点），
+            // 于是扫描原地打转（实测交接后 ψ 回到原位、Δψ≈0）。
+            // 正确语义：交接是“我在这个角看见了环”，锁谁由**首个完整框**决定；
+            // 是否新环由对中结果的角度去重判定（见 arm_scan 层），不在这里猜。
+            const bool full = edge_sides(it) == 0 && shape_ok(it.w_px, it.h_px) &&
+                              it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX;
+            if (full && best < 0) { best = i; best_dist = 0.0f; s.handoff_full_locked = true; }
+            // 当帧**只有一个**环候选、它虽被边缘裁切但不小于采集门时，不能空等：
+            // 裁切框的中心偏、方向不偏，粗段照样能把它拉回画面，进框后自动升级为完整框。
+            // 实测（2026-10-13 人工偏移后 ψ140°）：唯一候选 255×119（宽高比 2.14）被判“半环”，
+            // 交接只认完整框 ⇒ ACQUIRE 空转 118s、什么也扫不出。
+            // 多个候选时仍然只认完整框 —— 防“在交接角锁到上一轮刚对过的那个环”。
+            else if (!s.handoff_full_locked && best < 0 && n_ringish == 1 &&
+                     it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX) {
+                best = i; best_dist = 0.0f;
+            }
         } else {
             const bool full = edge_sides(it) == 0 && shape_ok(it.w_px, it.h_px) &&
                               it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX;
@@ -390,7 +419,7 @@ static void do_preset(uint32_t now) {
         // 根本不在定位块上，抬到 15000 纯属白跑——实测 t110 白花 1.3s。
         const bool at_stop = arm_get_pos(ARM_AXIS_LIFT) <= ARM_LIFT_STOW_PULSES + ARM_SERVO_DEAD_COUNTS;
         const bool swing_big = at_stop && ((s.psi_deg < ARM_LIFT_PSI_GUARD_DEG) ||
-            (fabsf(ARM_VIS_PSI_PRESET_DEG - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
+            (fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
         s.preset_swing = swing_big;
         if (swing_big && !arm_move(ARM_AXIS_LIFT, ARM_LIFT_STOW_PULSES, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
         if (!arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_PRESET_COUNTS, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
@@ -401,25 +430,25 @@ static void do_preset(uint32_t now) {
     case 1: {
         // ② 只等**升降**抬离到位就摆转臂；伸缩继续在后面并行跑。
         if (s.preset_swing && arm_axis_busy(ARM_AXIS_LIFT)) return;
-        if (fabsf(ARM_VIS_PSI_PRESET_DEG - s.psi_deg) < ARM_VIS_PSI_MIN_STEP_DEG) { ++s.preset_step; break; }
-        if (!command_psi(ARM_VIS_PSI_PRESET_DEG - s.psi_deg, false)) return;
+        if (fabsf(s.psi_preset_deg - s.psi_deg) < ARM_VIS_PSI_MIN_STEP_DEG) { ++s.preset_step; break; }
+        if (!command_psi(s.psi_preset_deg - s.psi_deg, false)) return;
         s.command_ms = now; ++s.preset_step;
-        Serial.printf("[AV] 预置② ψ=%.1f°\n", (double)ARM_VIS_PSI_PRESET_DEG);
+        Serial.printf("[AV] 预置② ψ=%.1f°\n", (double)s.psi_preset_deg);
         break;
     }
     case 2: {
         // ③ 转臂摆过 100° 才允许大行程下降（用户口径：ψ<100° 夹爪在底盘上方会撞底盘）。
         //    摆完再留一段观察，别在转臂还在扫的时候下降。
         if (arm_rot_busy() || now - s.command_ms < ARM_VIS_PSI_OBSERVE_MS) return;
-        if (fabsf(ARM_VIS_PSI_TARGET_DEG - s.psi_deg) >= ARM_VIS_PSI_MIN_STEP_DEG &&
-            !command_psi(ARM_VIS_PSI_TARGET_DEG - s.psi_deg, false)) return;
+        if (fabsf(s.psi_target_deg - s.psi_deg) >= ARM_VIS_PSI_MIN_STEP_DEG &&
+            !command_psi(s.psi_target_deg - s.psi_deg, false)) return;
         // 下降与转臂减角回示教角并行；伸缩若还没跑完也随它并行（三轴互不干涉）。
         if (!arm_move(ARM_AXIS_LIFT, ARM_LIFT_GROUND_CONTACT_COUNTS, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
         // 相机提前进入周期流：下降过程中就在收帧，到位那一刻就有可用帧，省掉接管延迟。
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         s.command_ms = now; ++s.preset_step;
         Serial.printf("[AV] 预置③ 工作高度 z=%d ∥ ψ=%.1f°\n",
-                      (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_PSI_TARGET_DEG); break;
+                      (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)s.psi_target_deg); break;
     }
     default:
         if (arm_axis_busy(ARM_AXIS_LIFT) || arm_axis_busy(ARM_AXIS_EXTEND)) return;
@@ -1006,9 +1035,19 @@ static void do_settle(uint32_t now) {
     if (++s.hold >= ARM_VIS_N_HOLD) finish(ARM_VIS_R_OK);
 }
 
-bool arm_vis_start(void) {
+bool arm_vis_start(float psi_target_deg) {
     if (arm_vis_active() || !arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
+    // 目标角可运行期指定（连续扫描要对中“刚看见的那一个环”）。<0 ⇒ 用宏的示教角（原行为）。
+    // 高侧预置角 = 目标角 + 同一份同向偏置，保持“减角逼近”这一与放置示教一致的到位方向。
+    const float offset = ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG;
+    const float target = (psi_target_deg < 0.0f) ? ARM_VIS_PSI_TARGET_DEG : psi_target_deg;
+    const float preset = target + offset;
+    if (!(target >= ARM_ROT_MIN_DEG && target <= ARM_ROT_MAX_DEG)) return false;   // NaN 也在此被拒
+    if (preset < ARM_ROT_MIN_DEG || preset > ARM_ROT_MAX_DEG) return false;
     stop_velocity(); memset(&s, 0, sizeof(s));s_acq_count=0;
+    s.psi_target_deg = target; s.psi_preset_deg = preset;
+    s.handoff = (psi_target_deg >= 0.0f);   // 运行期指定目标角 = 交接启动
+    s.handoff_full_locked = false;
     s.state = ARM_VIS_PRESET; s.t0 = s.t_state = s.command_ms = s.last_target_ms = millis();
     s.stream_retry_ms=s.t0; // 启动重试时钟，避免以系统运行时长触发立即重发
     s.psi_deg = arm_rot_command_deg(); // 命令角不是测量角，不假定每轮从校准0°开始
@@ -1019,8 +1058,8 @@ bool arm_vis_start(void) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();
     publish(s.t0);
-    Serial.printf("[AV] 启动（直达示教位姿 ψ%.1f°/d%d/z%d，精修带%.2fpx，无累计时间失败门）\n",
-                  (double)ARM_VIS_PSI_PRESET_DEG,(int)ARM_VIS_D_PRESET_COUNTS,
+    Serial.printf("[AV] 启动（目标角 ψ%.1f°/预置 ψ%.1f°/d%d/z%d，精修带%.2fpx，无累计时间失败门）\n",
+                  (double)s.psi_target_deg,(double)s.psi_preset_deg,(int)ARM_VIS_D_PRESET_COUNTS,
                   (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
     return true;
 }
@@ -1052,13 +1091,26 @@ void arm_vis_tick(void) {
         }
         // 相机断流看门狗：臂端相机只在收到抓帧模式后才上行，若那条命令丢了/被吞，
         // 无新帧时停住等待，按间隔重发模式，不按累计时长放弃。
-        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS) &&
-            now - s.stream_retry_ms >= ARM_VIS_STREAM_WD_MS) {
-            s.stream_retry_ms=now;
-            if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
-            arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
-            Serial.printf("[AV!] 相机断流 >%dms，重发抓帧模式 #%u\n",
-                          (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
+        // ⚠ 实测 2026-10-13：**重复发同一个 PERIODIC 无效**（相机侧边沿触发，连发 #25~#28 仍无帧，
+        //   一直卡到 954ms+25s 后靠桥侧 mode 0→1 才恢复）。所以断流重试必须**先落 STANDBY 再回
+        //   PERIODIC（一次真正的边沿）**，否则看门狗等于空转、表现为“原地等待”。
+        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS)) {
+            if (s.stream_wd_phase == 0 && now - s.stream_retry_ms >= ARM_VIS_STREAM_WD_MS) {
+                if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
+                arm_cam_set_capture_mode(ARM_CAP_STANDBY);          // 先落 0
+                s.stream_wd_phase = 1; s.stream_wd_edge_ms = now;
+                Serial.printf("[AV!] 相机断流 >%dms：落 STANDBY #%u\n",
+                              (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
+            } else if (s.stream_wd_phase == 1 &&
+                       now - s.stream_wd_edge_ms >= ARM_VIS_STREAM_DWELL_MS) {
+                arm_cam_set_capture_mode(ARM_CAP_PERIODIC);          // 停够 dwell 再回 1
+                arm_cam_clear_queue();
+                s.stream_wd_phase = 0; s.stream_retry_ms = now;
+                Serial.printf("[AV!] 相机断流：停 %dms 后回 PERIODIC #%u\n",
+                              (int)ARM_VIS_STREAM_DWELL_MS, (unsigned)s.stream_wd_n);
+            }
+        } else if (s.stream_wd_phase) {
+            s.stream_wd_phase = 0;   // 帧回来了，相位复位
         }
         // 等待新帧并节流重发，不按3秒局部计时放弃。
         publish(now); return;

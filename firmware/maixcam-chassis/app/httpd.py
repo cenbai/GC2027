@@ -22,6 +22,7 @@
   GET  /esp/state                   → 烧录状态 + 进度 + 输出尾部
   GET  /esp/log                     → 完整 esptool 输出
   POST /esp/abort                   → 中止本次烧录
+  POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0（如未标定被拒）返回 403 —— 不允许
 "写串口成功就算成功"（旧桥这一条曾让上位机误判，实机跑飞）。
@@ -413,6 +414,38 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝完整校准（轴离线/有轴在动/互锁：nav 忙）")
                 return
 
+            if self.path.startswith("/arm_scan"):
+                # 0x38 ARM_SCAN：连续扫描（发现器）。只做“发现”，不做任何 u/v 收敛。
+                # sub=0 启动 {psi_lo,psi_hi,step_deg,dir}；sub=1 中止；sub=2 读状态（0x39）。
+                # 区间必须按**已实测安全区间**给；区间外固件不转（扫描设计 §四）。
+                try:
+                    sub = int(body.get("sub", 2))
+                    if sub == 0:
+                        lo = float(body["psi_lo"])
+                        hi = float(body["psi_hi"])
+                        step = float(body.get("step_deg", 10.0))
+                        direction = int(body.get("dir", 1))
+                        payload = protocol.pack_arm_scan(
+                            0, round(lo * 100), round(hi * 100),
+                            round(step * 10), direction)
+                    else:
+                        payload = protocol.pack_arm_scan(sub)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": "bad body: {\"sub\":0,\"psi_lo\":145,\"psi_hi\":220,"
+                                         "\"step_deg\":10,\"dir\":1} 或 {\"sub\":1|2}: %s" % exc}, 400)
+                    return
+                written, acked, status = bridge.send("ARM_SCAN(%d)" % sub, payload)
+                if not written:
+                    self._json({"ok": False, "error": "串口未连接"}, 503)
+                elif not acked:
+                    self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
+                else:
+                    self._json({"ok": True, "sub": sub,
+                                "arm_scan": bridge.snapshot().get("arm_scan"),
+                                "note": "0x39：state 0=IDLE 1=STEP 2=SETTLE 3=DONE 4=FAIL"})
+                return
+
             if self.path.startswith("/arm_visual_center"):
                 # 0x2E ARM_VISUAL_CENTER：视觉伺服对中（抓取前置动作）。
                 # ⚠ 非阻塞：sub=0 只把固件状态机拉起来，动作在 ESP32 里跑；
@@ -421,11 +454,17 @@ def make_server(bridge, panel, flash=None):
                 #   中止一律用 sub=1（等价于停臂 + 相机回 STANDBY）。
                 try:
                     sub = int(body.get("sub", 2))
-                    payload = protocol.pack_arm_visual_center(sub)
+                    psi_deg = body.get("psi_deg")
+                    if psi_deg is not None and sub == 0:
+                        # 指定目标角启动（连续扫描用）：转发 sub=3 + 目标角（0.01°）
+                        sub = 3
+                    cdeg = None if psi_deg is None else int(round(float(psi_deg) * 100.0))
+                    payload = protocol.pack_arm_visual_center(sub, cdeg)
                 except Exception as exc:
                     self._json({"ok": False,
                                 "error": 'bad body: {"sub":0|1|2}'
-                                         '（0=启动 1=中止 2=读状态）：%s' % exc}, 400)
+                                         '（0=启动 1=中止 2=读状态）'
+                                         '或 {"sub":0,"psi_deg":137.19}（指定目标角启动）：%s' % exc}, 400)
                     return
                 written, acked, status = bridge.send("ARM_VISUAL_CENTER(%d)" % sub, payload)
                 if not written:
@@ -437,6 +476,26 @@ def make_server(bridge, panel, flash=None):
                                 "arm_vis": bridge.snapshot().get("arm_vis"),
                                 "note": "0x31：state/reason/n_rings/iters/u_err/v_err/"
                                         "w_px/ring_no；状态名为固件语义"})
+                return
+
+            if self.path == "/onboard_batch":
+                try:
+                    mapping = body["ring_for_slot"]
+                    payload = protocol.pack_onboard_batch(mapping)
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._json({"ok": False, "error": "需要ring_for_slot:[环号1,环号2,环号3]，按槽1/2/3排列：%s" % exc}, 400)
+                    return
+                # 先看ACK；只有被受理(ACK=1)才清旧进度。被拒/串口不可用时保留上一批证据，
+                # 由桥在"新批首个进度事件"到达时再清（防ACK丢失后误读旧槽位）。
+                written, acked, status = bridge.send("ONBOARD_BATCH(%s)" % mapping, payload)
+                if status == 1:
+                    with bridge._lock:
+                        bridge.batch_progress = []
+                        bridge.action_result = None
+                        bridge._batch_pending = False
+                self._reply_cmd("onboard_batch", written, acked, status,
+                                {"ring_for_slot": mapping, "note": "仅已受理，查/status.batch_progress及action_result"},
+                                "ESP32拒绝三槽任务（参数/正忙/未校准）")
                 return
 
             if self.path.startswith("/manip"):
@@ -476,6 +535,23 @@ def make_server(bridge, panel, flash=None):
                 written, acked, status = bridge.send("IMU_VIB(%dms)" % ms, payload)
                 self._reply_cmd("imu_vib", written, acked, status, {"ms": ms},
                                 "ESP32 拒绝（旧固件不支持 0x14？）")
+                return
+
+            if self.path.startswith("/arm_release"):
+                # 0x37 ARM_RELEASE：维护态失能/恢复。用途是让人手直接搬动机构，
+                # 故意不受 nav/manip 互锁限制（与 0x02 STOP 同级的出口）。
+                try:
+                    state = int(body.get("state", 1))
+                    payload = protocol.pack_arm_release(state)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"state":0|1}（1=失能 0=恢复）：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_RELEASE(%d)" % state, payload)
+                self._reply_cmd("arm_release", written, acked, status, {"state": state},
+                                "ESP32 拒绝（旧固件不支持 0x37？）")
                 return
 
             if self.path.startswith("/arm_pos"):

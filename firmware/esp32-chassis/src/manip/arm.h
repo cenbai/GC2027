@@ -97,6 +97,12 @@ bool arm_rot_busy(void);
 float arm_rot_command_deg(void);
 float arm_rot_quantized_deg(float deg);
 
+// ── 维护态失能/恢复（人工摆位用）────────────────────────────────────
+// 语义：两轴 ZDT 由 CAN 广播失能（0 地址 = 全部节点，含四轮）；四路舵机脉宽归 0。
+// 失能期间位置与零点全部不可信 ⇒ 恢复后必须重新 arm_calibrate() 才能再动臂。
+bool arm_release(bool released);
+bool arm_is_released(void);
+
 // ── ② 唯一的运动入口：四个语义动作，单位 mm ─────────────────────────
 // 底层自己完成：mm→编码器计数（ARM_*_COUNTS_PER_MM）、软限位预判（越限
 // 【拒绝】并打印，不钳位）、限速（min(ARM_MOVE_RPM, 按 ARM_SERVO_VMAX_MM_S
@@ -204,8 +210,13 @@ bool arm_servo_velocity(arm_axis_t axis, float mm_s);
 void arm_servo_release(arm_axis_t axis);
 bool arm_servo_velocity_active(arm_axis_t axis);
 
-// 启动（非阻塞）。false ＝当场拒绝（未校准/离线/轴忙/已在运行）。
-bool arm_vis_start(void);
+// 启动（非阻塞）。false ＝当场拒绝（未校准/离线/轴忙/已在运行/目标角越界）。
+// psi_target_deg：本次对中的**目标转臂命令角**（度）。连续扫描要“对中我刚看见的那一个环”，
+//   必须能在启动时指定目标角，否则固件每次都先拉回示教角（会抓错环）。
+//   传 ARM_VIS_PSI_USE_TARGET（-1）＝用宏 ARM_VIS_PSI_TARGET_DEG（原行为）。
+//   高侧预置角 = 目标角 + (ARM_VIS_PSI_PRESET_DEG − ARM_VIS_PSI_TARGET_DEG)（那 3° 同向偏置）。
+#define ARM_VIS_PSI_USE_TARGET (-1.0f)
+bool arm_vis_start(float psi_target_deg);
 // 中止：停轴 + 相机回 STANDBY + 置 FAIL(ABORTED)。未运行时无副作用。
 void arm_vis_abort(void);
 // 由 arm_tick() 调用（50Hz 节流在内部）。

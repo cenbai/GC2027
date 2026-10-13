@@ -69,7 +69,10 @@ class Bridge:
         self.arm_pos = None      # 臂轴回读（固件 0x28：位移 mm + 编码器计数）；None=尚未查询过
         self.arm_calib = None    # 完整校准结果（固件 0x30；/arm_calibrate 后即得）
         self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
+        self.arm_scan = None     # 连续扫描状态（固件 0x39；0x38 启动/读状态即得）
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
+        self.batch_progress = []  # 本次0x33已完成的槽/环事件（仅指令序列完成）
+        self._batch_pending = False  # 写出0x33后先等ACK/事件，不丢弃旧证据
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -293,6 +296,15 @@ class Bridge:
                 self.arm_calib = dict(r); self.arm_calib["at"] = now
             elif r["kind"] == "arm_vis":
                 self.arm_vis = dict(r); self.arm_vis["at"] = now
+            elif r["kind"] == "arm_scan":
+                self.arm_scan = dict(r); self.arm_scan["at"] = now
+            elif r["kind"] == "batch_progress":
+                # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
+                if self._batch_pending:
+                    self._batch_pending = False
+                    self.batch_progress = []
+                    self.action_result = None
+                self.batch_progress.append({"slot": r["slot"], "ring": r["ring"], "at": now})
             elif r["kind"] == "action_result":
                 # 原子动作结果（0x29）：action=MANIP_ACTION 段，result 见固件
                 # manip_result_t（0=OK 1=TIMEOUT 2=ARM_ERR 3=BAD_PARAM 4=INTERNAL）。
@@ -360,7 +372,10 @@ class Bridge:
                 self.arm_pos = None                 # 复位后臂位置跟踪作废（电机坐标保持性见标定项 B08）
                 self.arm_calib = None               # 复位后零点失效（X42S 无掉电记录）⇒ 校准结果作废
                 self.arm_vis = None                 # 复位后状态机回 IDLE
+                self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
+                self.batch_progress = []
+                self._batch_pending = False
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -379,6 +394,10 @@ class Bridge:
         """写命令并等 ACK。返回 (written, acked, status)；status 1=执行 0=拒绝。"""
         timeout = params.CMD_TIMEOUT_S if timeout is None else timeout
         is_stop = len(payload) >= 2 and payload[1] == protocol.CMD_STOP
+        is_batch = len(payload) >= 2 and payload[1] == protocol.CMD_ONBOARD_BATCH
+        if is_batch:
+            with self._lock:
+                self._batch_pending = True
         if is_stop:
             with self._lock:
                 self._sequence_epoch += 1
@@ -475,6 +494,7 @@ class Bridge:
             arm_calib = dict(self.arm_calib) if self.arm_calib else None
             arm_vis = dict(self.arm_vis) if self.arm_vis else None
             action_result = dict(self.action_result) if self.action_result else None
+            batch_progress = [dict(v) for v in self.batch_progress]
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -497,7 +517,9 @@ class Bridge:
         snap["arm_pos"] = arm_pos      # 臂轴回读（/arm_pos 或 /status 即得）
         snap["arm_calib"] = arm_calib  # 完整校准结果（/arm_calibrate）
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
+        snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
+        snap["batch_progress"] = batch_progress
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

@@ -35,13 +35,16 @@ static servo_chan_t s_ch[SERVO_COUNT] = {
     { SERVO_PIN_MAST,       1, "MAST",
       SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_TRAY,       2, "TRAY",
-      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
+      TRAY_MIN_US, TRAY_MAX_US, TRAY_MIN_DEG, TRAY_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_GRIPPER,    3, "GRIP",
       // 夹爪独立量程（180°）：与转臂 270° 不同路，不能共用 SERVO_MIN/MAX_*
       GRIPPER_MIN_US, GRIPPER_MAX_US, GRIPPER_MIN_DEG, GRIPPER_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
 };
 
 // 各路是否允许上电驱动（见 config/manip.h 的按路开关说明：转臂默认关）
+// 维护态：LEDC 全 0（松轴）+ 命令锁。见 servo.h 说明。
+static bool s_released = false;
+
 static const bool s_boot_en[SERVO_COUNT] = {
     SERVO_BOOT_EN_ARM_ROT, SERVO_BOOT_EN_MAST,
     SERVO_BOOT_EN_TRAY, SERVO_BOOT_EN_GRIPPER,
@@ -107,7 +110,31 @@ bool servo_init(void) {
     return true;
 }
 
+bool servo_release(bool released) {
+    if (released) {
+        for (int i = 0; i < SERVO_COUNT; i++) ledcWrite(s_ch[i].ch, 0);
+        s_released = true;
+        Serial.println("[S] 维护态：四路舵机失能（脉宽=0，松轴）；恢复用 servo_release(false)");
+        return true;
+    }
+    s_released = false;
+    for (int i = 0; i < SERVO_COUNT; i++) {
+        // 只恢复"曾出过命令"的路：从未命令过的路（如上电不驱动的转臂）
+        // 若在这里被写默认角，就是一次无人预期的直写跳变（历史上撞毁过夹爪）。
+        if (!s_ch[i].active) {
+            Serial.printf("[S] %s 直接恢复为松轴（从未出过命令，不写默认角）\n", s_ch[i].name);
+            continue;
+        }
+        write_deg(&s_ch[i], s_ch[i].tgt_deg);
+        Serial.printf("[S] %s 恢复 -> %.1f°\n", s_ch[i].name, s_ch[i].tgt_deg);
+    }
+    return true;
+}
+
+bool servo_is_released(void) { return s_released; }
+
 bool servo_set_deg(servo_id_t id, float deg) {
+    if (s_released) return false;   // 维护态：拒绝任何角度命令（不静默放行）
     if (id < 0 || id >= SERVO_COUNT) return false;
     servo_chan_t *c = &s_ch[id];
     // 【拒绝而非静默钳位】量程的权威在本函数（各路 *_MIN/MAX_DEG）。
@@ -133,6 +160,7 @@ bool servo_set_deg(servo_id_t id, float deg) {
 }
 
 bool servo_set_us(servo_id_t id, uint16_t us) {
+    if (s_released) return false;   // 维护态：拒绝脉宽直控
     if (id < 0 || id >= SERVO_COUNT) return false;
     servo_chan_t *c = &s_ch[id];
     // 按路护栏（不写死全局宏）：各舵机真实脉宽范围可能不同，标定时需逐路放宽。

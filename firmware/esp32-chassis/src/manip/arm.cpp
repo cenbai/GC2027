@@ -18,6 +18,9 @@
 
 #include "chassis_config.h"   // config/manip.h 经统一入口引入
 #include "devices/servo/servo.h"  // 完整校准第 ② 步：转臂舵机回 ARM_CAL_ROT_DEG
+#include "mecanum.h"               // 维护态恢复：重新使能四轮（广播失能会一起关掉）
+#include "manip/arm_scan.h"        // 连续扫描状态机：arm_tick 里推进（发现器，不碰对中）
+#include "manip/arm_scan.h"        // 连续扫描状态机：arm_tick 里推进（发现器，不碰对中）
 
 // ── 软接触回零的内部参数/结果（**不对外**：标定通道已收敛进 arm_calibrate）──
 // 速度模式现已是臂端两轴的**唯一运动方式**（见下方「速度模式闭环」一节）。
@@ -45,6 +48,9 @@ typedef struct {
 } arm_soft_home_result_t;
 
 static bool s_calibrated = false;   // arm_calibrate() 成功后置位（本次上电可信）
+// 维护态失能标志（0x37）：置位期间拒绝一切运动/校准命令，人工可自由搬动机构。
+// 定义在文件前部：arm_calibrate 与 arm_rot_set_deg/arm_move_mm 三处都要读它。
+static bool s_released = false;
 
 // 校准完成回调（0x30 上报）：0x25 手动校准与上电自动校准**都要**上报，
 // 否则上位机看不到臂的校准状态（桥 arm_calib 恒 None）。声明放文件头是因为
@@ -842,6 +848,7 @@ void arm_handle_zdt_event(const zdt_event_t *event) {
 
 void arm_tick(void) {
     arm_vis_tick();    // 视觉伺服对中状态机（内部自带 50Hz 节流，非运行态立即返回）
+    arm_scan_tick();   // 连续扫描状态机（发现器；内部同样自带节流，非运行态立即返回）
     arm_servo_tick();  // 臂两轴速度闭环（20ms；只在有轴运动时干活）
     static uint32_t last_poll_ms = 0;
     static uint32_t last_hb_ms = 0;
@@ -913,6 +920,10 @@ void arm_tick(void) {
 // ① 完整校准（唯一校准入口）：升降回零 → 转臂舵机回 0 → 伸缩回零 → 两轴编码器归零。
 //    完成后两轴停在各自零点，不回待机位。
 bool arm_calibrate(arm_calib_result_t *out) {
+    if (s_released) {
+        Serial.println("[A!] 校准被拒：维护态失能中（先 arm_release(false)）");
+        return false;
+    }
     arm_calib_result_t res = {};
     const uint32_t t0 = millis();
 
@@ -1005,7 +1016,38 @@ bool arm_rot_busy(void) { return servo_busy(SERVO_ARM_ROTATE); }
 float arm_rot_command_deg(void) { return servo_get_deg(SERVO_ARM_ROTATE); }
 float arm_rot_quantized_deg(float deg) { return servo_quantized_deg(SERVO_ARM_ROTATE,deg); }
 
+// ── 维护态失能/恢复（人工摆位；2026-10-13 用户要求）──────────────────
+// 失能用 CAN 广播（地址 0 = 所有节点）发 0xF3 0xAB 0x00：本车 5/6 两轴与四轮一起松轴。
+// 为什么必须真失能：ZDT 使能状态下即使停转也锁轴，人工扳不动；且固件 500ms 心跳
+// 会持续喂狗。失能期间任何 arm_move/舵机命令一律拒绝（否则给出"命令被接受但机构
+// 被人手按住"的假象）。恢复时把四轮重新使能；臂两轴是否使能取决于用户是否接着
+// 走 arm_calibrate()（校准自身会发现场并重建零点），故这里不擅自使能两轴。
+bool arm_is_released(void) { return s_released; }
+
+bool arm_release(bool released) {
+    if (released) {
+        arm_stop_all();
+        const uint8_t off[] = { 0xAB, 0x00, 0x00 };   // CAN ID 0 = 广播
+        const bool can_ok = zdt_send_command(0, 0xF3, off, sizeof(off));
+        const bool sv_ok = servo_release(true);
+        s_released = can_ok && sv_ok;
+        Serial.printf("[A] 维护态失能：ZDT 广播松轴=%s，舵机松轴=%s（人工可自由摆位）\n",
+                      can_ok ? "ok" : "FAIL", sv_ok ? "ok" : "FAIL");
+        return s_released;
+    }
+    s_released = false;
+    const bool wheels = mecanum_enable();              // 广播失能连带关了四轮，这里补回
+    servo_release(false);
+    Serial.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需 arm_calibrate() 才可信\n",
+                  wheels ? "ok" : "FAIL");
+    return wheels;
+}
+
 bool arm_rot_set_deg(float deg) {
+    if (s_released) {
+        Serial.println("[A!] 转臂命令被拒：维护态失能中（先 arm_release(false) + arm_calibrate）");
+        return false;
+    }
     if (!s_calibrated) {
         Serial.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是 0x25 校准的回0");
         return false;
@@ -1025,6 +1067,10 @@ const char *arm_move_dir_name(arm_move_dir_t dir) {
 }
 
 bool arm_move_mm(arm_move_dir_t dir, uint16_t mm) {
+    if (s_released) {
+        Serial.println("[A!] 臂运动被拒：维护态失能中（先 arm_release(false) + arm_calibrate）");
+        return false;
+    }
     if (dir > ARM_MOVE_IN) return false;
     if (mm == 0) return true;                      // 空动作：不报错
     const arm_axis_t axis = (dir <= ARM_MOVE_DOWN) ? ARM_AXIS_LIFT : ARM_AXIS_EXTEND;

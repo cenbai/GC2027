@@ -60,6 +60,15 @@ bool servo_state_known(void);
 // 指定路是否已确定（激活且不忙）。id 越界返回 false。
 bool servo_known(servo_id_t id);
 
+// ── 维护态：整组舵机失能/恢复（2026-10-13 新增）──────────────────────
+// servo_release(true)：四路脉宽全写 0（松轴），并锁住后续任何命令——人工可自由扳动
+//   机构；servo_set_deg / servo_set_us 与 arm_rot_set_deg 一律被拒。
+// servo_release(false)：解锁，并把"曾出过命令"的路恢复到失能前的最后目标角。
+//   ⚠ 从未出过命令的路保持松轴（不含转臂）；动机构前必须先 arm_calibrate()。
+// 用途：台架手动摆位，省去逐轴发运动命令的时间。松轴期间位置不可信。
+bool servo_release(bool released);
+bool servo_is_released(void);
+
 #ifdef __cplusplus
 }
 #endif

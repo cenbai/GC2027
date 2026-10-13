@@ -281,7 +281,7 @@ static void issue_step(const manip_step_t *st) {
     }
     case MANIP_STEP_VIS_CENTER:
         // 对中由 arm 模块的视觉状态机跑，本模块只启动 + 轮询状态。
-        if (!arm_vis_start()) {
+        if (!arm_vis_start(ARM_VIS_PSI_USE_TARGET)) {
             s_step_fail = MANIP_RES_ARM_ERR;
             Serial.println("[P!] PICK_ONBOARD 第 1 步：视觉对中启动被拒（未校准/离线/轴忙）");
         }

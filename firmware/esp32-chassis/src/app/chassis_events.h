@@ -20,6 +20,8 @@ void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
 // action/result 语义见 manip/manip.h（manip_action_t / manip_result_t）。
 // 由 main 注册为 manip 结果回调（manip_set_result_cb）。
 void app_send_action_result(uint8_t action, uint8_t result);
+// 0x32 三槽连续任务单件进度 [slot][ring]，仅代表放料步表走完。
+void app_send_batch_progress(uint8_t slot, uint8_t ring);
 
 // 陀螺标度回读帧 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）。
 // 每次改完标度 / 每次 BOOT / 周期 5s 补发（开机帧常丢，见 main loop 注释）。

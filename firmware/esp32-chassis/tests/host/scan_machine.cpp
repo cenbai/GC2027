@@ -1,0 +1,66 @@
+#include <cassert>
+#include <cstring>
+#include <cmath>
+#include "../../src/manip/arm_scan_observe.cpp"
+#include "../../src/manip/arm_scan.cpp"
+FakeSerial Serial;
+static uint32_t clock_ms=1000;
+uint32_t millis(){return clock_ms;}
+static bool calibrated=true,present=true,rot_busy=false,axis_fail[2]={false,false};
+static float cmd_deg=150.0f;
+static int set_calls=0;
+static bool set_reject=false;
+bool arm_is_calibrated(){return calibrated;}
+bool arm_is_present(){return present;}
+bool arm_is_busy(){return false;}
+bool arm_rot_busy(){return rot_busy;}
+float arm_rot_command_deg(){return cmd_deg;}
+bool arm_rot_set_deg(float d){if(set_reject)return false;cmd_deg=d;++set_calls;return true;}
+bool arm_axis_failed(arm_axis_t a){return axis_fail[a];}
+int32_t arm_get_pos(arm_axis_t){return 0;}
+// 相机：无帧（扫描的去重/判据在 scan_observe 回归里覆盖）
+static arm_cam_item_t items[ARM_CAM_MAX_ITEMS];static uint8_t nitems=0;
+bool arm_cam_pop(arm_cam_item_t*o,uint8_t*n,uint32_t*a,uint32_t*id){o[0]=items[0];*n=nitems;*a=10;*id=++clock_ms;return nitems>0;}
+bool arm_cam_set_capture_mode(uint8_t){return true;}
+void arm_cam_clear_queue(){}
+static void reset_all(){memset(&sc,0,sizeof(sc));arm_scan_multi_reset(&s_multi);clock_ms+=1000;calibrated=present=true;rot_busy=false;axis_fail[0]=axis_fail[1]=false;cmd_deg=150;set_calls=0;set_reject=false;nitems=0;}
+static void run(uint32_t ms){uint32_t end=clock_ms+ms;while(clock_ms<end){clock_ms+=20;arm_scan_tick();}}
+int main(){
+ // 区间/步长非法当场拒绝
+ reset_all();assert(!arm_scan_start(220,145,10,1));
+ reset_all();assert(!arm_scan_start(10,300,10,1));
+ reset_all();assert(!arm_scan_start(145,220,0,1));
+ reset_all();assert(!arm_scan_start(145,220,10,0));
+ // 未校准拒绝
+ reset_all();calibrated=false;assert(!arm_scan_start(145,220,10,1));
+ // 正常单向递增：**先真正转到入口角**，再走一步等停稳再下一步，且从不越出区间
+ reset_all();assert(arm_scan_start(145,220,10,1));
+ assert(cmd_deg>=144.95f && cmd_deg<=145.05f);  // 入口角被真实下发，不是账面值
+ run(4000);
+ assert(arm_scan_active()==false);              // 到边界必须自己停
+ assert(arm_scan_status()->state==ARM_SCAN_DONE || arm_scan_status()->reason!=0);
+ assert(cmd_deg<=220.0f+0.05f);
+ assert(set_calls==8);                          // 1 步入区 + 145→215 共 7 步
+ // 递减方向同样不越界，入口角=区间上端
+ reset_all();cmd_deg=150;assert(arm_scan_start(145,220,10,-1));
+ assert(cmd_deg>=219.95f && cmd_deg<=220.05f);
+ run(4000);
+ assert(cmd_deg>=145.0f-0.05f && cmd_deg<=220.05f);
+ // 起点在区间外：先把臂转回区间内（入口角），绝不从区间外起转
+ reset_all();cmd_deg=100;assert(arm_scan_start(145,220,10,1));
+ assert(cmd_deg>=144.95f && cmd_deg<=145.05f);
+ assert(arm_scan_status()->psi_cmd>=145.0f-0.05f);
+ // 转臂命令被拒 ⇒ 保护性停车（不是静默继续）
+ reset_all();assert(arm_scan_start(145,220,10,1));set_reject=true;run(400);
+ assert(!arm_scan_active() && arm_scan_status()->state==ARM_SCAN_FAIL);
+ // 轴故障 ⇒ 立即停并如实上报
+ reset_all();assert(arm_scan_start(145,220,10,1));run(100);axis_fail[0]=true;run(100);
+ assert(!arm_scan_active() && arm_scan_status()->reason==ARM_SCAN_R_MOVE_FAIL);
+ // 离线 ⇒ 同上
+ reset_all();assert(arm_scan_start(145,220,10,1));run(100);present=false;run(100);
+ assert(!arm_scan_active() && arm_scan_status()->reason==ARM_SCAN_R_OFFLINE);
+ // 中止可用
+ reset_all();assert(arm_scan_start(145,220,10,1));run(200);arm_scan_abort();
+ assert(!arm_scan_active());
+ return 0;
+}

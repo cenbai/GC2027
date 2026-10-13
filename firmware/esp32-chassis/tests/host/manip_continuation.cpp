@@ -17,7 +17,7 @@ bool arm_rot_set_deg(float){return true;}
 float arm_rot_command_deg(){return 175;}
 bool arm_axis_busy(arm_axis_t a){return axis_busy[a];}
 bool arm_axis_failed(arm_axis_t a){return axis_failed[a];}
-bool arm_vis_start(){++starts;visual.state=ARM_VIS_FINE;return true;}
+bool arm_vis_start(float){++starts;visual.state=ARM_VIS_FINE;return true;}
 const arm_vis_status_t* arm_vis_status(){return &visual;}
 void arm_vis_abort(){visual.state=ARM_VIS_FAIL;}
 void arm_stop_all(){++stops;}

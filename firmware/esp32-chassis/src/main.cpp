@@ -20,6 +20,7 @@
 #include "manip/tray.h"          // 物料盘槽位
 #include "manip/mast.h"          // 雷达收放
 #include "manip/manip.h"         // 取放序列状态机（0x20 原子动作 → 0x29 结果）
+#include "manip/arm_scan.h"      // 连续扫描状态机（0x38/0x39：发现器，不做 u/v 收敛）
 #include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
 
 // ── 通信与周期参数 ─────────────────────────────────────────
@@ -320,6 +321,19 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x37 ARM_RELEASE [state] —— 维护态失能/恢复（人工摆位用，2026-10-13）
+    //   state=1：ZDT 广播失能（#5/#6 + 四轮一起松轴）+ 四路舵机脉宽归 0 ⇒ 人手可自由搬动；
+    //   state=0：四轮重新使能 + 舵机回到失能前目标角（臂两轴仍需 0x25 校准才可信）。
+    //   payload = FE 37 state(1) = 4 字节。失能期间 0x26/0x21/0x25 一律被拒（见 arm.cpp 命令锁）。
+    //   ⚠ 不校验 exec_manip_allowed()：本命令是"让机构可被人搬动"的安全出口，
+    //     互锁/导航忙时也必须能失效（与 0x02 STOP 同级）。
+    case 0x37:
+        if (len == 3) {   // payload = FE 37 state ⇒ len（含 FE 与 cmd）= 3，同 0x27
+            const bool released = (d[2] != 0);
+            link_ack(arm_release(released) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
     case 0x27: // ARM_POS [axis] —— 只读回读（位移 mm×100 + 编码器计数 + 状态位）
         // 0x36 位置应答在事件层被静默（防打印风暴），故开一条查询命令回读臂侧跟踪值。
         // 应答必须是【13 字节 payload】（桥 split_reports_ex 只认 "AA 0D FE <cmd>" 的
@@ -351,16 +365,25 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     // 0x2E ARM_VISUAL_CENTER [sub] —— 视觉伺服对中（抓取前置动作；设计全文
     //   docs/机械臂视觉伺服对中设计.md）。非阻塞：启动后由 arm_tick 推进状态机，
     //   完成/失败状态通过 sub=2 的 0x31 帧回读（不主动上报，避免日志风暴）。
-    //     sub=0 启动（未校准/离线/轴忙/已在跑 ⇒ ACK=0）
+    //     sub=0 启动（未校准/离线/轴忙/已在跑 ⇒ ACK=0），用宏里的示教目标角
     //     sub=1 中止（停轴 + 相机回 STANDBY）
     //     sub=2 读状态 ⇒ 答 0x31
+    //     sub=3 带参启动：payload 追加 psi_target_cdeg_i16（目标转臂命令角，0.01°）。
+    //           连续扫描“发现→交接”用它：发现后按当前臂角把对中叫起来（见
+    //           docs/机械臂连续扫描设计.md）；交接轮会锁定首个可信框，防两环同帧改选。
     //   结果帧 0x31（13 字节 payload）：
     //     FE 31 [state][reason][n_rings][iters][u_err i16][v_err i16][w_px u16][ring_no]
     case 0x2E: {
-        if (len != 3) { link_ack(0); break; }
-        const uint8_t sub = d[2];
-        if (sub == 0) {
-            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_vis_start();
+        const uint8_t sub = (len >= 3) ? d[2] : 0xFF;
+        if (sub == 0 && len == 3) {
+            // 原行为：用宏里的示教目标角
+            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_vis_start(ARM_VIS_PSI_USE_TARGET);
+            link_ack(ok ? 1 : 0);
+        } else if (sub == 3 && len == 5) {
+            // 带参启动：psi_target_cdeg_i16 = 目标转臂命令角（0.01°）。连续扫描用（见
+            //   docs/机械臂连续扫描设计.md：扫描只负责“发现”，发现后按当前臂角交对中精定位）。
+            const int16_t cdeg = (int16_t)(((uint16_t)d[3] << 8) | (uint16_t)d[4]);
+            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_vis_start((float)cdeg / 100.0f);
             link_ack(ok ? 1 : 0);
         } else if (sub == 1) {
             arm_vis_abort();
@@ -378,6 +401,45 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             out[10] = (uint8_t)(v->w_px >> 8);
             out[11] = (uint8_t)(v->w_px & 0xFF);
             out[12] = v->ring_no;
+            link_tx_usb(out, sizeof out);
+            link_ack(1);
+        } else link_ack(0);
+        break;
+    }
+
+    // 0x38 ARM_SCAN [sub] / [sub=0][lo_cdeg i16][hi_cdeg i16][step_ddeg u16][dir i8][rsv]
+    //   连续扫描（发现器）：单向步进 + 逐帧记录剔除 + 近似共线等间距判据。
+    //   sub=0 启动  sub=1 中止  sub=2 读状态 ⇒ 0x39。只发现，不做任何 u/v 收敛。
+    case 0x38: {
+        const uint8_t sub = (len >= 3) ? d[2] : 0xFF;
+        if (sub == 0 && len == 11) {
+            const int16_t lo = (int16_t)(((uint16_t)d[3] << 8) | d[4]);
+            const int16_t hi = (int16_t)(((uint16_t)d[5] << 8) | d[6]);
+            const uint16_t st = (uint16_t)(((uint16_t)d[7] << 8) | d[8]);
+            const int8_t dir = (int8_t)d[9];
+            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
+                            arm_scan_start((float)lo / 100.0f, (float)hi / 100.0f,
+                                           (float)st / 10.0f, dir);
+            link_ack(ok ? 1 : 0);
+        } else if (sub == 1) {
+            arm_scan_abort(); link_ack(1);
+        } else if (sub == 2) {
+            // 桥的上报帧是**定长 15 字节**（payload = FE cmd + 11B）⇒ 只能塞 11 个数据字节。
+            // 取舍：state/reason/psi/steps/环数/几何残差/三环角 是最需要的；轴计数与耗时
+            // 在 /arm_pos 与日志里已有，不挤进这帧。
+            // payload 必须恰 13 字节（FE 39 + 11 数据），与桥 REPORT_LEN=15 对齐；
+            // 之前误发 15 字节 payload，桥解析不到（实机表现为 arm_scan 恒 null）。
+            const arm_scan_status_t *v = arm_scan_status();
+            uint8_t out[13];
+            out[0] = 0xFE; out[1] = 0x39;
+            out[2] = v->state; out[3] = v->reason;
+            out[4] = (uint8_t)lroundf(v->psi_cmd);
+            out[5] = v->steps; out[6] = v->rings_seen; out[7] = v->rings_ok;
+            out[8] = (uint8_t)lroundf(v->rel_dev * 100.0f);
+            out[9] = (uint8_t)lroundf(v->ring_psi[0]);
+            out[10] = (uint8_t)lroundf(v->ring_psi[1]);
+            out[11] = (uint8_t)lroundf(v->ring_psi[2]);
+            out[12] = (uint8_t)(v->elapsed_ms / 1000u);
             link_tx_usb(out, sizeof out);
             link_ack(1);
         } else link_ack(0);
