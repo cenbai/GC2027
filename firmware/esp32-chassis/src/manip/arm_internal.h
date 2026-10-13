@@ -44,4 +44,46 @@ extern volatile bool s_soft_home_abort;
 
 arm_axis_state_t *axis_of(zdt_addr_t addr);
 
+// ── 轴级速度闭环的共享状态（原 arm.cpp 文件级私有，因 arm_axis.cpp 使用而上提）──
+// 定义在 arm_axis.cpp；arm.cpp（事件路由/tick）与 arm_home.cpp 只读或调用。
+typedef struct {
+    bool     active;
+    int32_t  target;        // 目标位置（编码器计数）
+    uint16_t rpm_max;       // 本条运动的限速（rpm，已含安全上限）
+    uint32_t start_ms;
+    uint32_t progress_ms;   // 最近一次"位置有进展"
+    uint32_t pos_ms;        // 启动初值；反馈时钟使用原子s_feedback_ms
+    int32_t  pos_ref;       // 进展判定基准
+    int32_t  cmd_rpm;       // 最近下发的带符号转速
+    bool     vel_mode;      // 连续速度模式（视觉闭环专用）：没有目标位置
+    uint32_t cmd_vel_ms;    // 最近一次速度指令时刻（新鲜度看门狗）
+    float    cmd_mm_s;      // 最近一次速度指令（mm/s，带符号）
+    // 轨迹摘要（闭环结束打印，不用事后猜）
+    int32_t  pos_start;
+    int32_t  pos_lo;
+    int32_t  pos_hi;
+} arm_servo_t;
+
+extern arm_servo_t s_srv[ARM_AXIS_COUNT];
+extern std::atomic<uint32_t> s_feedback_ms[ARM_AXIS_COUNT];
+extern std::atomic<uint32_t> s_stop_ack[ARM_AXIS_COUNT];
+extern std::atomic<bool> s_motor_fault[ARM_AXIS_COUNT];
+
+struct ArmStopPending {
+    bool pending, enqueued;
+    uint32_t ack_before, last_tx_ms, last_log_ms;
+};
+extern ArmStopPending s_stop[ARM_AXIS_COUNT];
+
+// 位置回读事件 → 闭环新鲜度（arm_handle_zdt_event 调用）
+void servo_note_pos(arm_axis_state_t *st);
+// 中止一条速度闭环（arm_stop_axis 等调用）
+void servo_abort(int i);
+// 速度闭环入口（arm.cpp 的 arm_move/arm_jog/arm_servo_tick 调用）
+bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm);
+bool servo_send(arm_axis_state_t *st, int32_t signed_rpm);
+bool request_stop(int i);
+// 50Hz 速度闭环推进（arm_tick 调用）
+void arm_servo_tick(void);
+
 #endif

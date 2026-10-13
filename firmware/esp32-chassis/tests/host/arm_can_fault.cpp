@@ -3,6 +3,9 @@
 #include <cstring>
 #include <cstdio>
 #define ARM_CAL_AUTO_EN 0
+// 臂模块已按职责拆成三个实现文件；本测试直接编源码，故按固件同一组全部包含。
+#include "../../src/manip/arm_axis.cpp"
+#include "../../src/manip/arm_home.cpp"
 #include "../../src/manip/arm.cpp"
 FakeSerial Serial;
 uint32_t clock_ms=1000;
