@@ -23,6 +23,10 @@
 #ifndef ARM_SCAN_OBSERVE_FRAMES
 #define ARM_SCAN_OBSERVE_FRAMES 4      // 取帧窗**目标帧数**：够这么多帧就立刻走下一步
 #endif
+#ifndef ARM_SCAN_RADIUS_MARGIN_COUNTS
+// 自动半径：首个环对中收敛 d 之后，扫描半径 = d + 这个余量（用户口径 +10mm）。
+#define ARM_SCAN_RADIUS_MARGIN_COUNTS 5314
+#endif
 #ifndef ARM_SCAN_CENTER_MIN_SEP_DEG
 #define ARM_SCAN_CENTER_MIN_SEP_DEG 8.0f   // 方位角间隔小于它视为“同一个环”，不重复对中
 #endif
@@ -49,6 +53,8 @@ struct ScanCtx {
     float   centered_psi[3];
     int32_t centered_d[3];
     bool    returning;     // 对中完成 → 回扫描半径/扫描角 的过渡段
+    bool    prep;          // 自动半径模式的自启准备段（转入口角/下工作高度/到示教半径）
+    bool    auto_radius;   // d_scan<0：首个环对中后自动定扫描半径 = d + 余量
     float   center_bearing;// 本次交出去的方位角
     // 交过手（不论成败）的方位角：对完中回到同一扫描角时，同一个环的记录还在，
     // 不再交手一次 —— 否则“对不上→继续扫→又选中它”会无限循环。
@@ -109,7 +115,7 @@ static void finish(arm_scan_reason_t reason, uint32_t now) {
 // B=ψ−u/k 与 ψ 无关；垃圾框/被切变形的框过不了）+ 与入口种子角/已对中环角距足够。
 // 对中**没有时间失败门**，所以“可能不是环”的候选绝不能交出去 —— 这一关就是防线。
 static int pick_center(float *out_bearing) {
-    if (sc.d_scan <= 0 || sc.n_centered >= 3) return -1;
+    if (sc.d_scan == 0 || sc.n_centered >= 3) return -1;   // ==0 普通扫描；<0 自动半径
     for (uint8_t i = 0; i < s_multi.n_best; ++i) {
         arm_scan_candidate_t c;
         if (!arm_scan_best(&s_multi, i, &c)) continue;
@@ -178,9 +184,24 @@ bool arm_scan_start_center(float psi_lo, float psi_hi, float step_deg, int8_t di
     // 否则起点只是账面值（臂还在别处），实际扫过的区间与命令区间不一致 ——
     // 实测踩过：臂停在 210° 时启动 [140,220] 递增扫描，只会扫到 210→220。
     sc.psi = dir > 0 ? psi_lo : psi_hi;
-    sc.d_scan = (d_scan > 0) ? d_scan : 0;
+    // d_scan > 0 固定半径；== 0 普通扫描（不对中）；< 0 **自动半径**：先到示教半径起扫，
+    // 首个环就地保半径对中拿到它的 d，之后扫描半径 = d + ARM_SCAN_RADIUS_MARGIN_COUNTS。
+    sc.d_scan = d_scan;
     sc.seed_psi = seed_psi;
     sc.n_centered = 0; sc.n_rejected = 0; sc.n_tried = 0; sc.returning = false;
+    // 自动半径：一条命令从任意位姿自启 —— 先把臂摆到“看得见环”的已知好几何。
+    // 顺序必须是先转臂过 100° 再下降（互锁：ψ<100° 时升降拒绝下降）。
+    sc.prep = false;
+    sc.auto_radius = (d_scan < 0);
+    if (d_scan < 0) {
+        if (!arm_rot_set_deg(sc.psi)) { return false; }
+        if (!arm_move(ARM_AXIS_LIFT, ARM_LIFT_GROUND_CONTACT_COUNTS, ARM_MOVE_RPM)) return false;
+        if (!arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_PRESET_COUNTS, ARM_MOVE_RPM)) return false;
+        sc.prep = true;
+        Serial.printf("[AS] 自启准备：ψ=%.1f / z=%d / d=%d，之后自动选半径\n",
+                      (double)sc.psi, (int)ARM_LIFT_GROUND_CONTACT_COUNTS,
+                      (int)ARM_VIS_D_PRESET_COUNTS);
+    }
     sc.state = ARM_SCAN_SETTLE; sc.t0 = sc.t_state = millis(); sc.settled = false;
     arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
     arm_cam_clear_queue();
@@ -237,6 +258,17 @@ void arm_scan_tick(void) {
     }
     switch (sc.state) {
     case ARM_SCAN_STEP: {
+        // 自启准备段：等三轴都停稳才开始取帧（这几秒的帧与最终姿态无关）。
+        if (sc.prep) {
+            if (arm_axis_busy(ARM_AXIS_LIFT) || arm_axis_busy(ARM_AXIS_EXTEND) || arm_rot_busy()) break;
+            sc.prep = false;
+            arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+            arm_cam_clear_queue();
+            sc.state = ARM_SCAN_SETTLE; sc.settled = false; sc.obs_frames = 0;
+            sc.t_state = now;
+            publish(now);
+            break;
+        }
         // 判据成立即成功；但“一趟走完”模式下还要把没对过的环对完再收工。
         if (evaluate() == 3 && (sc.d_scan <= 0 || sc.n_centered >= 3)) {
             publish(now); finish(ARM_SCAN_R_OK, now); return;
@@ -295,9 +327,21 @@ void arm_scan_tick(void) {
             Serial.printf("[AS] 对中完成 #%u B=%.1f → ψ=%.1f d=%d\n",
                           (unsigned)sc.n_centered, (double)sc.center_bearing,
                           (double)cpsi, (int)cd);
+            // 自动半径 = **滚动**：每对中一个环就用它收敛出的 d 重定半径（+余量）。
+            // 代价为零（本来就要回半径续扫），但几何始终贴着“刚看见的环有多远”，
+            // 比一开始用第一个环定死更稳（实测定死会让 rel 从 ~0.1 劣化到 0.39）。
+            if (sc.auto_radius) {
+                sc.d_scan = cd + ARM_SCAN_RADIUS_MARGIN_COUNTS;
+                Serial.printf("[AS] 滚动扫描半径 = %d（对中 d=%d + %d）\n",
+                              (int)sc.d_scan, (int)cd, (int)ARM_SCAN_RADIUS_MARGIN_COUNTS);
+            }
             // 回扫描角 + 扫描半径，然后续扫（对中把 ψ 和 d 都带走了）。
             if (fabsf(sc.psi - cpsi) > 0.5f) arm_rot_set_deg(sc.psi);
             if (sc.d_scan > 0) arm_move(ARM_AXIS_EXTEND, sc.d_scan, ARM_MOVE_RPM);
+            // 自动半径模式：半径就在上面这个分支里由首个环的收敛 d 定出来，所以
+            // 走到这里 d_scan 必然 >0；回半径的命令不会落空。
+            // 自动半径还没定出来时（首个环可能在半径定出前就交过一次手？不会：
+            // 半径在本次 DONE 里就定了）此处 d_scan 必 >0。
             // ⛔ 对中 finish() 会把相机落回 STANDBY —— 不重新拉起周期流，剩下的半程
             //    扫描就是**瞎的**（实测：交接一次后 ψ190~220 一个环都记不到，
             //    seen 从 3 掉到 2、第三环永远不出现）。必须显示地拉回 PERIODIC。

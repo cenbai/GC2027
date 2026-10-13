@@ -63,7 +63,11 @@ bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir);
 
 // “一趟走完”：边扫边对中。扫到**方位角跨姿态一致**的环就地 arm_vis_start_at(B, d_scan)，
 // 收敛后锁存 (ψ,d) 并回扫描半径/扫描角续扫。
-//   d_scan   >0 时启用（对中与续扫都用这个伸出距离）；<=0 等价于 arm_scan_start()。
+//   d_scan   >0 固定半径；==0 等价 arm_scan_start()（普通扫描，不对中）；
+//            <0 **自动半径**（省掉人工入口对中）：命令从任意位姿自启 —— 先把臂摆到
+//               入口角/工作高度/示教半径，扫到首个“强观测或跨姿态一致”的环就地保半径
+//               对中，用它收敛出的 d 定扫描半径 = d + ARM_SCAN_RADIUS_MARGIN_COUNTS，
+//               之后的环都在该半径上对中。
 //   seed_psi 入口角已经对过的那个环的方位角（避免重复对中）；<0 表示没有。
 bool arm_scan_start_center(float psi_lo, float psi_hi, float step_deg, int8_t dir,
                            int32_t d_scan, float seed_psi);
