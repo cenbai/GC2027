@@ -108,4 +108,9 @@ bool arm_scan_best(const arm_scan_multi_t *multi, uint8_t idx, arm_scan_candidat
 uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
     uint8_t idx[3], float *rel_dev);
 
+// 臂系方位角 B = ψ − (cu−CX)/k（k = ARM_VIS_K_PSI·w/ARM_VIS_CAL_W_PX），即“这个环在
+// 转臂坐标系的哪个方向”。判据与日志**必须**共用本函数：曾各自算一套（日志留加号、
+// 判据改减号），日志显示的和判据实际用的不是同一个角度，排查被误导。
+float arm_scan_bearing_deg(const arm_scan_candidate_t &c);
+
 #endif

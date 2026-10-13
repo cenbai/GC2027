@@ -241,12 +241,23 @@ uint8_t arm_scan_confirmed_count(const arm_scan_multi_t *multi) {
 }
 
 // 臂系方位角：把像素环心按对中同一增益模型折算到“相对轴的角度”。
-// k_psi 随框尺度变（k = ARM_VIS_K_PSI·w/ARM_VIS_CAL_W_PX），所以用该次观测自己的 w。
-static float bearing_deg(const arm_scan_candidate_t &c) {
-    const float w = (float)(c.box.w_px ? c.box.w_px : (uint8_t)ARM_VIS_CAL_W_PX);
+// k_psi 随框尺度变（k = ARM_VIS_K_PSI·w/ARM_VIS_CAL_W_PX），所以用该次观测自己的尺度。
+// ⛔ 尺度取 **max(w,h)**：环是圆的，被切的那一维不是真实直径。取被切的小宽度会低估直径
+//    ⇒ k 被放大 ⇒ 方位角被系统性拉偏。实测（2026-10-13 ψ200）：框 129×255 贴左边（宽被切），
+//    用 w=129 得 k=4.06 ⇒ B=216.2；用 h=255 得 k=8.03 ⇒ B=208.2，而对中闭环实测该环在
+//    208.54° —— 用 max(w,h) 后三环间隔 33.8/34.7、rel 从 0.234 降到 0.026。
+// ⛔ 符号是 **减**：对中粗修对 u>0 是**减 ψ**（实测 u=62.9 → 步 −3.1°），即 u>0 ⇒
+//    环在比 ψ **小**的方位上，B = ψ − u/k。原来写成加号 ⇒ 方向敏感的三环判据被系统性破坏。
+//    实测（2026-10-13，ψ180 d=11040）：现场唯一检出 cu=189.5 ⇒ 加号得 θ=187.5，
+//    减号得 θ=172.55，而对中闭环实测该环在 172.95° —— 减号才对。
+// ⛔ 日志/判据**共用这一个函数**（曾各自算一套：日志留加号、判据已改减号，
+//    于是日志显示的和判据实际用的不是同一个角度，排查被误导）。
+float arm_scan_bearing_deg(const arm_scan_candidate_t &c) {
+    const uint16_t side = c.box.w_px > c.box.h_px ? c.box.w_px : c.box.h_px;
+    const float w = (float)(side ? side : (uint16_t)ARM_VIS_CAL_W_PX);
     const float k = ARM_VIS_K_PSI * w / ARM_VIS_CAL_W_PX;
     if (k < 1.0f) return c.psi_deg;
-    return c.psi_deg + (c.box.cu_px - ARM_VIS_CX_PX) / k;
+    return c.psi_deg - (c.box.cu_px - ARM_VIS_CX_PX) / k;
 }
 
 uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
@@ -258,7 +269,7 @@ uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
     float th[ARM_SCAN_MAX_TRACKS + ARM_SCAN_MAX_RETIRED];
     const uint8_t cap = (uint8_t)(ARM_SCAN_MAX_TRACKS + ARM_SCAN_MAX_RETIRED);
     const uint8_t m = (n > cap) ? cap : n;
-    for (uint8_t i = 0; i < m; ++i) th[i] = bearing_deg(cands[i]);
+    for (uint8_t i = 0; i < m; ++i) th[i] = arm_scan_bearing_deg(cands[i]);
     uint8_t best_i = 0, best_j = 0, best_k = 0; float best_rel = 1.0e9f; bool found = false;
     for (uint8_t i = 0; i < m; ++i) {
         for (uint8_t j = 0; j < m; ++j) {

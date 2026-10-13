@@ -116,7 +116,8 @@ int main() {
     //  · 前 6 个噪声转臂角相同(ψ=200) ⇒ 任何含两个噪声的三元组被“角度必须互异”挡掉；
     //  · 噪声方位角挪到 −80..−75（远离真三环 0/20/40）⇒ 一噪声+两真环也凑不出等间距。
     arm_scan_candidate_t many[9] = {};
-    auto put9=[&](int i,float psi,float theta){many[i].box.cu_px=ARM_VIS_CX_PX+ARM_VIS_K_PSI*(theta-psi);
+    // 方位角 B = ψ − u/k（对中粗修对 u>0 是减 ψ）⇒ 造 B=theta 的点要 cu = CX − k(θ−ψ)。
+    auto put9=[&](int i,float psi,float theta){many[i].box.cu_px=ARM_VIS_CX_PX-ARM_VIS_K_PSI*(theta-psi);
         many[i].box.cv_px=160; many[i].box.w_px=(uint8_t)ARM_VIS_CAL_W_PX; many[i].box.h_px=160;
         many[i].box.flags=ARM_CAM_IF_VALID; many[i].psi_deg=psi;};
     for(int i=0;i<6;++i) put9(i,200.0f,-80.0f+(float)i);  // 同角、远处噪声
@@ -125,10 +126,41 @@ int main() {
     assert(tri[1]==7 && ((tri[0]==6&&tri[2]==8)||(tri[0]==8&&tri[2]==6)));
     assert(rel<0.01f);
 
+    // ── 方位角符号：B = ψ − u/k（现场真值钉死）──
+    // 2026-10-13 ψ180 d=11040 现场唯一检出 cu=189.5 ⇒ 该环在对中闭环实测 172.95°；
+    // 加号得 187.5，三环间隔变成 47.7/22.2（rel 0.73，判据拒收），减号得 172.55。
+    // 三条用现场真实框构造：ψ140(128) / ψ180(189.5) / ψ210(127.5)，宽均 255。
+    {
+        arm_scan_candidate_t sg[3] = {};
+        auto puts=[&](int i,float psi,float cu){sg[i].box.cu_px=cu; sg[i].box.cv_px=160;
+            sg[i].box.w_px=255; sg[i].box.h_px=255;   // 现场框宽 255 ⇒ k=4.66·255/148=8.03
+            sg[i].box.flags=ARM_CAM_IF_VALID; sg[i].psi_deg=psi;};
+        puts(0,140.0f,128.0f); puts(1,180.0f,189.5f); puts(2,210.0f,127.5f);
+        float rel2=0;
+        assert(arm_scan_select_triplet(sg,3,tri,&rel2)==3 && rel2<0.25f);
+    }
+
+    // ── 尺度取 max(w,h)：被切的那一维不是真实直径 ──
+    // 2026-10-13 现场三条框：ψ140(132,130)255×255 / ψ180(182,232)255×173 / ψ200(64,172)129×255。
+    // 第三条贴左边、宽度被切：用 w=129 得 B=216.0（对中真值 208.54），用 h=255 得 B=208.2。
+    // 用 max(w,h) 后三条 = 139.7/173.5/208.2，间隔 33.8/34.7、rel≈0.026；
+    // 退回 w 则是 139.7/173.5/216.0、rel≈0.234 ⇒ 本回归用 rel<0.10 卡住。
+    {
+        arm_scan_candidate_t cl[3] = {};
+        auto putc=[&](int i,float psi,float cu,float cv,uint16_t w,uint16_t hh){
+            cl[i].box.cu_px=cu; cl[i].box.cv_px=cv; cl[i].box.w_px=(uint8_t)w; cl[i].box.h_px=(uint8_t)hh;
+            cl[i].box.flags=ARM_CAM_IF_VALID; cl[i].psi_deg=psi;};
+        putc(0,140.0f,132.0f,130.0f,255,255);
+        putc(1,180.0f,182.0f,232.0f,255,173);
+        putc(2,200.0f,64.0f,172.0f,129,255);
+        float rel3=0;
+        assert(arm_scan_select_triplet(cl,3,tri,&rel3)==3 && rel3<0.10f);
+    }
+
     // ── 同一视角里数出的三个斑不算“扫到三环” ──
     // 角度间隔完美，但三条记录来自同一个转臂角 ⇒ 返回 0（这不是扫描结果）。
     arm_scan_candidate_t same[3] = {};
-    auto put3=[&](int i,float theta){same[i].box.cu_px=ARM_VIS_CX_PX+ARM_VIS_K_PSI*theta;
+    auto put3=[&](int i,float theta){same[i].box.cu_px=ARM_VIS_CX_PX-ARM_VIS_K_PSI*theta;
         same[i].box.cv_px=160; same[i].box.w_px=(uint8_t)ARM_VIS_CAL_W_PX; same[i].box.h_px=160;
         same[i].box.flags=ARM_CAM_IF_VALID; same[i].psi_deg=140.0f;};
     put3(0,-20.0f); put3(1,0.0f); put3(2,20.0f);

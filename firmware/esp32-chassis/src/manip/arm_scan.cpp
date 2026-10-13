@@ -66,8 +66,7 @@ static uint8_t evaluate(void) {
     }
     // 记录可见化：判据没过时必须能看见“记录了什么”，否则只能猜（实机踩过）。
     for (uint8_t i = 0; i < nc; ++i) {
-        const float k = ARM_VIS_K_PSI * (float)cand[i].box.w_px / ARM_VIS_CAL_W_PX;
-        const float th = cand[i].psi_deg + (k > 0.0f ? (cand[i].box.cu_px - ARM_VIS_CX_PX) / k : 0.0f);
+        const float th = arm_scan_bearing_deg(cand[i]);   // 与判据同一实现，不另算一套
         Serial.printf("[AS] rec%u psi=%.0f box=(%.0f,%.0f) %ux%u theta=%.1f\n",
                       (unsigned)i, (double)cand[i].psi_deg, (double)cand[i].box.cu_px,
                       (double)cand[i].box.cv_px, (unsigned)cand[i].box.w_px,
