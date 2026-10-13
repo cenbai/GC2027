@@ -101,11 +101,8 @@ bool command_psi(float delta, bool visual, bool quick) {
     if (visual && s.iters < UINT8_MAX) ++s.iters; // 遥测计数饱和，不判失败
     return true;
 }
-bool single_large(void);
-bool centered(void);
-void record_landing(float mu);
-float gain_psi_use(void);
-float learned_gain_psi(void);
+// （原文件此处有 5 行前向声明 single_large/centered/record_landing/gain_psi_use/
+//   learned_gain_psi；拆分后统一由 arm_vis_internal.h 声明，删除以免两份声明漂移。）
 // busy仅模型估计；实际响应+逐帧合格稳定窗可提前完成最终观察，绝不以均值放行。
 bool psi_ready(uint32_t now) {
     if (!s.psi_pending) return !arm_rot_busy();
