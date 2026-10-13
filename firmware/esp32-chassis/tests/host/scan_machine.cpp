@@ -68,6 +68,15 @@ int main(){
  assert(records()==0);                          // 运动中：帧照喂跟踪(槽会确认)，但不许进**记录**
  rot_busy=false; run(600);
  assert(records()>0);                           // 停稳取帧窗内才记
+ // ── 按帧驱动：有帧就提前走下一步（减少空等），没帧才走满取帧窗上限 ──
+ auto run_until_done=[&](uint32_t cap){uint32_t t=clock_ms,end=clock_ms+cap;
+   while(clock_ms<end && arm_scan_active()){clock_ms+=20;arm_scan_tick();} return clock_ms-t;};
+ reset_all();nitems=1;items[0]={};items[0].flags=ARM_CAM_IF_VALID;
+ items[0].cu_px=130;items[0].cv_px=155;items[0].w_px=items[0].h_px=200;
+ assert(arm_scan_start(145,215,10,1));const uint32_t with_frames=run_until_done(9000);
+ reset_all();nitems=0;
+ assert(arm_scan_start(145,215,10,1));const uint32_t no_frames=run_until_done(9000);
+ assert(with_frames < no_frames);          // 有帧 ⇒ 提前退出取帧窗，总时长更短
  // 离线 ⇒ 同上
  reset_all();assert(arm_scan_start(145,220,10,1));run(100);present=false;run(100);
  assert(!arm_scan_active() && arm_scan_status()->reason==ARM_SCAN_R_OFFLINE);

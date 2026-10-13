@@ -15,7 +15,13 @@
 #define ARM_SCAN_TICK_MS 20
 #endif
 #ifndef ARM_SCAN_SETTLE_MS
-#define ARM_SCAN_SETTLE_MS 250     // 每步停稳取帧的时间（只影响取几帧，不是失败门）
+#define ARM_SCAN_SETTLE_MS 250     // 取帧窗**上限**（没帧可等时才走满；不是失败门）
+#endif
+#ifndef ARM_SCAN_MOTION_GUARD_MS
+#define ARM_SCAN_MOTION_GUARD_MS 120   // 转臂停稳后到开始取帧的最小间隔（采样参数）
+#endif
+#ifndef ARM_SCAN_OBSERVE_FRAMES
+#define ARM_SCAN_OBSERVE_FRAMES 4      // 取帧窗**目标帧数**：够这么多帧就立刻走下一步
 #endif
 
 struct ScanCtx {
@@ -28,6 +34,7 @@ struct ScanCtx {
     uint8_t abort_after;   // 0=无；>0 到下一步后中止（保护性停车用）
     bool fail_latched;
     bool settled;          // 当前 ψ 已真正停稳（运动/停稳窗结束），此后的帧才归属本 ψ
+    uint8_t obs_frames;    // 本姿态已在取帧窗内消费的帧数（够数就走，减少空等）
 };
 
 static ScanCtx sc;
@@ -144,6 +151,7 @@ void arm_scan_tick(void) {
         //    跟踪照喂（像素域连续），只是不给它标错角度。
         if (sc.state == ARM_SCAN_SETTLE && sc.settled) {
             arm_scan_record_sightings(&s_multi, sc.psi);
+            if (sc.obs_frames < 255) ++sc.obs_frames;
         }
     }
     switch (sc.state) {
@@ -155,7 +163,7 @@ void arm_scan_tick(void) {
         }
         if (!arm_rot_set_deg(next)) { finish(ARM_SCAN_R_MOVE_FAIL, now); return; }
         sc.psi = next; ++sc.steps;
-        sc.state = ARM_SCAN_SETTLE; sc.t_state = now; sc.settled = false;
+        sc.state = ARM_SCAN_SETTLE; sc.t_state = now; sc.settled = false; sc.obs_frames = 0;
         publish(now);
         break;
     }
@@ -164,11 +172,14 @@ void arm_scan_tick(void) {
         // （记满 ARM_SCAN_TRACK_CONFIRM 个新帧才确认一条跟踪）。两段都是采样参数，
         // 不是失败门 —— 超时照样往下走，只有真实故障才终止。
         if (!sc.settled) {
-            if (arm_rot_busy() || now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
-            sc.settled = true; sc.t_state = now;
+            if (arm_rot_busy() || now - sc.t_state < ARM_SCAN_MOTION_GUARD_MS) break;
+            sc.settled = true; sc.t_state = now; sc.obs_frames = 0;
             break;
         }
-        if (now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
+        // 按帧驱动：够 ARM_SCAN_OBSERVE_FRAMES 帧立刻走下一步；只有在没帧可消费时
+        // 才等到 ARM_SCAN_SETTLE_MS 上限（上限也只是采样参数，不是失败门）。
+        if (sc.obs_frames < ARM_SCAN_OBSERVE_FRAMES &&
+            now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
         sc.state = ARM_SCAN_STEP;
         publish(now);
         break;
