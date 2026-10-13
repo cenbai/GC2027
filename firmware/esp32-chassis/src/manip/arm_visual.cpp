@@ -12,6 +12,7 @@ struct VisualContext {
     uint16_t w_px, h_px, psi_cmds;
     float u, v, psi_deg;
     float psi_target_deg, psi_preset_deg;   // 本轮目标角/高侧预置角（运行期，可由 0x2E sub=3 指定）
+    int32_t d_preset;                       // 本轮预置的目标伸出距离；<=0 ⇒ 保持当前 d（交接“保半径”起对中）
     bool  handoff;                          // 本轮是“交接”启动（指定目标角）：首个可信框一次性锁定
     bool  handoff_full_locked;              // 交接轮是否已锁到过完整框（只升不降，避免被残框替换）
     int8_t psi_direction;
@@ -422,10 +423,15 @@ static void do_preset(uint32_t now) {
             (fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
         s.preset_swing = swing_big;
         if (swing_big && !arm_move(ARM_AXIS_LIFT, ARM_LIFT_STOW_PULSES, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
-        if (!arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_PRESET_COUNTS, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
+        // d_preset<=0 = 交接“保半径”：扫描刚在这个 d 上看见环，就地从当前 d 起对中，
+        // 不拉回示教 d。实测（2026-10-13）ψ210° 的环在示教 d=38072 下 ACQUIRE 环=0 锁不上，
+        // 而扫描是在 d=11641 发现它的 —— 半径不带过来，环就丢了。
+        if (s.d_preset > 0 &&
+            !arm_move(ARM_AXIS_EXTEND, s.d_preset, ARM_MOVE_RPM)) { finish(ARM_VIS_R_MOVE_FAIL); return; }
         s.command_ms = now; ++s.preset_step;
-        Serial.printf("[AV] 预置① %s ∥ d=%d\n", swing_big?"抬离 z=15000":"免抬离",
-                      (int)ARM_VIS_D_PRESET_COUNTS); break;
+        Serial.printf("[AV] 预置① %s ∥ d=%d%s\n", swing_big?"抬离 z=15000":"免抬离",
+                      (int)(s.d_preset > 0 ? s.d_preset : arm_get_pos(ARM_AXIS_EXTEND)),
+                      s.d_preset > 0 ? "" : "（保当前半径）"); break;
     }
     case 1: {
         // ② 只等**升降**抬离到位就摆转臂；伸缩继续在后面并行跑。
@@ -453,14 +459,15 @@ static void do_preset(uint32_t now) {
     default:
         if (arm_axis_busy(ARM_AXIS_LIFT) || arm_axis_busy(ARM_AXIS_EXTEND)) return;
         // 真正核对两个方向的残差，不因 busy=false 就跳过未到位预置。
-        const bool ext_out = abs(arm_get_pos(ARM_AXIS_EXTEND) - ARM_VIS_D_PRESET_COUNTS) > ARM_SERVO_DEAD_COUNTS;
+        const bool ext_out = s.d_preset > 0 &&
+            abs(arm_get_pos(ARM_AXIS_EXTEND) - s.d_preset) > ARM_SERVO_DEAD_COUNTS;
         const bool lift_out = abs(arm_get_pos(ARM_AXIS_LIFT) - ARM_LIFT_GROUND_CONTACT_COUNTS) > ARM_SERVO_DEAD_COUNTS;
         if (ext_out || lift_out) {
             if (s.preset_retries < UINT8_MAX) ++s.preset_retries; // 仅统计
             Serial.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
                           (long)arm_get_pos(ARM_AXIS_LIFT), (long)arm_get_pos(ARM_AXIS_EXTEND));
             if ((lift_out && !arm_move(ARM_AXIS_LIFT, ARM_LIFT_GROUND_CONTACT_COUNTS, ARM_MOVE_RPM)) ||
-                (ext_out && !arm_move(ARM_AXIS_EXTEND, ARM_VIS_D_PRESET_COUNTS, ARM_MOVE_RPM))) {
+                (ext_out && !arm_move(ARM_AXIS_EXTEND, s.d_preset, ARM_MOVE_RPM))) {
                 finish(ARM_VIS_R_MOVE_FAIL); return;
             }
             s.command_ms = now; return;
@@ -1036,6 +1043,10 @@ static void do_settle(uint32_t now) {
 }
 
 bool arm_vis_start(float psi_target_deg) {
+    return arm_vis_start_at(psi_target_deg, ARM_VIS_D_PRESET_COUNTS);
+}
+
+bool arm_vis_start_at(float psi_target_deg, int32_t d_counts) {
     if (arm_vis_active() || !arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
     // 目标角可运行期指定（连续扫描要对中“刚看见的那一个环”）。<0 ⇒ 用宏的示教角（原行为）。
     // 高侧预置角 = 目标角 + 同一份同向偏置，保持“减角逼近”这一与放置示教一致的到位方向。
@@ -1046,6 +1057,8 @@ bool arm_vis_start(float psi_target_deg) {
     if (preset < ARM_ROT_MIN_DEG || preset > ARM_ROT_MAX_DEG) return false;
     stop_velocity(); memset(&s, 0, sizeof(s));s_acq_count=0;
     s.psi_target_deg = target; s.psi_preset_deg = preset;
+    // d_counts<=0 ⇒ 保持当前伸出距离就地起对中（交接“保半径”）。见 do_preset 预置①。
+    s.d_preset = (d_counts > 0) ? d_counts : 0;
     s.handoff = (psi_target_deg >= 0.0f);   // 运行期指定目标角 = 交接启动
     s.handoff_full_locked = false;
     s.state = ARM_VIS_PRESET; s.t0 = s.t_state = s.command_ms = s.last_target_ms = millis();
@@ -1058,8 +1071,10 @@ bool arm_vis_start(float psi_target_deg) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();
     publish(s.t0);
-    Serial.printf("[AV] 启动（目标角 ψ%.1f°/预置 ψ%.1f°/d%d/z%d，精修带%.2fpx，无累计时间失败门）\n",
-                  (double)s.psi_target_deg,(double)s.psi_preset_deg,(int)ARM_VIS_D_PRESET_COUNTS,
+    Serial.printf("[AV] 启动（目标角 ψ%.1f°/预置 ψ%.1f°/d%d%s/z%d，精修带%.2fpx，无累计时间失败门）\n",
+                  (double)s.psi_target_deg,(double)s.psi_preset_deg,
+                  (int)(s.d_preset > 0 ? s.d_preset : arm_get_pos(ARM_AXIS_EXTEND)),
+                  s.d_preset > 0 ? "" : "（保半径）",
                   (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
     return true;
 }

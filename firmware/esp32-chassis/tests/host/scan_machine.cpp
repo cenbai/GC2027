@@ -36,7 +36,7 @@ int main(){
  // 正常单向递增：**先真正转到入口角**，再走一步等停稳再下一步，且从不越出区间
  reset_all();assert(arm_scan_start(145,220,10,1));
  assert(cmd_deg>=144.95f && cmd_deg<=145.05f);  // 入口角被真实下发，不是账面值
- run(4000);
+ run(6000);                                      // 每步 = 运动停稳窗 + 取帧窗，两段都是采样参数
  assert(arm_scan_active()==false);              // 到边界必须自己停
  assert(arm_scan_status()->state==ARM_SCAN_DONE || arm_scan_status()->reason!=0);
  assert(cmd_deg<=220.0f+0.05f);
@@ -44,18 +44,30 @@ int main(){
  // 递减方向同样不越界，入口角=区间上端
  reset_all();cmd_deg=150;assert(arm_scan_start(145,220,10,-1));
  assert(cmd_deg>=219.95f && cmd_deg<=220.05f);
- run(4000);
+ run(6000);
  assert(cmd_deg>=145.0f-0.05f && cmd_deg<=220.05f);
  // 起点在区间外：先把臂转回区间内（入口角），绝不从区间外起转
  reset_all();cmd_deg=100;assert(arm_scan_start(145,220,10,1));
  assert(cmd_deg>=144.95f && cmd_deg<=145.05f);
  assert(arm_scan_status()->psi_cmd>=145.0f-0.05f);
  // 转臂命令被拒 ⇒ 保护性停车（不是静默继续）
- reset_all();assert(arm_scan_start(145,220,10,1));set_reject=true;run(400);
+ reset_all();assert(arm_scan_start(145,220,10,1));set_reject=true;run(700);
  assert(!arm_scan_active() && arm_scan_status()->state==ARM_SCAN_FAIL);
  // 轴故障 ⇒ 立即停并如实上报
  reset_all();assert(arm_scan_start(145,220,10,1));run(100);axis_fail[0]=true;run(100);
  assert(!arm_scan_active() && arm_scan_status()->reason==ARM_SCAN_R_MOVE_FAIL);
+ // ── 帧归属：转臂还在走时的帧绝不能贴当前 ψ 记录 ──
+ // 实测同一个环被记成 θ=150.3 与 θ=140.0（差一个步长），rel 在 0.126/0.458 之间乱跳。
+ reset_all();
+ items[0]={}; items[0].flags=ARM_CAM_IF_VALID; items[0].cu_px=130; items[0].cv_px=155;
+ items[0].w_px=items[0].h_px=200; nitems=1;
+ assert(arm_scan_start(145,220,10,1));
+ auto records=[&](){int k=0;arm_scan_candidate_t c;
+   for(uint8_t i=0;i<s_multi.n_best;i++) if(arm_scan_best(&s_multi,i,&c)) ++k; return k;};
+ rot_busy=true;  run(600);
+ assert(records()==0);                          // 运动中：帧照喂跟踪(槽会确认)，但不许进**记录**
+ rot_busy=false; run(600);
+ assert(records()>0);                           // 停稳取帧窗内才记
  // 离线 ⇒ 同上
  reset_all();assert(arm_scan_start(145,220,10,1));run(100);present=false;run(100);
  assert(!arm_scan_active() && arm_scan_status()->reason==ARM_SCAN_R_OFFLINE);

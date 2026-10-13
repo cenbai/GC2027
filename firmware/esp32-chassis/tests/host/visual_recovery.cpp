@@ -261,6 +261,20 @@ int main() {
    frame_pair(half,ring(300,80,60,ARM_CAM_IF_VALID|ARM_CAM_IF_EDGE_RIGHT,90));tick(20);
  }
  assert(!s.have_target);
- puts("PASS: calibration/preset/stage order/multi-ring/zero-ring/new-frame hold/precision/no-retarget/stale/abort/rejection/settle-rescue/handoff-lone-clipped-ring");
+ // ── 交接带半径启动：扫描在某半径上看见环，对中必须在同半径起来 ──
+ // 实机（2026-10-13）ψ210° 的环在示教 d=38072 下 ACQUIRE 环=0 锁不上，
+ // 而扫描是在 d=11641 发现它的 —— 半径不带过来，环就丢了。
+ reset(); positions[ARM_AXIS_LIFT]=240000; positions[ARM_AXIS_EXTEND]=1000;
+ assert(arm_vis_start_at(210.0f,11641)); for(int i=0;i<10;i++) tick(50);
+ assert(positions[ARM_AXIS_EXTEND]==11641);          // 预置走到指定半径
+ // d<=0 = 保持当前半径：不许发伸缩命令，就地起对中。
+ reset(); positions[ARM_AXIS_LIFT]=240000; positions[ARM_AXIS_EXTEND]=7777;
+ assert(arm_vis_start_at(210.0f,0)); for(int i=0;i<10;i++) tick(50);
+ assert(positions[ARM_AXIS_EXTEND]==7777 && arm_vis_active());
+ // 原入口行为不变：不带半径 ⇒ 预置仍走示教 d。
+ reset(); positions[ARM_AXIS_LIFT]=240000; positions[ARM_AXIS_EXTEND]=1000;
+ assert(arm_vis_start(ARM_VIS_PSI_USE_TARGET)); for(int i=0;i<10;i++) tick(50);
+ assert(positions[ARM_AXIS_EXTEND]==(int32_t)ARM_VIS_D_PRESET_COUNTS);
+ puts("PASS: calibration/preset/stage order/multi-ring/zero-ring/new-frame hold/precision/no-retarget/stale/abort/rejection/settle-rescue/handoff-lone-clipped-ring/handoff-radius");
  return 0;
 }

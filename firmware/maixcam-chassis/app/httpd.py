@@ -455,16 +455,20 @@ def make_server(bridge, panel, flash=None):
                 try:
                     sub = int(body.get("sub", 2))
                     psi_deg = body.get("psi_deg")
+                    # d = 扫描发现该环时所在的伸出距离（编码器计数）。带了 d ⇒ sub=4，
+                    # 对中就在那个半径就地起来；只带角 ⇒ sub=3（预置会把 d 拉回示教值）。
+                    d_counts = body.get("d")
                     if psi_deg is not None and sub == 0:
-                        # 指定目标角启动（连续扫描用）：转发 sub=3 + 目标角（0.01°）
-                        sub = 3
+                        sub = 4 if d_counts is not None else 3
                     cdeg = None if psi_deg is None else int(round(float(psi_deg) * 100.0))
-                    payload = protocol.pack_arm_visual_center(sub, cdeg)
+                    payload = protocol.pack_arm_visual_center(sub, cdeg, d_counts)
                 except Exception as exc:
                     self._json({"ok": False,
                                 "error": 'bad body: {"sub":0|1|2}'
                                          '（0=启动 1=中止 2=读状态）'
-                                         '或 {"sub":0,"psi_deg":137.19}（指定目标角启动）：%s' % exc}, 400)
+                                         '或 {"sub":0,"psi_deg":137.19}（指定目标角启动）'
+                                         '或 {"sub":0,"psi_deg":137.19,"d":11641}'
+                                         '（指定目标角+伸出距离，d<=0 保持当前）：%s' % exc}, 400)
                     return
                 written, acked, status = bridge.send("ARM_VISUAL_CENTER(%d)" % sub, payload)
                 if not written:

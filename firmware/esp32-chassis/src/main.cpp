@@ -385,6 +385,17 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const int16_t cdeg = (int16_t)(((uint16_t)d[3] << 8) | (uint16_t)d[4]);
             const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_vis_start((float)cdeg / 100.0f);
             link_ack(ok ? 1 : 0);
+        } else if (sub == 4 && len == 9) {
+            // 带参启动（含半径）：psi_target_cdeg_i16 + d_counts_i32。
+            //   连续扫描“发现→交接分别对中”用它：扫描在某半径上看见环，对中必须
+            //   在同半径就地起来，否则环可能不在视野（实机 ψ210° 示教 d 下 ACQUIRE 环=0）。
+            //   d_counts <= 0 ⇒ 保持当前伸出距离。
+            const int16_t cdeg = (int16_t)(((uint16_t)d[3] << 8) | (uint16_t)d[4]);
+            const int32_t dcounts = (int32_t)(((uint32_t)d[5] << 24) | ((uint32_t)d[6] << 16) |
+                                              ((uint32_t)d[7] << 8) | (uint32_t)d[8]);
+            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
+                            arm_vis_start_at((float)cdeg / 100.0f, dcounts);
+            link_ack(ok ? 1 : 0);
         } else if (sub == 1) {
             arm_vis_abort();
             link_ack(1);

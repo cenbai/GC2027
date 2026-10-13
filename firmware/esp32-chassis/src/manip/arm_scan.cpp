@@ -27,6 +27,7 @@ struct ScanCtx {
     uint8_t steps;
     uint8_t abort_after;   // 0=无；>0 到下一步后中止（保护性停车用）
     bool fail_latched;
+    bool settled;          // 当前 ψ 已真正停稳（运动/停稳窗结束），此后的帧才归属本 ψ
 };
 
 static ScanCtx sc;
@@ -98,7 +99,7 @@ bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir) {
     // 否则起点只是账面值（臂还在别处），实际扫过的区间与命令区间不一致 ——
     // 实测踩过：臂停在 210° 时启动 [140,220] 递增扫描，只会扫到 210→220。
     sc.psi = dir > 0 ? psi_lo : psi_hi;
-    sc.state = ARM_SCAN_SETTLE; sc.t0 = sc.t_state = millis();
+    sc.state = ARM_SCAN_SETTLE; sc.t0 = sc.t_state = millis(); sc.settled = false;
     arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
     arm_cam_clear_queue();
     if (fabsf(arm_rot_command_deg() - sc.psi) > 0.5f && !arm_rot_set_deg(sc.psi)) {
@@ -138,7 +139,13 @@ void arm_scan_tick(void) {
     // 每拍取最新帧并喂给跟踪器（ESP32 侧只取最新帧，帧号会跳，跟踪器已容忍）。
     if (arm_cam_pop(s_items, &s_n, &s_age, &s_fid)) {
         arm_scan_multi_update(&s_multi, s_items, s_n, s_fid);
-        arm_scan_record_sightings(&s_multi, sc.psi);
+        // ⛔ 只在**停稳窗口内**记录：转臂还在走时帧还对应上一个姿态，把它贴上当前
+        //    （新命令）ψ 会让同一环算出两个方位角 —— 实测同一框被记成 θ=150.3 与
+        //    θ=140.0（差一个步长），rel 因此在 0.126 与 0.458 之间乱跳。
+        //    跟踪照喂（像素域连续），只是不给它标错角度。
+        if (sc.state == ARM_SCAN_SETTLE && sc.settled) {
+            arm_scan_record_sightings(&s_multi, sc.psi);
+        }
     }
     switch (sc.state) {
     case ARM_SCAN_STEP: {
@@ -149,12 +156,20 @@ void arm_scan_tick(void) {
         }
         if (!arm_rot_set_deg(next)) { finish(ARM_SCAN_R_MOVE_FAIL, now); return; }
         sc.psi = next; ++sc.steps;
-        sc.state = ARM_SCAN_SETTLE; sc.t_state = now;
+        sc.state = ARM_SCAN_SETTLE; sc.t_state = now; sc.settled = false;
         publish(now);
         break;
     }
     case ARM_SCAN_SETTLE: {
-        if (arm_rot_busy() || now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
+        // 两段式：第一段等“转臂停 + 稳定窗”（帧丢弃，不记录），第二段才是**取帧窗**
+        // （记满 ARM_SCAN_TRACK_CONFIRM 个新帧才确认一条跟踪）。两段都是采样参数，
+        // 不是失败门 —— 超时照样往下走，只有真实故障才终止。
+        if (!sc.settled) {
+            if (arm_rot_busy() || now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
+            sc.settled = true; sc.t_state = now;
+            break;
+        }
+        if (now - sc.t_state < ARM_SCAN_SETTLE_MS) break;
         sc.state = ARM_SCAN_STEP;
         publish(now);
         break;

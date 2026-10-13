@@ -217,6 +217,11 @@ bool arm_servo_velocity_active(arm_axis_t axis);
 //   高侧预置角 = 目标角 + (ARM_VIS_PSI_PRESET_DEG − ARM_VIS_PSI_TARGET_DEG)（那 3° 同向偏置）。
 #define ARM_VIS_PSI_USE_TARGET (-1.0f)
 bool arm_vis_start(float psi_target_deg);
+// 交接启动（含伸出距离）：对中“刚发现的那个环”时，扫描是在某个半径上看见它的，
+// 必须把那个半径一起带过来 —— 只带角、半径被拉回示教 d，环可能直接不在视野里。
+//   d_counts > 0 = 预置先走到该 d；d_counts <= 0 = **保持当前 d** 就地起对中。
+// 见 docs/机械臂连续扫描设计.md §七（实机 ψ210° 在示教 d 下 ACQUIRE 环=0）。
+bool arm_vis_start_at(float psi_target_deg, int32_t d_counts);
 // 中止：停轴 + 相机回 STANDBY + 置 FAIL(ABORTED)。未运行时无副作用。
 void arm_vis_abort(void);
 // 由 arm_tick() 调用（50Hz 节流在内部）。

@@ -216,7 +216,7 @@ def pack_arm_release(state):
     return struct.pack(">BBB", STREAM, CMD_ARM_RELEASE, state)
 
 
-def pack_arm_visual_center(sub, psi_target_cdeg=None):
+def pack_arm_visual_center(sub, psi_target_cdeg=None, d_counts=None):
     """0x2E ARM_VISUAL_CENTER [sub]：视觉伺服对中（抓取前置动作）。
 
     sub：0=启动（非阻塞，用固件宏里的示教目标角）1=中止 2=读状态（应答 0x31 RPT_ARM_VIS）
@@ -231,8 +231,16 @@ def pack_arm_visual_center(sub, psi_target_cdeg=None):
         if psi_target_cdeg is None:
             raise ValueError("sub=3 需要 psi_target_cdeg（目标转臂命令角，0.01°）")
         return struct.pack(">BBBh", STREAM, CMD_ARM_VISUAL_CENTER, 3, int(psi_target_cdeg))
+    if sub == 4:
+        # 带半径启动：psi_target_cdeg_i16 + d_counts_i32。扫描“发现→交接分别对中”用它：
+        # 环是在某个伸出距离上被看见的，对中必须在同半径就地起来（只带角会把 d 拉回示教值，
+        # 环可能不在视野）。d_counts <= 0 ⇒ 保持当前 d。
+        if psi_target_cdeg is None:
+            raise ValueError("sub=4 需要 psi_target_cdeg（目标转臂命令角，0.01°）")
+        return struct.pack(">BBBhi", STREAM, CMD_ARM_VISUAL_CENTER, 4,
+                           int(psi_target_cdeg), int(d_counts or 0))
     if sub not in (0, 1, 2):
-        raise ValueError("sub 只能是 0/1/2")
+        raise ValueError("sub 只能是 0/1/2/4")
     return struct.pack(">BBB", STREAM, CMD_ARM_VISUAL_CENTER, sub)
 
 
