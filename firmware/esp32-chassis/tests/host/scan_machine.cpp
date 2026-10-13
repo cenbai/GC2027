@@ -112,6 +112,21 @@ int main(){
  assert(!arm_scan_active());                        // 最终收工（边界也如实报）
  // 同一个环只交一次手：tried 表挡住重复（否则会无限循环）
  assert(vis_starts<=3);
+ // ── 强观测通道：只在一个姿态出现过的未裁切大框也必须能就地交接 ──
+ // 实测第三环常在扫描末段才以 255×255 满屏未裁切框出现一次 ⇒ 跨姿态一致性不成立，
+ // 只靠 bearing_ok 会把它挡在交接之外（实测 对中=2 而非 3）。
+ reset_all(); vis_st={}; vis_start_ok=true; vis_starts=0;
+ nitems=1; items[0]={}; items[0].flags=ARM_CAM_IF_VALID;
+ items[0].cv_px=155; items[0].w_px=items[0].h_px=200;      // 面积 40000 且不贴边 = 强观测
+ assert(arm_scan_start_center(145,215,10,1,12000,-1.0f));
+ bool handed=false; int guard2=0;
+ while(arm_scan_active() && ++guard2<2000){
+   // 框恒在画面正中 ⇒ B=ψ，跨姿态一致性**永远**不成立（唯一通道只剩“强观测”）。
+   items[0].cu_px = 129.65f;
+   clock_ms+=20; arm_scan_tick();
+   if(vis_st.state==ARM_VIS_COARSE){ handed=true; vis_st.state=ARM_VIS_DONE; vis_st.d_counts=9000; }
+ }
+ assert(handed);                                          // 强观测也能交接
  // 中止要一并停掉正在跑的对中
  reset_all(); vis_st={}; vis_starts=0;
  nitems=1; items[0]={}; items[0].flags=ARM_CAM_IF_VALID;

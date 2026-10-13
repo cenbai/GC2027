@@ -90,6 +90,20 @@ static void finish(arm_scan_reason_t reason, uint32_t now) {
         Serial.printf("[AS] 环%u ψ=%.1f d=%d\n", (unsigned)(i + 1),
                       (double)sc.centered_psi[i], (int)sc.centered_d[i]);
     }
+    // 诊断（一趟走完）：每个记录槽为什么没被交给对中 —— 否则只能猜。
+    for (uint8_t i = 0; i < s_multi.n_best; ++i) {
+        arm_scan_candidate_t c;
+        if (!arm_scan_best(&s_multi, i, &c)) { Serial.printf("[AS] 槽%u 无记录\n", (unsigned)i); continue; }
+        const float b = arm_scan_bearing_deg(c);
+        bool tried = false;
+        for (uint8_t k = 0; k < sc.n_tried; ++k)
+            if (fabsf(b - sc.tried_psi[k]) < ARM_SCAN_CENTER_MIN_SEP_DEG) tried = true;
+        Serial.printf("[AS] 槽%u B=%.1f %ux%u 一致=%u 强=%u 交过=%u ψrec=%.0f\n",
+                      (unsigned)i, (double)b, (unsigned)c.box.w_px, (unsigned)c.box.h_px,
+                      arm_scan_bearing_ok(&s_multi, i) ? 1u : 0u,
+                      arm_scan_strong_record(&s_multi, i) ? 1u : 0u, tried ? 1u : 0u,
+                      (double)c.psi_deg);
+    }
 }
 // 挑一个“值得就地交给对中”的环：已确认 + 已有记录 + **方位角跨姿态一致**（真环的
 // B=ψ−u/k 与 ψ 无关；垃圾框/被切变形的框过不了）+ 与入口种子角/已对中环角距足够。
@@ -99,7 +113,9 @@ static int pick_center(float *out_bearing) {
     for (uint8_t i = 0; i < s_multi.n_best; ++i) {
         arm_scan_candidate_t c;
         if (!arm_scan_best(&s_multi, i, &c)) continue;
-        if (!arm_scan_bearing_ok(&s_multi, i)) continue;
+        // 交出去的两个通道：跨姿态方位角一致（真环的 B 与 ψ 无关），或**强观测**
+        // （未裁切且面积大 —— 扫描末段才出现的满屏框属于这类）。
+        if (!arm_scan_bearing_ok(&s_multi, i) && !arm_scan_strong_record(&s_multi, i)) continue;
         if (c.box.w_px < ARM_VIS_ACQUIRE_MIN_PX || c.box.h_px < ARM_VIS_ACQUIRE_MIN_PX) continue;
         const float b = arm_scan_bearing_deg(c);
         if (sc.seed_psi >= 0.0f &&
@@ -282,6 +298,11 @@ void arm_scan_tick(void) {
             // 回扫描角 + 扫描半径，然后续扫（对中把 ψ 和 d 都带走了）。
             if (fabsf(sc.psi - cpsi) > 0.5f) arm_rot_set_deg(sc.psi);
             if (sc.d_scan > 0) arm_move(ARM_AXIS_EXTEND, sc.d_scan, ARM_MOVE_RPM);
+            // ⛔ 对中 finish() 会把相机落回 STANDBY —— 不重新拉起周期流，剩下的半程
+            //    扫描就是**瞎的**（实测：交接一次后 ψ190~220 一个环都记不到，
+            //    seen 从 3 掉到 2、第三环永远不出现）。必须显示地拉回 PERIODIC。
+            arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+            arm_cam_clear_queue();
             // ⛔ 必须离开 CENTER 状态：只置 returning 会每拍重复锁存同一结果
             //（实测 n_centered 被加到 3、且永远卡在 CENTER）。
             sc.state = ARM_SCAN_STEP;
@@ -295,6 +316,9 @@ void arm_scan_tick(void) {
             if (sc.n_rejected < 255) ++sc.n_rejected;
             Serial.printf("[AS] 就地对中未成 reason=%u B=%.1f ⇒ 不算环，继续扫\n",
                           vs ? (unsigned)vs->reason : 0u, (double)sc.center_bearing);
+            // 失败路径同样要拉回周期流（finish() 也会落 STANDBY）。
+            arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+            arm_cam_clear_queue();
             sc.state = ARM_SCAN_STEP; sc.t_state = now;
             publish(now);
             break;

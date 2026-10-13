@@ -165,6 +165,12 @@ void arm_scan_record_sightings(arm_scan_multi_t *multi, float psi_deg) {
     }
 }
 
+bool arm_scan_strong_record(const arm_scan_multi_t *m, uint8_t idx) {
+    if (!m || idx >= m->n_best || !m->best_used[idx]) return false;
+    if (m->best_clipped[idx]) return false;                       // 裁切框中心不可信
+    return (uint32_t)m->best_area[idx] >= (uint32_t)ARM_SCAN_STRONG_AREA;
+}
+
 bool arm_scan_bearing_ok(const arm_scan_multi_t *m, uint8_t idx) {
     if (!m || idx >= m->n_best) return false;
     for (uint8_t t = 0; t < m->n; ++t) {

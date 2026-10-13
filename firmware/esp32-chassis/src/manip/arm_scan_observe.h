@@ -111,6 +111,10 @@ bool arm_scan_best(const arm_scan_multi_t *multi, uint8_t idx, arm_scan_candidat
 // 两次算出的方位角差不超过容差才算同一个真环。
 #define ARM_SCAN_BEARING_BASE_DEG 4.0f
 #define ARM_SCAN_BEARING_TOL_DEG  4.0f
+// “强观测”：未裁切 + 面积够大 ⇒ 一定是个真环，允许直接就地对中。存在的理由：
+// 环常在扫描末段才以满屏未裁切框（如 255×255）出现，只在一个姿态上出现过 ⇒
+// 跨姿态一致性永远不成立，会把第三个环挡在交接之外（实测 对中=2 而非 3）。
+#define ARM_SCAN_STRONG_AREA 12000
 #define ARM_SCAN_MIN_SPACING_DEG 4.0f   // 单侧角距下限：低于它不构成“另一侧的环”
 
 // 成功返回 3，并把三个候选在原数组中的下标按 [左, 中, 右] 写入 idx（θ 升序）。
@@ -120,6 +124,8 @@ uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
 
 // 该记录槽对应的环是否已通过“跨姿态方位角一致”。idx 是 arm_scan_best 的槽号。
 bool arm_scan_bearing_ok(const arm_scan_multi_t *m, uint8_t idx);
+// 该记录槽是否是一条“强观测”（未裁切且面积够大）。见 ARM_SCAN_STRONG_AREA。
+bool arm_scan_strong_record(const arm_scan_multi_t *m, uint8_t idx);
 
 // 臂系方位角 B = ψ − (cu−CX)/k（k = ARM_VIS_K_PSI·w/ARM_VIS_CAL_W_PX），即“这个环在
 // 转臂坐标系的哪个方向”。判据与日志**必须**共用本函数：曾各自算一套（日志留加号、
