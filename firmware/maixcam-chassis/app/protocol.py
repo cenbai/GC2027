@@ -244,7 +244,8 @@ def pack_arm_visual_center(sub, psi_target_cdeg=None, d_counts=None):
     return struct.pack(">BBB", STREAM, CMD_ARM_VISUAL_CENTER, sub)
 
 
-def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direction=None):
+def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direction=None,
+                  d_counts=None, seed_psi_cdeg=None):
     """0x38 ARM_SCAN：连续扫描（发现器，只做“发现”，不做任何 u/v 收敛）。
 
     sub=0 启动：payload 追加 [psi_lo 0.01°][psi_hi 0.01°][step 0.1°][dir i8][rsv]。
@@ -264,6 +265,18 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
         return struct.pack(">BBBhhHbB", STREAM, CMD_ARM_SCAN, 0,
                            int(psi_lo_cdeg), int(psi_hi_cdeg),
                            int(step_ddeg), int(direction), 0)
+
+    if sub == 3:
+        # 一趟走完（边扫边对中）：payload 恰 16 字节
+        #   FE | CMD | 03 | lo_i16 | hi_i16 | step_u16 | dir_i8 | d_scan_i32 | seed_psi_i16
+        # d_scan = 入口角对中得到的伸出距离（扫描半径），<=0 等价普通扫描；
+        # seed_psi = 入口角已经对过的环的方位角（0.01°），避免重复对中；不传 = -1（无）。
+        if None in (psi_lo_cdeg, psi_hi_cdeg, step_ddeg, direction):
+            raise ValueError("sub=3 需要 psi_lo_cdeg/psi_hi_cdeg/step_ddeg/direction")
+        seed = -1 if seed_psi_cdeg is None else int(seed_psi_cdeg)
+        return struct.pack(">BBBhhHbih", STREAM, CMD_ARM_SCAN, 3,
+                           int(psi_lo_cdeg), int(psi_hi_cdeg),
+                           int(step_ddeg), int(direction), int(d_counts or 0), seed)
 
     if sub not in (1, 2):
         raise ValueError("sub 只能是 0/1/2")

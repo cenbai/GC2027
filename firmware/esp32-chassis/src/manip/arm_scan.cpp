@@ -23,6 +23,12 @@
 #ifndef ARM_SCAN_OBSERVE_FRAMES
 #define ARM_SCAN_OBSERVE_FRAMES 4      // 取帧窗**目标帧数**：够这么多帧就立刻走下一步
 #endif
+#ifndef ARM_SCAN_CENTER_MIN_SEP_DEG
+#define ARM_SCAN_CENTER_MIN_SEP_DEG 8.0f   // 方位角间隔小于它视为“同一个环”，不重复对中
+#endif
+#ifndef ARM_SCAN_MAX_TRIED
+#define ARM_SCAN_MAX_TRIED 6               // 已交给过对中的方位角（含被拒候选），防重复交手
+#endif
 
 struct ScanCtx {
     arm_scan_state_t state;
@@ -35,6 +41,19 @@ struct ScanCtx {
     bool fail_latched;
     bool settled;          // 当前 ψ 已真正停稳（运动/停稳窗结束），此后的帧才归属本 ψ
     uint8_t obs_frames;    // 本姿态已在取帧窗内消费的帧数（够数就走，减少空等）
+    // ── “一趟走完”上下文 ──
+    int32_t d_scan;        // 扫描半径（<=0 表示不启用就地对中）
+    float   seed_psi;      // 入口角已经对过的环的方位角（<0 无）
+    uint8_t n_centered;
+    uint8_t n_rejected;
+    float   centered_psi[3];
+    int32_t centered_d[3];
+    bool    returning;     // 对中完成 → 回扫描半径/扫描角 的过渡段
+    float   center_bearing;// 本次交出去的方位角
+    // 交过手（不论成败）的方位角：对完中回到同一扫描角时，同一个环的记录还在，
+    // 不再交手一次 —— 否则“对不上→继续扫→又选中它”会无限循环。
+    float   tried_psi[ARM_SCAN_MAX_TRIED];
+    uint8_t n_tried;
 };
 
 static ScanCtx sc;
@@ -52,17 +71,50 @@ static void publish(uint32_t now) {
     sc_pub.z_counts = arm_get_pos(ARM_AXIS_LIFT);
     sc_pub.d_counts = arm_get_pos(ARM_AXIS_EXTEND);
     sc_pub.elapsed_ms = now - sc.t0;
+    sc_pub.n_centered = sc.n_centered; sc_pub.n_center_rejected = sc.n_rejected;
+    for (uint8_t i = 0; i < 3; ++i) {
+        sc_pub.centered_psi[i] = sc.centered_psi[i];
+        sc_pub.centered_d[i] = sc.centered_d[i];
+    }
 }
 static void finish(arm_scan_reason_t reason, uint32_t now) {
     sc.reason = reason;
     sc.state = reason == ARM_SCAN_R_OK ? ARM_SCAN_DONE : ARM_SCAN_FAIL;
     publish(now);
-    Serial.printf("[AS] %s reason=%u psi=%.1f steps=%u seen=%u ok=%u rel=%.3f\n",
+    Serial.printf("[AS] %s reason=%u psi=%.1f steps=%u seen=%u ok=%u rel=%.3f 对中=%u 拒=%u\n",
                   reason == ARM_SCAN_R_OK ? "DONE" : "STOP", reason,
                   (double)sc.psi, (unsigned)sc.steps,
                   (unsigned)sc_pub.rings_seen, (unsigned)sc_pub.rings_ok,
-                  (double)sc_pub.rel_dev);
+                  (double)sc_pub.rel_dev, (unsigned)sc.n_centered, (unsigned)sc.n_rejected);
+    for (uint8_t i = 0; i < sc.n_centered; ++i) {
+        Serial.printf("[AS] 环%u ψ=%.1f d=%d\n", (unsigned)(i + 1),
+                      (double)sc.centered_psi[i], (int)sc.centered_d[i]);
+    }
 }
+// 挑一个“值得就地交给对中”的环：已确认 + 已有记录 + **方位角跨姿态一致**（真环的
+// B=ψ−u/k 与 ψ 无关；垃圾框/被切变形的框过不了）+ 与入口种子角/已对中环角距足够。
+// 对中**没有时间失败门**，所以“可能不是环”的候选绝不能交出去 —— 这一关就是防线。
+static int pick_center(float *out_bearing) {
+    if (sc.d_scan <= 0 || sc.n_centered >= 3) return -1;
+    for (uint8_t i = 0; i < s_multi.n_best; ++i) {
+        arm_scan_candidate_t c;
+        if (!arm_scan_best(&s_multi, i, &c)) continue;
+        if (!arm_scan_bearing_ok(&s_multi, i)) continue;
+        if (c.box.w_px < ARM_VIS_ACQUIRE_MIN_PX || c.box.h_px < ARM_VIS_ACQUIRE_MIN_PX) continue;
+        const float b = arm_scan_bearing_deg(c);
+        if (sc.seed_psi >= 0.0f &&
+            fabsf(b - sc.seed_psi) < ARM_SCAN_CENTER_MIN_SEP_DEG) continue;
+        bool dup = false;
+        for (uint8_t k = 0; k < sc.n_tried; ++k) {
+            if (fabsf(b - sc.tried_psi[k]) < ARM_SCAN_CENTER_MIN_SEP_DEG) { dup = true; break; }
+        }
+        if (dup) continue;
+        *out_bearing = b;
+        return (int)i;
+    }
+    return -1;
+}
+
 // 记录剔除结果 → 近似共线等间距判据。返回通过判据的环数（0 或 3）。
 static uint8_t evaluate(void) {
     arm_scan_candidate_t cand[ARM_SCAN_MAX_TRACKS + ARM_SCAN_MAX_RETIRED];
@@ -92,6 +144,11 @@ static bool at_end(void) {
 }
 
 bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir) {
+    return arm_scan_start_center(psi_lo, psi_hi, step_deg, dir, 0, -1.0f);
+}
+
+bool arm_scan_start_center(float psi_lo, float psi_hi, float step_deg, int8_t dir,
+                           int32_t d_scan, float seed_psi) {
     if (arm_scan_active()) return false;
     if (!arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
     if (!(psi_lo >= ARM_ROT_MIN_DEG && psi_hi <= ARM_ROT_MAX_DEG)) return false;
@@ -105,6 +162,9 @@ bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir) {
     // 否则起点只是账面值（臂还在别处），实际扫过的区间与命令区间不一致 ——
     // 实测踩过：臂停在 210° 时启动 [140,220] 递增扫描，只会扫到 210→220。
     sc.psi = dir > 0 ? psi_lo : psi_hi;
+    sc.d_scan = (d_scan > 0) ? d_scan : 0;
+    sc.seed_psi = seed_psi;
+    sc.n_centered = 0; sc.n_rejected = 0; sc.n_tried = 0; sc.returning = false;
     sc.state = ARM_SCAN_SETTLE; sc.t0 = sc.t_state = millis(); sc.settled = false;
     arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
     arm_cam_clear_queue();
@@ -122,12 +182,15 @@ bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir) {
 
 void arm_scan_abort(void) {
     if (!arm_scan_active()) return;
+    // 正处在“就地对中”里：对中是独立状态机，扫描中止要一并停掉它，不能只丢下自己。
+    if (sc.state == ARM_SCAN_CENTER) arm_vis_abort();
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     finish(ARM_SCAN_R_ABORTED, millis());
 }
 
 bool arm_scan_active(void) {
-    return sc.state == ARM_SCAN_STEP || sc.state == ARM_SCAN_SETTLE;
+    return sc.state == ARM_SCAN_STEP || sc.state == ARM_SCAN_SETTLE ||
+           sc.state == ARM_SCAN_CENTER;
 }
 
 const arm_scan_status_t *arm_scan_status(void) { return &sc_pub; }
@@ -143,7 +206,9 @@ void arm_scan_tick(void) {
         finish(ARM_SCAN_R_MOVE_FAIL, now); return;
     }
     // 每拍取最新帧并喂给跟踪器（ESP32 侧只取最新帧，帧号会跳，跟踪器已容忍）。
-    if (arm_cam_pop(s_items, &s_n, &s_age, &s_fid)) {
+    // ⛔ 就地对中期间**不喂跟踪器**：那几秒相机被对中带着满场走，帧与扫描姿态无关，
+    //    喂进去会把已确认的环冲散（实测第三环因此再也记录不到：seen 从 3 掉到 2）。
+    if (sc.state != ARM_SCAN_CENTER && arm_cam_pop(s_items, &s_n, &s_age, &s_fid)) {
         arm_scan_multi_update(&s_multi, s_items, s_n, s_fid);
         // ⛔ 只在**停稳窗口内**记录：转臂还在走时帧还对应上一个姿态，把它贴上当前
         //    （新命令）ψ 会让同一环算出两个方位角 —— 实测同一框被记成 θ=150.3 与
@@ -156,16 +221,85 @@ void arm_scan_tick(void) {
     }
     switch (sc.state) {
     case ARM_SCAN_STEP: {
-        if (evaluate() == 3) { publish(now); finish(ARM_SCAN_R_OK, now); return; }
+        // 判据成立即成功；但“一趟走完”模式下还要把没对过的环对完再收工。
+        if (evaluate() == 3 && (sc.d_scan <= 0 || sc.n_centered >= 3)) {
+            publish(now); finish(ARM_SCAN_R_OK, now); return;
+        }
+        // “一趟走完”：先看有没有“确实是个环”的候选要就地交给对中。
+        if (!sc.returning) {
+            float b = 0.0f;
+            if (pick_center(&b) >= 0) {
+                if (!arm_vis_start_at(b, sc.d_scan)) {
+                    // 对中当场被拒（忙/未校准/越界）：不是任务中断，继续扫，下一轮再看。
+                    Serial.printf("[AS] 就地对中被拒 B=%.1f ⇒ 继续扫\n", (double)b);
+                } else {
+                    sc.center_bearing = b;
+                    if (sc.n_tried < ARM_SCAN_MAX_TRIED) sc.tried_psi[sc.n_tried++] = b;
+                    sc.state = ARM_SCAN_CENTER;
+                    sc.t_state = now;
+                    Serial.printf("[AS] 就地对中 B=%.1f（扫描半径 d=%d）\n",
+                                  (double)b, (int)sc.d_scan);
+                    publish(now);
+                    break;
+                }
+            }
+        } else {
+            // 回半径/回扫描角的过渡段：等两轴静下来再继续扫。
+            if (arm_axis_busy(ARM_AXIS_EXTEND) || arm_axis_busy(ARM_AXIS_LIFT)) break;
+            sc.returning = false;
+            sc.state = ARM_SCAN_SETTLE; sc.settled = false; sc.obs_frames = 0;
+            sc.t_state = now;
+            publish(now);
+            break;
+        }
         const float next = sc.psi + (float)sc.dir * sc.step;
         if (at_end() || (sc.dir > 0 ? next > sc.psi_hi + 0.05f : next < sc.psi_lo - 0.05f)) {
-            finish(ARM_SCAN_R_BOUNDARY, now); return;
+            // 走到边界：若三环判据其实已经成立（记录里就是三个环），如实报成功而不是边界。
+            finish(evaluate() == 3 ? ARM_SCAN_R_OK : ARM_SCAN_R_BOUNDARY, now);
+            return;
         }
         if (!arm_rot_set_deg(next)) { finish(ARM_SCAN_R_MOVE_FAIL, now); return; }
         sc.psi = next; ++sc.steps;
         sc.state = ARM_SCAN_SETTLE; sc.t_state = now; sc.settled = false; sc.obs_frames = 0;
         publish(now);
         break;
+    }
+    case ARM_SCAN_CENTER: {
+        // “一趟走完”的就地对中：把环交给 arm_vis，本状态只轮询，不碰任何控制量。
+        const arm_vis_status_t *vs = arm_vis_status();
+        const uint8_t stt = vs ? vs->state : ARM_VIS_IDLE;
+        if (stt == ARM_VIS_DONE) {
+            const float cpsi = arm_rot_command_deg();
+            const int32_t cd = vs ? vs->d_counts : arm_get_pos(ARM_AXIS_EXTEND);
+            if (sc.n_centered < 3) {
+                sc.centered_psi[sc.n_centered] = cpsi;
+                sc.centered_d[sc.n_centered] = cd;
+                ++sc.n_centered;
+            }
+            Serial.printf("[AS] 对中完成 #%u B=%.1f → ψ=%.1f d=%d\n",
+                          (unsigned)sc.n_centered, (double)sc.center_bearing,
+                          (double)cpsi, (int)cd);
+            // 回扫描角 + 扫描半径，然后续扫（对中把 ψ 和 d 都带走了）。
+            if (fabsf(sc.psi - cpsi) > 0.5f) arm_rot_set_deg(sc.psi);
+            if (sc.d_scan > 0) arm_move(ARM_AXIS_EXTEND, sc.d_scan, ARM_MOVE_RPM);
+            // ⛔ 必须离开 CENTER 状态：只置 returning 会每拍重复锁存同一结果
+            //（实测 n_centered 被加到 3、且永远卡在 CENTER）。
+            sc.state = ARM_SCAN_STEP;
+            sc.returning = true; sc.t_state = now;
+            publish(now);
+            break;
+        }
+        if (stt == ARM_VIS_FAIL) {
+            // 对不上 ⇒ 这个候选不是环。如实记录并**继续扫**（这就是恢复路径），
+            // 不静默丢弃剩余步骤 —— 该候选已进 tried_psi，不会再交手第二次。
+            if (sc.n_rejected < 255) ++sc.n_rejected;
+            Serial.printf("[AS] 就地对中未成 reason=%u B=%.1f ⇒ 不算环，继续扫\n",
+                          vs ? (unsigned)vs->reason : 0u, (double)sc.center_bearing);
+            sc.state = ARM_SCAN_STEP; sc.t_state = now;
+            publish(now);
+            break;
+        }
+        break;   // 还在对中：只等，不动任何轴
     }
     case ARM_SCAN_SETTLE: {
         // 两段式：第一段等“转臂停 + 稳定窗”（帧丢弃，不记录），第二段才是**取帧窗**

@@ -57,6 +57,12 @@ typedef struct {
     uint8_t missed;       // 连续未命中帧数
     bool confirmed;       // hits 曾达到 ARM_SCAN_TRACK_CONFIRM
     uint8_t slot;         // 记录槽：跨创建/退役保留“这个环的最清晰观测”
+    // 方位角一致性：真环的方位角 B=ψ−u/k 与 ψ **无关**，所以在两个不同转臂角上
+    // 各算一次必须吻合；贴着视角动的垃圾框/被切到变形的框过不了这一关。
+    // 这是“发现→就地交给对中”的前提：对中**没有时间失败门**，对到垃圾会无限等。
+    bool  have_b0;
+    float b_psi0, b_th0;
+    bool  bearing_ok;
 } arm_scan_track_t;
 
 typedef struct {
@@ -101,6 +107,10 @@ bool arm_scan_best(const arm_scan_multi_t *multi, uint8_t idx, arm_scan_candidat
 // 两侧角距还必须都大于 ARM_SCAN_MIN_SPACING_DEG，防两个几乎重合的噪声框被当成对称。
 // 这两个门与停靠距离无关：θ 已经把“停多远”包含进去了，换停靠不用改数。
 #define ARM_SCAN_SYM_MAX_REL    0.50f   // 两侧角距相对差 ≤50% 视为近似等间距
+// 方位角一致性门（判据/交接共用）：两次观测的转臂角至少差这么多度才算“跨姿态”，
+// 两次算出的方位角差不超过容差才算同一个真环。
+#define ARM_SCAN_BEARING_BASE_DEG 4.0f
+#define ARM_SCAN_BEARING_TOL_DEG  4.0f
 #define ARM_SCAN_MIN_SPACING_DEG 4.0f   // 单侧角距下限：低于它不构成“另一侧的环”
 
 // 成功返回 3，并把三个候选在原数组中的下标按 [左, 中, 右] 写入 idx（θ 升序）。
@@ -108,9 +118,14 @@ bool arm_scan_best(const arm_scan_multi_t *multi, uint8_t idx, arm_scan_candidat
 uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
     uint8_t idx[3], float *rel_dev);
 
+// 该记录槽对应的环是否已通过“跨姿态方位角一致”。idx 是 arm_scan_best 的槽号。
+bool arm_scan_bearing_ok(const arm_scan_multi_t *m, uint8_t idx);
+
 // 臂系方位角 B = ψ − (cu−CX)/k（k = ARM_VIS_K_PSI·w/ARM_VIS_CAL_W_PX），即“这个环在
 // 转臂坐标系的哪个方向”。判据与日志**必须**共用本函数：曾各自算一套（日志留加号、
 // 判据改减号），日志显示的和判据实际用的不是同一个角度，排查被误导。
 float arm_scan_bearing_deg(const arm_scan_candidate_t &c);
+// 同一算法的“框+命令角”直算版（跟踪器逐姿态算一致性时用，拿不到 candidate）。
+float arm_scan_bearing_deg(const arm_cam_item_t &box, float psi_deg);
 
 #endif

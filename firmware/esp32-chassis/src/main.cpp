@@ -432,6 +432,22 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
                             arm_scan_start((float)lo / 100.0f, (float)hi / 100.0f,
                                            (float)st / 10.0f, dir);
             link_ack(ok ? 1 : 0);
+        } else if (sub == 3 && len == 16) {
+            // 一趟走完：边扫边对中（payload = FE 38 03 | lo_i16 | hi_i16 | step_u16 |
+            //   dir_i8 | d_scan_i32 | seed_psi_i16）。d_scan<=0 = 普通扫描（等价 sub=0）。
+            //   seed_psi = 入口角已经对过的那个环的方位角，避免重复对中；<0 表示没有。
+            const int16_t lo = (int16_t)(((uint16_t)d[3] << 8) | d[4]);
+            const int16_t hi = (int16_t)(((uint16_t)d[5] << 8) | d[6]);
+            const uint16_t st = (uint16_t)(((uint16_t)d[7] << 8) | d[8]);
+            const int8_t dir = (int8_t)d[9];
+            const int32_t dscan = (int32_t)(((uint32_t)d[10] << 24) | ((uint32_t)d[11] << 16) |
+                                            ((uint32_t)d[12] << 8) | (uint32_t)d[13]);
+            const int16_t seed = (int16_t)(((uint16_t)d[14] << 8) | d[15]);
+            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
+                            arm_scan_start_center((float)lo / 100.0f, (float)hi / 100.0f,
+                                                  (float)st / 10.0f, dir, dscan,
+                                                  (float)seed / 100.0f);
+            link_ack(ok ? 1 : 0);
         } else if (sub == 1) {
             arm_scan_abort(); link_ack(1);
         } else if (sub == 2) {

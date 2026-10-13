@@ -20,7 +20,10 @@ typedef enum {
     ARM_SCAN_STEP,     // 下发一步转臂
     ARM_SCAN_SETTLE,   // 等舵机走完 + 取若干帧
     ARM_SCAN_DONE,     // 三环齐（reason=0）或走到边界（reason=1）
-    ARM_SCAN_FAIL
+    ARM_SCAN_FAIL,
+    // 发现一个环就地交给对中（“一趟走完”）。只在 arm_scan_start_center 下进入：
+    // 扫到确认+方位角跨姿态一致的环就停下对中它，锁存位姿后回扫描半径与扫描角续扫。
+    ARM_SCAN_CENTER
 } arm_scan_state_t;
 
 typedef enum {
@@ -47,11 +50,23 @@ typedef struct {
     float    ring_psi[3];  // 三个环确认时的命令角
     int32_t  z_counts, d_counts;
     uint32_t elapsed_ms;
+    // ── “一趟走完”结果（0x39 帧字节数已满，这几个字段只走 arm_scan_status()/日志）──
+    uint8_t  n_centered;         // 已就地完成对中的环数
+    uint8_t  n_center_rejected;  // 交给对中但没对上的候选数（不是环，继续扫）
+    float    centered_psi[3];    // 对中收敛后的转臂命令角
+    int32_t  centered_d[3];      // 对中收敛后的伸缩位置
 } arm_scan_status_t;
 
 // 启动（非阻塞）。false = 当场拒绝（未校准/轴忙/区间或步长非法）。
 // dir>0 表示 psi 递增方向；扫描区间由调用方按已实测安全区间给出。
 bool arm_scan_start(float psi_lo, float psi_hi, float step_deg, int8_t dir);
+
+// “一趟走完”：边扫边对中。扫到**方位角跨姿态一致**的环就地 arm_vis_start_at(B, d_scan)，
+// 收敛后锁存 (ψ,d) 并回扫描半径/扫描角续扫。
+//   d_scan   >0 时启用（对中与续扫都用这个伸出距离）；<=0 等价于 arm_scan_start()。
+//   seed_psi 入口角已经对过的那个环的方位角（避免重复对中）；<0 表示没有。
+bool arm_scan_start_center(float psi_lo, float psi_hi, float step_deg, int8_t dir,
+                           int32_t d_scan, float seed_psi);
 void arm_scan_abort(void);
 void arm_scan_tick(void);          // 由 arm_tick() 调用
 bool arm_scan_active(void);

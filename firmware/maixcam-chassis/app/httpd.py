@@ -425,9 +425,19 @@ def make_server(bridge, panel, flash=None):
                         hi = float(body["psi_hi"])
                         step = float(body.get("step_deg", 10.0))
                         direction = int(body.get("dir", 1))
-                        payload = protocol.pack_arm_scan(
-                            0, round(lo * 100), round(hi * 100),
-                            round(step * 10), direction)
+                        # 带 "d"（扫描半径，编码器计数）⇒ sub=3“一趟走完”：边扫边就地
+                        # 对中每个确认的环，省掉单独的“分别对中”那一趟。
+                        d_scan = body.get("d")
+                        seed_psi = body.get("seed_psi")
+                        if d_scan is not None:
+                            payload = protocol.pack_arm_scan(
+                                3, round(lo * 100), round(hi * 100),
+                                round(step * 10), direction, int(d_scan),
+                                None if seed_psi is None else round(float(seed_psi) * 100))
+                        else:
+                            payload = protocol.pack_arm_scan(
+                                0, round(lo * 100), round(hi * 100),
+                                round(step * 10), direction)
                     else:
                         payload = protocol.pack_arm_scan(sub)
                 except Exception as exc:

@@ -153,7 +153,24 @@ void arm_scan_record_sightings(arm_scan_multi_t *multi, float psi_deg) {
             multi->best_clipped[tr.slot] = clipped;
             multi->best_used[tr.slot] = true;
         }
+        // 跨姿态方位角一致性：在**每个**姿态都算一次（不只记最好那一帧）。
+        // 真环 B=ψ−u/k 与 ψ 无关 ⇒ 两次不同转臂角的 B 必须吻合；垃圾框/被切变形的框不吻合。
+        const float th = arm_scan_bearing_deg(tr.box, psi_deg);
+        if (!tr.have_b0) {
+            tr.have_b0 = true; tr.b_psi0 = psi_deg; tr.b_th0 = th;
+        } else if (!tr.bearing_ok &&
+                   fabsf(psi_deg - tr.b_psi0) >= ARM_SCAN_BEARING_BASE_DEG) {
+            tr.bearing_ok = fabsf(th - tr.b_th0) <= ARM_SCAN_BEARING_TOL_DEG;
+        }
     }
+}
+
+bool arm_scan_bearing_ok(const arm_scan_multi_t *m, uint8_t idx) {
+    if (!m || idx >= m->n_best) return false;
+    for (uint8_t t = 0; t < m->n; ++t) {
+        if (m->tracks[t].slot == idx) return m->tracks[t].bearing_ok;
+    }
+    return false;   // 已退役的环不再作为“就地交给对中”的候选
 }
 
 bool arm_scan_best(const arm_scan_multi_t *multi, uint8_t idx, arm_scan_candidate_t *out) {
@@ -252,12 +269,16 @@ uint8_t arm_scan_confirmed_count(const arm_scan_multi_t *multi) {
 //    减号得 θ=172.55，而对中闭环实测该环在 172.95° —— 减号才对。
 // ⛔ 日志/判据**共用这一个函数**（曾各自算一套：日志留加号、判据已改减号，
 //    于是日志显示的和判据实际用的不是同一个角度，排查被误导）。
-float arm_scan_bearing_deg(const arm_scan_candidate_t &c) {
-    const uint16_t side = c.box.w_px > c.box.h_px ? c.box.w_px : c.box.h_px;
+float arm_scan_bearing_deg(const arm_cam_item_t &box, float psi_deg) {
+    const uint16_t side = box.w_px > box.h_px ? box.w_px : box.h_px;
     const float w = (float)(side ? side : (uint16_t)ARM_VIS_CAL_W_PX);
     const float k = ARM_VIS_K_PSI * w / ARM_VIS_CAL_W_PX;
-    if (k < 1.0f) return c.psi_deg;
-    return c.psi_deg - (c.box.cu_px - ARM_VIS_CX_PX) / k;
+    if (k < 1.0f) return psi_deg;
+    return psi_deg - (box.cu_px - ARM_VIS_CX_PX) / k;
+}
+
+float arm_scan_bearing_deg(const arm_scan_candidate_t &c) {
+    return arm_scan_bearing_deg(c.box, c.psi_deg);
 }
 
 uint8_t arm_scan_select_triplet(const arm_scan_candidate_t *cands, uint8_t n,
