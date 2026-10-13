@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <utility>
 #include <initializer_list>
+// 对中已按职责拆成四个实现文件；本测试直接编源码，故按固件同一组全部包含。
+#include "../../src/manip/arm_vis_core.cpp"
+#include "../../src/manip/arm_vis_coarse.cpp"
+#include "../../src/manip/arm_vis_fine.cpp"
 #include "../../src/manip/arm_visual.cpp"
 FakeSerial Serial;
 uint32_t clock_ms = 1000, received_ms = 0;

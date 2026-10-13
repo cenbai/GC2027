@@ -1,0 +1,132 @@
+#ifndef MANIP_ARM_VIS_INTERNAL_H
+#define MANIP_ARM_VIS_INTERNAL_H
+
+// ── 视觉伺服对中的**内部**共享面（不对模块外可见）────────────────────
+// 目的：把原本 1200 行单文件里的 78 字段 VisualContext 与各阶段函数按职责
+// 拆到 arm_vis_core / arm_vis_coarse / arm_vis_fine / arm_visual 四个文件。
+// ⛔ 模块外只能用 arm.h 的 arm_vis_start/abort/tick/status，不得 include 本头。
+
+#include <stdint.h>
+#include "chassis_config.h"
+#include "link/arm_cam.h"
+#include "manip/arm.h"
+
+struct VisualContext {
+    uint8_t state, reason, preset_step, hold, iters, n_rings, ring_no;
+    uint16_t w_px, h_px, psi_cmds;
+    float u, v, psi_deg;
+    float psi_target_deg, psi_preset_deg;   // 本轮目标角/高侧预置角（运行期，可由 0x2E sub=3 指定）
+    int32_t d_preset;                       // 本轮预置的目标伸出距离；<=0 ⇒ 保持当前 d（交接“保半径”起对中）
+    bool  handoff;                          // 本轮是“交接”启动（指定目标角）：首个可信框一次性锁定
+    bool  handoff_full_locked;              // 交接轮是否已锁到过完整框（只升不降，避免被残框替换）
+    int8_t psi_direction;
+    uint8_t edge_sides, preset_retries;
+    uint32_t t0, t_state, last_tick, command_ms, last_target_ms, frame_id;
+    bool saw_frame, have_target, target_edge, scale_ready;
+    float cu, cv;
+    bool psi_pending, psi_quick;
+    uint8_t psi_stable;
+    float stable_cu, stable_cv;
+    uint32_t psi_ms, quiet_ms, bad_shape_ms, fine_drive_ms, fine_drive_dur_ms, bad_rings_ms, drop_log_ms;
+    bool preset_swing, fine_drive_cont;
+    float coarse_gain, coarse_u0, coarse_psi0; int32_t coarse_d0; bool coarse_have;
+    float fine_scan_dir, fine_mu_prev;   // 精修单向扫描：方向 + 上一窗 mu（判越零）
+    // 换向回差的**轮内在线估计**：换向步落点 u1 = u0·(1−gt/g) − sign(u0)·gt·(b_used−b_true)，
+    // 一次落点就能解出 (b_used−b_true)。先验偏大 ⇒ 每步都越零 ⇒ 每步都换向 ⇒ 极限环；
+    // 先验偏小 ⇒ 首步欠冲不越零 ⇒ 后续同向续步（不付回差）一步到位。所以在线修正只往下调也安全。
+    float fine_b_est, fine_step_mu, fine_step_psi0;
+    bool fine_step_pending, fine_step_rev;
+    float fine_prev_u;                   // （保留）上一窗 |mu|
+    int8_t ext_dir;                      // 伸缩轴上一次运动方向（+1/-1/0=未知）：精修脉冲判换向
+    uint8_t fine_d_n;                    // 本轮精修已发的纵向脉冲数：空程只在第 1 条补偿
+    bool fine_step_stale;                // 上一条水平步之后插过纵向脉冲：其落点不能用于"是否有效"判据
+    float fine_step_b;                   // 上一条水平步里含的回差量：只有 >0 的步才能反解 b
+    float psi_run;                       // 精修段本轮同向命令的累积角度：剩余回差 = max(b−psi_run,0)
+    uint32_t fine_prev_t;                // 上一个精修窗的时刻：打印 dt，量化每窗实际耗时
+    float fine_step_run;                 // 发该步之前已累积的同向命令：反解 b 要用
+    float fine_horiz_u0;                 // 上一条水平步发出时的 |mu|：停滞只按水平步判
+    bool fine_horiz_pending;
+    uint32_t bad_center_ms, fine_last_frame;
+    uint8_t settle_bad_count;             // SETTLE累计越带新帧数；离群帧不踢，反复越带及时复测
+    uint16_t stream_wd_n;
+    uint8_t stream_wd_phase;   // 断流重试的边沿相位：0=该落 STANDBY、1=该回 PERIODIC
+    uint32_t stream_wd_edge_ms; // 落 STANDBY 的时刻（dwell 计时）
+    uint32_t stream_retry_ms;
+    float coarse_cf_u; bool coarse_cf_have;
+    uint32_t psi_center_since;
+    uint8_t psi_center_frames;
+    uint8_t approach_phase, fine_n;
+    bool fine_normalized, psi_seen;
+    float approach_goal;
+    // 逼近前的"稳定参考点"：用预置段实测的增益把这段修正算准（模型增益run-to-run差40%）。
+    float approach_u0, approach_psi0;
+    uint8_t land_n;
+    float land_deg[12],land_u[12];
+    uint16_t land_samples[12];
+    float fine_cu[24], fine_cv[24];
+    float psi_window_u[64];
+    uint32_t psi_window_ms[64],psi_stable_since;
+    uint8_t psi_window_n;
+    uint32_t fine_since;
+    bool fine_margin_ok;
+    // 低位伸缩增益必须实测：B01在w=133测0.65px/mm，w≈220实测2.5..2.9px/mm（差4倍），
+    // 按框宽线性外推会算大2.5倍脉冲 ⇒ 每次都在目标两侧来回。这里按"本窗vs上一窗"在线学。
+    float kd_est, kd_prev_mv;
+    int32_t kd_prev_d;
+    bool kd_have_prev;
+    // 落点不再改善 ⇒ 已到转臂分辨率/回差极限：停在验收带内交SETTLE，不再空转逼近（t68共10段）。
+    float fine_best_u;
+    uint8_t fine_stall;
+    bool fine_seen_u;
+};
+
+// 全局上下文与状态（定义在 arm_vis_core.cpp）
+extern VisualContext s;
+extern arm_vis_status_t s_pub;
+extern arm_cam_item_t s_frame_items[ARM_CAM_MAX_ITEMS];
+extern uint8_t s_frame_n;
+extern uint32_t s_frame_age;
+extern arm_cam_item_t s_acq_log[12][ARM_CAM_MAX_ITEMS];
+extern uint8_t s_acq_n[12], s_acq_count;
+extern uint32_t s_acq_age[12];
+
+// ── 跨文件函数声明（原为 static，跨文件使用后去掉 static）──
+float clampf(float v, float lo, float hi);
+void publish(uint32_t now);
+void stop_velocity(void);
+void finish(uint8_t reason);
+void enter(uint8_t state);
+bool velocity(arm_axis_t axis, float mm_s);
+bool lift_can_descend(void);
+float k_psi(void);
+bool command_psi(float delta, bool visual, bool quick = false);
+bool psi_ready(uint32_t now);
+bool shape_ok(uint16_t w, uint16_t h);
+bool is_ring(const arm_cam_item_t &it);
+bool read_target(void);
+float coarse_u_band(void);
+bool multi_persist(uint32_t now);
+bool coarse_needed(void);
+bool single_large(void);
+bool centered(void);
+bool drive_extend(float band, float gain = ARM_VIS_V_D_PER_PX);
+
+// 阶段入口（arm_visual.cpp 的 tick 派发）
+void do_preset(uint32_t now);
+void do_coarse(uint32_t now);
+void do_descend(uint32_t now);
+void do_fine(uint32_t now);
+void do_settle(uint32_t now);
+// 逼近/落点记录（coarse 与 fine 共用）
+bool begin_approach(float goal);
+
+// 精修段内部（被 begin_approach / do_coarse 使用）
+float k_d_px_per_mm(void);
+bool fine_drive_extend(float mv);
+bool fine_window_ok(float mu, float mv, float su, float sv);
+void record_landing(float mu);
+float learned_gain_psi(void);
+float gain_psi_use(void);
+float psi_goal_from_records(float mu);
+
+#endif
