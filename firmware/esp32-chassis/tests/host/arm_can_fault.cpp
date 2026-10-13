@@ -13,10 +13,18 @@ void delay(uint32_t ms){clock_ms+=ms;}
 void arm_vis_tick(){}
 void arm_vis_abort(){}
 bool arm_vis_active(){return false;}
+// 连续扫描状态机（arm_tick 会推进它）：本测试只关心轴级闭环，桩掉即可。
+void arm_scan_tick(){}
+void arm_scan_abort(){}
+bool arm_scan_active(){return false;}
 float servo_get_deg(servo_id_t){return 180;}
 bool servo_set_deg(servo_id_t,float){return true;}
 bool servo_busy(servo_id_t){return false;}
 float servo_quantized_deg(servo_id_t,float deg){return deg;}
+// arm_release（维护态失能）依赖的桩：本测试不验证失能通道。
+bool servo_release(bool){return true;}
+bool mecanum_enable(){return true;}
+bool zdt_send_command(zdt_addr_t,uint8_t,const uint8_t*,uint16_t){return tx_ok;}
 bool zdt_read_position(zdt_addr_t addr){
  ++read_calls;++reads_by_axis[addr==ARM_ZDT_ADDR_LIFT?0:1];
  if(feedback_on_read){++clock_ms;servo_note_pos(axis_of(addr));}
