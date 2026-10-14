@@ -121,6 +121,17 @@
 #ifndef ARM_ROT_MAX_DEG
 #define ARM_ROT_MAX_DEG 270.0f    // 270° 量程（用户定案；非 180°）
 #endif
+// ── 转臂"软件上限"（2026-10-14 用户定案：实机试摆 230/235/240° 后取 230）──────
+// 语义：**软件允许下发的转臂命令角上端 = 230°**。
+// ⛔ 与 ARM_ROT_MAX_DEG 不是一回事，禁止合并：MAX_DEG 是 deg_to_duty() 的**映射量程**
+//    上端（500..2500us ↔ 0..270°），改它等于改脉宽标度；本宏只限制"准不准许驱动到"。
+// 执行点 = arm_rot_set_deg()（转臂唯一的命令入口，manip 模板 / 0x21 id0 / 臂端视觉与
+// 扫描全部经它）对 > 本值的命令**拒绝**，不静默钳位（理由同 servo_set_deg 的量程拒绝：
+// 钳位会让上层以为执行了另一个位置，臂端视觉还会拿错命令角当实测角继续推）。
+// ⚠ 不覆盖 0x2A 脉宽直控 servo_set_us：那是量程标定探边界的通道，故意留口。
+#ifndef ARM_ROT_SOFT_MAX_DEG
+#define ARM_ROT_SOFT_MAX_DEG 230.0f
+#endif
 // 回中角：270° 行程的中位 = 135°
 #ifndef SERVO_HOME_DEG
 #define SERVO_HOME_DEG 135.0f
@@ -410,7 +421,11 @@
 #define ARM_ROT_TURNTABLE_DEG 15.0f  // 转臂对准转盘取料位
 #endif
 #ifndef ARM_ROT_RING_DEG
-#define ARM_ROT_RING_DEG 255.0f    // 转臂对准圆环/码垛位
+// ⚠ 2026-10-14：原 255° 被新的 ARM_ROT_SOFT_MAX_DEG=230° 挡在门外，若不改，
+//   PLACE_RING/STACK 的第一步 ST_SERVO(ARM_ROTATE,255) 会被 arm_rot_set_deg 拒绝
+//   ⇒ 整个放料动作直接失败。这里收到上限上，**该角本身仍是待实机精标的换算占位值**
+//   （由旧 180° 假设等比推出，见上一段注释），放料位姿必须重新示教后才算可信。
+#define ARM_ROT_RING_DEG 230.0f    // 转臂对准圆环/码垛位（受软上限约束）
 #endif
 
 // ── 车载物料取料位姿（PICK_ONBOARD 用；2026-10-10 实机示教）──────────

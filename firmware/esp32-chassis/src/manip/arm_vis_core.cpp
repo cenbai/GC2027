@@ -90,7 +90,7 @@ float k_psi(void) {
 // 每次只给一个完整角度目标。没有最小 1.5° 强推，也没有固定三次后收手。
 bool command_psi(float delta, bool visual, bool quick) {
     const float want = s.psi_deg + delta;
-    if (want < ARM_ROT_MIN_DEG || want > ARM_ROT_MAX_DEG ||
+    if (want < ARM_ROT_MIN_DEG || want > ARM_ROT_SOFT_MAX_DEG ||
         !arm_rot_set_deg(want)) { Serial.printf("[AV!] @command_psi want=%.2f cur=%.2f cal=%d\n",(double)want,(double)s.psi_deg,(int)arm_is_calibrated()); finish(ARM_VIS_R_MOVE_FAIL); return false; }
     s.psi_direction = delta > 0.0f ? 1 : (delta < 0.0f ? -1 : s.psi_direction);
     s.psi_deg = want; s.psi_cmds++; s.command_ms = millis();

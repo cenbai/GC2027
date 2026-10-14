@@ -363,6 +363,16 @@ bool arm_rot_set_deg(float deg) {
         Serial.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是 0x25 校准的回0");
         return false;
     }
+    // 软件上限（config/manip.h ARM_ROT_SOFT_MAX_DEG，2026-10-14 定案 230°）。
+    // 写成 !(deg <= cap) 而非 deg > cap：顺带把 NaN 一起挡掉（NaN 的比较全为假，
+    // 会一路穿过 servo_set_deg 的 min/max 检查后被 lroundf 送给 LEDC）。
+    // 拒绝而非钳位：钳位会让 arm_vis/arm_scan 把 want 记成命令角，与实际位姿分叉。
+    if (!(deg <= ARM_ROT_SOFT_MAX_DEG)) {
+        Serial.printf("[A!] 转臂命令 %.2f° 超软件上限 %.1f°，拒绝"
+                      "（上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG）\n",
+                      (double)deg, (double)ARM_ROT_SOFT_MAX_DEG);
+        return false;
+    }
     return servo_set_deg(SERVO_ARM_ROTATE, deg);
 }
 

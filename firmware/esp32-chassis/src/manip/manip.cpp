@@ -130,6 +130,13 @@ static_assert(sizeof s_tmpl_onboard / sizeof s_tmpl_onboard[0] <= MANIP_MAX_STEP
 static_assert(ARM_ONBOARD_TRANSFER_PULSES > ARM_LIFT_MIN_PULSES &&
               ARM_ONBOARD_TRANSFER_PULSES <= ARM_LIFT_PSI_GUARD_COUNTS,
               "PICK_ONBOARD transfer height violates lift limits");
+// 站位角一旦被抬到软上限之上，模板第一步就会被 arm_rot_set_deg 拒绝 ⇒ 届时整个
+// PLACE_RING/STACK 静默失败。放在编译期挡，不给运行时才发现的机会。
+static_assert(ARM_ROT_RING_DEG <= ARM_ROT_SOFT_MAX_DEG,
+              "ARM_ROT_RING_DEG exceeds ARM_ROT_SOFT_MAX_DEG");
+static_assert(ARM_ROT_TURNTABLE_DEG <= ARM_ROT_SOFT_MAX_DEG &&
+              ARM_ROT_HOME_DEG <= ARM_ROT_SOFT_MAX_DEG,
+              "arm station angle exceeds ARM_ROT_SOFT_MAX_DEG");
 
 // ── 状态机 ─────────────────────────────────────────────────
 static manip_step_t s_steps[MANIP_MAX_STEPS];
@@ -327,7 +334,7 @@ void manip_tick(void) {
             const int32_t clear_z = s_ring_z_counts - ARM_ONBOARD_CLEARANCE_COUNTS;
             const float preload_psi = s_ring_psi_deg +
                 (ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG);
-            if (s_ring_psi_deg < ARM_LIFT_PSI_GUARD_DEG || s_ring_psi_deg > ARM_ROT_MAX_DEG || preload_psi > ARM_ROT_MAX_DEG ||
+            if (s_ring_psi_deg < ARM_LIFT_PSI_GUARD_DEG || s_ring_psi_deg > ARM_ROT_SOFT_MAX_DEG || preload_psi > ARM_ROT_SOFT_MAX_DEG ||
                 s_ring_z_counts < ARM_ONBOARD_TRANSFER_PULSES || s_ring_z_counts > ARM_LIFT_MAX_PULSES ||
                 s_ring_d_counts < ARM_EXTEND_MIN_PULSES || s_ring_d_counts > ARM_EXTEND_MAX_PULSES ||
                 clear_z < ARM_ONBOARD_TRANSFER_PULSES ||

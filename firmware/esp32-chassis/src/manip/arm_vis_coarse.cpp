@@ -261,7 +261,7 @@ bool begin_approach(float goal) {
         return command_psi(goal-s.psi_deg,true,true); // 一条到位；落点精度由随后的精修窗负责
     }
     const float preload=fmaxf(goal,s.psi_deg)+ARM_VIS_PSI_APPROACH_DEG;
-    if (goal < ARM_ROT_MIN_DEG || preload > ARM_ROT_MAX_DEG) {
+    if (goal < ARM_ROT_MIN_DEG || preload > ARM_ROT_SOFT_MAX_DEG) {
         Serial.printf("[AV!] @approach goal=%.2f preload=%.2f\n",(double)goal,(double)preload);
         finish(ARM_VIS_R_MOVE_FAIL); return false;
     }

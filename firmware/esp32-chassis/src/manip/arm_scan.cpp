@@ -173,7 +173,8 @@ bool arm_scan_start_center(float psi_lo, float psi_hi, float step_deg, int8_t di
                            int32_t d_scan, float seed_psi) {
     if (arm_scan_active()) return false;
     if (!arm_is_calibrated() || !arm_is_present() || arm_is_busy() || arm_rot_busy()) return false;
-    if (!(psi_lo >= ARM_ROT_MIN_DEG && psi_hi <= ARM_ROT_MAX_DEG)) return false;
+    // 上端用软件上限（不是映射量程 ARM_ROT_MAX_DEG）：扫描区间同样不得越过 230°。
+    if (!(psi_lo >= ARM_ROT_MIN_DEG && psi_hi <= ARM_ROT_SOFT_MAX_DEG)) return false;
     if (!(psi_hi > psi_lo)) return false;
     if (!(step_deg > 0.0f) || step_deg > (psi_hi - psi_lo)) return false;
     if (dir == 0) return false;

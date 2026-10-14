@@ -20,8 +20,8 @@ bool arm_vis_start_at(float psi_target_deg, int32_t d_counts) {
     const float offset = ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG;
     const float target = (psi_target_deg < 0.0f) ? ARM_VIS_PSI_TARGET_DEG : psi_target_deg;
     const float preset = target + offset;
-    if (!(target >= ARM_ROT_MIN_DEG && target <= ARM_ROT_MAX_DEG)) return false;   // NaN 也在此被拒
-    if (preset < ARM_ROT_MIN_DEG || preset > ARM_ROT_MAX_DEG) return false;
+    if (!(target >= ARM_ROT_MIN_DEG && target <= ARM_ROT_SOFT_MAX_DEG)) return false;   // NaN 也在此被拒
+    if (preset < ARM_ROT_MIN_DEG || preset > ARM_ROT_SOFT_MAX_DEG) return false;
     stop_velocity(); memset(&s, 0, sizeof(s));s_acq_count=0;
     s.psi_target_deg = target; s.psi_preset_deg = preset;
     // d_counts<=0 ⇒ 保持当前伸出距离就地起对中（交接“保半径”）。见 do_preset 预置①。

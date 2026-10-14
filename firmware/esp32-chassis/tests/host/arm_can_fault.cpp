@@ -21,7 +21,12 @@ void arm_scan_tick(){}
 void arm_scan_abort(){}
 bool arm_scan_active(){return false;}
 float servo_get_deg(servo_id_t){return 180;}
-bool servo_set_deg(servo_id_t,float){return true;}
+// 桩复刻真驱动的"越量程拒绝"：arm_rot_set_deg 只负责软件上限（230°），
+// 下端与映射量程（0..ARM_ROT_MAX_DEG）仍由 servo_set_deg 把关，两边责任要分清。
+int servo_set_calls=0; float servo_set_last=-1.0f;
+bool servo_set_deg(servo_id_t,float deg){
+ if(deg<ARM_ROT_MIN_DEG||deg>ARM_ROT_MAX_DEG) return false;
+ ++servo_set_calls;servo_set_last=deg;return true;}
 bool servo_busy(servo_id_t){return false;}
 float servo_quantized_deg(servo_id_t,float deg){return deg;}
 // arm_release（维护态失能）依赖的桩：本测试不验证失能通道。
@@ -71,5 +76,19 @@ int main(){
  s_srv[1].start_ms=clock_ms-60001;s_ax[1].pos=11000;tick();assert(s_srv[1].active && !s_ax[1].fail);
  reset();feedback_on_read=true;assert(arm_move(ARM_AXIS_EXTEND,20000,40));tick();clock_ms+=901;arm_servo_tick();assert(s_ax[1].fail && s_stop[1].pending); // fresh feedback but no physical progress still stops
  reset();feedback_on_read=true;assert(arm_servo_velocity(ARM_AXIS_EXTEND,2));clock_ms+=301;arm_servo_tick();assert(!s_srv[1].active); // command TTL retained
- puts("PASS: real arm feedback race/stale protection/paired stop/TX rejection/retry until ACK/motion gate/RX nonblocking");
+ // ── 转臂软件上限 ARM_ROT_SOFT_MAX_DEG（2026-10-14 定案 230°）──────────────
+ // 上限的语义是"准不准许驱动到"，与映射量程 ARM_ROT_MAX_DEG(270°) 分离：
+ // 上端点本身必须放行（=230.0 允许），越界与 NaN 一律拒绝且**不得抵达 servo_set_deg**。
+ reset();servo_set_calls=0;
+ assert(arm_rot_set_deg(ARM_ROT_SOFT_MAX_DEG) && servo_set_calls==1 && servo_set_last==ARM_ROT_SOFT_MAX_DEG);
+ assert(!arm_rot_set_deg(ARM_ROT_SOFT_MAX_DEG+0.1f) && servo_set_calls==1);
+ assert(!arm_rot_set_deg(240.0f) && servo_set_calls==1);
+ assert(!arm_rot_set_deg(270.0f) && servo_set_calls==1);          // 旧量程上端已被软上限挡住
+ volatile float vzero=0.0f; const float nan_deg=vzero/vzero;      // 运行期造 NaN，避免常量折叠告警
+ assert(!arm_rot_set_deg(nan_deg) && servo_set_calls==1);         // NaN 不得漏到脉宽换算
+ assert(!arm_rot_set_deg(-1.0f) && servo_set_calls==1);
+ assert(arm_rot_set_deg(0.0f) && servo_set_calls==2);             // 下端不受影响
+ reset();s_calibrated=false;servo_set_calls=0;
+ assert(!arm_rot_set_deg(100.0f) && servo_set_calls==0);          // 未校准仍然先拒，与上限无关
+ puts("PASS: real arm feedback race/stale protection/paired stop/TX rejection/retry until ACK/motion gate/RX nonblocking/rot soft cap");
 }
