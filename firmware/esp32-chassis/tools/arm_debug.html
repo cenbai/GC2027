@@ -1,0 +1,1151 @@
+<!doctype html>
+<!--
+  机械臂调试台（GC2027 智能搬运 · 机械臂/操纵子系统快速调试 UI）
+
+  用法：本地浏览器直接打开本文件即可（file:// 可用，已实测）：
+      arm_debug.html?host=192.168.100.104:8080
+  不带 ?host= 时默认 192.168.100.104:8080，并在 localStorage 记住上次填的地址。
+  页面只调用底盘 MaixCAM 桥（app/httpd.py）的既有 HTTP 接口，不直接碰串口/CAN；
+  桥再转成 0xAA 帧下发 ESP32。接口一览见页面右下「接口对照与安全须知」。
+
+  为什么存在：AI 逐步调试机械臂过慢（一次改动要烧录/串口往返），把臂的全部可调接口
+  收成一张页面，人点一下就能下发并立刻看到 0x28/0x29/0x30/0x31/0x39 回读与串口日志，
+  省掉"改脚本→跑脚本→读日志"的循环。
+
+  设计红线（改本文件前先读）：
+   · 单文件、零外部依赖（不引 CDN/框架）：现场常是热点直连，不能有外网依赖。
+   · 不臆造状态：桥 /status 没给的字段一律显示 "—"，绝不猜。
+   · 0x31 / 0x39 是**查询型**上报（固件只在收到 sub=2 时才回一帧），
+     所以对中/扫描活跃时必须主动轮询；不活跃时不发，避免占用单核 MaixCAM。
+   · 所有轮询都有在途保护：响应慢于周期时跳过该拍，绝不并发堆积请求
+     （桥跑在单核上，请求堆积会饿死串口 reader，历史事故根因见 app/params.py）。
+   · 危险动作（完整校准/臂失能/脉宽直控/取放动作/批任务/标定序列）必须二次确认。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>机械臂调试台 · GC2027</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{
+  --bg:#f4f6f9; --panel:#ffffff; --line:#dfe4ea; --text:#1d2430; --muted:#6b7686;
+  --accent:#1f6feb; --accent-dark:#1758c4; --ok:#1a9e5f; --warn:#c9821a; --err:#cf3b3b;
+  --chip:#eef2f7; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--text);
+  border-radius:6px;padding:5px 10px}
+button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover:not(:disabled){background:var(--accent-dark);color:#fff}
+button.danger{background:#fdecec;border-color:#f0b4b4;color:var(--err);font-weight:600}
+button.danger:hover:not(:disabled){background:var(--err);color:#fff;border-color:var(--err)}
+button.small{padding:2px 7px;font-size:12px}
+input,select{font:inherit;border:1px solid var(--line);border-radius:6px;padding:4px 7px;background:#fff;color:var(--text)}
+input[type=number]{width:92px}
+input[type=text]{width:190px}
+input:focus,select:focus{outline:2px solid #bcd4fb;outline-offset:0;border-color:var(--accent)}
+label{color:var(--muted)}
+.topbar{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:14px;align-items:center;
+  padding:9px 16px;background:#fff;border-bottom:1px solid var(--line);box-shadow:0 1px 3px rgba(16,24,40,.05)}
+.brand{font-size:15px;font-weight:700;white-space:nowrap}
+.brand .sub{font-size:11px;font-weight:400;color:var(--muted);margin-left:8px}
+.topbar .grow{flex:1}
+.pills{display:flex;gap:6px;flex-wrap:wrap}
+.pill{font-size:12px;padding:2px 9px;border-radius:999px;background:var(--chip);color:var(--muted);white-space:nowrap}
+.pill.ok{background:#e6f6ee;color:var(--ok)}
+.pill.err{background:#fdecec;color:var(--err)}
+.pill.warn{background:#fdf3e3;color:var(--warn)}
+.pill.mono{font-family:var(--mono)}
+main{display:grid;grid-template-columns:minmax(560px,1.15fr) minmax(420px,1fr);gap:14px;padding:14px;align-items:start}
+@media(max-width:1100px){main{grid-template-columns:1fr}}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.card>h2{margin:0;padding:9px 13px;font-size:13px;font-weight:650;border-bottom:1px solid var(--line);
+  background:#fbfcfe;display:flex;align-items:center;gap:8px}
+.card>h2 .tag{font:11px/1.4 var(--mono);color:var(--muted);background:var(--chip);padding:1px 6px;border-radius:4px}
+.card>h2 .right{margin-left:auto;display:flex;gap:6px;align-items:center;font-weight:400}
+.body{padding:11px 13px;display:flex;flex-direction:column;gap:10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.hint{color:var(--muted);font-size:12px;line-height:1.5}
+.hint.warn{color:var(--warn)}
+.hint.err{color:var(--err)}
+.sep{height:1px;background:var(--line);margin:1px 0}
+table.read{width:100%;border-collapse:collapse;font-size:12px}
+table.read th,table.read td{padding:3px 6px;border-bottom:1px solid #eef1f5;text-align:left;white-space:nowrap}
+table.read th{color:var(--muted);font-weight:500}
+table.read td.mono,table.read th.mono{font-family:var(--mono)}
+.okv{color:var(--ok)} .errv{color:var(--err);font-weight:600} .warnv{color:var(--warn)}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0;font-family:var(--mono);word-break:break-all}
+.events{list-style:none;margin:0;padding:0;max-height:210px;overflow:auto;font-size:12px}
+.events li{padding:3px 2px;border-bottom:1px dashed #eef1f5;display:flex;gap:8px}
+.events li .t{color:var(--muted);font-family:var(--mono);flex:none}
+.logbox{margin:0;height:270px;overflow:auto;background:#111823;color:#cfd8e3;border-radius:6px;padding:8px 10px;
+  font:11.5px/1.5 var(--mono);white-space:pre-wrap;word-break:break-all}
+.logbox .ln{display:block}
+.logbox .ln.hot{color:#ffd479}
+.cmdlog{max-height:190px;overflow:auto;font:11.5px/1.55 var(--mono)}
+.cmdlog div{padding:1px 0;border-bottom:1px dotted #eef1f5;word-break:break-all}
+.cmdlog .ok{color:#2b7a4b} .cmdlog .warn{color:var(--warn)} .cmdlog .err{color:var(--err)}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{font-size:12px;padding:2px 8px;border-radius:5px;background:var(--chip);font-family:var(--mono)}
+.chip.done{background:#e6f6ee;color:var(--ok)}
+.badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:5px;background:var(--chip);font-family:var(--mono)}
+.badge.ok{background:#e6f6ee;color:var(--ok)} .badge.err{background:#fdecec;color:var(--err)}
+.badge.warn{background:#fdf3e3;color:var(--warn)}
+.bar{height:6px;background:var(--chip);border-radius:3px;overflow:hidden}
+.bar>i{display:block;height:100%;background:var(--accent);width:0}
+.toast{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:50;max-width:420px}
+.toast div{background:#1d2430;color:#fff;padding:8px 12px;border-radius:7px;box-shadow:0 4px 14px rgba(0,0,0,.2);font-size:12.5px}
+.toast div.err{background:var(--err)} .toast div.ok{background:var(--ok)} .toast div.warn{background:var(--warn)}
+details.help{border:1px solid var(--line);border-radius:9px;background:#fff;padding:9px 13px;font-size:12.5px}
+details.help summary{cursor:pointer;font-weight:600}
+details.help ul{margin:8px 0 0;padding-left:20px} details.help li{margin:3px 0;color:#39424f}
+code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:3px}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">机械臂调试台<span class="sub">GC2027 · 底盘桥 /arm_* 接口 · 单文件无依赖</span></div>
+  <div class="row">
+    <label for="host">桥地址</label>
+    <input type="text" id="host" placeholder="192.168.100.104:8080" title="底盘 MaixCAM 桥的 IP:端口，可用 URL 加 ?host=IP:8080 覆盖">
+    <button id="btnConnect" class="primary">连接</button>
+  </div>
+  <div class="pills">
+    <span class="pill err" id="pLink">未连接</span>
+    <span class="pill mono" id="pPos">x - y - yaw -</span>
+    <span class="pill" id="pCal">未标定</span>
+    <span class="pill" id="pMove">静止</span>
+  </div>
+  <div class="grow"></div>
+  <div class="row">
+    <button id="btnStop" class="danger" title="0x02 全机急停：停轮 + 停臂 + 冻结取放序列">应急停止 0x02</button>
+    <button id="btnRelease" title="0x37：ZDT 广播松轴 + 四路舵机脉宽归 0，人手可搬动机构">臂失能</button>
+    <button id="btnRestore" title="0x37：恢复使能（臂仍需重新完整校准）">臂恢复</button>
+  </div>
+</header>
+
+<main>
+  <div class="col">
+
+    <section class="card">
+      <h2>① 安全与准备<span class="tag">0x25 / 0x2F / 0x37</span></h2>
+      <div class="body">
+        <div class="hint">复位 / 上电后：<b>先完整校准</b>（升降软接触回零 → 转臂舵机回 0° → 伸缩软接触回零 → 双轴编码器归零），
+          否则臂在未校准状态下拒绝一切运动命令。固件侧同步阻塞（最长约 90s），期间 0x02 等命令需等它返回。</div>
+        <div class="row">
+          <button id="btnCalibrateArm" class="primary" title="0x25 ARM_CALIBRATE：完整校准">完整校准（约 90s）</button>
+          <span class="hint" id="calibState"></span>
+        </div>
+        <div class="sep"></div>
+        <div class="row">
+          <label for="camMode">臂端相机抓帧模式</label>
+          <select id="camMode">
+            <option value="0">0 · STANDBY（默认，不取帧）</option>
+            <option value="1">1 · PERIODIC（周期上行）</option>
+            <option value="2">2 · ON_DEMAND（按需）</option>
+          </select>
+          <button id="btnCamMode">下发 0x2F</button>
+        </div>
+        <div class="hint">公理 A5「按需接入」：非动作窗口必须回 STANDBY。对中/扫描状态机进入时会自行切 PERIODIC，结束后切回。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>② 臂轴点动<span class="tag">0x26 / 0x27 → 0x28</span></h2>
+      <div class="body">
+        <div class="hint">臂唯一的运动入口。<b>mm 是从当前位置走的相对量</b>；计数增大＝离开零点（升降＝下降、伸缩＝收回）。
+          固件内做 mm→计数换算、软限位预判与限速，越限直接拒绝、不钳位。</div>
+        <div class="row">
+          <label for="jogDir">方向</label>
+          <select id="jogDir">
+            <option value="0">0 · 上升（朝零点）</option>
+            <option value="1">1 · 降低（离开零点）</option>
+            <option value="2">2 · 伸长（朝零点）</option>
+            <option value="3">3 · 收回（离开零点）</option>
+          </select>
+          <label for="jogMm">距离 mm</label>
+          <input type="number" id="jogMm" value="5" min="1" max="65535" step="1">
+          <button id="btnJog" class="primary">执行 0x26</button>
+        </div>
+        <div class="row">
+          <span class="hint">快速档位</span>
+          <button class="small q-mm" data-mm="1">1mm</button>
+          <button class="small q-mm" data-mm="5">5mm</button>
+          <button class="small q-mm" data-mm="10">10mm</button>
+          <button class="small q-mm" data-mm="20">20mm</button>
+          <button class="small q-mm" data-mm="50">50mm</button>
+        </div>
+        <div class="sep"></div>
+        <div class="row">
+          <button id="btnArmPos">刷新轴读数 0x27</button>
+          <label><input type="checkbox" id="chkAutoPos" checked> 自动读数（1s）</label>
+          <span class="hint" id="posHint"></span>
+        </div>
+        <table class="read">
+          <thead><tr><th>轴</th><th>在线</th><th>状态</th><th>已校准</th><th class="mono">位移 mm</th><th class="mono">编码器计数</th><th class="mono">更新</th></tr></thead>
+          <tbody id="posBody"></tbody>
+        </table>
+        <div class="hint">位置回读口径：<code>0x28</code> 的 <code>pos_mm = 计数 / 每mm计数</code>，以零点为基准（升降 1656.8、伸缩 531.35 counts/mm）。
+          行程：升降 270063 counts，伸缩 77046 counts（含安全余量）。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>③ 转臂舵机 ψ<span class="tag">0x21 id=0</span></h2>
+      <div class="body">
+        <div class="hint warn">该路归属臂模块：<b>上电不驱动</b>，完整校准前固件一律拒绝（第一个信号只能是校准的回 0°）。
+          软上限 <b>230°</b>（硬量程 270°）。舵机自带斜坡，<b>一条命令直写目标角</b>，不要拆成小步（反复打断会抖成持续晃动）。</div>
+        <div class="row">
+          <label for="rotDeg">目标角 °</label>
+          <input type="number" id="rotDeg" value="135" min="0" max="270" step="0.5">
+          <button id="btnRot" class="primary">下发 0x21</button>
+        </div>
+        <div class="row">
+          <span class="hint">常用位</span>
+          <button class="small q-deg" data-deg="0">0 校准位</button>
+          <button class="small q-deg" data-deg="15">15 转盘取料</button>
+          <button class="small q-deg" data-deg="135">135 收拢中位</button>
+          <button class="small q-deg" data-deg="175.2">175.2 对中示教角</button>
+          <button class="small q-deg" data-deg="230">230 圆环/码垛位</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>④ 其余舵机与脉宽直控<span class="tag">0x21 / 0x2A</span></h2>
+      <div class="body">
+        <div class="row">
+          <label for="srvId">通道</label>
+          <select id="srvId">
+            <option value="1">1 · 雷达收放（MAST）</option>
+            <option value="2">2 · 物料盘（TRAY）</option>
+            <option value="3">3 · 夹爪（GRIPPER）</option>
+            <option value="0">0 · 转臂（同 ③）</option>
+          </select>
+          <label for="srvDeg">角度 °</label>
+          <input type="number" id="srvDeg" value="90" min="0" max="270" step="0.5">
+          <button id="btnServo" class="primary">下发 0x21</button>
+        </div>
+        <div class="row">
+          <span class="hint">常用</span>
+          <button class="small q-srv" data-id="1" data-deg="90">雷达抬起 90</button>
+          <button class="small q-srv" data-id="1" data-deg="0">雷达放下 0</button>
+          <button class="small q-srv" data-id="2" data-deg="0">槽1 0</button>
+          <button class="small q-srv" data-id="2" data-deg="120">槽2 120</button>
+          <button class="small q-srv" data-id="2" data-deg="240">槽3 240</button>
+          <button class="small q-srv" data-id="3" data-deg="90">夹爪张开 90</button>
+          <button class="small q-srv" data-id="3" data-deg="10">夹爪闭合 10</button>
+        </div>
+        <div class="hint">上电后该路首条命令会全速跳到目标，首次调试建议先给中间位。</div>
+        <div class="sep"></div>
+        <div class="row">
+          <label for="usId">脉宽直控通道</label>
+          <select id="usId">
+            <option value="0">0 · 转臂</option>
+            <option value="1">1 · 雷达收放</option>
+            <option value="2">2 · 物料盘</option>
+            <option value="3">3 · 夹爪</option>
+          </select>
+          <label for="usVal">脉宽 us</label>
+          <input type="number" id="usVal" value="1500" min="500" max="2500" step="10">
+          <button id="btnServoUs">下发 0x2A</button>
+        </div>
+        <div class="hint warn">脉宽直控绕过「脉宽↔角度」映射，<b>立即生效、无斜坡、不做该路角度限幅</b>（仅限 500–2500us）。
+          用途是探「刚动/刚停」端点。下发前务必确认该路机械安全。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⑤ 视觉伺服对中<span class="tag">0x2E → 0x31</span></h2>
+      <div class="body">
+        <div class="hint">三器件实时联动：转臂 ψ 定水平、伸缩 d 定垂直、升降 z 定框宽/视野收缩。<b>非阻塞</b>，
+          进度靠 <code>0x31</code> 回读；桥不参与任何控制计算（公理 A3/A3.1）。前置：必须已完整校准。</div>
+        <div class="row">
+          <label for="visPsi">目标转臂角 ψ °</label>
+          <input type="number" id="visPsi" value="172.2" min="0" max="230" step="0.01">
+          <label for="visD">伸出 d（计数）</label>
+          <input type="number" id="visD" value="38072" step="1">
+          <label><input type="checkbox" id="chkKeepD"> d 留空/≤0＝保持当前半径</label>
+        </div>
+        <div class="row">
+          <button id="btnVisStart">启动（示教角）</button>
+          <button id="btnVisStartAngle" class="primary" title="0x2E sub=3：指定目标角启动">带角启动 sub=3</button>
+          <button id="btnVisStartAt" class="primary" title="0x2E sub=4：指定目标角 + 伸出距离启动">带角+半径启动 sub=4</button>
+        </div>
+        <div class="row">
+          <button id="btnVisRead">读状态 sub=2</button>
+          <button id="btnVisAbort" class="danger">中止 sub=1</button>
+        </div>
+        <div class="sep"></div>
+        <div class="row"><span class="hint" id="visState">对中状态：—</span></div>
+        <div class="bar"><i id="visBar"></i></div>
+        <table class="read"><tbody id="visBody"></tbody></table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⑥ 连续扫描（发现器）<span class="tag">0x38 → 0x39</span></h2>
+      <div class="body">
+        <div class="hint">只做「发现」：单向步进转臂、每步取帧、剔除记录。区间必须按<b>已实测安全区间</b>给，区间外固件不转；
+          方向必须单调（回程会把同一环重复计数）。</div>
+        <div class="row">
+          <label for="scanLo">下界 ψ °</label>
+          <input type="number" id="scanLo" value="145" min="0" max="230" step="1">
+          <label for="scanHi">上界 ψ °</label>
+          <input type="number" id="scanHi" value="220" min="0" max="230" step="1">
+          <label for="scanStep">步长 °</label>
+          <input type="number" id="scanStep" value="10" min="0.1" max="90" step="0.1">
+          <label for="scanDir">方向</label>
+          <select id="scanDir">
+            <option value="1">+1 递增</option>
+            <option value="-1">-1 递减</option>
+          </select>
+        </div>
+        <div class="row">
+          <label for="scanD">扫描半径 d（计数）</label>
+          <input type="number" id="scanD" value="36834" step="1">
+          <label for="scanSeed">入口角已对过的 ψ °</label>
+          <input type="number" id="scanSeed" value="-1" step="0.01">
+          <span class="hint">d=0→普通扫描；小于 0→自动半径；seed 小于 0 表示无</span>
+        </div>
+        <div class="row">
+          <button id="btnScanStart">普通扫描 sub=0</button>
+          <button id="btnScanCenter" class="primary" title="0x38 sub=3：边扫边就地交对中">一趟走完 sub=3</button>
+          <button id="btnScanRead">读状态 sub=2</button>
+          <button id="btnScanAbort" class="danger">中止 sub=1</button>
+        </div>
+        <div class="sep"></div>
+        <div class="row"><span class="hint" id="scanState">扫描状态：—</span></div>
+        <table class="read"><tbody id="scanBody"></tbody></table>
+        <div class="chips" id="scanRings"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⑦ 取放动作与批任务<span class="tag">0x20 / 0x33 → 0x29</span></h2>
+      <div class="body">
+        <div class="hint">原子动作由固件本地闭环。<b>这里的 ok 只代表命令写入且固件给了 ACK</b>，
+          真正的完成/失败是 <code>0x29 ACTION_RESULT</code> 事件（下表「最近结果」）。</div>
+        <div class="row">
+          <label for="mAct">动作</label>
+          <select id="mAct">
+            <option value="1">1 · 转盘取料（param=槽位 1..3）</option>
+            <option value="2">2 · 放环</option>
+            <option value="3">3 · 码垛（param=层 1..3）</option>
+            <option value="4">4 · 收拢</option>
+            <option value="5">5 · 回零</option>
+            <option value="6">6 · 车载取料</option>
+          </select>
+          <label for="mParam">param</label>
+          <input type="number" id="mParam" value="0" min="0" max="255" step="1">
+          <button id="btnManip" class="primary">执行 0x20</button>
+        </div>
+        <div class="row"><span class="hint">最近动作结果</span><span class="badge" id="manipResult">—</span></div>
+        <div class="sep"></div>
+        <div class="row">
+          <label>三槽批任务（槽→环映射必须是 1/2/3 的排列）</label>
+          <select id="b1"><option value="1">槽1→环1</option><option value="2">槽1→环2</option><option value="3">槽1→环3</option></select>
+          <select id="b2"><option value="1">槽2→环1</option><option value="2">槽2→环2</option><option value="3">槽2→环3</option></select>
+          <select id="b3"><option value="1">槽3→环1</option><option value="2">槽3→环2</option><option value="3">槽3→环3</option></select>
+          <button id="btnBatch" class="primary">下发 0x33</button>
+        </div>
+        <div class="row"><span class="hint">逐件进度</span></div>
+        <div class="chips" id="batchProg"><span class="hint">暂无</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⑨ 标定序列与桥侧调参<span class="tag">0x12 / 0x13 / 0x14 / POST /run</span></h2>
+      <div class="body">
+        <div class="hint warn"><code>POST /run</code> 的入口会用<b>带航向的 0x06</b> 把航向与 odom 一起重定义（默认启停区1、
+          车头朝西 180°），再按序原样下发 steps，每条等到 ARRIVED。<b>物理摆放仍由人负责</b>——
+          摆错了就是把"当前朝向"定义错了，软件无法自查。指向已标定位姿时勾「不重置」。
+          长序列会占用该 HTTP 请求，期间可用「应急停止」打断。</div>
+        <div class="row">
+          <label for="runZone">启停区</label>
+          <select id="runZone"><option value="1">1 (2250,150)</option><option value="2">2 (2250,2250)</option></select>
+          <label for="runHeading">发车朝向 °</label>
+          <input type="number" id="runHeading" value="180" step="1">
+          <label><input type="checkbox" id="chkRunReset" checked> 重置航向+odom</label>
+          <button id="btnRun">下发 /run</button>
+        </div>
+        <div class="row">
+          <label for="runSteps">steps JSON</label>
+          <input type="text" id="runSteps" style="width:340px" value='[{"turn":90},{"move":[2000,1200]}]'>
+          <span class="hint">仅支持 turn / move 两种基础步（与 script/*.py 同口径）</span>
+        </div>
+        <div class="sep"></div>
+        <div class="row">
+          <button id="btnGyroRead">读陀螺标度 0x0B</button>
+          <span class="hint">cw</span><input type="number" id="gyroCw" step="0.0001" placeholder="0.9904">
+          <span class="hint">ccw</span><input type="number" id="gyroCcw" step="0.0001" placeholder="0.9600">
+          <span class="hint">coarse</span><input type="number" id="gyroCoarse" step="0.0001" placeholder="2.6200">
+          <button id="btnGyroSet">下发 0x12</button>
+        </div>
+        <div class="hint">只存 RAM、复位回宏值；真值只认固件 0x0B 回读。标度必须一次一变量 + 物理量车头验证
+          （odom/闭环残差/编码器反解都与陀螺同源，证明不了绝对标度）。留空的字段沿用固件当前值。</div>
+        <div class="sep"></div>
+        <div class="row">
+          <label for="imuVibMs">IMU 振动分桶</label>
+          <input type="number" id="imuVibMs" value="5000" min="100" max="25500" step="100">
+          <button id="btnImuVib">下发 0x14</button>
+          <span class="hint">结果只在串口日志打一行 <code>[IV]</code>，看右侧日志</span>
+        </div>
+        <div class="row">
+          <label for="radarDuty">雷达 M_CTR 占空比 %</label>
+          <input type="number" id="radarDuty" value="50" min="0" max="100" step="1">
+          <button id="btnRadarDuty">下发 0x13</button>
+          <span class="hint">转速与单圈轮廓密度反向（100% → 12.3Hz/1.11° 每点；0% → 7.4Hz/0.66° 每点）；只写 RAM</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>⑧ 底盘位姿（调试辅助）<span class="tag">0x06 / 0x07 / 0x08</span></h2>
+      <div class="body">
+        <div class="hint warn">带 heading_deg 的标定会把<b>车当前朝向</b>定义为该场地朝向（就地重定义航向零点）；只给 x/y 不会重定义，搬车/单独复位后只发两参数会产生固定航向偏差。标定后必须读 /status 确认 yaw。</div>
+        <div class="row">
+          <label for="calX">x mm</label><input type="number" id="calX" value="2250" step="1">
+          <label for="calY">y mm</label><input type="number" id="calY" value="150" step="1">
+          <label for="calH">heading °</label><input type="number" id="calH" value="180" step="1">
+          <button id="btnCalib" class="primary">标定（含航向）</button>
+          <button id="btnCalibNoHeading">仅位置标定</button>
+        </div>
+        <div class="row">
+          <span class="hint">启停区</span>
+          <button class="small q-zone" data-x="2250" data-y="150">区1 (2250,150)</button>
+          <button class="small q-zone" data-x="2250" data-y="2250">区2 (2250,2250)</button>
+        </div>
+        <div class="sep"></div>
+        <div class="row">
+          <label for="movX">tx mm</label><input type="number" id="movX" value="1200" step="1">
+          <label for="movY">ty mm</label><input type="number" id="movY" value="1200" step="1">
+          <label for="movSpeed">速度 mm/s</label><input type="number" id="movSpeed" value="500" min="1" max="65535" step="10">
+          <button id="btnMove">移动 0x07</button>
+        </div>
+        <div class="row">
+          <label for="turnH">目标航向 °</label><input type="number" id="turnH" value="180" step="1">
+          <button id="btnTurn">转向 0x08</button>
+          <button id="btnImuCalib">陀螺校准 0x11（车必须静止）</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div class="col">
+    <section class="card">
+      <h2>链路与桥状态<span class="tag">GET /status</span><span class="right hint" id="pollAge">—</span></h2>
+      <div class="body"><dl class="kv" id="monKv"></dl></div>
+    </section>
+
+    <section class="card">
+      <h2>臂校准结果<span class="tag">0x30</span></h2>
+      <div class="body">
+        <table class="read"><tbody id="calibBody"></tbody></table>
+        <div class="hint">零点＝机械硬端（升降＝收拢端定位块、伸缩＝伸长端硬限位），校准时就地建立并把电机编码器一并归零。
+          复位后零点失效（X42S 无掉电记录）。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>事件时间线<span class="tag">桥事件缓冲</span></h2>
+      <div class="body"><ul class="events" id="events"><li class="hint">等待事件…</li></ul></div>
+    </section>
+
+    <section class="card">
+      <h2>ESP32 串口日志<span class="tag">GET /rawlog</span>
+        <span class="right">
+          <label class="hint"><input type="checkbox" id="chkAutoLog" checked> 自动</label>
+          <button class="small" id="btnLogRefresh">刷新</button>
+          <button class="small" id="btnLogClear">清屏</button>
+        </span>
+      </h2>
+      <div class="body">
+        <div class="logbox" id="log"><span class="ln">（未连接）</span></div>
+        <div class="hint">只显示最近 300 行；臂相关行标签：<code>[A]</code> 臂动作/心跳、<code>[A!]</code> 臂拒绝/故障、
+          <code>[AV]</code> 视觉对中、<code>[AV!]</code> 对中故障、<code>[AS]</code> 扫描、<code>[M]</code> 地图/标定、<code>[Z]</code> 电机。</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>命令记录<span class="tag">本次会话</span>
+        <span class="right"><button class="small" id="btnCmdClear">清空</button></span>
+      </h2>
+      <div class="body"><div class="cmdlog" id="cmdlog"></div></div>
+    </section>
+
+    <details class="help">
+      <summary>接口对照与安全须知</summary>
+      <ul>
+        <li>本页只调用底盘桥（MaixCAM <code>:8080</code>）的既有 HTTP 接口，<b>不直接碰串口/CAN</b>；桥再转成 0xAA 帧下发 ESP32。</li>
+        <li>臂相关：<code>/arm_calibrate</code> 0x25、<code>/arm_move_mm</code> 0x26、<code>/arm_pos</code> 0x27→0x28、<code>/arm_release</code> 0x37、
+          <code>/arm_scan</code> 0x38→0x39、<code>/arm_visual_center</code> 0x2E→0x31、<code>/arm_cam</code> 0x2F、<code>/servo</code> 0x21、<code>/servo_us</code> 0x2A、<code>/manip</code> 0x20、<code>/onboard_batch</code> 0x33。</li>
+        <li>运动/标定：<code>/calibrate</code> 0x06、<code>/move</code> 0x07、<code>/turn</code> 0x08、<code>/stop</code> 0x02、<code>/imu_calib</code> 0x11、
+          <code>/run</code>（标定序列）、<code>/gyro_scale</code> 0x12、<code>/imu_vib</code> 0x14、<code>/radar_duty</code> 0x13。</li>
+        <li><code>/arm_visual_center</code> 与 <code>/arm_scan</code> 的 <b>0x31 / 0x39 是查询型上报</b>：固件只在收到 sub=2 时才回一帧
+          （不主动周期上报），所以本页在对中/扫描活跃时会自动按 2s 周期询问；不活跃时不发，避免占用单核 MaixCAM。</li>
+        <li>互锁：运动要求 <code>!manip_is_busy() &amp;&amp; !arm_vis_active()</code>；操纵要求 <code>!nav_is_busy() &amp;&amp; !arm_vis_active()</code>。任一被占，另一域命令会被固件拒绝（ACK=0）。</li>
+        <li><b>实测纪律</b>：结论只认实测。看到 ACK=0 先查串口日志（右侧）判断是软限位、轴离线、正忙还是互锁，不要靠猜。</li>
+        <li>「臂失能」「脉宽直控」「完整校准」「取放动作」会真实改变机构状态，页面会二次确认。</li>
+      </ul>
+    </details>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+<script>
+"use strict";
+/* ════════════════════════════════════════════════════════════
+   机械臂调试台 · 前端逻辑
+   设计约束：
+   · 纯前端单文件、无外部依赖；只调用底盘桥的既有 HTTP 接口。
+   · 所有动态内容用 textContent / createElement 构造，不用字符串拼 HTML。
+   · 危险动作（臂失能、脉宽直控、完整校准、取放动作、批任务）二次确认。
+   · 不臆造接口数据：/status 没给的字段就显示 "—"。
+   ════════════════════════════════════════════════════════════ */
+
+var DEFAULT_HOST = "192.168.100.104:8080";
+var API = "http://" + DEFAULT_HOST;
+var connected = false;
+var posCache = { 0: null, 1: null };
+var scanActive = false;
+var lastBridgeEvents = [];
+var localEvents = [];
+var lastActionResultAt = null;
+var lastBootSeq = null;
+
+/* ── 通用工具 ───────────────────────────────────────────── */
+function q(id) { return document.getElementById(id); }
+function numOf(id, dflt) { var v = parseFloat(q(id).value); return isNaN(v) ? dflt : v; }
+function intOf(id, dflt) { var v = parseInt(q(id).value, 10); return isNaN(v) ? dflt : v; }
+function pad2(n) { return n < 10 ? "0" + n : "" + n; }
+function hhmmss() { var d = new Date(); return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds()); }
+function setText(node, t) { if (node) node.textContent = t; }
+function mk(tag, cls, txt) { var e = document.createElement(tag); if (cls) e.className = cls; if (txt !== undefined) e.textContent = txt; return e; }
+function fmt(v, digits, suffix) {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "number") { var s = (digits === undefined) ? String(v) : v.toFixed(digits); return s + (suffix || ""); }
+  return String(v) + (suffix || "");
+}
+function toast(msg, kind, ms) {
+  var box = q("toast");
+  var d = mk("div", kind || "", msg);
+  box.appendChild(d);
+  setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, ms || 3800);
+}
+/* 本地提示事件（命令结果/前端拦截）与桥事件合并显示。
+   必须走缓冲而不是直接插 DOM：桥事件每 500ms 全量重绘一次，直接插的节点会被冲掉。 */
+function note(text, level) {
+  localEvents.push({ t: Date.now() / 1000, text: text, level: level || "" });
+  while (localEvents.length > 40) localEvents.shift();
+  renderEvents(lastBridgeEvents);
+}
+function logCmd(text, kind) {
+  var box = q("cmdlog");
+  box.insertBefore(mk("div", kind || "", hhmmss() + "  " + text), box.firstChild);
+  while (box.children.length > 300) box.removeChild(box.lastChild);
+}
+function confirmRun(msg) { return window.confirm(msg); }
+
+/* ── 桥地址 ─────────────────────────────────────────────── */
+function normalizeHost(v) {
+  v = (v || "").trim();
+  if (v.indexOf("http://") === 0) v = v.slice(7);
+  if (v.indexOf("https://") === 0) v = v.slice(8);
+  while (v.length > 1 && v.charAt(v.length - 1) === "/") v = v.slice(0, -1);
+  return v;
+}
+function loadHost() {
+  var fromUrl = "";
+  try { fromUrl = new URLSearchParams(location.search).get("host") || ""; } catch (e) { fromUrl = ""; }
+  var saved = "";
+  try { saved = localStorage.getItem("gc2027.arm.host") || ""; } catch (e) { saved = ""; }
+  var h = normalizeHost(fromUrl || saved) || DEFAULT_HOST;
+  q("host").value = h;
+  API = "http://" + h;
+}
+function applyHost() {
+  var h = normalizeHost(q("host").value) || DEFAULT_HOST;
+  q("host").value = h;
+  API = "http://" + h;
+  try { localStorage.setItem("gc2027.arm.host", h); } catch (e) { /* localStorage 不可用时忽略 */ }
+  note("桥地址切换为 " + API, "");
+  pollStatus();
+}
+
+/* ── 统一请求封装 ───────────────────────────────────────── */
+async function call(path, body, opts) {
+  opts = opts || {};
+  var init = { method: (body === null || body === undefined) ? "GET" : "POST", cache: "no-store" };
+  if (init.method === "POST") {
+    init.headers = { "Content-Type": "application/json" };
+    init.body = JSON.stringify(body || {});
+  }
+  var ctrl = new AbortController();
+  var to = setTimeout(function () { ctrl.abort(); }, opts.timeout || 4000);
+  init.signal = ctrl.signal;
+  var t0 = Date.now();
+  try {
+    var r = await fetch(API + path, init);
+    clearTimeout(to);
+    var txt = await r.text();
+    var data = null;
+    try { data = JSON.parse(txt); } catch (e) { data = { raw: txt }; }
+    if (!opts.quiet) logCmd(path + " " + (init.body || "") + " → " + r.status + "  " + (Date.now() - t0) + "ms", r.ok ? "ok" : "warn");
+    return { ok: r.ok, http: r.status, data: data };
+  } catch (e) {
+    clearTimeout(to);
+    var why = (e && e.name === "AbortError") ? ("超时 >" + (opts.timeout || 4000) + "ms") : (e && e.message ? e.message : String(e));
+    if (!opts.quiet) logCmd(path + " 失败：" + why, "err");
+    return { ok: false, http: 0, data: null, error: why };
+  }
+}
+/* 下发命令并汇报三态：桥 200=已受理、4xx=被拒（带桥给的 reason） */
+async function cmd(label, path, body, opts) {
+  var r = await call(path, body, opts);
+  if (r.ok) { note(label + " → 已受理", "okv"); return r; }
+  var why = (r.data && (r.data.error || r.data.raw)) ? (r.data.error || r.data.raw) : (r.error || ("HTTP " + r.http));
+  if (r.http === 503 || r.http === 504) toast(label + " 失败：" + why, "err");
+  else toast(label + " 被拒：" + why, "warn");
+  note(label + " → " + why, "errv");
+  return r;
+}
+
+/* ── 状态轮询与渲染 ─────────────────────────────────────── */
+var POLL_MS = 500;
+function setConnected(ok, why) {
+  var was = connected;
+  connected = ok;
+  var p = q("pLink");
+  p.className = "pill " + (ok ? "ok" : "err");
+  p.textContent = ok ? "已连接" : ("未连接" + (why ? "：" + why : ""));
+  if (was !== ok) note(ok ? "桥已连接" : "桥不可达/未连接", ok ? "okv" : "errv");
+}
+/* ⚠ 在途保护：桥跑在单核 MaixCAM 上，若某次响应慢于轮询周期，
+   不做保护就会不断叠加请求、把桥的 reader 线程挤住（历史事故根因）。
+   宁可跳过这一拍，也不并发堆积。 */
+var statusInFlight = false;
+async function pollStatus() {
+  if (statusInFlight) return;
+  statusInFlight = true;
+  try {
+    var r = await call("/status", null, { quiet: true, timeout: 3000 });
+    // 形状校验：只有带 serial 字段才确认是底盘桥的 /status
+    // （指错 IP/指到别的 web 服务时，不能显示成"已连接"）
+    if (!r.data || !r.data.serial) { setConnected(false, r.error || "响应不是桥 /status"); return; }
+    render(r.data);
+    setConnected(true);
+  } finally {
+    statusInFlight = false;
+  }
+}
+function pill(id, text, cls) { var p = q(id); p.textContent = text; p.className = "pill" + (cls ? " " + cls : ""); }
+function arrivedCn(r) {
+  if (r === 0) return "平移到位";
+  if (r === 1) return "转向到位";
+  if (r === 2) return "进展/边界/TX安全故障";
+  return "reason=" + r;
+}
+var AXIS_NAME = ["升降(#5)", "伸缩(#6)"];
+var CAL_REASON = ["OK", "超时", "离线", "参数非法", "TX 失败", "正忙", "被中止", "超程"];
+var VIS_STATE = ["IDLE", "PRESET", "ACQUIRE", "SELECT", "COARSE", "RANGE", "EXCL", "FINE", "SETTLE", "DONE", "FAIL"];
+var VIS_REASON = ["OK", "未校准", "轴忙/已在运行", "臂电机离线", "到不了视觉帧", "无有效环", "排不掉多环", "动作被拒", "超时（历史码）", "被中止"];
+var SCAN_STATE = ["IDLE", "STEP", "SETTLE", "DONE", "FAIL", "CENTER"];
+var SCAN_REASON = ["三环齐", "扫到边界未凑齐", "未校准", "忙", "区间/步长非法", "离线", "转臂命令被拒", "被中止"];
+var MANIP_RES = ["完成 OK", "超时（历史码）", "臂真实故障", "参数非法", "内部错误"];
+var MANIP_ACT = { 1: "转盘取料", 2: "放环", 3: "码垛", 4: "收拢", 5: "回零", 6: "车载取料" };
+
+/* 活跃判据（与固件同口径）：对中 IDLE/DONE/FAIL 之外均在跑；扫描 STEP/SETTLE/CENTER 在跑 */
+function isVisActive(v) { return !!(v && v.state !== 0 && v.state !== 9 && v.state !== 10); }
+function isScanActive(v) { return !!(v && (v.state === 1 || v.state === 2 || v.state === 5)); }
+
+function rowKV(k, v) {
+  var tr = mk("tr");
+  tr.appendChild(mk("th", "", k));
+  tr.appendChild(mk("td", "mono", String(v)));
+  return tr;
+}
+
+function render(s) {
+  q("pollAge").textContent = "更新 " + hhmmss();
+  pill("pPos", "x " + fmt(s.x, 0) + " y " + fmt(s.y, 0) + " yaw " + fmt(s.heading_deg, 2) + "°", s.calibrated ? "mono" : "mono warn");
+  pill("pCal", s.calibrated ? "已标定" : "未标定", s.calibrated ? "ok" : "warn");
+  pill("pMove", s.moving ? "运动中" : "静止", s.moving ? "warn" : "");
+
+  var ser = s.serial || {}, cmds = s.cmds || {};
+  var kv = q("monKv");
+  kv.textContent = "";
+  var rows = [
+    ["连接", s.connected ? "true" : "false"],
+    ["串口", (ser.port || "—") + (ser.driver ? "" : "（driver 缺失）")],
+    ["波特率", ser.baud],
+    ["串口重开次数", ser.reopens],
+    ["收到帧数", ser.frames],
+    ["帧龄 s", fmt(ser.frame_age_s, 2)],
+    ["桥内烧录", ser.maintenance ? "维护中（串口让出）" : "否"],
+    ["最近错误", ser.last_error || "—"],
+    ["命令 发/ACK/拒/超时", cmds.sent + " / " + cmds.acked + " / " + cmds.rejected + " / " + cmds.timeouts],
+    ["最近命令", cmds.last || "—"],
+    ["桥运行 s", fmt(s.uptime_s, 0)],
+    ["HTTP 请求数", (s.http || {}).requests],
+    ["BOOT", s.boot ? ("reason=" + s.boot.reason + " seq=" + s.boot.seq + " age=" + fmt(s.boot.age_s, 1) + "s") : "—"],
+    ["最近到位", s.last_arrived ? (arrivedCn(s.last_arrived.reason) + " (" + s.last_arrived.x + "," + s.last_arrived.y + ") " + fmt(s.last_arrived.yaw_deg, 2) + "°") : "—"],
+    ["陀螺标度 cw/ccw/coarse", s.gyro_scale ? (fmt(s.gyro_scale.cw, 4) + " / " + fmt(s.gyro_scale.ccw, 4) + " / " + fmt(s.gyro_scale.coarse, 4)) : "—（等 0x0B 回读）"]
+  ];
+  for (var i = 0; i < rows.length; i++) {
+    kv.appendChild(mk("dt", "", rows[i][0]));
+    kv.appendChild(mk("dd", "", String(rows[i][1])));
+  }
+
+  if (s.boot && s.boot.seq !== lastBootSeq) {
+    lastBootSeq = s.boot.seq;
+    posCache = { 0: null, 1: null };
+    note("检测到 ESP32 BOOT (seq=" + s.boot.seq + ")：零点/标定/序列全部失效，需重新完整校准", "warnv");
+  }
+  if (s.arm_pos) posCache[s.arm_pos.axis] = s.arm_pos;
+  renderPos();
+  renderCalib(s.arm_calib);
+  if (s.arm_vis) renderVis(s.arm_vis);
+  if (s.arm_scan) renderScan(s.arm_scan);
+  busyVis = isVisActive(s.arm_vis);
+  scanActive = isScanActive(s.arm_scan);
+  if (s.action_result && s.action_result.at !== lastActionResultAt) {
+    lastActionResultAt = s.action_result.at;
+    renderActionResult(s.action_result);
+  }
+  renderBatch(s.batch_progress || []);
+  renderEvents(s.events || []);
+}
+
+function renderPos() {
+  var tb = q("posBody");
+  tb.textContent = "";
+  for (var a = 0; a < 2; a++) {
+    var p = posCache[a];
+    var tr = mk("tr");
+    tr.appendChild(mk("td", "", AXIS_NAME[a]));
+    if (!p) {
+      for (var k = 0; k < 6; k++) tr.appendChild(mk("td", "mono", "—"));
+    } else {
+      tr.appendChild(mk("td", p.present ? "okv" : "errv", p.present ? "在线" : "离线"));
+      var st = p.failed ? "故障锁存" : (p.busy ? "运动中" : "空闲");
+      tr.appendChild(mk("td", p.failed ? "errv" : (p.busy ? "warnv" : ""), st));
+      tr.appendChild(mk("td", p.calibrated ? "okv" : "warnv", p.calibrated ? "是" : "否"));
+      tr.appendChild(mk("td", "mono", fmt(p.pos_mm, 2)));
+      tr.appendChild(mk("td", "mono", fmt(p.pos, 0)));
+      tr.appendChild(mk("td", "mono", hhmmss()));
+    }
+    tb.appendChild(tr);
+  }
+}
+
+function renderCalib(c) {
+  var tb = q("calibBody");
+  tb.textContent = "";
+  if (!c) {
+    tb.appendChild(rowKV("校准结果", "—（本次上电尚未完整校准，或复位后作废）"));
+    setText(q("calibState"), "");
+    q("calibState").className = "hint";
+    return;
+  }
+  var zeroHex = (c.zeroed || 0).toString(16);
+  var okAll = !!(c.executed && c.lift_hit && c.ext_hit && c.zeroed);
+  tb.appendChild(rowKV("整体", (c.executed ? "已执行" : "未执行") + " / zeroed=0x" + zeroHex + " / " + (okAll ? "两轴均命中硬端" : "未全命中")));
+  tb.appendChild(rowKV("升降", (c.lift_hit ? "命中" : "未命中") + "  reason=" + c.lift_reason + " " + (CAL_REASON[c.lift_reason] || "?") + "  pos=" + c.lift_pos));
+  tb.appendChild(rowKV("伸缩", (c.ext_hit ? "命中" : "未命中") + "  reason=" + c.ext_reason + " " + (CAL_REASON[c.ext_reason] || "?") + "  pos=" + c.ext_pos));
+  tb.appendChild(rowKV("转臂舵机", c.rot_ok ? "已回 0°" : "未确认"));
+  setText(q("calibState"), c.executed ? (okAll ? "两轴硬端命中并归零" : "有轴未命中，见右侧校准结果") : "未执行");
+  q("calibState").className = "hint" + (okAll ? "" : " warn");
+}
+
+function renderVis(v) {
+  var st = VIS_STATE[v.state] || ("?" + v.state);
+  var rs = VIS_REASON[v.reason] || ("?" + v.reason);
+  setText(q("visState"), "对中状态：" + st + "  reason=" + v.reason + " " + rs);
+  q("visState").className = "hint" + (v.state === 10 ? " err" : (v.state === 9 ? " ok" : ""));
+  var pct = (v.state === 9) ? 100 : Math.min(100, Math.round((v.state / 10) * 100));
+  q("visBar").style.width = pct + "%";
+  var tb = q("visBody");
+  tb.textContent = "";
+  tb.appendChild(rowKV("state / reason", v.state + " " + st + " / " + v.reason + " " + rs));
+  tb.appendChild(rowKV("有效环数 n_rings", v.n_rings));
+  tb.appendChild(rowKV("迭代 iters", v.iters));
+  tb.appendChild(rowKV("水平误差 u px", v.u_err));
+  tb.appendChild(rowKV("垂直误差 v px", v.v_err));
+  tb.appendChild(rowKV("目标框宽 w px", v.w_px));
+  tb.appendChild(rowKV("目标环号", v.ring_no === 0 ? "读不出" : v.ring_no));
+}
+
+function renderScan(v) {
+  var st = SCAN_STATE[v.state] || ("?" + v.state);
+  var rs = SCAN_REASON[v.reason] || ("?" + v.reason);
+  setText(q("scanState"), "扫描状态：" + st + "  reason=" + v.reason + " " + rs);
+  q("scanState").className = "hint" + (v.state === 4 ? " err" : (v.state === 3 ? " ok" : ""));
+  var tb = q("scanBody");
+  tb.textContent = "";
+  tb.appendChild(rowKV("state / reason", v.state + " " + st + " / " + v.reason + " " + rs));
+  tb.appendChild(rowKV("当前命令角 ψ", v.psi_cmd + "°"));
+  tb.appendChild(rowKV("已走步数", v.steps));
+  tb.appendChild(rowKV("记录到的环数", v.rings_seen));
+  tb.appendChild(rowKV("判据通过环数", v.rings_ok));
+  tb.appendChild(rowKV("相对对称残差", fmt(v.rel_dev, 3)));
+  tb.appendChild(rowKV("已运行 s", v.elapsed_s));
+  var box = q("scanRings");
+  box.textContent = "";
+  var arr = v.ring_psi || [];
+  for (var i = 0; i < 3; i++) {
+    var d = arr[i];
+    box.appendChild(mk("span", "chip" + (d ? " done" : ""), "环" + (i + 1) + " ψ " + (d ? d + "°" : "—")));
+  }
+}
+
+function renderActionResult(a) {
+  var b = q("manipResult");
+  var ok = (a.result === 0);
+  b.className = "badge " + (ok ? "ok" : "err");
+  b.textContent = (MANIP_ACT[a.action] || ("动作" + a.action)) + " → " + (MANIP_RES[a.result] || ("result=" + a.result));
+  note("0x29 动作结果：" + (MANIP_ACT[a.action] || a.action) + " result=" + a.result + " " + (MANIP_RES[a.result] || ""), ok ? "okv" : "errv");
+  toast("动作结果：" + (MANIP_RES[a.result] || a.result), ok ? "ok" : "err");
+}
+
+function renderBatch(list) {
+  var box = q("batchProg");
+  box.textContent = "";
+  if (!list.length) { box.appendChild(mk("span", "hint", "暂无")); return; }
+  for (var i = 0; i < list.length; i++) {
+    box.appendChild(mk("span", "chip done", "槽" + list[i].slot + " ← 环" + list[i].ring));
+  }
+}
+
+function renderEvents(list) {
+  lastBridgeEvents = list || [];
+  var now = Date.now() / 1000;
+  var merged = [];
+  for (var i = 0; i < lastBridgeEvents.length; i++) {
+    merged.push({ age_s: lastBridgeEvents[i].age_s, text: lastBridgeEvents[i].text, level: "" });
+  }
+  for (var j = 0; j < localEvents.length; j++) {
+    merged.push({ age_s: now - localEvents[j].t, text: localEvents[j].text, level: localEvents[j].level });
+  }
+  merged.sort(function (a, b) { return a.age_s - b.age_s; });
+  var ul = q("events");
+  ul.textContent = "";
+  if (!merged.length) { ul.appendChild(mk("li", "hint", "等待事件…")); return; }
+  for (var k = 0; k < merged.length && k < 40; k++) {
+    var li = mk("li");
+    li.appendChild(mk("span", "t", "-" + fmt(merged[k].age_s, 0) + "s"));
+    li.appendChild(mk("span", merged[k].level, merged[k].text));
+    ul.appendChild(li);
+  }
+}
+
+/* ── 串口日志 ───────────────────────────────────────────── */
+var logInFlight = false;
+async function pollLog() {
+  if (!connected || logInFlight) return;
+  logInFlight = true;
+  try { await pollLogInner(); } finally { logInFlight = false; }
+}
+async function pollLogInner() {
+  var r = await call("/rawlog", null, { quiet: true, timeout: 3000 });
+  if (!r.data || !r.data.lines) return;
+  var box = q("log");
+  var atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  box.textContent = "";
+  var src = r.data.lines;
+  var start = Math.max(0, src.length - 300);
+  for (var i = start; i < src.length; i++) {
+    var t = src[i].text || "";
+    var cls = "ln";
+    if (t.indexOf("!]") >= 0 || t.indexOf("FAIL") >= 0 || t.indexOf("失败") >= 0) cls = "ln hot";
+    box.appendChild(mk("span", cls, t));
+  }
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+/* ── 周期任务 ───────────────────────────────────────────── */
+var posInFlight = false;
+async function autoPos() {
+  if (!connected || !q("chkAutoPos").checked || posInFlight) return;
+  posInFlight = true;
+  try { await autoPosInner(); } finally { posInFlight = false; }
+}
+async function autoPosInner() {
+  var r0 = await call("/arm_pos", { axis: 0 }, { quiet: true, timeout: 2500 });
+  if (r0.data && r0.data.arm_pos) { posCache[0] = r0.data.arm_pos; renderPos(); }
+  var r1 = await call("/arm_pos", { axis: 1 }, { quiet: true, timeout: 2500 });
+  if (r1.data && r1.data.arm_pos) { posCache[1] = r1.data.arm_pos; renderPos(); }
+}
+/* 0x31 / 0x39 都是**查询型**上报：固件只在收到 sub=2 时才回一帧（不主动周期上报）。
+   所以活跃时必须主动轮询，否则界面会停在“启动前”的状态上。
+   ⚠ 只在状态机活跃（或手动点“读状态”）时轮询：桥跑在单核 MaixCAM 上，空闲时不要空转占核。 */
+var busyVis = false;
+var featureInFlight = false;
+async function autoFeatureState() {
+  if (!connected || featureInFlight) return;
+  featureInFlight = true;
+  try { await autoFeatureStateInner(); } finally { featureInFlight = false; }
+}
+async function autoFeatureStateInner() {
+  if (busyVis) {
+    var rv = await call("/arm_visual_center", { sub: 2 }, { quiet: true, timeout: 2500 });
+    if (rv.data && rv.data.arm_vis) renderVis(rv.data.arm_vis);
+  }
+  if (scanActive) {
+    var rs = await call("/arm_scan", { sub: 2 }, { quiet: true, timeout: 2500 });
+    if (rs.data && rs.data.arm_scan) renderScan(rs.data.arm_scan);
+  }
+}
+
+/* ── 事件绑定 ───────────────────────────────────────────── */
+q("btnConnect").addEventListener("click", applyHost);
+q("host").addEventListener("keydown", function (e) { if (e.key === "Enter") applyHost(); });
+
+q("btnStop").addEventListener("click", function () {
+  cmd("应急停止 0x02", "/stop", {});
+});
+q("btnRelease").addEventListener("click", function () {
+  if (!confirmRun("臂失能（0x37）会撤销 ZDT 两轴与四轮的使能、四路舵机脉宽归 0，机构可能因重力下垂。确认现场安全后继续？")) return;
+  cmd("臂失能 0x37", "/arm_release", { state: 1 });
+});
+q("btnRestore").addEventListener("click", function () {
+  cmd("臂恢复 0x37", "/arm_release", { state: 0 });
+});
+
+/* ① 安全与准备 */
+q("btnCalibrateArm").addEventListener("click", async function () {
+  if (!confirmRun("完整校准（0x25）会让升降/伸缩顶到机械硬端回零，耗时最长约 90s，期间固件同步阻塞。确认机构行程内无人无遮挡？")) return;
+  var b = q("btnCalibrateArm");
+  b.disabled = true;
+  setText(q("calibState"), "校准中…（固件同步阻塞，最长约 90s）");
+  note("开始完整校准 0x25", "warnv");
+  await cmd("完整校准 0x25", "/arm_calibrate", {}, { timeout: 115000 });
+  b.disabled = false;
+  await pollStatus();
+});
+q("btnCamMode").addEventListener("click", function () {
+  cmd("臂端相机模式 0x2F mode=" + intOf("camMode", 0), "/arm_cam", { mode: intOf("camMode", 0) });
+});
+
+/* ② 臂轴点动 */
+function doJog() {
+  var dir = intOf("jogDir", 0), mm = intOf("jogMm", 0);
+  if (!(mm > 0 && mm <= 65535)) { toast("mm 需在 1..65535", "warn"); return; }
+  cmd("臂点动 0x26 dir=" + dir + " mm=" + mm, "/arm_move_mm", { dir: dir, mm: mm });
+}
+q("btnJog").addEventListener("click", doJog);
+(function () {
+  var list = document.querySelectorAll(".q-mm");
+  for (var i = 0; i < list.length; i++) {
+    list[i].addEventListener("click", function () { q("jogMm").value = this.getAttribute("data-mm"); doJog(); });
+  }
+})();
+q("btnArmPos").addEventListener("click", async function () {
+  var a = await call("/arm_pos", { axis: 0 }, { quiet: true });
+  if (a.data && a.data.arm_pos) { posCache[0] = a.data.arm_pos; note("读轴 0：" + a.data.arm_pos.pos_mm + " mm / " + a.data.arm_pos.pos + " counts", ""); }
+  var b = await call("/arm_pos", { axis: 1 }, { quiet: true });
+  if (b.data && b.data.arm_pos) { posCache[1] = b.data.arm_pos; note("读轴 1：" + b.data.arm_pos.pos_mm + " mm / " + b.data.arm_pos.pos + " counts", ""); }
+  renderPos();
+});
+
+/* ③ 转臂舵机 */
+function doRot(deg) { cmd("转臂舵机 0x21 id=0 " + deg + "°", "/servo", { id: 0, angle_deg: deg }); }
+q("btnRot").addEventListener("click", function () { doRot(numOf("rotDeg", 0)); });
+(function () {
+  var list = document.querySelectorAll(".q-deg");
+  for (var i = 0; i < list.length; i++) {
+    list[i].addEventListener("click", function () {
+      var d = parseFloat(this.getAttribute("data-deg"));
+      q("rotDeg").value = d;
+      doRot(d);
+    });
+  }
+})();
+
+/* ④ 其余舵机 + 脉宽直控 */
+q("btnServo").addEventListener("click", function () {
+  cmd("舵机 0x21 id=" + intOf("srvId", 1) + " " + numOf("srvDeg", 90) + "°", "/servo",
+      { id: intOf("srvId", 1), angle_deg: numOf("srvDeg", 90) });
+});
+(function () {
+  var list = document.querySelectorAll(".q-srv");
+  for (var i = 0; i < list.length; i++) {
+    list[i].addEventListener("click", function () {
+      var id = parseInt(this.getAttribute("data-id"), 10);
+      var deg = parseFloat(this.getAttribute("data-deg"));
+      q("srvId").value = String(id);
+      q("srvDeg").value = deg;
+      cmd("舵机 0x21 id=" + id + " " + deg + "°", "/servo", { id: id, angle_deg: deg });
+    });
+  }
+})();
+q("btnServoUs").addEventListener("click", function () {
+  var id = intOf("usId", 0), us = intOf("usVal", 1500);
+  if (!(us >= 500 && us <= 2500)) { toast("脉宽需在 500..2500us", "warn"); return; }
+  if (!confirmRun("脉宽直控（0x2A）绕过角度映射、立即生效、无斜坡：通道 " + id + " 给 " + us + "us。确认该路机械安全（行程内无人无遮挡）？")) return;
+  cmd("脉宽直控 0x2A id=" + id + " " + us + "us", "/servo_us", { id: id, us: us });
+});
+
+/* 启动类命令：桥只在被询问时才收录 0x31/0x39 ⇒ 启动成功后立刻读一帧，
+   页面才能看到状态机进入活跃并据此开启主动轮询（否则界面会一直停在“—”，
+   而实机上状态机其实已经在跑）。 */
+async function startVis(label, body) {
+  var r = await cmd(label, "/arm_visual_center", body);
+  await autoFeatureState();
+  return r;
+}
+async function startScan(label, body) {
+  var r = await cmd(label, "/arm_scan", body);
+  await autoFeatureState();
+  return r;
+}
+/* ⑤ 视觉伺服对中 */
+q("btnVisStart").addEventListener("click", function () {
+  startVis("对中启动（示教角）0x2E sub=0", { sub: 0 });
+});
+q("btnVisStartAngle").addEventListener("click", function () {
+  startVis("对中带角启动 0x2E sub=3 ψ=" + numOf("visPsi", 172.2), { sub: 0, psi_deg: numOf("visPsi", 172.2) });
+});
+q("btnVisStartAt").addEventListener("click", function () {
+  var keep = q("chkKeepD").checked;
+  var d = keep ? 0 : intOf("visD", 0);
+  startVis("对中带角+半径启动 0x2E sub=4 ψ=" + numOf("visPsi", 172.2) + " d=" + d,
+           { sub: 0, psi_deg: numOf("visPsi", 172.2), d: d });
+});
+q("btnVisRead").addEventListener("click", async function () {
+  var r = await cmd("读对中状态 0x2E sub=2", "/arm_visual_center", { sub: 2 });
+  if (r.ok && r.data && r.data.arm_vis) { renderVis(r.data.arm_vis); busyVis = isVisActive(r.data.arm_vis); }
+});
+q("btnVisAbort").addEventListener("click", function () {
+  cmd("中止对中 0x2E sub=1", "/arm_visual_center", { sub: 1 });
+});
+
+/* ⑥ 连续扫描 */
+q("btnScanStart").addEventListener("click", function () {
+  startScan("扫描启动 0x38 sub=0", {
+    sub: 0, psi_lo: numOf("scanLo", 145), psi_hi: numOf("scanHi", 220),
+    step_deg: numOf("scanStep", 10), dir: intOf("scanDir", 1)
+  });
+});
+q("btnScanCenter").addEventListener("click", function () {
+  var seed = numOf("scanSeed", -1);
+  var body = {
+    sub: 0, psi_lo: numOf("scanLo", 145), psi_hi: numOf("scanHi", 220),
+    step_deg: numOf("scanStep", 10), dir: intOf("scanDir", 1), d: intOf("scanD", 0)
+  };
+  if (seed >= 0) body.seed_psi = seed;
+  startScan("一趟走完 0x38 sub=3 d=" + body.d + " seed=" + (body.seed_psi === undefined ? "无" : body.seed_psi), body);
+});
+q("btnScanRead").addEventListener("click", async function () {
+  var r = await cmd("读扫描状态 0x38 sub=2", "/arm_scan", { sub: 2 });
+  if (r.ok && r.data && r.data.arm_scan) { renderScan(r.data.arm_scan); scanActive = isScanActive(r.data.arm_scan); }
+});
+q("btnScanAbort").addEventListener("click", function () {
+  cmd("中止扫描 0x38 sub=1", "/arm_scan", { sub: 1 });
+});
+
+/* ⑦ 取放动作 / 批任务 */
+q("btnManip").addEventListener("click", function () {
+  var a = intOf("mAct", 1), p = intOf("mParam", 0);
+  if (!confirmRun("执行取放原子动作 0x20：action=" + a + "（" + (MANIP_ACT[a] || "?") + "） param=" + p + "。确认机构行程内无人无遮挡？")) return;
+  cmd("取放动作 0x20 action=" + a + " param=" + p, "/manip", { action: a, param: p });
+});
+q("btnBatch").addEventListener("click", function () {
+  var m = [intOf("b1", 1), intOf("b2", 2), intOf("b3", 3)];
+  var seen = {}, uniq = true;
+  for (var i = 0; i < 3; i++) { if (seen[m[i]]) uniq = false; seen[m[i]] = 1; }
+  if (!uniq) { toast("槽→环映射必须是 1/2/3 的排列（不得重复）", "warn"); return; }
+  if (!confirmRun("下发三槽批任务 0x33，映射 " + m.join("/") + "（槽1/2/3 分别对应的环号）。ESP32 会本地逐件执行，确认开始？")) return;
+  cmd("三槽批任务 0x33 " + m.join("/"), "/onboard_batch", { ring_for_slot: m });
+});
+
+/* ⑧ 底盘位姿 */
+q("btnCalib").addEventListener("click", function () {
+  cmd("标定 0x06（含航向）", "/calibrate", { x: intOf("calX", 2250), y: intOf("calY", 150), heading_deg: numOf("calH", 180) });
+});
+q("btnCalibNoHeading").addEventListener("click", function () {
+  cmd("标定 0x06（仅位置）", "/calibrate", { x: intOf("calX", 2250), y: intOf("calY", 150) });
+});
+(function () {
+  var list = document.querySelectorAll(".q-zone");
+  for (var i = 0; i < list.length; i++) {
+    list[i].addEventListener("click", function () {
+      q("calX").value = this.getAttribute("data-x");
+      q("calY").value = this.getAttribute("data-y");
+    });
+  }
+})();
+q("btnMove").addEventListener("click", function () {
+  cmd("移动 0x07", "/move", { tx: intOf("movX", 1200), ty: intOf("movY", 1200), speed: intOf("movSpeed", 500) });
+});
+q("btnTurn").addEventListener("click", function () {
+  cmd("转向 0x08", "/turn", { heading_deg: numOf("turnH", 180) });
+});
+q("btnImuCalib").addEventListener("click", function () {
+  if (!confirmRun("陀螺校准 0x11 要求车体完全静止，且会清模块内部零偏。确认车已停稳？")) return;
+  cmd("陀螺校准 0x11", "/imu_calib", {});
+});
+
+/* ⑨ 标定序列与桥侧调参 */
+q("btnRun").addEventListener("click", function () {
+  var steps;
+  try { steps = JSON.parse(q("runSteps").value); } catch (e) { toast("steps JSON 解析失败：" + e.message, "warn"); return; }
+  if (!Array.isArray(steps) || !steps.length) { toast("steps 必须是非空数组", "warn"); return; }
+  var reset = q("chkRunReset").checked;
+  var body = { zone: intOf("runZone", 1), steps: steps, reset: reset, heading_deg: numOf("runHeading", 180) };
+  if (!confirmRun("下发标定序列 POST /run：区" + body.zone + "，朝向 " + body.heading_deg + "°，"
+      + (reset ? "入口会重置航向+odom" : "不重置（从当前已标定位姿续跑）") + "，共 " + steps.length + " 步。确认车的物理摆放与朝向正确？")) return;
+  // 长序列会占住该请求，给足超时；ARRIVED 无累计截止门，由 /stop 或完成结束。
+  cmd("标定序列 /run " + steps.length + " 步" + (reset ? "（重置）" : "（不重置）"), "/run", body, { timeout: 600000 });
+});
+q("btnGyroRead").addEventListener("click", function () {
+  note("陀螺标度真值在 /status.gyro_scale（每 5s/每次 BOOT 由固件 0x0B 上报）", "");
+  pollStatus();
+});
+q("btnGyroSet").addEventListener("click", function () {
+  var body = {};
+  if (q("gyroCw").value !== "") body.cw = parseFloat(q("gyroCw").value);
+  if (q("gyroCcw").value !== "") body.ccw = parseFloat(q("gyroCcw").value);
+  if (q("gyroCoarse").value !== "") body.coarse = parseFloat(q("gyroCoarse").value);
+  if (!Object.keys(body).length) { toast("至少填一个标度（cw/ccw/coarse）", "warn"); return; }
+  cmd("陀螺标度 0x12 " + JSON.stringify(body), "/gyro_scale", body);
+});
+q("btnImuVib").addEventListener("click", function () {
+  var ms = intOf("imuVibMs", 5000);
+  if (!(ms >= 100 && ms <= 25500)) { toast("ms 需在 100..25500", "warn"); return; }
+  cmd("IMU 振动统计 0x14 " + ms + "ms", "/imu_vib", { ms: ms });
+});
+q("btnRadarDuty").addEventListener("click", function () {
+  var pct = intOf("radarDuty", 50);
+  if (!(pct >= 0 && pct <= 100)) { toast("占空比需在 0..100", "warn"); return; }
+  cmd("雷达占空比 0x13 " + pct + "%", "/radar_duty", { pct: pct });
+});
+
+/* 日志与命令记录 */
+q("btnLogRefresh").addEventListener("click", pollLog);
+q("btnLogClear").addEventListener("click", function () {
+  var box = q("log");
+  box.textContent = "";
+  box.appendChild(mk("span", "ln", "（已清屏，等待新行）"));
+});
+q("btnCmdClear").addEventListener("click", function () { q("cmdlog").textContent = ""; });
+
+/* ── 启动 ───────────────────────────────────────────────── */
+loadHost();
+note("调试台就绪，桥地址 " + API + "。复位后必须先「完整校准」再动臂。", "");
+pollStatus();
+setInterval(pollStatus, POLL_MS);
+setInterval(autoPos, 2000);
+setInterval(autoFeatureState, 2000);
+setInterval(function () { if (q("chkAutoLog").checked) pollLog(); }, 1500);
+</script>
+</body>
+</html>

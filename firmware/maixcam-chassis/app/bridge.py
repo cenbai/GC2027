@@ -467,6 +467,30 @@ class Bridge:
         with self._lock:
             return dict(self.arrived) if self.arrived else None
 
+    def wait_arm_pos(self, axis, timeout=None):
+        """等一条**与请求轴匹配**的 0x28 轴回读，返回该条或 None。
+
+        为什么必须有（2026-10-14 实测）：_reader 里先 extract_ack 放行 send 的
+        ACK 等待、**之后**才 split_reports_ex 把 0x28 入库；/arm_pos 一拿到 ACK
+        就去读快照 ⇒ 读到的是**上一次请求那条轴**。实测交替请求 0/1 共 14 次，
+        5 次返回错轴（连续 6 次都请求 1 也返回过 axis=0）。
+        这里按 axis 匹配到才返回；超时返回最后一条（保留 axis 字段供调用方自判）。
+        """
+        if timeout is None:
+            timeout = params.ARM_POS_MATCH_S
+        deadline = time.time() + timeout
+        last = None
+        while True:
+            with self._lock:
+                ap = dict(self.arm_pos) if self.arm_pos else None
+            if ap is not None:
+                last = ap
+                if ap.get("axis") == axis:
+                    return ap
+            if time.time() >= deadline:
+                return last
+            time.sleep(0.005)
+
     # ── 快照 ──────────────────────────────────────────────
     def snapshot(self):
         """一次性读走当前状态（含派生字段：帧龄、connected、运行时长）。"""

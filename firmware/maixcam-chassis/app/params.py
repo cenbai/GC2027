@@ -16,6 +16,11 @@ SERIAL_BAUD = 115200
 SERIAL_GLOBS = ("/dev/ttyACM*", "/dev/ttyUSB*")
 SERIAL_RETRY_S = 1.0            # 无串口/串口掉线后的重试间隔
 CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
+# 0x28 轴回读的"轴匹配"等待上限。为什么需要：bridge._reader 先 extract_ack
+# （放行 send 的 ACK 等待）再 split_reports_ex（把 0x28 入库），两条路径不同拍 ⇒
+# /arm_pos 一拿到 ACK 就读快照，会读到**上一次请求那条轴**（实测交替查 14 次错 5 次）。
+# 桥按请求的 axis 匹配到才返回；超时则如实返回最后一条，由调用方看 axis 字段自判。
+ARM_POS_MATCH_S = 0.6
 ARM_CALIB_TIMEOUT_S = 100.0     # 完整校准 ACK 上限：固件同步阻塞（升降最长 45s + 伸缩 25s + 舵机）
                                 # ⚠ 本机 ACK 延迟尾部远超此值：实测桥侧 p99=1583ms、max=2710ms
                                 # （根因：MaixCAM 单核被 UI 全量重绘打满，reader 线程饿死，

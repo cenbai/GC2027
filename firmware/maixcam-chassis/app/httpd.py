@@ -585,8 +585,12 @@ def make_server(bridge, panel, flash=None):
                 elif not acked:
                     self._json({"ok": False, "error": "ESP32 无应答（超时）"}, 504)
                 else:
+                    # ⚠ 必须按 axis 匹配后再返回：reader 先放行 ACK、后解析 0x28，
+                    # 直接读快照会拿到上一次请求那条轴（实测交替 14 次错 5 次）。
+                    ap = bridge.wait_arm_pos(axis)
                     self._json({"ok": True, "axis": axis,
-                                "arm_pos": bridge.snapshot().get("arm_pos"),
+                                "arm_pos": ap,
+                                "axis_matched": bool(ap and ap.get("axis") == axis),
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
                 return
 
