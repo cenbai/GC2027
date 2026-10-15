@@ -6,7 +6,7 @@
 // 舵机完整目标一次直写，等待估算到位；轴闭环完成由 ctrl_axis_busy 供给，
 // 真实故障经 ctrl_axis_failed 报告。
 //
-// 步表在动作启动时展开到 RAM（STACK 的层数、PICK 的槽位是运行时参数，
+// 步表在动作启动时展开到 RAM（STACK 层数、PICK 槽位和 ONBOARD 环号是运行时参数，
 // 需要代入计算目标位置/角度），模板本身是静态占位值——所有角度/位置待实机标定。
 //
 // 单位口径：模板里的 LIFT/EXTEND 值是**编码器计数**（与 config/manip.h 的宏同口径，
@@ -20,6 +20,7 @@
 
 #include "chassis_config.h"        // 全部 MANIP_*/ARM_*/SERVO_* 宏
 #include "manip/arm/ctrl/ctrl.h"     // 唯一运动入口
+#include "manip/arm/task/effector.h"    // 末端与物料盘（2026-10-15 从 ctrl 迁入本层）
 #include "manip/arm/getring/getring.h"  // 定位结果（取环路径的唯一来源）
 
 // ── 步定义 ─────────────────────────────────────────────────
@@ -28,7 +29,7 @@ typedef enum {
     ARM_TASK_STEP_LIFT   = 1,  // 抬臂到绝对脉冲
     ARM_TASK_STEP_EXTEND = 2,  // 伸缩到绝对脉冲
     ARM_TASK_STEP_WAIT   = 3,  // 纯延时（夹爪稳定等）
-    // 视觉对中并**记录**结果位姿（圆环位姿）。臂模块内部完成，本模块只
+    // 扫描并对中指定环，**记录**结果位姿。臂模块内部完成，本模块只
     // 经 getring 取结果，不参与任何一步几何计算（与定位同款收口）。
     ARM_TASK_STEP_ALIGN = 4,
 } arm_task_step_type_t;
@@ -102,7 +103,7 @@ static const arm_task_step_t s_tmpl_place[] = {
 #define PICK_STEP_TRAY_ANGLE 0   // s_tmpl_pick 中槽位角的步索引
 #define PLACE_STEP_LIFT      2   // s_tmpl_place 中放料高的步索引
 
-// PICK_ONBOARD：张爪→车载夹取位上方50mm→对中记录→抬回横移安全高度
+// PICK_ONBOARD：张爪→车载夹取位上方50mm→扫描并对中记录→抬回横移安全高度
 // →恢复车载伸缩/转臂→下降夹取→闭爪稳定→抬回安全高度
 // →恢复本轮环伸缩/完整命令角→下降放料→张爪稳定→在落点上升50mm。
 // 横向转移先抬升完成；抓取后不再对中，避免带料遮挡相机重算落点。
@@ -148,6 +149,7 @@ static arm_task_step_t s_steps[MANIP_MAX_STEPS];
 static uint8_t  s_count = 0;
 static uint8_t  s_idx = 0;
 static uint8_t  s_action = 0;
+static uint8_t  s_requested_ring_no = 0;
 static bool     s_running = false;
 static bool     s_issued = false;      // 当前步命令是否已下发
 static uint8_t  s_step_fail = ARM_TASK_RES_OK;  // 步下发即失败（臂离线等）
@@ -190,7 +192,7 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
 
     case ARM_TASK_PICK_TURNTABLE: {
         if (param < 1 || param > ARM_TRAY_SLOT_COUNT) return 0;
-        const float slot_deg = ctrl_tray_slot_deg(param);
+        const float slot_deg = effector_tray_slot_deg(param);
         if (slot_deg < 0.0f) return 0;
         memcpy(s_steps, s_tmpl_pick, sizeof s_tmpl_pick);
         s_steps[PICK_STEP_TRAY_ANGLE].angle_deg = slot_deg;
@@ -198,6 +200,7 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
     }
 
     case ARM_TASK_PICK_ONBOARD:
+        if (param > 3) return 0; // 0=任一环，1..3=指定编号
         // 每次启动都清记录：上一次的环位姿不能复用（物料/场地会变），
         // 且必须在第 1 步对中 DONE 时被重新写入，否则回程步拿到脏值。
         s_ring_pose_valid = false;
@@ -227,12 +230,13 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
 }
 
 bool arm_task_start(uint8_t action, uint8_t param) {
-    if (s_running) return false;
+    if (s_running || getring_busy()) return false;
     const uint8_t n = build_steps(action, param);
     if (n == 0) return false;
     s_count = n;
     s_idx = 0;
     s_action = action;
+    s_requested_ring_no = (action == ARM_TASK_PICK_ONBOARD) ? param : 0;
     s_issued = false;
     s_step_settled = false;
     s_step_fail = ARM_TASK_RES_OK;
@@ -245,7 +249,7 @@ bool arm_task_start(uint8_t action, uint8_t param) {
 // 失败回安全态：best-effort 火控即发（不等到位），随后由上层决定重试。
 // 臂离线时跳过臂动作（ctrl 自身也会拒绝并打印）。
 static void recover_safe(void) {
-    ctrl_gripper_open();   // 松爪防夹料硬拽
+    effector_gripper_open();   // 松爪防夹料硬拽
     ctrl_rotate_to_deg(ARM_ROT_HOME_DEG);                      // 转回安全角（未校准则被拒）
     if (ctrl_is_present()) {
         ctrl_retract_to_mm(ARM_EXTEND_HOME_PULSES / ARM_EXTEND_COUNTS_PER_MM);
@@ -289,9 +293,9 @@ static void issue_step(const arm_task_step_t *st) {
         const bool ok = (st->servo == ARM_SERVO_ROTATE)
                       ? ctrl_rotate_to_deg(st->angle_deg)
                       : ((st->servo == ARM_SERVO_GRIPPER)
-                         ? ctrl_gripper_set_deg(st->angle_deg)
+                         ? effector_gripper_set_deg(st->angle_deg)
                          : (st->servo == ARM_SERVO_TRAY
-                            ? ctrl_tray_set_deg(st->angle_deg)
+                            ? effector_tray_set_deg(st->angle_deg)
                             : false));
         if (!ok) s_step_fail = ARM_TASK_RES_INTERNAL;
         break;
@@ -309,16 +313,13 @@ static void issue_step(const arm_task_step_t *st) {
         break;
     }
     case ARM_TASK_STEP_ALIGN:
-        // 定位一律经 getring（本模块不认识 align 的内部状态）：用宏里的示教
-        // 目标角/半径起一轮"单候选定位"；落点记录在 arm_task_tick 的对应分支里做。
+        // 生产链由 ESP32 自己扫描、选环、对齐；task 只消费最终可执行位姿。
         {
-            arm_ring_hint_t hint;
-            memset(&hint, 0, sizeof(hint));
-            hint.bearing_deg = ARM_VIS_PSI_TARGET_DEG;
-            hint.observe_retract_mm = ARM_VIS_D_PRESET_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
-            if (!getring_locate_hint(&hint)) {
+            getring_request_t request = {};
+            if (!getring_make_pick_request(s_requested_ring_no, &request) ||
+                !getring_start(&request)) {
                 s_step_fail = ARM_TASK_RES_ARM_ERR;
-                Serial.println("[P!] PICK_ONBOARD 第 1 步：定位启动被拒（未校准/离线/轴忙）");
+                Serial.println("[P!] PICK_ONBOARD 扫描定位启动被拒（未校准/离线/轴忙/构型非法）");
             }
         }
         break;
@@ -348,11 +349,12 @@ void arm_task_tick(void) {
     case ARM_TASK_STEP_ALIGN: {
         // 定位结果由 getring 交付（本模块不认识 align 的内部状态）：
         //   · 有结果 ⇒ 拿到一个 **已验证** 的可执行位姿，锁成本轮环位姿；
-        //   · 定位链停下但没有结果 ⇒ 真实失败，如实上报（不带着错落点去夹）。
+        //   · 定位链因真实故障停下且没有结果 ⇒ 如实上报（不带着错落点去夹）。
         if (!s_ring_pose_valid) {
             if (getring_result_available()) {
                 arm_ring_pose_result_t res;
-                if (getring_take_result(&res) && res.verified) {
+                if (getring_take_result(&res) && res.pose_valid && res.verified &&
+                    (!s_requested_ring_no || res.ring_no == s_requested_ring_no)) {
                     s_ring_psi_deg    = res.pose.rotate_cmd_deg;
                     s_ring_lower_mm   = res.pose.lower_mm;
                     s_ring_retract_mm = res.pose.retract_mm;
@@ -386,8 +388,8 @@ void arm_task_tick(void) {
                     Serial.println("[P!] PICK_ONBOARD 定位结果不可用（未通过最终确认）");
                     fail_sequence(ARM_TASK_RES_ARM_ERR); return;
                 }
-            } else if (!getring_locate_busy()) {
-                Serial.println("[P!] PICK_ONBOARD 定位结束但无结果");
+            } else if (!getring_busy()) {
+                Serial.println("[P!] PICK_ONBOARD 定位中止或运动故障，无可执行位姿");
                 fail_sequence(ARM_TASK_RES_ARM_ERR); return;
             }
         }

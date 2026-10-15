@@ -21,6 +21,25 @@
 extern "C" {
 #endif
 
+// ── 下发预检（器件安全 + 几何地图，合并为**一次判完**）────────────────
+// 为什么在 device：器件边界是机械安全的**唯一**结构性落点（任何入口都绕不过去），
+// 所以"能不能动"的完整结论也收在这里，而不是散在 ctrl 的每个入口各判一遍。
+// 语义：三轴位姿一次判完；任一维不通过就完全不发命令，
+//   杜绝"升降已下发、伸缩被拒"这种半条命令把机构留在未知构型。
+// 判定内容（顺序即优先级）：
+//   ① 器件安全前置：未校准/维护态/停止未 ACK/轴故障/轴离线；
+//   ② 单轴器件范围：升降/伸缩软限位、转臂软件上限；
+//   ③ 几何安全地图（safe）：转臂角↔安全伸缩包络 Rm(ψ)、下降深度分档
+//      （底盘投影区 105mm / 扫描窗口 144.81mm）。
+// 只判不发、无副作用；失败原因由 arm_safe_error_t 给出（定义在 arm_types.h，跨层共享）。
+
+// 整条位姿预检：三轴逐个查（含地图）。返回 false 时 *error 给出首个不通过的原因。
+bool device_check_pose(const arm_pose_t *pose, arm_safe_error_t *error);
+// 单轴预检（无副作用）
+bool device_check_lower(float lower_mm, arm_safe_error_t *error);
+bool device_check_retract(float retract_mm, arm_safe_error_t *error);
+bool device_check_rotate(float rotate_cmd_deg, arm_safe_error_t *error);
+
 bool device_init(void);                                          // 心跳写入 + 状态自检
 void device_tick(void);                                          // 周期刷新状态缓存
 void device_handle_zdt_event(const zdt_event_t *event);          // CAN 事件入口

@@ -15,6 +15,7 @@
 #include "manip/arm/getring/getring.h"
 #include "manip/arm/getring/scan/scan.h"
 #include "manip/arm/task/task.h"
+#include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
 #include "nav/nav.h"
 
 static bool s_inited = false;
@@ -153,9 +154,9 @@ bool arm_scan_run(float rotate_lo_deg, float rotate_hi_deg, float step_deg) {
     cfg.rotate_start_deg = rotate_lo_deg;
     cfg.rotate_end_deg   = rotate_hi_deg;
     cfg.step_deg         = step_deg;
-    // 扫描期间的固定构型 = 工作高度 + 示教半径（与已实机验证的扫描几何一致）。
+    // 扫描期间的固定构型 = 工作高度 + 包络内半径（Rm(185°)=38.891mm 最紧）。
     cfg.lower_mm   = ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
-    cfg.retract_mm = ARM_VIS_D_PRESET_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
+    cfg.retract_mm = ARM_SCAN_RADIUS_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
     cfg.expected_ring_count = 3;
     cfg.max_hints = 8;
     return arm_scan_start(&cfg);
@@ -187,7 +188,7 @@ bool arm_move_mm(uint8_t dir, uint16_t mm) {
 }
 
 bool arm_set_released(bool released) { return ctrl_set_released(released); }
-bool arm_tray_select(uint8_t slot) { return ctrl_tray_select(slot); }
+bool arm_tray_select(uint8_t slot) { return effector_tray_select(slot); }
 
 // ── 只读回读 ────────────────────────────────────────────────────
 int32_t arm_axis_counts(uint8_t axis)  { return ctrl_axis_counts(axis); }

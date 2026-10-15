@@ -1,4 +1,4 @@
-// ── getring 实现：scan 一次 → 逐个 align → 逐个交付可执行位姿 ────────────
+// ── getring 实现：单轮 scan → 逐个 align → 交付可执行位姿 ────────────
 // 状态推进全部由 getring_tick 驱动（arm 顶层每拍调用）。
 // 不在这里做任何视觉换算：像素/bearing → 位姿只在 align 内发生一次。
 
@@ -53,8 +53,22 @@ static void drain_hints(void) {
 }
 
 // 逐个对齐的推进（扫描结束后由 getring_tick 调，结果取走后也回到这里）。
-// 语义：**扫描只做一次**，之后按候选顺序逐个交给 align；每个候选独立成败，
+// 语义：每轮扫描完成后逐个候选 align；仅当整轮都未定位到目标才重新扫描，
 // 单个对不上不终止整轮（那是"观测不确定"而不是故障，必须继续推进剩余候选）。
+static void restart_scan_when_ready(void) {
+    // 停止未 ACK / 前段闭环仍忙不是观测失败：保留同一轮任务，下一拍再试。
+    if (ctrl_is_faulted() || !ctrl_is_present() || !ctrl_is_calibrated()) {
+        s.state = GETRING_FAILED; s.reason = 3; active = false; return;
+    }
+    if (ctrl_is_busy() || ctrl_rotate_busy()) return;
+    if (!arm_scan_start(&req.scan)) {
+        s.state = GETRING_FAILED; s.reason = 3; active = false;
+    } else {
+        hn = aligned = max_align = 0;
+        s.state = GETRING_SCANNING;
+    }
+}
+
 static void aligning_step(void) {
     // ① 有结果待取：不再推进（避免覆盖还没被消费的结果）。
     if (pending_valid) { s.state = GETRING_RESULT_READY; return; }
@@ -62,12 +76,7 @@ static void aligning_step(void) {
     // 候选全试过但目标仍未找到：重新扫描而不是把观测不确定当作故障。
     if (delivered >= max_align || aligned >= hn) {
         if (delivered == 0 && !single_hint) {
-            hn = aligned = max_align = 0;
-            if (!arm_scan_start(&req.scan)) {
-                s.state = GETRING_FAILED; s.reason = 3; active = false;
-            } else {
-                s.state = GETRING_SCANNING;
-            }
+            restart_scan_when_ready();
         } else {
             s.state = (single_hint && delivered == 0) ? GETRING_FAILED : GETRING_DONE;
             s.reason = (single_hint && delivered == 0) ? 3 : 0;
@@ -131,12 +140,15 @@ static void aligning_step(void) {
     // 目标角 = 该候选的臂系方位角；半径 = 观测时的伸缩位置（保半径就地起对中）。
     ar.rotate_cmd_deg = hints[i].bearing_deg;
     ar.retract_mm = hints[i].observe_retract_mm;
+    // scan 结束后的停止 ACK、旧运动闭环收尾都不代表当前候选无效。
+    if (ctrl_is_faulted() || !ctrl_is_present() || !ctrl_is_calibrated()) {
+        s.state = GETRING_FAILED; s.reason = 3; active = false; return;
+    }
+    if (ctrl_is_busy() || ctrl_rotate_busy()) return;
     if (!align_start(&ar)) {
-        // 命令当场被拒：单候选原地等待不具备恢复动作，向任务如实报告；
-        // 全区间候选继续试下一个（其他候选仍可继续）。
-        Serial.printf("[GR] 候选 %u 对齐启动被拒 ⇒ 跳过\n", (unsigned)i);
-        if (single_hint) { s.state = GETRING_FAILED; s.reason = 3; active = false; }
-        else ++aligned;
+        // 构型被拒是真实边界问题，不把它当作观测失败。
+        Serial.printf("[GR!] 候选 %u 对齐启动被拒（构型/器件准入）\n", (unsigned)i);
+        s.state = GETRING_FAILED; s.reason = 3; active = false;
         return;
     }
     aligning = true;
@@ -162,11 +174,7 @@ void getring_tick(void) {
         }
         if (hn == 0) {
             // 观测未发现环不是机械故障：保持任务活跃，重新采样扫描。
-            if (!arm_scan_start(&req.scan)) {
-                s.state = GETRING_FAILED;
-                s.reason = 3;
-                active = false;
-            }
+            restart_scan_when_ready();
             return;
         }
         // 期望对几个：请求指定优先，其次按候选数，最多到预期环数。
@@ -181,6 +189,24 @@ void getring_tick(void) {
     // ALIGNING 与 RESULT_READY 用同一段推进逻辑：结果取走（take_result 把状态
     // 拨回 ALIGNING）后，下一拍自然继续下一个候选。
     if (s.state == GETRING_ALIGNING || s.state == GETRING_RESULT_READY) aligning_step();
+}
+
+bool getring_make_pick_request(uint8_t ring_no, getring_request_t *out) {
+    if (!out || ring_no > 3) return false;
+    *out = {};
+    out->requested_ring_no = ring_no;
+    out->expected_count = 1;
+    out->max_align = 1; // 仅限制成功交付数，不限制尝试候选数
+    out->scan.rotate_start_deg = 140.0f;
+    out->scan.rotate_end_deg = 220.0f;
+    out->scan.step_deg = 10.0f;
+    // 低位扫描构型：半径必须在实测底盘包络内（Rm(185°)=38.891mm）；
+    // 71.65mm 在 [140,230] 全程超包络 ⇒ 用 21.91mm（实测发现过三环且满足包络）。
+    out->scan.lower_mm = ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
+    out->scan.retract_mm = ARM_SCAN_RADIUS_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
+    out->scan.expected_ring_count = 3;
+    out->scan.max_hints = GETRING_MAX_HINTS;
+    return true;
 }
 
 bool getring_start(const getring_request_t *r) {
@@ -225,7 +251,7 @@ bool getring_get_status(getring_status_t *out) {
     return true;
 }
 
-// ── 单候选定位（task 的取环路径）───────────────────────────────
+// ── 单候选直接定位（已有可靠粗提示的独立路径）──────────────────────
 // 与整轮流程互斥：整轮扫描/对齐在跑时拒绝，避免两条链同时驱动机械臂。
 // 成功受理后，结果同样走 pending/结果队列，语义与整轮流程一致（已验证位姿）。
 bool getring_locate_hint(const arm_ring_hint_t *hint) {

@@ -6,6 +6,7 @@
 // 臂器件层已按职责拆成三个实现文件；本测试直接编源码，故按固件同一组全部包含。
 // 测试对象是**轴级机制**（反馈竞态/停止补发/软限位/无进展/TX/转臂软上限），
 // 这些都在 device 内；ctrl/业务层不在本测试范围内。
+#include "../../src/manip/arm/ctrl/safe_geometry.cpp"   // device 预检调用几何安全地图
 #include "../../src/manip/arm/ctrl/device_axis.cpp"
 #include "../../src/manip/arm/ctrl/device_home.cpp"
 #include "../../src/manip/arm/ctrl/device.cpp"

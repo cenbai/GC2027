@@ -63,6 +63,28 @@ typedef struct {
     uint32_t elapsed_ms;    // 本次校准真实耗时（只作统计，不作失败判据）
 } arm_calib_result_t;
 
+// ── 安全拒绝原因码（共享口径）────────────────────────────────────
+// 语义：任何"这条臂动作被拒"的**原因**都用这套码如实上报，不静默放行。
+// 定义在公共类型面而不是 ctrl/device 内，因为它是跨层共享的**结论码**，
+// 不属于任何一个实现模块；把它放进 device 会让 ctrl.h 被迫包含 device 面。
+// ⚠ 判据分层：器件安全（校准/维护态/离线/故障/停止未确认/行程）归 device；
+//   几何安全（底盘包络 / 下降深度分档）归 ctrl 私有的 safe_geometry。
+typedef enum {
+    ARM_SAFE_OK = 0,
+    ARM_SAFE_NOT_CALIBRATED,   // 本次上电未完成校准 ⇒ 零点不可信
+    ARM_SAFE_RELEASED,         // 维护态失能中（人工摆位）
+    ARM_SAFE_LOWER_RANGE,      // 升降目标越行程
+    ARM_SAFE_RETRACT_RANGE,    // 伸缩目标越行程
+    ARM_SAFE_ROTATE_RANGE,     // 转臂角越量程
+    ARM_SAFE_AXIS_OFFLINE,     // 轴离线（响应级判据）
+    ARM_SAFE_AXIS_FAULT,       // 轴故障锁存
+    ARM_SAFE_STOP_PENDING,     // 停止帧未 ACK
+    ARM_SAFE_MECHANICAL_GUARD, // 组合位姿会在转臂未就位时深下降
+    ARM_SAFE_SWEEP_ENVELOPE,   // 位姿越出"转臂角↔安全伸缩"实测包络
+    ARM_SAFE_DEPTH_LIMIT,      // 下降深度超过该角段/该构型的实测上限（底盘105 / 扫描144.81）
+    ARM_SAFE_BUSY,             // 状态不可判（未取到快照）
+} arm_safe_error_t;
+
 // ── 机械臂状态快照（只读）────────────────────────────────────────
 // 约定：measured_pose.rotate_cmd_deg 也只是"最近命令角"的快照——
 // 转臂没有机械位置反馈，任何字段都不得被解释成实测机械角。

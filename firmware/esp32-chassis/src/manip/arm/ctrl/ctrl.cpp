@@ -6,6 +6,10 @@
 
 #include "manip/arm/ctrl/device.h"
 #include "manip/arm/ctrl/device_internal.h"   // 闭环推进（device_servo_tick）
+#include "manip/arm/ctrl/safe_geometry.h"     // 几何地图（本层私有，不外露）
+#include "chassis_config.h"                   // GRIPPER_MIN/MAX_DEG 等参数范围宏
+// ⚠ 依赖边界（树状，不得越层）：本目录内的 safe_geometry 是**私有**实现细节，
+//   只允许 ctrl/ 内部包含；外部模块一律只能经 ctrl.h。ctrl 对外只有 ctrl.h 一个面。
 
 
 static ctrl_status_t s = {};
@@ -34,6 +38,42 @@ void ctrl_handle_zdt_event(const zdt_event_t *event) {
     device_handle_zdt_event(event);
 }
 
+// ── 几何安全查询：ctrl 对外唯一的安全判据入口（内部走私有 safe_geometry）──
+// 语义见 ctrl.h 声明处。返回原因文本便于上层如实打印，不静默放行。
+bool ctrl_geometry_ok(float lower_mm, float retract_mm, float rotate_cmd_deg,
+                      const char **reason) {
+    arm_geo_result_t why = ARM_GEO_OK;
+    if (safe_geometry_check_pose(lower_mm, retract_mm, rotate_cmd_deg, &why)) return true;
+    if (reason) {
+        *reason = (why == ARM_GEO_SWEEP_ENVELOPE)
+                      ? "收回读数超出该转臂角的安全包络（末端进入底盘投影区）"
+                      : "下降深度超过该构型上限（底盘投影区 105mm / 扫描窗口 144.81mm）";
+    }
+    return false;
+}
+
+bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
+                            float psi_lo, float psi_hi, const char **reason) {
+    // ① 固定半径扫掠：先按区间最紧点判包络（r <= Rm）。
+    const float rm = safe_geometry_edge_radius_over_range(psi_lo, psi_hi);
+    if (rm > 0.0f && retract_mm > rm) {
+        if (reason) *reason = "扫描半径超出该区间最紧安全包络";
+        return false;
+    }
+    // ② 两端构型各过一次地图（深度分档 + 端点包络）。
+    arm_geo_result_t why = ARM_GEO_OK;
+    if (!safe_geometry_check_pose(lower_mm, retract_mm, psi_lo, &why) ||
+        !safe_geometry_check_pose(lower_mm, retract_mm, psi_hi, &why)) {
+        if (reason) {
+            *reason = (why == ARM_GEO_SWEEP_ENVELOPE)
+                          ? "扫掠端点超出安全包络"
+                          : "扫描高度超过该构型允许的下降深度";
+        }
+        return false;
+    }
+    return true;
+}
+
 bool ctrl_pose_start(const arm_pose_t *pose) {
     if (!pose) return false;
 
@@ -42,7 +82,9 @@ bool ctrl_pose_start(const arm_pose_t *pose) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_pose(pose, &st, &err)) {
+    (void)st;
+    // 下发预检（device 层）：器件安全 + 单轴范围 + 组合时序 + 几何安全地图一次判完。
+    if (!device_check_pose(pose, &err)) {
         s.error = err;
         s.state = CTRL_FAILED;
         return false;
@@ -83,7 +125,7 @@ bool ctrl_lower_to_mm(float lower_mm) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_lower(lower_mm, &st, &err)) {
+    if (!device_check_lower(lower_mm, &err)) {
         s.error = err;
         s.state = CTRL_FAILED;
         return false;
@@ -103,7 +145,7 @@ bool ctrl_retract_to_mm(float retract_mm) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_retract(retract_mm, &st, &err)) {
+    if (!device_check_retract(retract_mm, &err)) {
         s.error = err;
         s.state = CTRL_FAILED;
         return false;
@@ -123,7 +165,7 @@ bool ctrl_rotate_to_deg(float rotate_cmd_deg) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_rotate(rotate_cmd_deg, &st, &err)) {
+    if (!device_check_rotate(rotate_cmd_deg, &err)) {
         s.error = err;
         s.state = CTRL_FAILED;
         return false;
@@ -177,60 +219,20 @@ void ctrl_release_velocities(void) {
 }
 
 // ── 末端与物料盘 ────────────────────────────────────────────────
-// 这三条各自过一遍 safe 的局部条件（未校准/离线/故障/维护态一律拒绝），
-// 但不动轴目标，因此不影响 s.target_pose。
-bool ctrl_gripper_open(void) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_end_effector(false, &st, &err)) {
-        s.error = err;
-        return false;
-    }
-    return device_gripper_open();
-}
-bool ctrl_gripper_close(void) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_end_effector(true, &st, &err)) {
-        s.error = err;
-        return false;
-    }
-    return device_gripper_close();
-}
+// 语义编排（"夹紧/松开/换槽"）在 task/effector；本层只提供**机构入口**：
+// 参数合法性在这里判，器件细节（槽位角表、脉宽、校准闸门）仍留在 device。
+// 这样 effector 不必跨层直连 device，"ctrl 是唯一机构入口"的边界得以保持。
+bool ctrl_gripper_open(void)  { return device_gripper_open(); }
+bool ctrl_gripper_close(void) { return device_gripper_close(); }
 bool ctrl_gripper_set_deg(float deg) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_end_effector(false, &st, &err)) {
-        s.error = err;
-        return false;
-    }
+    if (!(deg >= GRIPPER_MIN_DEG && deg <= GRIPPER_MAX_DEG)) return false;
     return device_gripper_set_deg(deg);
 }
 bool ctrl_tray_select(uint8_t slot) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_tray(slot, &st, &err)) {
-        s.error = err;
-        return false;
-    }
+    if (slot < 1 || slot > ARM_TRAY_SLOT_COUNT) return false;
     return device_tray_select(slot);
 }
-bool ctrl_tray_set_deg(float deg) {
-    // 模板里的槽位角是"已标定的命令角"，与按槽号选择等价，只是不经槽号表。
-    // 仍走 safe 的末端条件（未校准/离线/故障/维护态一律拒绝）。
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!safe_validate_end_effector(false, &st, &err)) {
-        s.error = err;
-        return false;
-    }
-    return device_tray_set_deg(deg);
-}
+bool ctrl_tray_set_deg(float deg) { return device_tray_set_deg(deg); }
 float ctrl_tray_slot_deg(uint8_t slot) { return device_tray_slot_deg(slot); }
 
 bool ctrl_servo_busy(uint8_t servo_id) { return device_servo_busy(servo_id); }

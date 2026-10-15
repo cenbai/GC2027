@@ -23,11 +23,15 @@ void do_preset(uint32_t now) {
     case 0: {
         // ① 抬离上端定位块（给转臂让位，也是 ψ<100° 时唯一允许的下降行程）+ 伸缩，并行。
         //    转臂本来就在大角度且离目标角很近时不用摆大弯，抬离省掉（赛时上一动作多半已就位）。
-        // 抬离只为"把臂从上端定位块上卸下来"。臂本来就在工作高度（上一动作留下的）时
-        // 根本不在定位块上，抬到 15000 纯属白跑——实测 t110 白花 1.3s。
+        // 非大角交接时，工作高度无需为卸载上端定位块而抬臂；
+        // 大角扫描交接即使已在工作高度，也必须先抬到横摆余量位。
         const bool at_stop = ctrl_axis_counts(ARM_AXIS_LIFT) <= ARM_LIFT_STOW_PULSES + ARM_SERVO_DEAD_COUNTS;
-        const bool swing_big = at_stop && ((s.psi_deg < ARM_LIFT_PSI_GUARD_DEG) ||
-            (fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
+        const bool handoff_swing = s.handoff &&
+            fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG;
+        // 扫描后可能停在深位却要去另一个环的大角：不能按“已在工作高度”省略抬臂。
+        const bool swing_big = handoff_swing || (at_stop &&
+            (s.psi_deg < ARM_LIFT_PSI_GUARD_DEG ||
+             fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
         s.preset_swing = swing_big;
         if (swing_big && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_STOW_PULSES))) { finish(ALIGN_R_MOVE_FAIL); return; }
         // d_preset<=0 = 交接“保半径”：扫描刚在这个 d 上看见环，就地从当前 d 起对中，

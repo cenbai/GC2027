@@ -27,7 +27,7 @@ typedef enum {
     ARM_TASK_STACK          = 3,  // 码垛（param = 层 1..3）
     ARM_TASK_STOW           = 4,  // 收拢
     ARM_TASK_HOME           = 5,  // 回零 + 收拢
-    ARM_TASK_PICK_ONBOARD   = 6,  // 车载物料取放（对中记录落点 → 夹取 → 搬运 → 放料）
+    ARM_TASK_PICK_ONBOARD   = 6,  // 车载物料取放：param=0任一环，1..3指定环；扫描→对中→搬运放料
     ARM_TASK_COUNT          = 6,
 } arm_task_type_t;
 

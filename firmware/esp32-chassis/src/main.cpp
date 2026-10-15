@@ -261,7 +261,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // exec 互斥锁：nav 忙（车在动）→ 拒绝一切操纵动作（两状态机不并发）。
         if (len == 4) {
             if (!exec_manip_allowed()) {
-                Serial.printf("[X] 互锁拒绝 %s：nav 忙（车在动）\n",
+                Serial.printf("[X] 互锁拒绝 %s：nav 或臂域忙\n",
                               arm_action_name(d[2]));
                 link_ack(0);
                 break;

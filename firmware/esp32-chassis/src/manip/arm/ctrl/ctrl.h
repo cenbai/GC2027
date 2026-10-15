@@ -18,7 +18,8 @@
 #include <stdint.h>
 #include "zdt_motor.h"
 #include "manip/arm/arm_types.h"
-#include "manip/arm/ctrl/safe.h"
+// ⚠ 对外只有本头：本层**不** include ctrl/device.h 的有效接口面（只在 .cpp 内使用），
+//   以免外部经 ctrl.h 间接拿到器件层；拒绝原因码定义在 arm_types.h（跨层共享结论码）。
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +46,34 @@ bool ctrl_init(void);
 void ctrl_tick(void);
 // CAN 事件入口：转给器件层做位置跟踪/故障锁存（顶层 arm_handle_zdt_event 调用）。
 void ctrl_handle_zdt_event(const zdt_event_t *event);
+
+// ── 末端与物料盘（任务动作入口；槽位表等器件细节仍在 device）──────────
+// 语义：夹爪 0..GRIPPER_MAX_DEG；物料盘槽号 1..ARM_TRAY_SLOT_COUNT。
+// 参数合法性由本层判（越界拒绝、不下发）；器件安全由 device 在下发前强制。
+bool ctrl_gripper_open(void);
+bool ctrl_gripper_close(void);
+bool ctrl_gripper_set_deg(float deg);
+bool ctrl_tray_select(uint8_t slot);
+bool ctrl_tray_set_deg(float deg);          // 直接给槽位角（序列模板里的中间角）
+float ctrl_tray_slot_deg(uint8_t slot);     // 槽号→角（越界 -1）
+
+// ── 几何安全查询（**ctrl 对外唯一的安全判据入口**）───────────────────
+// 为什么在这里：几何地图是 ctrl 私有的实现细节（safe_geometry.*）。外部模块
+// （scan 预检、task 落点校验）不得直接 include 它，只能经本入口询问，否则依赖图
+// 会从树变成网、层次归属不可判定（历史问题）。
+//
+// 语义（⚠ 深度按"下降深度"读，数值越大＝越低/越深，禁用"高度/上面"表述）：
+//   lower_mm   升降下降深度（零点在上端定位块，增大 = 下降）
+//   retract_mm 伸缩收回读数（零点在伸长端限位，增大 = 缩回）
+//   rotate_cmd_deg 转臂命令角（该路无位置反馈）
+// 返回 true = 该构型在地图内。false 时 *reason 给出可打印的原因文本（可为 NULL）。
+bool ctrl_geometry_ok(float lower_mm, float retract_mm, float rotate_cmd_deg,
+                      const char **reason);
+// 一段扫掠 [lo,hi]（固定半径）是否整体在地图内。
+// 判据取区间内最紧点：覆盖 185° 用 185°，否则取较近端点；区间与 [140,230] 无交集
+// 时该直线模型不适用，只做深度分档判定。
+bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
+                            float psi_lo, float psi_hi, const char **reason);
 
 // ── 绝对目标位姿：一次提交三轴（全有或全无）─────────────────────
 // lower_mm / retract_mm / rotate_cmd_deg 都是【绝对目标】，三轴各自闭环。
@@ -77,13 +106,9 @@ void ctrl_release_lower_velocity(void);
 void ctrl_release_retract_velocity(void);
 void ctrl_release_velocities(void);        // 两轴一起退出（收尾/中止统一走它）
 
-// ── 末端与物料盘（任务动作，不参与视觉闭环）──────────────────────
-bool ctrl_gripper_open(void);
-bool ctrl_gripper_close(void);
-bool ctrl_gripper_set_deg(float deg);
-bool ctrl_tray_select(uint8_t slot);
-bool ctrl_tray_set_deg(float deg);          // 直接给槽位角（序列模板里的中间角）
-float ctrl_tray_slot_deg(uint8_t slot);
+// ── 末端与物料盘：不属于本层（已迁至 manip/arm/task/effector.h）────────
+// ctrl 只管轴位姿（mm/度）；夹爪开合与物料盘选槽是任务动作，语义层级更高。
+// 本层仍持有舵机直控入口 ctrl_servo_set_deg（见下），那是调试通道而非任务动作。
 
 // 舵机到位查询：无位置反馈，按"命令已下发 + 斜坡走完预估"给出；id 越界返回 false。
 bool ctrl_servo_busy(uint8_t servo_id);

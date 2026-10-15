@@ -2,7 +2,8 @@
 #define MANIP_ARM_GETRING_H
 
 // ── getring：把"找到环"组织成一轮定位流程（只定位，不抓取）──────────
-// 流程：扫描一次（scan）→ 把每个候选逐个交给 align 精确对齐 → 交付可执行位姿。
+// 流程：单轮扫描（scan）→ 把每个候选逐个交给 align 精确对齐 → 交付可执行位姿。
+// 一轮无可信结果时重新扫描；临时看不到不是终止条件。
 // 与旧"边扫边对中"路径的差别：扫描不再被对中打断，也不在扫描过程中反复回到
 // 扫描半径；这样扫描耗时与"有几个环"解耦（旧路径每发现一个环就付一次完整对中）。
 //
@@ -51,6 +52,8 @@ typedef struct {
 bool getring_init(void);
 void getring_tick(void);
 
+// 构建生产扫描请求；0=任一环，1..3=指定环。构型在实机校验前是候选值。
+bool getring_make_pick_request(uint8_t requested_ring_no, getring_request_t *out);
 bool getring_start(const getring_request_t *request);
 void getring_abort(void);
 bool getring_busy(void);
@@ -61,7 +64,7 @@ bool getring_get_status(getring_status_t *out);
 bool getring_result_available(void);
 bool getring_take_result(arm_ring_pose_result_t *out);
 
-// ── 对单个候选直接定位（task 的取环路径用）───────────────────────
+// ── 对单个已获提示直接定位（调试/有可靠粗提示时用）───────────────────
 // 语义：不重新扫描，直接把给定的粗观测交给 align，并在完成后交付一个
 // 已验证的可执行位姿。适用于"我已知道目标大概在哪，只需要精确定位它"。
 // 返回值 = 是否成功受理；结果通过 getring_result_available/take_result 取。

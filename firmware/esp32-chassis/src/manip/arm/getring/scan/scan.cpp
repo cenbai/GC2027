@@ -12,7 +12,7 @@
 
 #include "chassis_config.h"
 #include "link/arm_cam.h"
-#include "manip/arm/ctrl/ctrl.h"
+#include "manip/arm/ctrl/ctrl.h"   // 唯一允许的外部依赖面（几何查询也经它）
 #include "manip/arm/getring/scan/scan_observe.h"
 
 #ifndef ARM_SCAN_TICK_MS
@@ -171,7 +171,23 @@ bool arm_scan_start(const scan_config_t *cfg) {
         (cfg->lower_mm > ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM &&
          psi_lo < ARM_LIFT_PSI_GUARD_DEG)) return false;
 
-    // 起扫前先转至安全角，再建立扫描高度/半径；任何一步被拒均停车。
+    // 安全地图（实测底盘包络）：扫描以固定半径扫过 [psi_lo, psi_hi]。
+    // ⚠ 依赖边界：几何地图是 ctrl 私有的实现细节，本模块**只能经 ctrl 的对外入口**
+    //   询问（ctrl_sweep_geometry_ok），不得直接 include safe_geometry.h，
+    //   否则依赖图会从树变成网（历史问题）。
+    {
+        const char *why_text = NULL;
+        if (!ctrl_sweep_geometry_ok(cfg->lower_mm, cfg->retract_mm, psi_lo, psi_hi,
+                                    &why_text)) {
+            Serial.printf("[AS!] 扫描构型未过安全地图（z=%.1f d=%.1f ψ=%.1f/%.1f）：%s\n",
+                          (double)cfg->lower_mm, (double)cfg->retract_mm,
+                          (double)psi_lo, (double)psi_hi,
+                          why_text ? why_text : "未过");
+            return false;
+        }
+    }
+
+    // 起扫前依次建立横移高度、半径、入口角和工作高度；拒绝即停车。
     // 起点取行进方向的反侧端点：**先把臂真正转过去**再起扫，否则起点只是账面值
     // （臂还在别处），实扫区间与命令区间不一致（实测：臂停 210° 起 [140,220] 递增
     // 只会扫到 210→220）。本设计是单向递增扫描（dir=+1，与实测去重口径一致）。
@@ -180,9 +196,24 @@ bool arm_scan_start(const scan_config_t *cfg) {
     memset(s_hint_sent, 0, sizeof(s_hint_sent));
     s_hint_n = 0;
 
-    // 扫描从低角零位启动时不能先下发深下降：先转到安全角并等待舵机
-    // 斜坡结束，再摆固定扫描构型。拒绝半条目标后继续扫的状态。
-    if (!ctrl_rotate_to_deg(psi_lo)) return false;
+    // 先升至横移护栏高度。不能直接让当前深位臂横摆至扫描起点，
+    // 也不能在低角先降至工作高度；每段动作必须等待轴停止再推进。
+    const float clearance_mm = ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM;
+    arm_state_t current = {};
+    if (!ctrl_get_arm_state(&current)) return false;
+    float clearance = cfg->lower_mm < clearance_mm ? cfg->lower_mm : clearance_mm;
+    // 已在更高位时先保持当前高度：不为“横移”反而先降到护栏线。
+    // 例外：零点就压在上端定位块上（实测顶住持续堵转 1692~1860mA，见设计 §9.5），
+    // 必须先退到收拢余量位卸载，否则会带着载荷在定位块上伸缩/转臂。
+    if (current.measured_pose.lower_mm < clearance) {
+        clearance = current.measured_pose.lower_mm;
+        const float unload_mm = ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM;
+        if (clearance < unload_mm) clearance = unload_mm;
+    }
+    if (!ctrl_lower_to_mm(clearance)) {
+        ctrl_stop();
+        return false;
+    }
 
     sc.state = SCAN_PREPARE;
     sc.lower_mm = cfg->lower_mm;
@@ -209,7 +240,8 @@ void arm_scan_abort(void) {
 }
 
 bool arm_scan_busy(void) {
-    return sc.state == SCAN_STEP || sc.state == SCAN_SETTLE || sc.state == SCAN_PREPARE;
+    return sc.state == SCAN_STEP || sc.state == SCAN_SETTLE ||
+           (sc.state >= SCAN_PREPARE && sc.state <= SCAN_LOWER_LAST);
 }
 
 bool arm_scan_get_status(arm_scan_status_t *out) {
@@ -255,18 +287,34 @@ void arm_scan_tick(void) {
     }
 
     switch (sc.state) {
-    case SCAN_PREPARE: {
-        if (ctrl_rotate_busy()) break;
-        if (ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND)) break;
-        if (!ctrl_lower_to_mm(sc.lower_mm) || !ctrl_retract_to_mm(sc.retract_mm)) {
+    case SCAN_PREPARE:
+        if (ctrl_axis_busy(ARM_AXIS_LIFT)) break;
+        if (!ctrl_retract_to_mm(sc.retract_mm)) {
             ctrl_stop(); finish(ARM_SCAN_R_MOVE_FAIL, now); return;
         }
+        sc.state = SCAN_RADIUS;
+        break;
+    case SCAN_RADIUS:
+        if (ctrl_axis_busy(ARM_AXIS_EXTEND)) break;
+        if (!ctrl_rotate_to_deg(sc.psi_lo)) {
+            ctrl_stop(); finish(ARM_SCAN_R_MOVE_FAIL, now); return;
+        }
+        sc.state = SCAN_ROTATE_START;
+        break;
+    case SCAN_ROTATE_START:
+        if (ctrl_rotate_busy()) break;
+        if (!ctrl_lower_to_mm(sc.lower_mm)) {
+            ctrl_stop(); finish(ARM_SCAN_R_MOVE_FAIL, now); return;
+        }
+        sc.state = SCAN_LOWER_LAST;
+        break;
+    case SCAN_LOWER_LAST:
+        if (ctrl_axis_busy(ARM_AXIS_LIFT)) break;
         sc.state = SCAN_SETTLE;
         sc.t_state = now;
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         arm_cam_clear_queue();
         break;
-    }
     case SCAN_SETTLE: {
         // 两段式：第一段等"转臂停 + 稳定窗"（帧丢弃，不记录），第二段才是**取帧窗**
         // （记满 ARM_SCAN_TRACK_CONFIRM 个新帧才确认一条跟踪）。两段都是采样参数，

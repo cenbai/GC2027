@@ -13,9 +13,98 @@
 #include <math.h>
 #include <string.h>
 
+#include "manip/arm/ctrl/safe_geometry.h"   // 几何安全地图（ctrl 私有，同层可含）
+
 #include "chassis_config.h"              // 全部 ARM_*/SERVO_*/TRAY_* 宏
 #include "devices/servo/servo.h"         // 四路舵机驱动
 #include "mecanum.h"                     // 维护态恢复：重新使能四轮（广播失能会一起关掉）
+
+// ── 下发预检：器件安全 + 几何地图（台并成一次判完）────────────────────
+// 语义与理由见 device.h 声明处注释。本段只判不发，与下面真正的下发路径共用同一批
+// 器件快照与软限位常量，因此"预检说能发"与"下发不拒绝"不会互相矛盾。
+//
+// ⚠⚠ 深度/半径语义（读本段比较式前必读）：
+//   · 升降 lower_mm：零点在**上端定位块**，数值增大 = 下降 = 离开零点。
+//     ⇒ 判越界写 mm > 上限；"更深/更低" = 数值更大，禁用"高度/上面"表述。
+//   · 伸缩 retract_mm：零点在**伸长端机械限位**，数值增大 = 缩回 = 离开零点。
+//     ⇒ 地图包络是**上限**：retract_mm > Rm(ψ) 即末端进入底盘投影区。
+//   · 转臂 rotate_cmd_deg 是命令角（该路无位置反馈）。
+static bool dev_check_base(const arm_state_t *s, arm_safe_error_t *e) {
+    if (!s) { if (e) *e = ARM_SAFE_BUSY; return false; }
+    if (!s->calibrated) { if (e) *e = ARM_SAFE_NOT_CALIBRATED; return false; }
+    if (s->released) { if (e) *e = ARM_SAFE_RELEASED; return false; }
+    if (s->stop_pending) { if (e) *e = ARM_SAFE_STOP_PENDING; return false; }
+    if (s->lower_fault || s->retract_fault) { if (e) *e = ARM_SAFE_AXIS_FAULT; return false; }
+    if (!s->lower_present || !s->retract_present) { if (e) *e = ARM_SAFE_AXIS_OFFLINE; return false; }
+    return true;
+}
+
+bool device_check_lower(float lower_mm, arm_safe_error_t *e) {
+    arm_state_t st = {};
+    if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
+    if (!dev_check_base(&st, e)) return false;
+    // 上界由"软限位计数 ÷ 标定比"换算，避免公共层出现 counts；NaN 一并挡掉。
+    if (!isfinite(lower_mm) || lower_mm < 0.0f ||
+        lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM) {
+        if (e) *e = ARM_SAFE_LOWER_RANGE;
+        return false;
+    }
+    return true;
+}
+
+bool device_check_retract(float retract_mm, arm_safe_error_t *e) {
+    arm_state_t st = {};
+    if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
+    if (!dev_check_base(&st, e)) return false;
+    if (!isfinite(retract_mm) || retract_mm < 0.0f ||
+        retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM) {
+        if (e) *e = ARM_SAFE_RETRACT_RANGE;
+        return false;
+    }
+    return true;
+}
+
+bool device_check_rotate(float rotate_cmd_deg, arm_safe_error_t *e) {
+    arm_state_t st = {};
+    if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
+    if (!dev_check_base(&st, e)) return false;
+    // 上端用"软件上限"而不是映射量程：量程是 deg_to_duty 的脉宽标度，改它等于改标度。
+    if (!isfinite(rotate_cmd_deg) || rotate_cmd_deg < ARM_ROT_MIN_DEG ||
+        rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG) {
+        if (e) *e = ARM_SAFE_ROTATE_RANGE;
+        return false;
+    }
+    return true;
+}
+
+bool device_check_pose(const arm_pose_t *pose, arm_safe_error_t *e) {
+    if (!pose) { if (e) *e = ARM_SAFE_BUSY; return false; }
+    // ① 器件安全与单轴范围（顺序即优先级：先"能不能动"，再"目标合不合法"）。
+    if (!device_check_lower(pose->lower_mm, e)) return false;
+    if (!device_check_retract(pose->retract_mm, e)) return false;
+    if (!device_check_rotate(pose->rotate_cmd_deg, e)) return false;
+
+    arm_state_t st = {};
+    device_get_state(&st);
+    // ② 组合时序：转臂没到安全角之前不能深下降（"目标合法"不代表"路径安全"）。
+    //    转臂仍在走、命令角无效、或当前命令角未越过护栏角，都算"未就位"。
+    if (pose->lower_mm > ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM &&
+        (pose->rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG || st.rotate_busy ||
+         !st.rotate_command_valid ||
+         st.commanded_pose.rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG)) {
+        if (e) *e = ARM_SAFE_MECHANICAL_GUARD;
+        return false;
+    }
+    // ③ 几何安全地图（safe，纯几何）：包络 Rm(ψ) + 深度分档（105 / 144.81）。
+    arm_geo_result_t why = ARM_GEO_OK;
+    if (!safe_geometry_check_pose(pose->lower_mm, pose->retract_mm, pose->rotate_cmd_deg,
+                                  &why)) {
+        if (e) *e = (why == ARM_GEO_SWEEP_ENVELOPE) ? ARM_SAFE_SWEEP_ENVELOPE
+                                                    : ARM_SAFE_DEPTH_LIMIT;
+        return false;
+    }
+    return true;
+}
 
 // arm 域的舵机选择子必须与驱动枚举一一对应（0x21 协议 id 也按同一套编号）。
 static_assert((int)ARM_SERVO_ROTATE  == (int)SERVO_ARM_ROTATE,  "servo id 0 mismatch");

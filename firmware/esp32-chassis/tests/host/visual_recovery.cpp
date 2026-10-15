@@ -39,7 +39,8 @@ static int32_t to_counts(uint8_t a, float mm) {
   // 与 device 的真实换算一致：lroundf（截断会让 counts→mm→counts 往返少 1）
   return (int32_t)lroundf(mm * (a==ARM_AXIS_LIFT ? ARM_LIFT_COUNTS_PER_MM : ARM_EXTEND_COUNTS_PER_MM));
 }
-bool ctrl_lower_to_mm(float mm) { if(reject) return false; positions[0]=to_counts(0,mm); return true; }
+int lower_calls=0;
+bool ctrl_lower_to_mm(float mm) { if(reject) return false; ++lower_calls; positions[0]=to_counts(0,mm); return true; }
 bool ctrl_retract_to_mm(float mm) { if(reject) return false; positions[1]=to_counts(1,mm); return true; }
 bool ctrl_lower_velocity(float v) { if(reject) return false; speeds[0]=v; return true; }
 bool ctrl_retract_velocity(float v) { if(reject) return false; speeds[1]=v; return true; }
@@ -65,7 +66,7 @@ void reset() {
  memset(&s,0,sizeof(s)); memset(&s_pub,0,sizeof(s_pub)); memset(&cam,0,sizeof(cam));
  positions[0]=positions[1]=0; speeds[0]=speeds[1]=0; busy[0]=busy[1]=false;
  failed[0]=failed[1]=false; calibrated=present=true; reject=false; angle=0;
- rot_calls=stop_calls=cap_calls=0;cap_reject=false;rot_busy=false; fake_pop_id=0;clock_ms+=1000;
+ rot_calls=stop_calls=cap_calls=lower_calls=0;cap_reject=false;rot_busy=false; fake_pop_id=0;clock_ms+=1000;
 }
 arm_cam_item_t ring(int x=130,int y=155,int w=220,uint8_t flags=ARM_CAM_IF_VALID,int score=95) {
  arm_cam_item_t t={}; t.cu_px=x; t.cv_px=y; t.w_px=t.h_px=w; t.flags=flags; t.score_pct=score; return t;
@@ -277,6 +278,16 @@ int main() {
    frame_pair(half,ring(300,80,60,ARM_CAM_IF_VALID|ARM_CAM_IF_EDGE_RIGHT,90));tick(20);
  }
  assert(!s.have_target);
+ // 扫描结束在深位，目标角跨环大摆：必须先抬升并等升降停稳才发转臂命令。
+ reset(); positions[ARM_AXIS_LIFT]=ARM_LIFT_GROUND_CONTACT_COUNTS;
+ angle=210.0f; assert(align_start_at(140.0f,11641)); tick(100);
+ assert(s.preset_swing && lower_calls==1 && positions[0]==ARM_LIFT_STOW_PULSES && rot_calls==0);
+ busy[0]=true;tick(100);assert(rot_calls==0);
+ busy[0]=false;tick(100);assert(rot_calls==1);
+ // 已在深位但只做小角局部对中则不强行上抬（保留视觉微调性能）。
+ reset(); positions[ARM_AXIS_LIFT]=ARM_LIFT_GROUND_CONTACT_COUNTS;
+ angle=175.0f; assert(align_start_at(172.2f,11641));tick(100);
+ assert(!s.preset_swing && lower_calls==0);
  // ── 交接带半径启动：扫描在某半径上看见环，对中必须在同半径起来 ──
  // 实机（2026-10-13）ψ210° 的环在示教 d=38072 下 ACQUIRE 环=0 锁不上，
  // 而扫描是在 d=11641 发现它的 —— 半径不带过来，环就丢了。

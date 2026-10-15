@@ -33,7 +33,10 @@ typedef enum {
     SCAN_SETTLE = 2,   // 等转臂走完 + 停稳窗 + 取帧窗
     SCAN_DONE = 3,     // 三环判据成立（reason=0）或走到边界
     SCAN_FAIL = 4,
-    SCAN_PREPARE = 5, // 先转到安全起点，再下发固定扫描构型
+    SCAN_PREPARE = 5, // 建立安全横移高度，等待升降轴停止
+    SCAN_RADIUS = 6,  // 高位先设置扫描半径，等待伸缩轴停止
+    SCAN_ROTATE_START = 7, // 再转到扫描起点并等待舵机估算到位
+    SCAN_LOWER_LAST = 8,  // 安全角下到工作高度后才开相机取帧
 } arm_scan_state_t;
 
 typedef enum {
