@@ -244,11 +244,11 @@ void arm_scan_tick(void) {
         finish(ARM_SCAN_R_MOVE_FAIL, now); return;
     }
     // 每拍取最新帧并喂给跟踪器（ESP32 侧只取最新帧，帧号会跳，跟踪器已容忍）。
-    // ⛔ 就地对中期间**不喂跟踪器**：那几秒相机被对中带着满场走，帧与扫描姿态无关，
+    // 就地对中期间**不喂跟踪器**：那几秒相机被对中带着满场走，帧与扫描姿态无关，
     //    喂进去会把已确认的环冲散（实测第三环因此再也记录不到：seen 从 3 掉到 2）。
     if (sc.state != ARM_SCAN_CENTER && arm_cam_pop(s_items, &s_n, &s_age, &s_fid)) {
         arm_scan_multi_update(&s_multi, s_items, s_n, s_fid);
-        // ⛔ 只在**停稳窗口内**记录：转臂还在走时帧还对应上一个姿态，把它贴上当前
+        // 只在**停稳窗口内**记录：转臂还在走时帧还对应上一个姿态，把它贴上当前
         //    （新命令）ψ 会让同一环算出两个方位角 —— 实测同一框被记成 θ=150.3 与
         //    θ=140.0（差一个步长），rel 因此在 0.126 与 0.458 之间乱跳。
         //    跟踪照喂（像素域连续），只是不给它标错角度。
@@ -343,12 +343,12 @@ void arm_scan_tick(void) {
             // 走到这里 d_scan 必然 >0；回半径的命令不会落空。
             // 自动半径还没定出来时（首个环可能在半径定出前就交过一次手？不会：
             // 半径在本次 DONE 里就定了）此处 d_scan 必 >0。
-            // ⛔ 对中 finish() 会把相机落回 STANDBY —— 不重新拉起周期流，剩下的半程
+            // 对中 finish() 会把相机落回 STANDBY —— 不重新拉起周期流，剩下的半程
             //    扫描就是**瞎的**（实测：交接一次后 ψ190~220 一个环都记不到，
             //    seen 从 3 掉到 2、第三环永远不出现）。必须显示地拉回 PERIODIC。
             arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
             arm_cam_clear_queue();
-            // ⛔ 必须离开 CENTER 状态：只置 returning 会每拍重复锁存同一结果
+            // 必须离开 CENTER 状态：只置 returning 会每拍重复锁存同一结果
             //（实测 n_centered 被加到 3、且永远卡在 CENTER）。
             sc.state = ARM_SCAN_STEP;
             sc.returning = true; sc.t_state = now;

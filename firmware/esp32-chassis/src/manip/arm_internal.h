@@ -4,7 +4,7 @@
 // ── 臂模块**内部**共享面（不对模块外可见）──────────────────────────
 // 目的：把原本挤在单文件里的轴级状态按职责拆到多个 .cpp。
 // 只有 arm.cpp / arm_home.cpp 这类同模块实现文件可以 include 本头。
-// ⛔ 模块外（main/manip/exec）只能用 arm.h 的对外 API，不得 include 本头。
+// 模块外（main/manip/exec）只能用 arm.h 的对外 API，不得 include 本头。
 
 #include <stdint.h>
 #include <atomic>

@@ -13,7 +13,7 @@
 // 速度模式现已是臂端两轴的**唯一运动方式**（见下方「速度模式闭环」一节）。
 // 判据＝电流为主（hit_ma>0；位置停滞只在 hit_ma=0 时回退使用），因为本机构顶到
 // 端部是"打滑/跳齿"而非堵转——顶住后编码器仍推进，位置判据永远等不到。
-// ⛔ 必须有行程硬上限 max_travel_counts：判据没命中时靠它停，不能只靠 timeout
+// 必须有行程硬上限 max_travel_counts：判据没命中时靠它停，不能只靠 timeout
 //    （超时期间一直在磨）。实测与推导见 docs/机械臂模块设计.md §10.2。
 typedef struct {
     uint16_t rpm;
@@ -62,7 +62,7 @@ static bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out)
 //   电流为主：顶住瞬值远高于行程电流（升降实测行程≤1076mA、顶住 2567~3177mA），
 //   阈值 + 连续 stall_win 拍去抖（细节见 arm.h）；无电流遥测时回退位置停滞判据。
 // 本函数是软接触回零的专用速度环（与 arm_servo_* 同属速度模式，各自独立）。
-// ⛔ 红线（中止语义）：只停本轴，**绝不调全机急停/互锁/轮系**（用户 2026-10-08 定案）。
+// 红线（中止语义）：只停本轴，**绝不调全机急停/互锁/轮系**（用户 2026-10-08 定案）。
 static bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
                    arm_soft_home_result_t *out) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
@@ -130,7 +130,7 @@ static bool arm_soft_home(arm_axis_t axis, const arm_soft_home_cfg_t *cfg,
         if (d < 0) d = -d;
         last_pos = pos;
 
-        // ⛔ 行程硬上限（防"跳齿当堵转"磨坏齿条，见 arm.h）：累计推进超过上限即停。
+        // 行程硬上限（防"跳齿当堵转"磨坏齿条，见 arm.h）：累计推进超过上限即停。
         // 用 |pos - pos_start| 而非 d 的累加，避免测量抖动被重复计入。
         if (cfg->max_travel_counts > 0) {
             int32_t travel = pos - pos_start;

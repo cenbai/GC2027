@@ -25,7 +25,7 @@ static uint8_t s_q_read=0, s_q_count=0;
 void arm_cam_clear_queue(void){ s_q_read=0;s_q_count=0; }
 bool arm_cam_pop(arm_cam_item_t *out,uint8_t *n,uint32_t *age,uint32_t *id){
     if(s_q_count==0)return false;
-    // ⛔ 只取**最新**一帧，不按 FIFO 逐帧消费。
+    // 只取**最新**一帧，不按 FIFO 逐帧消费。
     //    相机 58.9FPS(≈17ms/帧) 恒快于控制拍(ARM_VIS_TICK_MS=20ms)，FIFO 会让队列长期
     //    积满 8 帧 ⇒ 每次决策用的都是 ≈136ms 前的旧位姿。控制环里这是最贵的一项时延：
     //    命令已下发、机械已在动，反馈却还是"动之前"的画面，直接制造振荡。

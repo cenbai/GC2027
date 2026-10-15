@@ -118,7 +118,7 @@ int32_t arm_get_target(arm_axis_t axis) {
 }
 
 // 置零：0x0A 0x6D = "把当前位置角度清零"，**不产生任何运动**（手册 5.2.3）。
-// ⛔ 曾经误用 0x06 0x45（编码器线性化校准：电机会正转一圈再反转一圈）——
+// 曾经误用 0x06 0x45（编码器线性化校准：电机会正转一圈再反转一圈）——
 //    那是"会动的校准"，既会撞机械端点，又把"置零"这件本该干净的事污染成动作。
 bool arm_home(arm_axis_t axis) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT || s_stop[axis].pending) return false;

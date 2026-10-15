@@ -4,7 +4,7 @@
 // ── 视觉伺服对中的**内部**共享面（不对模块外可见）────────────────────
 // 目的：把原本 1200 行单文件里的 78 字段 VisualContext 与各阶段函数按职责
 // 拆到 arm_vis_core / arm_vis_coarse / arm_vis_fine / arm_visual 四个文件。
-// ⛔ 模块外只能用 arm.h 的 arm_vis_start/abort/tick/status，不得 include 本头。
+// 模块外只能用 arm.h 的 arm_vis_start/abort/tick/status，不得 include 本头。
 
 #include <stdint.h>
 #include "chassis_config.h"

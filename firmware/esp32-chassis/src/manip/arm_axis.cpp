@@ -123,7 +123,7 @@ bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
     arm_servo_t *sv = &s_srv[axis];
-    // ⛔ 校准闸门（2026-10-10 补，用户指出的设计漏洞）
+    // 校准闸门（2026-10-10 补，用户指出的设计漏洞）
     // 为什么必须有：校准之前 st->pos 只是**编码器原始读数**（arm_calibrate 的
     // zdt_zero_current_position 还没执行），而 st->min/max_pulses 是**相对校准
     // 零点**定义的常量（升降 0=收拢端定位块、伸缩 0=伸长端硬限位）。拿无意义的
@@ -154,7 +154,7 @@ bool servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
                       (long)st->min_pulses, (long)st->max_pulses);
         return false;
     }
-    // ⛔ ψ<100° 时夹爪在底盘上方：大行程下降必须先转臂（用户 2026-10-11 口径）。
+    // ψ<100° 时夹爪在底盘上方：大行程下降必须先转臂（用户 2026-10-11 口径）。
     // 放在这里而不是调用方：这是机械几何约束，任何入口（0x26/点动/视觉）都绕不过去。
     if (axis == ARM_AXIS_LIFT && target > ARM_LIFT_PSI_GUARD_COUNTS) {
         const float psi = servo_get_deg(SERVO_ARM_ROTATE);

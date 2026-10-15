@@ -30,7 +30,7 @@ bool fine_drive_extend(float mv){
     const float damp = (fabsf(mv) > ARM_VIS_FINE_V_BIG_PX) ? ARM_VIS_FINE_D_DAMP_BIG : ARM_VIS_FINE_D_DAMP;
     // 进精修后的**第一条**纵向脉冲补一次空程：伸缩轴实测 ≈0.62mm 空程（t441_6：第一条
     // 0.677mm 脉冲只换来 0.20px，同向第二条 0.248mm 换来 0.85px ⇒ 空程≈0.62mm）。
-    // ⛔ 只在第一条补，不能按"每次换向"补：那 0.62mm 是进精修时齿系一次性的重新啮合，
+    // 只在第一条补，不能按"每次换向"补：那 0.62mm 是进精修时齿系一次性的重新啮合，
     //    不是每条换向脉冲都要付的回差。按换向补会让纵向来回振荡 −2.38→+2.32→−2.38
     //    （t462_2/t462_6 各烧掉 4 条脉冲，每次过冲 0.6·kd≈2.2px 正好又触发下一次动作）。
     const bool rev = (s.fine_d_n==0 && s.ext_dir!=0);
@@ -100,7 +100,7 @@ void do_fine(uint32_t now) {
     arm_servo_release(ARM_AXIS_LIFT);
     if (!psi_ready(now)) { arm_servo_release(ARM_AXIS_EXTEND); return; }
     if (s.approach_phase == 1) {
-        // ⛔ 不能用"预置段实测增益"重算最终目标：预置是加角（上向），最终段是减角（下向），
+        // 不能用"预置段实测增益"重算最终目标：预置是加角（上向），最终段是减角（下向），
         //    实测两者斜率差~50%（t73：上向4.25px/°、下向6.7px/°）⇒ 会把目标算过头。
         //    有意义的实测增益只能来自同向（减角）落点，即下方 record/割线那一套。
         s.approach_phase=2;
@@ -168,7 +168,7 @@ void do_fine(uint32_t now) {
         //    0.15~0.3px，卡 0.3 就不更新，b 停在旧值 1.35，下一步按 1.35 补回差一步冲出
         //    10px（t463_2/t463_9 都是这条链）。
         //  · ≤0.15px ⇒ 只说明 run+m ≲ b_true，解不出真值，只能把**下界**抬到 span+0.4。
-        // ⛔ 不要把下界分支的阈值抬高到 0.5px 去"接住噪声"：0.15~0.5px 的续步本来可以
+        // 不要把下界分支的阈值抬高到 0.5px 去"接住噪声"：0.15~0.5px 的续步本来可以
         //    解出真值（常常是 b 偏小的方向），改判成下界会把 b 一路顶到 2.5 上限，
         //    随后一步过冲（t469 加了这条：9 轮里 3 轮 >5s）。
         if (!s.fine_step_stale && fabsf(dpsi) > 0.05f) {
@@ -275,7 +275,7 @@ void do_fine(uint32_t now) {
                 return;
             }
             if ((mu>0.0f)!=(s.fine_mu_prev>0.0f)) {
-                // 越过零点。⛔ 不能直接交 SETTLE：SETTLE 发现不居中会踢回 FINE，而 FINE 一进来
+                // 越过零点。不能直接交 SETTLE：SETTLE 发现不居中会踢回 FINE，而 FINE 一进来
                 //    又判"越零"→ 死循环（实测 t173 就是这样耗到失败的）。
                 // 已经在验收带内才交 SETTLE；否则反向回来半步（换向要补回差），继续收敛。
                 if (fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+0.6f && centered()){
