@@ -17,7 +17,7 @@ extern "C" {
 void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
 
 // ACTION_RESULT 事件帧 0x29 [action][result] —— 与 0x09 ARRIVED 平行。
-// action/result 语义见 manip/manip.h（manip_action_t / manip_result_t）。
+// action/result 语义见 arm/task/task.h（arm_task_type_t / arm_task_result_t）。
 // 由 main 注册为 manip 结果回调（manip_set_result_cb）。
 void app_send_action_result(uint8_t action, uint8_t result);
 // 0x32 三槽连续任务单件进度 [slot][ring]，仅代表放料步表走完。

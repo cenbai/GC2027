@@ -19,7 +19,7 @@ out = root / "temp" / "visual_recovery"
 out.mkdir(parents=True, exist_ok=True)
 env = dict(os.environ)
 env["PATH"] = str(Path(cxx).resolve().parent) + os.pathsep + env.get("PATH", "")
-for name in ("visual_recovery", "arm_can_fault", "can_recovery", "manip_continuation", "nav_continuation", "scan_observe", "scan_machine"):
+for name in ("visual_recovery", "arm_can_fault", "can_recovery", "task_continuation", "nav_continuation", "scan_observe", "scan_machine", "getring_flow", "exec_interlock"):
     exe = out / (name + (".exe" if os.name == "nt" else ""))
     subprocess.run([cxx, "-std=c++17", "-static", "-I" + str(host),
                     "-I" + str(project / "src"), str(host / (name + ".cpp")),

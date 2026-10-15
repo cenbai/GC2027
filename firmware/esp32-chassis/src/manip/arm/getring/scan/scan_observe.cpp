@@ -1,4 +1,4 @@
-#include "manip/arm_scan_observe.h"
+#include "manip/arm/getring/scan/scan_observe.h"
 
 #include <math.h>
 #include "chassis_config.h"

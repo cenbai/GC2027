@@ -1,5 +1,5 @@
 #include <cassert>
-#include "../../src/manip/arm_scan_observe.cpp"
+#include "../../src/manip/arm/getring/scan/scan_observe.cpp"
 
 static arm_cam_item_t ring(float x, float y, uint8_t w, uint8_t h, uint8_t number) {
     arm_cam_item_t a = {}; a.cu_px=x; a.cv_px=y; a.w_px=w; a.h_px=h;

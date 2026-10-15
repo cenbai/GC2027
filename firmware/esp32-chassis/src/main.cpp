@@ -16,12 +16,8 @@
 #include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/操纵子系统设计.md）
 #include "devices/x3_lidar/x3_lidar.h"  // X3 雷达：UART2=GPIO6 收流 + GPIO7 M_CTR PWM（台架验证驱动迁移）
 #include "radar_obst.h"        // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
-#include "manip/arm.h"           // 旧臂实现（迁移后端）
-#include "manip/arm/arm.h"      // arm_next 顶层门面
-#include "manip/tray.h"          // 物料盘槽位
-#include "manip/mast.h"          // 雷达收放
-#include "manip/manip.h"         // 取放序列状态机（0x20 原子动作 → 0x29 结果）
-#include "manip/arm_scan.h"      // 连续扫描状态机（0x38/0x39：发现器，不做 u/v 收敛）
+#include "manip/arm/arm.h"      // 机械臂子系统唯一门面（scan/align/task/ctrl 全在其内）
+#include "manip/mast.h"          // 雷达收放（独立子系统，不属 arm）
 #include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
 
 // ── 通信与周期参数 ─────────────────────────────────────────
@@ -87,7 +83,7 @@ static bool nav_gate(const char *what) {
 //   flags bit0=已执行 bit1=升降命中 bit2=舵机OK bit3=伸缩命中 bit4=双轴已归零
 // 抽成函数是因为有**两个**触发点：0x25 手动校准、以及 arm 模块内的上电自动校准
 // （经 arm_set_calib_cb 回调到这里）。少一个，上位机就会看到臂"未标定"。
-static void app_send_calib_report(bool executed, const arm_next_calib_result_t *res) {
+static void app_send_calib_report(bool executed, const arm_calib_result_t *res) {
     if (!res) return;
     uint8_t out[13];
     out[0] = 0xFE; out[1] = 0x30;
@@ -98,8 +94,8 @@ static void app_send_calib_report(bool executed, const arm_next_calib_result_t *
                        (res->zeroed == 0x03 ? 16 : 0));
     out[3] = res->lift_reason;
     out[4] = res->ext_reason;
-    const int32_t lp = arm_next_axis_counts(0);
-    const int32_t ep = arm_next_axis_counts(1);
+    const int32_t lp = arm_axis_counts(0);
+    const int32_t ep = arm_axis_counts(1);
     out[5] = (uint8_t)(lp >> 24); out[6] = (uint8_t)(lp >> 16);
     out[7] = (uint8_t)(lp >> 8);  out[8] = (uint8_t)lp;
     out[9] = (uint8_t)(ep >> 24); out[10] = (uint8_t)(ep >> 16);
@@ -252,11 +248,11 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
         // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
         // 组合动作（取放序列）由 manip 模块以同一驱动编排。
-        if (len == 5 && d[2] < SERVO_COUNT && exec_manip_allowed()) {
+        if (len == 5 && d[2] < ARM_SERVO_COUNT && exec_manip_allowed()) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;
             // 转臂（id 0）归属臂模块：未校准前拒绝任何角度信号（上电后该路舵机的
             // 第一个信号必须是 0x25 校准的回 0）。量程标定仍走 0x2A 脉宽直控。
-            const bool ok = arm_next_servo_set_deg(d[2], deg);
+            const bool ok = arm_servo_set_deg(d[2], deg);
             link_ack(ok ? 1 : 0);
         } else link_ack(0);
         break;
@@ -266,14 +262,14 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         if (len == 4) {
             if (!exec_manip_allowed()) {
                 Serial.printf("[X] 互锁拒绝 %s：nav 忙（车在动）\n",
-                              manip_action_name(d[2]));
+                              arm_action_name(d[2]));
                 link_ack(0);
                 break;
             }
-            const bool ok = manip_start(d[2], d[3]);
+            const bool ok = arm_action_start(d[2], d[3]);
             if (!ok) {
                 Serial.printf("[X] %s(param=%u) 启动失败：动作/参数非法\n",
-                              manip_action_name(d[2]), (unsigned)d[3]);
+                              arm_action_name(d[2]), (unsigned)d[3]);
             }
             link_ack(ok ? 1 : 0);
         } else link_ack(0);
@@ -284,7 +280,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
 
     case 0x23: // TRAY_SET [slot] —— 物料盘到槽位（1..3）
         if (len == 3 && exec_manip_allowed()) {
-            link_ack(arm_next_tray_select(d[2]) ? 1 : 0);
+            link_ack(arm_tray_select(d[2]) ? 1 : 0);
         } else link_ack(0);
         break;
 
@@ -299,7 +295,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // （YANTRS B0850-MGX-E 铭牌标 180/270/360/Many laps 多量程）。标定必须先能
         // 绕过映射直接给脉宽，观察实际行为再反推端点。
         // ⚠ 立即生效、无斜坡；调用方负责机械安全（见 docs/机械臂模块设计.md §9.3 C09）。
-        if (len == 5 && d[2] < SERVO_COUNT) {
+        if (len == 5 && d[2] < ARM_SERVO_COUNT) {
             const uint16_t us = link_read_u16(&d[3]);
             link_ack(servo_set_us((servo_id_t)d[2], us) ? 1 : 0);
         } else link_ack(0);
@@ -315,7 +311,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         if (len == 5 && exec_manip_allowed()) {
             const uint8_t dir = d[2];
             const uint16_t mm = link_read_u16(&d[3]);
-            const bool ok = arm_next_move_mm(dir, mm);
+            const bool ok = arm_move_mm(dir, mm);
             link_ack(ok ? 1 : 0);
         } else link_ack(0);
         break;
@@ -329,7 +325,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     case 0x37:
         if (len == 3) {   // payload = FE 37 state ⇒ len（含 FE 与 cmd）= 3，同 0x27
             const bool released = (d[2] != 0);
-            link_ack(arm_next_release(released) ? 1 : 0);
+            link_ack(arm_set_released(released) ? 1 : 0);
         } else link_ack(0);
         break;
 
@@ -341,16 +337,16 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         //   flags bit0=在线 bit1=运动中 bit2=故障 bit3=已校准
         if (len == 3 && d[2] < ARM_AXIS_COUNT) {
             const uint8_t ax = d[2];
-            const int32_t pos = arm_next_axis_counts(ax);
-            const float mm = arm_next_axis_mm(ax);
+            const int32_t pos = arm_axis_counts(ax);
+            const float mm = arm_axis_mm(ax);
             const int32_t mm100 = (int32_t)(mm * 100.0f + (mm >= 0.0f ? 0.5f : -0.5f));
             uint8_t out[13];
             out[0] = 0xFE; out[1] = 0x28;
             out[2] = d[2];
-            out[3] = (uint8_t)((arm_next_axis_present(ax) ? 1 : 0) |
-                               (arm_next_axis_busy(ax) ? 2 : 0) |
-                               (arm_next_axis_failed(ax) ? 4 : 0) |
-                               (arm_next_is_calibrated() ? 8 : 0));
+            out[3] = (uint8_t)((arm_axis_present(ax) ? 1 : 0) |
+                               (arm_axis_busy(ax) ? 2 : 0) |
+                               (arm_axis_failed(ax) ? 4 : 0) |
+                               (arm_is_calibrated() ? 8 : 0));
             out[4] = (uint8_t)(mm100 >> 24); out[5] = (uint8_t)(mm100 >> 16);
             out[6] = (uint8_t)(mm100 >> 8);  out[7] = (uint8_t)mm100;
             out[8] = (uint8_t)(pos >> 24); out[9] = (uint8_t)(pos >> 16);
@@ -375,14 +371,16 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     case 0x2E: {
         const uint8_t sub = (len >= 3) ? d[2] : 0xFF;
         if (sub == 0 && len == 3) {
-            // 原行为：用宏里的示教目标角
-            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_next_visual_start(ARM_VIS_PSI_USE_TARGET);
+            // sub=0：用宏里的示教目标角与示教半径（行为等价于迁移前）。
+            const bool ok = exec_manip_allowed() && !arm_action_busy() &&
+                            arm_align_start(-1.0f, ARM_VIS_D_PRESET_COUNTS / ARM_EXTEND_COUNTS_PER_MM);
             link_ack(ok ? 1 : 0);
         } else if (sub == 3 && len == 5) {
             // 带参启动：psi_target_cdeg_i16 = 目标转臂命令角（0.01°）。连续扫描用（见
             //   docs/机械臂连续扫描设计.md：扫描只负责“发现”，发现后按当前臂角交对中精定位）。
             const int16_t cdeg = (int16_t)(((uint16_t)d[3] << 8) | (uint16_t)d[4]);
-            const bool ok = exec_manip_allowed() && !manip_is_busy() && arm_next_visual_start((float)cdeg / 100.0f);
+            const bool ok = exec_manip_allowed() && !arm_action_busy() &&
+                            arm_align_start((float)cdeg / 100.0f, ARM_VIS_D_PRESET_COUNTS / ARM_EXTEND_COUNTS_PER_MM);
             link_ack(ok ? 1 : 0);
         } else if (sub == 4 && len == 9) {
             // 带参启动（含半径）：psi_target_cdeg_i16 + d_counts_i32。
@@ -392,14 +390,14 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const int16_t cdeg = (int16_t)(((uint16_t)d[3] << 8) | (uint16_t)d[4]);
             const int32_t dcounts = (int32_t)(((uint32_t)d[5] << 24) | ((uint32_t)d[6] << 16) |
                                               ((uint32_t)d[7] << 8) | (uint32_t)d[8]);
-            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
-                            arm_next_visual_start_at((float)cdeg / 100.0f, dcounts);
+            const bool ok = exec_manip_allowed() && !arm_action_busy() &&
+                            arm_align_start((float)cdeg / 100.0f, (float)dcounts / ARM_EXTEND_COUNTS_PER_MM);
             link_ack(ok ? 1 : 0);
         } else if (sub == 1) {
-            arm_next_visual_abort();
+            arm_align_abort();
             link_ack(1);
         } else if (sub == 2) {
-            const arm_vis_status_t *v = arm_vis_status();
+            const align_status_t *v = arm_align_status();
             uint8_t out[13];
             out[0] = 0xFE; out[1] = 0x31;
             out[2] = v->state;  out[3] = v->reason;
@@ -426,29 +424,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const int16_t lo = (int16_t)(((uint16_t)d[3] << 8) | d[4]);
             const int16_t hi = (int16_t)(((uint16_t)d[5] << 8) | d[6]);
             const uint16_t st = (uint16_t)(((uint16_t)d[7] << 8) | d[8]);
-            const int8_t dir = (int8_t)d[9];
-            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
-                            arm_next_scan_legacy_start((float)lo / 100.0f, (float)hi / 100.0f,
-                                           (float)st / 10.0f, dir);
+            // 新设计扫描：单向发现，只给粗略方位；扫描过程中不启动精确对齐。
+            // dir 参数保留在协议里但不再使用（单向递增是去重前提，见 scan.cpp）。
+            const bool ok = exec_manip_allowed() && !arm_action_busy() &&
+                            arm_scan_run((float)lo / 100.0f, (float)hi / 100.0f,
+                                           (float)st / 10.0f);
             link_ack(ok ? 1 : 0);
         } else if (sub == 3 && len == 16) {
-            // 一趟走完：边扫边对中（payload = FE 38 03 | lo_i16 | hi_i16 | step_u16 |
-            //   dir_i8 | d_scan_i32 | seed_psi_i16）。d_scan<=0 = 普通扫描（等价 sub=0）。
-            //   seed_psi = 入口角已经对过的那个环的方位角，避免重复对中；<0 表示没有。
-            const int16_t lo = (int16_t)(((uint16_t)d[3] << 8) | d[4]);
-            const int16_t hi = (int16_t)(((uint16_t)d[5] << 8) | d[6]);
-            const uint16_t st = (uint16_t)(((uint16_t)d[7] << 8) | d[8]);
-            const int8_t dir = (int8_t)d[9];
-            const int32_t dscan = (int32_t)(((uint32_t)d[10] << 24) | ((uint32_t)d[11] << 16) |
-                                            ((uint32_t)d[12] << 8) | (uint32_t)d[13]);
-            const int16_t seed = (int16_t)(((uint16_t)d[14] << 8) | d[15]);
-            const bool ok = exec_manip_allowed() && !manip_is_busy() &&
-                            arm_next_scan_legacy_start_center((float)lo / 100.0f, (float)hi / 100.0f,
-                                                  (float)st / 10.0f, dir, dscan,
-                                                  (float)seed / 100.0f);
-            link_ack(ok ? 1 : 0);
+            // 旧 sub=3"一趟走完（边扫边对中）"已随旧模块删除：那条路径每发现一个环
+            // 就地付一次完整对中，是扫描耗时失控的结构性来源。新设计由 getring 统一
+            // 组织"扫一次 → 逐个对齐"。此处如实拒绝，不再有等价实现可走。
+            Serial.println("[AS] sub=3 边扫边对中已删除：请用 sub=0 扫描 + 对准接口");
+            link_ack(0);
         } else if (sub == 1) {
-            arm_next_scan_legacy_abort(); link_ack(1);
+            arm_scan_stop(); link_ack(1);
         } else if (sub == 2) {
             // 桥的上报帧是**定长 15 字节**（payload = FE cmd + 11B）⇒ 只能塞 11 个数据字节。
             // 取舍：state/reason/psi/steps/环数/几何残差/三环角 是最需要的；轴计数与耗时
@@ -476,7 +465,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     //   sub=0：抓帧模式 arg=0 STANDBY / 1 PERIODIC / 2 ON_DEMAND（§7.8）
     //   统计回读走 arm_cam_tick() 的 1Hz 日志行，不另开上报命令。
     case 0x2F:
-        if (len == 4 && d[2] == 0 && !arm_next_visual_active()) {
+        if (len == 4 && d[2] == 0 && !arm_is_busy()) {
             // sub=0：数据开关（0=不上行 1=上行 2=按需）
             link_ack(arm_cam_set_capture_mode(d[3]) ? 1 : 0);
         } else link_ack(0);
@@ -493,8 +482,8 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     //   flags bit0=已执行 bit1=升降命中 bit2=舵机OK bit3=伸缩命中 bit4=双轴已归零
     case 0x25: {
         if (len == 2 && exec_manip_allowed()) {
-            arm_next_calib_result_t res;
-            const bool executed = arm_next_calibrate_wire(&res);
+            arm_calib_result_t res;
+            const bool executed = arm_calibrate(&res);
             app_send_calib_report(executed, &res);
             link_ack(executed ? 1 : 0);
         } else link_ack(0);
@@ -567,11 +556,13 @@ void setup() {
 
     // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
     // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
-    Serial.println(arm_next_init() ? "[A] arm_next init OK"
-                   : "[A] arm_next init FAIL（臂电机未上总线？）");
+    Serial.println(arm_init() ? "[A] arm init OK"
+                   : "[A] arm init FAIL（臂电机未上总线？）");
 
-    // 操纵序列结果经 0x29 上报（与 0x09 ARRIVED 平行，app 层打包）。
-    manip_set_result_cb(app_send_action_result);
+    // 取放序列结果经 0x29 上报（与 0x09 ARRIVED 平行，app 层打包）。
+    arm_set_action_result_cb(app_send_action_result);
+    // 完整校准结果经 0x30 上报：0x25 手动与上电自动校准共用同一个上报点。
+    arm_set_calib_cb(app_send_calib_report);
 
     // 臂端 MaixCAM 链路（UART0=GPIO43/44，115200）：与 USB 上位机链路分离的
     // 第二条 0xAA 链路。arm_link=成帧+CRC，arm_cam=消息层（VISION_RESULT 缓存）。
@@ -587,7 +578,7 @@ void setup() {
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     // 固件身份：烧录后先核对这一行，再谈任何实机结论（技术债 §12.13 的教训）。
-    Serial.println("[M] FW build 2026-10-11a arm_vis=fine-band+ext-pulse");
+    Serial.println("[M] FW build 2026-10-15 arm=modules(ctrl/scan/align/task)");
     Serial.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）
@@ -669,7 +660,7 @@ void loop() {
     map_tick();      // 地图状态帧发送（0xAA 0x0D 0xFE 0x05）
     radar_obst_tick();   // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
     arm_cam_tick();  // 臂端相机链路：收帧/CRC/消息分派 + 1Hz 统计（内部含 arm_link_tick）
-    arm_next_tick(); // arm_next 门面：反馈、控制和任务调度
+    arm_tick();      // 机械臂子系统：器件反馈、控制闭环、定位与取放任务
     x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）
 
     // 臂端相机链路健康行（bring-up 期每 5s 一条）：相机侧会看到 ESP32 ROM 上电

@@ -3,27 +3,33 @@
 // 运动状态机与操纵序列不允许并发执行（互相踩踏，机制性后果）。
 // 曾经的"臂未收拢"判据已彻底移除（2026-10-04）：固件无从得知臂装没装，
 // 该判据无任何实机事故背书，只会误伤无臂调试。
+//
+// 边界：本文件是**全机**仲裁（导航↔操纵互斥、急停）；臂域内部的机械安全
+// （校准/行程/离线/故障）在 ctrl/safe 与器件边界，不下沉到这里也不上提到这里。
 
 #include "exec.h"
 
 #include "nav/nav.h"          // nav_is_busy
-#include "manip/manip.h"      // manip_is_busy / manip_abort_freeze
-#include "manip/arm.h"        // arm_stop_all
+#include "manip/arm/arm.h"    // 臂域唯一门面
 #include "mecanum.h"          // mecanum_stop
 #include "map.h"              // map_nav_disarm
 
 bool exec_nav_allowed(void) {
-    return !manip_is_busy() && !arm_vis_active();   // 操纵/视觉忙 → 运动入口拒绝ACK0，不替上层排队
+    // 任何臂域活动（含独立扫描、定位、对齐与停止待 ACK）均与底盘运动互斥。
+    return !arm_is_busy();
 }
 
 bool exec_manip_allowed(void) {
-    return !nav_is_busy() && !arm_vis_active();     // 车在动 → 操纵命令拒绝（ACK=0）
+    // 导航忙或臂域已有动作 → 拒绝另一项操纵命令。
+    return !nav_is_busy() && !arm_is_busy();
 }
 
 bool exec_estop(void) {
-    map_nav_disarm();      // 中断移动到位跟踪（不触发 ARRIVED）
-    manip_abort_freeze();  // 冻结取放序列（不触发 ACTION_RESULT）
-    arm_vis_abort();       // 中止视觉伺服对中（停轴 + 相机回 STANDBY，A5）
-    arm_stop_all();        // 停臂电机（位置模式急停）
-    return mecanum_stop(); // 停四轮（速度模式）
+    map_nav_disarm();            // 中断移动到位跟踪（不触发 ARRIVED）
+    arm_action_abort_freeze();   // 冻结取放序列（不触发 ACTION_RESULT）
+    arm_locate_abort();          // 中止定位协调及其扫描/对中
+    arm_scan_stop();             // 独立扫描调试路径同样必须终止
+    arm_align_abort();           // 独立对中调试路径同样必须终止
+    arm_stop();                  // 停臂电机 + 停止补发
+    return mecanum_stop();       // 停四轮（速度模式）
 }

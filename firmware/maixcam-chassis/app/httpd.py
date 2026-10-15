@@ -425,19 +425,17 @@ def make_server(bridge, panel, flash=None):
                         hi = float(body["psi_hi"])
                         step = float(body.get("step_deg", 10.0))
                         direction = int(body.get("dir", 1))
-                        # 带 "d"（扫描半径，编码器计数）⇒ sub=3“一趟走完”：边扫边就地
-                        # 对中每个确认的环，省掉单独的“分别对中”那一趟。
-                        d_scan = body.get("d")
-                        seed_psi = body.get("seed_psi")
-                        if d_scan is not None:
-                            payload = protocol.pack_arm_scan(
-                                3, round(lo * 100), round(hi * 100),
-                                round(step * 10), direction, int(d_scan),
-                                None if seed_psi is None else round(float(seed_psi) * 100))
-                        else:
-                            payload = protocol.pack_arm_scan(
-                                0, round(lo * 100), round(hi * 100),
-                                round(step * 10), direction)
+                        # 新设计扫描只有"发现"一条路径（单向递增）。旧 sub=3"一趟走完
+                        # （边扫边对中）已删除：那条路径每发现一个环就地付一次完整对中，
+                        # 是扫描耗时失控的结构性来源。带 "d"/"seed_psi" 的请求如实拒绝。
+                        if body.get("d") is not None or body.get("seed_psi") is not None:
+                            self._json({"ok": False,
+                                        "error": "sub=3 边扫边对中已删除：请用 sub=0 扫描，"
+                                                 "再按需调用 /arm_visual_center 逐个定位"}, 400)
+                            return
+                        payload = protocol.pack_arm_scan(
+                            0, round(lo * 100), round(hi * 100),
+                            round(step * 10), direction)
                     else:
                         payload = protocol.pack_arm_scan(sub)
                 except Exception as exc:
@@ -453,7 +451,8 @@ def make_server(bridge, panel, flash=None):
                 else:
                     self._json({"ok": True, "sub": sub,
                                 "arm_scan": bridge.snapshot().get("arm_scan"),
-                                "note": "0x39：state 0=IDLE 1=STEP 2=SETTLE 3=DONE 4=FAIL"})
+                                "note": "0x39：state 0=IDLE 1=STEP 2=SETTLE 3=DONE 4=FAIL；"
+                                        "扫描只发现，精确定位另走 /arm_visual_center"})
                 return
 
             if self.path.startswith("/arm_visual_center"):

@@ -1,16 +1,16 @@
-#ifndef MANIP_ARM_NEXT_DEVICE_H
-#define MANIP_ARM_NEXT_DEVICE_H
+#ifndef MANIP_ARM_CTRL_DEVICE_H
+#define MANIP_ARM_CTRL_DEVICE_H
 
-// ── device：arm 域【唯一】器件适配层 ──────────────────────────────
-// 职责：把 mm / 度 换成底层协议单位（编码器计数、命令脉冲、PWM、CAN 帧），
-// 并缓存器件状态供 safe/ctrl 查询。它不判断安全，也不决定动作顺序。
+// ── device：arm 域【唯一】器件层 ──────────────────────────────────
+// 职责：把机构语义（mm / 度）换成器件单位并下发；把 CAN/舵机反馈收成状态缓存。
+// 器件命令与状态都在这里闭环，上层（ctrl / scan / align / task）不碰协议细节。
 //
 // 单位边界（本文件存在的理由）：
-//    计数、命令脉冲、转速、脉宽、CAN 地址只允许出现在 device 实现内部；
+//    编码器计数、命令脉冲、转速、脉宽、CAN 地址只允许出现在 device 实现内部；
 //    scan / align / getring / task / ctrl 的公共接口一律只有 mm 与度。
 //    历史事故：编码器计数(65536/圈)被当命令脉冲(3200/圈)直发，行程差 20.48 倍。
 //
-// 依赖方向：device 只向下调旧臂/舵机驱动，禁止反向依赖任何业务层。
+// 依赖方向：device 只向下调 ZDT/CAN 与舵机驱动，禁止反向依赖任何业务层。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,37 +21,73 @@
 extern "C" {
 #endif
 
-bool arm_next_device_init(void);
-void arm_next_device_tick(void);                                       // 周期刷新状态缓存
-void arm_next_device_handle_zdt_event(const zdt_event_t *event);       // CAN 事件入口
+bool device_init(void);                                          // 心跳写入 + 状态自检
+void device_tick(void);                                          // 周期刷新状态缓存
+void device_handle_zdt_event(const zdt_event_t *event);          // CAN 事件入口
 
 // ── 绝对目标（mm / 度）───────────────────────────────────────────
 // lower_to_mm    增大 = 下降（升降轴零点在上端定位块）
 // retract_to_mm  增大 = 回缩（伸缩轴零点在伸长端硬限位）
-// 越限/未校准/离线由下层拒绝并打印，本层只透传结果，不做钳位。
-bool arm_next_device_lower_to_mm(float lower_mm);
-bool arm_next_device_retract_to_mm(float retract_mm);
-bool arm_next_device_rotate_to_deg(float rotate_cmd_deg);
+// 越限/未校准/离线一律【拒绝】（不钳位），原因由本层打印。
+bool device_lower_to_mm(float lower_mm);
+bool device_retract_to_mm(float retract_mm);
+bool device_rotate_to_deg(float rotate_cmd_deg);
 
 // ── 连续速度（视觉闭环专用）──────────────────────────────────────
 // 与绝对目标的区别：没有目标位置，速度由调用方按误差每拍重算，
 // 底层用命令新鲜度 TTL 兜底（调用方停更即自动停车）。
-// ⚠ 退出时必须调用 release_*_velocity()，不要指望 TTL。
-bool arm_next_device_lower_velocity(float mm_s);
-bool arm_next_device_retract_velocity(float mm_s);
-bool arm_next_device_release_lower_velocity(void);
-bool arm_next_device_release_retract_velocity(void);
+bool device_lower_velocity(float mm_s);
+bool device_retract_velocity(float mm_s);
+void device_release_lower_velocity(void);
+void device_release_retract_velocity(void);
+bool device_axis_velocity_active(uint8_t axis);   // 该轴是否在连续速度模式
 
 // ── 末端与物料盘 ────────────────────────────────────────────────
-bool arm_next_device_gripper_open(void);
-bool arm_next_device_gripper_close(void);
-bool arm_next_device_tray_select(uint8_t slot);   // 槽位表在本层内部，业务层只认槽号
+bool device_gripper_open(void);
+bool device_gripper_close(void);
+bool device_gripper_set_deg(float deg);      // 通用入口（序列里的中间角）
+bool device_tray_select(uint8_t slot);       // 槽位表在本层内部，业务层只认槽号
+bool device_tray_set_deg(float deg);         // 直接给命令角（模板里的已标定角度）
+float device_tray_slot_deg(uint8_t slot);    // 槽位角（越界 -1）
+
+// 舵机：直控（按 arm_servo_id_t 选择）与到位估算。
+// 转臂走 device_rotate_to_deg 的校准闸门+软件上限；其余走通用驱动。
+bool device_servo_set_deg(uint8_t servo_id, float deg);
+bool device_servo_busy(uint8_t servo_id);   // 无位置反馈：按命令+斜坡估算
 
 // 停两轴（停止帧 + 补发至 ACK）；不越界去停底盘或其他子系统。
-bool arm_next_device_stop_all(void);
+bool device_stop_all(void);
 
+// ── 校准与维护态 ────────────────────────────────────────────────
+// 完整校准（唯一校准入口）：升降软接触回零 → 转臂回校准角 → 伸缩软接触回零
+// → 两轴编码器归零。同步阻塞（最长约 90s），完成后两轴停在各自零点。
+bool device_calibrate(arm_calib_result_t *out);
+
+// 维护态失能/恢复（人工摆位）。失能期间位置与零点全部不可信，
+// 恢复后必须重新校准才能再动臂。
+bool device_set_released(bool released);
+bool device_is_released(void);
+
+// ── 只读状态 ────────────────────────────────────────────────────
 // 刷新并取出状态快照（out 为 NULL 时仍会刷新，返回 true）。
-bool arm_next_device_get_state(arm_state_t *out);
+bool device_get_state(arm_state_t *out);
+
+bool     device_axis_present(uint8_t axis);
+bool     device_axis_busy(uint8_t axis);       // 未完成 / 停止 ACK 未确认
+bool     device_axis_failed(uint8_t axis);
+int32_t  device_axis_counts(uint8_t axis);
+int32_t  device_axis_target(uint8_t axis);
+float    device_axis_mm(uint8_t axis);
+
+bool     device_is_calibrated(void);
+bool     device_is_present(void);              // 两轴都在线
+bool     device_is_busy(void);                 // 任一轴未停
+
+// 转臂舵机（命令角语义；无位置反馈）
+bool     device_rotate_busy(void);
+float    device_rotate_command_deg(void);
+float    device_rotate_quantized_deg(float deg);
+const char *device_axis_name(uint8_t axis);    // 日志用轴名（越界返回 "?"）
 
 #ifdef __cplusplus
 }

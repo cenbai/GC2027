@@ -36,7 +36,7 @@ void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
 
 // ACTION_RESULT 事件帧：0xAA 0x0D 0xFE 0x29 [action][result][9×rsv]
 // 操纵域动作完成/失败上报（0x20 MANIP_ACTION 的对应事件），单通道同 0x09。
-// result 码定义见 manip/manip.h（manip_result_t）。
+// result 码定义见 arm/task/task.h（arm_task_result_t）。
 // ⚠ payload 必须凑满 13 字节：桥侧 split_reports_ex() 按**硬编码 15 字节定长**
 //   切帧（2 字节头 + 13 字节 payload，见 app/protocol.py 的 REPORT_LEN），不足
 //   长度的帧匹配不上白名单、会被当文字日志丢进 junk（症状：固件日志里明明

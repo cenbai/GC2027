@@ -1,13 +1,13 @@
 // ── 对中低位精修：判据 + 在线增益/回差估计 + 逼近 + SETTLE ─────────────
-// 从 arm_visual.cpp 按职责切出（纯移动，行为零变化）。
+// 从旧 arm_visual.cpp 按职责切出并迁入 align（判据与常量未变）。
 
 #include <Arduino.h>
 #include <math.h>
 
-#include "manip/arm_vis_internal.h"
+#include "manip/arm/getring/align/align_internal.h"
 #include "chassis_config.h"
 #include "link/arm_cam.h"
-#include "manip/arm.h"
+#include "manip/arm/ctrl/ctrl.h"
 
 bool fine_window_ok(float mu,float mv,float su,float sv){
     // 纵向闸用"动作门限"同一个值：否则会出现"不达标但又不动作"的死循环。
@@ -49,7 +49,7 @@ bool fine_drive_extend(float mv){
     // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。
     Serial.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld%s\n",(double)mv,
                   (double)k_d_px_per_mm(),(double)sp,(unsigned long)ms,mv>0?"缩回":"伸出",
-                  (long)arm_get_pos(ARM_AXIS_EXTEND), rev?" 含空程补偿":"");
+                  (long)ctrl_axis_counts(ARM_AXIS_EXTEND), rev?" 含空程补偿":"");
     return true;
 }
 // 记录"本档位实测落点"；同一档位多次测量取平均，供下次选角度。
@@ -93,12 +93,12 @@ float psi_goal_from_records(float mu){
 void do_fine(uint32_t now) {
     if (!single_large()) {
         stop_velocity(); s.fine_n = 0;
-        if (multi_persist(now)) { s.bad_rings_ms = 0; enter(ARM_VIS_RANGE); }
+        if (multi_persist(now)) { s.bad_rings_ms = 0; enter(ALIGN_RANGE); }
         return; // 瞬时多环：停轴等下一帧，不把闪烁当成"目标不在了"
     }
     s.bad_rings_ms = 0;
-    arm_servo_release(ARM_AXIS_LIFT);
-    if (!psi_ready(now)) { arm_servo_release(ARM_AXIS_EXTEND); return; }
+    ctrl_release_lower_velocity();
+    if (!psi_ready(now)) { ctrl_release_retract_velocity(); return; }
     if (s.approach_phase == 1) {
         // 不能用"预置段实测增益"重算最终目标：预置是加角（上向），最终段是减角（下向），
         //    实测两者斜率差~50%（t73：上向4.25px/°、下向6.7px/°）⇒ 会把目标算过头。
@@ -125,10 +125,10 @@ void do_fine(uint32_t now) {
             }
             return;
         }
-        arm_servo_release(ARM_AXIS_EXTEND);s.fine_drive_ms=0;s.fine_drive_dur_ms=0;s.fine_drive_cont=false;
+        ctrl_release_retract_velocity();s.fine_drive_ms=0;s.fine_drive_dur_ms=0;s.fine_drive_cont=false;
         s.quiet_ms=now;s.fine_n=0;return;
     }
-    arm_servo_release(ARM_AXIS_EXTEND);
+    ctrl_release_retract_velocity();
     if(s.quiet_ms==0)s.quiet_ms=now;
     if(now-s.quiet_ms<ARM_VIS_CMD_HOLD_MS)return;
     // 窗口按**新帧**采样，不按控制拍：同一帧重复计入 12 次只是把 20ms 的拍数
@@ -198,7 +198,7 @@ void do_fine(uint32_t now) {
         }
     }
     // 实测伸缩增益：只有本窗与上一窗之间确实动过伸缩才算，Δd足够大才有信噪比。
-    const int32_t d_now=arm_get_pos(ARM_AXIS_EXTEND);
+    const int32_t d_now=ctrl_axis_counts(ARM_AXIS_EXTEND);
     if(s.kd_have_prev){
         const float dd_mm=(float)(d_now-s.kd_prev_d)/ARM_EXTEND_COUNTS_PER_MM;
         if(fabsf(dd_mm)>0.5f){ // 位移太小则信噪比不足，宁可不更新（t63曾把2.6估成4.1）
@@ -231,9 +231,9 @@ void do_fine(uint32_t now) {
     s.fine_prev_t = now;
     Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums dt=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
                   (double)su,(double)sv,(unsigned)s_frame_age,(unsigned)wdt,s.fine_margin_ok?"->SETTLE":"->动作",
-                  (long)arm_get_pos(ARM_AXIS_EXTEND),(long)arm_get_pos(ARM_AXIS_LIFT));
+                  (long)ctrl_axis_counts(ARM_AXIS_EXTEND),(long)ctrl_axis_counts(ARM_AXIS_LIFT));
     // ① 已进半格带：停稳交SETTLE判定（每帧±2px、单环、宽高比、贴边仍全部成立）。
-    if(s.fine_margin_ok && centered()){stop_velocity();enter(ARM_VIS_SETTLE);return;}
+    if(s.fine_margin_ok && centered()){stop_velocity();enter(ALIGN_SETTLE);return;}
     // ② 纵向：有界脉冲 + 阻尼。连续闭环在实测里因 EMA 滞后会冲过头（t98：v 在
     //    ±2px 之间来回，触发逼近停滞直接失败），脉冲+阻尼是单调收敛的。
     if(fabsf(mv)>ARM_VIS_FINE_V_ACT_PX){fine_drive_extend(mv);return;}
@@ -241,7 +241,7 @@ void do_fine(uint32_t now) {
     if(fabsf(mu)>ARM_VIS_FINE_SETTLE_PX){
         // 修正次数/像素无改善不是物理故障：安全反馈正常时继续，无累计截止。
         // 已在验收带内、且上一段逼近没能改善落点 ⇒ 到机构极限，交SETTLE逐帧判，不再空转。
-        if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
+        if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ALIGN_SETTLE);return;}
         // 像素无改善仅用于诊断，不等同于编码器堵转，不能截断修正。
         record_landing(mu);
         // 单向扫描沿用控制律，不改变步长/回差/验收参数。
@@ -271,7 +271,7 @@ void do_fine(uint32_t now) {
                 s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
                 Serial.printf("[AV] 精修扫描起 mu=%.2f g=%.2f b=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)g,
                               (double)s.fine_b_est,(double)dpsi,(double)(mag*g),reverse?" 含回差补偿":"");
-                begin_approach(arm_rot_quantized_deg(s.psi_deg+dpsi));
+                begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+dpsi));
                 return;
             }
             if ((mu>0.0f)!=(s.fine_mu_prev>0.0f)) {
@@ -280,7 +280,7 @@ void do_fine(uint32_t now) {
                 // 已经在验收带内才交 SETTLE；否则反向回来半步（换向要补回差），继续收敛。
                 if (fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+0.6f && centered()){
                     Serial.printf("[AV] 精修扫描越零 mu=%.2f（上一步 %.2f）交SETTLE\n",(double)mu,(double)s.fine_mu_prev);
-                    s.fine_margin_ok=true; stop_velocity(); enter(ARM_VIS_SETTLE); return;
+                    s.fine_margin_ok=true; stop_velocity(); enter(ALIGN_SETTLE); return;
                 }
                 s.fine_scan_dir=-s.fine_scan_dir;
                 s.fine_mu_prev=mu;
@@ -291,7 +291,7 @@ void do_fine(uint32_t now) {
                 s.fine_step_b=s.fine_b_est;
                 s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
                 Serial.printf("[AV] 精修扫描折返 mu=%.2f b=%.2f 步=%.2f°\n",(double)mu,(double)s.fine_b_est,(double)(s.fine_scan_dir*mag));
-                begin_approach(arm_rot_quantized_deg(s.psi_deg+s.fine_scan_dir*mag));
+                begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+s.fine_scan_dir*mag));
                 return;
             }
             s.fine_mu_prev=mu;
@@ -329,11 +329,11 @@ void do_fine(uint32_t now) {
             s.fine_step_b=add;
             s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
             Serial.printf("[AV] 精修扫描续 mu=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)dpsi,(double)(fabsf(dpsi)*g),add>0.0f?" 补回差":"");
-            begin_approach(arm_rot_quantized_deg(s.psi_deg+dpsi));
+            begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+dpsi));
             return;
         }
-        const float cur=arm_rot_quantized_deg(s.psi_deg);
-        float goal=arm_rot_quantized_deg(psi_goal_from_records(mu));
+        const float cur=ctrl_rotate_quantized_deg(s.psi_deg);
+        float goal=ctrl_rotate_quantized_deg(psi_goal_from_records(mu));
         // 定步长下限：一步小于两个PWM步（≈0.33°≈2.6px）时落点根本改不动，
         // 会被"逼近停滞"判死。饱和框下插值零点常常正好落在这个区间里（实测 t103/t107）。
         // 最小步必须**大于换向回差**，否则整步被回差吃掉、u 纹丝不动：
@@ -341,9 +341,9 @@ void do_fine(uint32_t now) {
         const float minstep=fmaxf(ARM_VIS_PSI_MIN_STEP_DEG*2.0f,ARM_VIS_PSI_BACKLASH_DEG+0.3f);
         if(fabsf(goal-cur)<minstep){
             // 已在验收带内就地交SETTLE；否则至少推两个PWM步，保证每一步都"动得了"。
-            if(fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
-            goal=arm_rot_quantized_deg(s.psi_deg+(mu>0 ? -minstep : minstep));
-            if(fabsf(goal-cur)<0.01f){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);return;}
+            if(fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX){s.fine_margin_ok=true;stop_velocity();enter(ALIGN_SETTLE);return;}
+            goal=ctrl_rotate_quantized_deg(s.psi_deg+(mu>0 ? -minstep : minstep));
+            if(fabsf(goal-cur)<0.01f){s.fine_margin_ok=true;stop_velocity();enter(ALIGN_SETTLE);return;}
         }
         begin_approach(goal);return;
     }
@@ -351,13 +351,13 @@ void do_fine(uint32_t now) {
     // ⚠ 必须同时把 fine_margin_ok 置真：SETTLE 的判据是 !centered() || !fine_margin_ok，
     //   从这条路径进 SETTLE 时窗口均值未必达标（t420_6：mu=−1.10 但 sv=1.40>σ门），
     //   留着 false 就保证 400ms 后被踢回精修，白跑一个来回（实测 0.83s）。
-    if(centered()){s.fine_margin_ok=true;stop_velocity();enter(ARM_VIS_SETTLE);}
+    if(centered()){s.fine_margin_ok=true;stop_velocity();enter(ALIGN_SETTLE);}
 }
 void do_settle(uint32_t now) {
     stop_velocity();
     if (!single_large()) {
         s.hold = 0;
-        if (multi_persist(now)) { s.bad_rings_ms = 0; enter(ARM_VIS_RANGE); }
+        if (multi_persist(now)) { s.bad_rings_ms = 0; enter(ALIGN_RANGE); }
         return;
     }
     s.bad_rings_ms = 0;
@@ -375,11 +375,11 @@ void do_settle(uint32_t now) {
             now - s.bad_center_ms < ARM_VIS_SETTLE_KICK_MS) return;
         s.bad_center_ms = 0;
         s.fine_scan_dir=0.0f; s.psi_run=0.0f; s.fine_step_pending=false;
-        enter(ARM_VIS_FINE); return;
+        enter(ALIGN_FINE); return;
     }
     s.bad_center_ms = 0;
-    if (arm_rot_busy() || s.psi_pending) return;
+    if (ctrl_rotate_busy() || s.psi_pending) return;
     // 每拍都检验，中间超差立即重置；时间窗之后还需连续N个独立新帧。
     if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
-    if (++s.hold >= ARM_VIS_N_HOLD) finish(ARM_VIS_R_OK);
+    if (++s.hold >= ARM_VIS_N_HOLD) finish(ALIGN_R_OK);
 }

@@ -1,17 +1,20 @@
-#ifndef MANIP_ARM_NEXT_TASK_H
-#define MANIP_ARM_NEXT_TASK_H
+#ifndef MANIP_ARM_TASK_H
+#define MANIP_ARM_TASK_H
 
 // ── task：抓取 / 放置 / 车载物料盘（动作编排层）─────────────────────
 // 职责：把"取到料—搬过去—放下来"编排成动作序列，并管理车载物料盘的槽位使用。
-// 它是旧 manip.cpp 的新归宿（当前为迁移骨架，尚未搬完）。
 //
 // 依赖方向：task → getring（要位姿）、task → ctrl（要动作）。
 // task 不得直接调 device / 舵机 / CAN，也不得再用像素或 bearing 重算位姿：
 //    位姿只在 align 里算一次，task 只消费 arm_ring_pose_result_t。
-// 位姿"已经到位"由 align 的 verified 保证；task 不做二次几何解算。
+//
+// 位姿口径：序列里的绝对目标用 arm_pose_t（lower_mm / retract_mm / rotate_cmd_deg）；
+//    运行期需要的"本轮环位姿"来自 getring 的结果或视觉对中完成时的回读，
+//    在**进入 ctrl 之前**换算成 mm，之后不再出现 counts。
 
 #include <stdbool.h>
 #include <stdint.h>
+
 #include "manip/arm/arm_types.h"
 
 #ifdef __cplusplus
@@ -19,58 +22,40 @@ extern "C" {
 #endif
 
 typedef enum {
-    ARM_TASK_PICK_RING = 1,     // 从圆环取料（需要已验证的环位姿）
-    ARM_TASK_PICK_ONBOARD,      // 车载物料取放（旧 PICK_ONBOARD 语义）
-    ARM_TASK_PLACE_RING,        // 向圆环放置
-    ARM_TASK_STORE_TRAY,        // 收入车载物料盘槽位
-    ARM_TASK_TAKE_TRAY,         // 从车载物料盘槽位取出
-    ARM_TASK_STOW,              // 收拢
-    ARM_TASK_HOME,              // 回零 + 收拢
+    ARM_TASK_PICK_TURNTABLE = 1,  // 转盘取料（param = 槽位 1..3）
+    ARM_TASK_PLACE_RING     = 2,  // 向圆环放置（param 忽略）
+    ARM_TASK_STACK          = 3,  // 码垛（param = 层 1..3）
+    ARM_TASK_STOW           = 4,  // 收拢
+    ARM_TASK_HOME           = 5,  // 回零 + 收拢
+    ARM_TASK_PICK_ONBOARD   = 6,  // 车载物料取放（对中记录落点 → 夹取 → 搬运 → 放料）
+    ARM_TASK_COUNT          = 6,
 } arm_task_type_t;
 
-typedef struct {
-    arm_task_type_t type;
-    uint8_t ring_no;                    // 目标环号（0 = 不指定）
-    uint8_t tray_slot;                  // 车载物料盘槽位 1..3（0 = 不使用）
-    // 取/放环时由 getring 产出并带过来：只有 verified=true 才允许进入抓取。
-    arm_ring_pose_result_t ring_result;
-} arm_task_request_t;
-
+// 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置）
 typedef enum {
-    TASK_IDLE = 0,
-    TASK_LOCATING,        // 请求 getring 定位（迁移期未接线）
-    TASK_APPROACHING,     // 正在移动到目标位姿
-    TASK_GRIPPING,        // 夹爪动作中
-    TASK_TRANSFERRING,    // 带料转移
-    TASK_TRAY_SELECTING,  // 物料盘换槽
-    TASK_RELEASING,       // 释放
-    TASK_CLEARING,        // 释放后抬离
-    TASK_DONE,
-    TASK_FAILED,
-    TASK_FROZEN,          // 0x02 STOP 冻结（不发结果）
-} arm_next_task_state_t;
+    ARM_TASK_RES_OK        = 0,
+    ARM_TASK_RES_TIMEOUT   = 1,  // 历史协议码保留；现行序列不按累计时间发此结果
+    ARM_TASK_RES_ARM_ERR   = 2,  // 臂真实故障（反馈失联/无进展/限位/电机故障/离线/TX）
+    ARM_TASK_RES_BAD_PARAM = 3,
+    ARM_TASK_RES_INTERNAL  = 4,
+} arm_task_result_t;
 
-typedef struct {
-    arm_next_task_state_t state;
-    uint8_t reason;
-    uint8_t tray_slot;
-    bool gripper_closed;
-    bool payload_expected;   // 本轮是否预期持料（失败时决定要不要保夹爪目标）
-    uint32_t elapsed_ms;
-} arm_next_task_status_t;
+// 结果上报回调（main 注册 app 层 0x29 打包发送）
+typedef void (*arm_task_result_cb_t)(uint8_t action, uint8_t result);
+void arm_task_set_result_cb(arm_task_result_cb_t cb);
 
-bool arm_next_task_init(void);
-void arm_next_task_tick(void);
+bool arm_task_init(void);
+void arm_task_tick(void);
 
-// 启动任务。false = 参数非法 / 已在运行 /
-// 取环类任务未拿到已验证位姿（该情形必须拒绝，不允许"先动再找"）。
-bool arm_next_task_start(const arm_task_request_t *request);
+// 启动任务。false = 动作/参数非法 / 正忙。
+bool arm_task_start(uint8_t action, uint8_t param);
 
-// 0x02 STOP：冻结任务、停轴，且不发完成/失败事件（由上层统一上报急停）。
-void arm_next_task_abort_freeze(void);
+// 0x02 STOP：冻结任务，不发结果。
+void arm_task_abort_freeze(void);
 
-bool arm_next_task_busy(void);
-bool arm_next_task_get_status(arm_next_task_status_t *out);
+bool arm_task_busy(void);
+const char *arm_task_action_name(uint8_t action);
+const char *arm_task_result_name(uint8_t result);
 
 #ifdef __cplusplus
 }

@@ -1,17 +1,19 @@
-#ifndef MANIP_ARM_VIS_INTERNAL_H
-#define MANIP_ARM_VIS_INTERNAL_H
+#ifndef MANIP_ARM_ALIGN_INTERNAL_H
+#define MANIP_ARM_ALIGN_INTERNAL_H
 
 // ── 视觉伺服对中的**内部**共享面（不对模块外可见）────────────────────
-// 目的：把原本 1200 行单文件里的 78 字段 VisualContext 与各阶段函数按职责
-// 拆到 arm_vis_core / arm_vis_coarse / arm_vis_fine / arm_visual 四个文件。
-// 模块外只能用 arm.h 的 arm_vis_start/abort/tick/status，不得 include 本头。
+// 目的：把原本 1200 行单文件里的 78 字段 AlignContext 与各阶段函数按职责
+// 拆到 align_core / align_coarse / align_fine / align 四个文件。
+// 模块外只能用 getring/align.h 的对外接口，不得 include 本头。
 
 #include <stdint.h>
 #include "chassis_config.h"
-#include "link/arm_cam.h"
-#include "manip/arm.h"
 
-struct VisualContext {
+#include "link/arm_cam.h"
+#include "manip/arm/ctrl/ctrl.h"
+#include "manip/arm/getring/align/align.h"   // 对外状态/原因枚举与快照类型（唯一定义）
+
+struct AlignContext {
     uint8_t state, reason, preset_step, hold, iters, n_rings, ring_no;
     uint16_t w_px, h_px, psi_cmds;
     float u, v, psi_deg;
@@ -80,9 +82,14 @@ struct VisualContext {
     bool fine_seen_u;
 };
 
-// 全局上下文与状态（定义在 arm_vis_core.cpp）
-extern VisualContext s;
-extern arm_vis_status_t s_pub;
+// 本轮结果的轨迹标识（由 getring 在启动时写入，供结果回带）
+extern uint16_t s_track_id;
+// 结果是否已被取走（取走后不再重复交付同一结果）
+extern bool s_result_taken;
+
+// 全局上下文与状态（定义在 align_core.cpp）
+extern AlignContext s;
+extern align_status_t s_pub;
 extern arm_cam_item_t s_frame_items[ARM_CAM_MAX_ITEMS];
 extern uint8_t s_frame_n;
 extern uint32_t s_frame_age;
@@ -90,13 +97,25 @@ extern arm_cam_item_t s_acq_log[12][ARM_CAM_MAX_ITEMS];
 extern uint8_t s_acq_n[12], s_acq_count;
 extern uint32_t s_acq_age[12];
 
+// ── 编码器计数 ↔ mm（只在本文件族内使用）──────────────────────────
+// 视觉控制律内部按 counts 计算（与已实机验证的旧实现逐字一致），但**对外接口
+// 只出现 mm**：进 ctrl 前换算、出 ctrl 后换算，单位转换点集中在这两个函数里。
+// 两轴零点语义与 arm_pose_t 一致：counts 增大 = 下降（升降）/ 回缩（伸缩）。
+static inline float align_lift_mm(int32_t counts) {
+    return (float)counts / ARM_LIFT_COUNTS_PER_MM;
+}
+static inline float align_ext_mm(int32_t counts) {
+    return (float)counts / ARM_EXTEND_COUNTS_PER_MM;
+}
+
 // ── 跨文件函数声明（原为 static，跨文件使用后去掉 static）──
+bool align_start_at(float psi_target_deg, int32_t d_counts);
 float clampf(float v, float lo, float hi);
 void publish(uint32_t now);
 void stop_velocity(void);
 void finish(uint8_t reason);
 void enter(uint8_t state);
-bool velocity(arm_axis_t axis, float mm_s);
+bool velocity(uint8_t axis, float mm_s);
 bool lift_can_descend(void);
 float k_psi(void);
 bool command_psi(float delta, bool visual, bool quick = false);
@@ -111,7 +130,7 @@ bool single_large(void);
 bool centered(void);
 bool drive_extend(float band, float gain = ARM_VIS_V_D_PER_PX);
 
-// 阶段入口（arm_visual.cpp 的 tick 派发）
+// 阶段入口（align.cpp 的 tick 派发）
 void do_preset(uint32_t now);
 void do_coarse(uint32_t now);
 void do_descend(uint32_t now);
