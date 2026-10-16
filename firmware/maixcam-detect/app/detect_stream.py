@@ -92,9 +92,38 @@ class DetectOnly(Component):
         self._msg_verify = 0
         self._msg_ack = 0
         self._tx_frames = 0
+        # ── 长时运行健康计数（安全检查 2026-10-16）：每一路故障都必须可见，
+        #    并且必须自带恢复路径；不允许以"异常冒泡 + 静默丢帧"的形式表现为
+        #    "相机不稳定"。这些计数只用于诊断与触发恢复，**不是**放弃判据。
+        self._cam_none = 0        # read() 返回 None 的次数
+        self._cam_err = 0         # read() 抛异常的次数
+        self._cam_streak = 0      # 连续取帧失败计数（达阈值触发重建相机，不设上限）
+        self._cam_reopen = 0      # 相机重建次数
+        self._det_err = 0         # 检测抛异常次数
+        self._link_err = 0        # 链路 poll 异常次数
+        self._health_ms = 0.0
+        self._next_cam_retry = 0.0
+        self._err_tx_ms = 0.0
+        self._over_soft_since = 0.0   # 内存软阈值连续超限的起点
+        self._mem_restart = 0         # 因内存护栏主动重启的次数（诊断用）
+        self._frame_cnt = 0           # 成功取帧累计（算 fps，诊断用）
+        self._fps_cnt = 0
+        self._fps_ms = 0.0
+        self._fps = 0.0
 
     # 退出按钮区域（图像坐标系 320x320，左上角）
     BTN_X, BTN_Y, BTN_W, BTN_H = 5, 5, 70, 30
+
+    # 连续取帧失败多少次后重建 Camera（recovery 阈值，**不是**失败/放弃判据：
+    # 重建失败也只是下一拍继续试，永不停止推进）。
+    CAM_STREAK_RECOVER = 5
+    # 链路重建重试间隔（秒）；重建失败后下一拍继续试。
+    LINK_RETRY_S = 1.0
+    # [health] 行周期（秒）：与 2s 的 [detect] 行解耦，故障时也必须照常出现。
+    HEALTH_PERIOD_S = 30.0
+    # 心跳文件：每 HEALTH_PERIOD_S 刷新一次时间戳。外部监督者据此判断"进程还在
+    # 但已经卡死"（卡死的 step 不会再刷新它）——这是"卡死也有恢复路径"的落点。
+    HEARTBEAT = "/maixapp/tmp/ring-detect.heartbeat"
 
     # 屏幕上的中文（"退出" 按钮）需要显式加载中文字体：MaixPy 内置字体只有
     # ASCII，不加载时中文被画成 "?????"。字体缺失不影响检测，降级即可。
@@ -183,8 +212,17 @@ class DetectOnly(Component):
         """下行消息：只认模式/请求，不做任何运动（相机无执行权，§7.6）。"""
         if msg_type == arm_uart.MSG_CMD_CAPTURE_MODE and len(body) >= 1:
             self._msg_cap_mode += 1
-            self._cap_mode = int(body[0])
-            print("[uart] <- CAPTURE_MODE=%d" % self._cap_mode, flush=True)
+            mode = int(body[0])
+            # 只接受协议定义的三态。非法值若被原样采纳，会让相机进入"既不是
+            # STANDBY 也不是 PERIODIC"的静默不上行状态，而 ESP32 侧以为切换成功。
+            if mode in (arm_uart.CAP_STANDBY, arm_uart.CAP_PERIODIC,
+                        arm_uart.CAP_ON_DEMAND):
+                self._cap_mode = mode
+                print("[uart] <- CAPTURE_MODE=%d" % self._cap_mode, flush=True)
+            else:
+                print("[uart!] CAPTURE_MODE=%d 非法，忽略（保持 %d）"
+                      % (mode, self._cap_mode), flush=True)
+            # ACK 回**实际生效**的模式，让上位机看到真实状态。
             self._uart.send(arm_uart.MSG_ACK, bytes([arm_uart.MSG_CMD_CAPTURE_MODE,
                                                      self._cap_mode & 0xFF]))
         elif msg_type == arm_uart.MSG_VERIFY_REQ:
@@ -245,15 +283,38 @@ class DetectOnly(Component):
                 self._pending_verify = False
 
     def step(self, bus):
+        now = time.monotonic()
+        # 健康行放在最前：后面任何一步抛异常都不能把它吞掉（它正是"相机不稳定"
+        # 唯一能留下现场的地方）。
+        self._health_log(now)
+        self._mem_guard(now)
         self._recover_detector()
-        if self._uart is None and params.UART_ENABLE and time.monotonic() >= self._next_link_retry:
+        if self._uart is None and params.UART_ENABLE and now >= self._next_link_retry:
             self._open_link()
         self._hello()
         # 下行优先：模式切换必须赶在"是否取帧"之前生效（公理 A5）
         if self._uart is not None:
-            self._uart.poll()
-            self._heartbeat()
+            try:
+                self._uart.poll()
+                self._heartbeat()
+            except Exception as exc:
+                # 链路硬失败：丢弃并待重开（恢复路径）。绝不让异常冒出去——
+                # 它会跳过本拍后面全部取帧/检测/上行/上屏，把 UART 故障放大成
+                # "臂端相机瞎了"，且 0Hz 不节流的循环会变成满速异常打印风暴。
+                self._link_err += 1
+                print("[uart!] poll 异常 #%d，丢弃链路待重开: %r"
+                      % (self._link_err, exc), flush=True)
+                try:
+                    self._uart.close()
+                except Exception:
+                    pass
+                self._uart = None
+                self._next_link_retry = now + self.LINK_RETRY_S
         if self._cam is None:
+            # 相机不可用时的恢复路径：按节流反复重建，不放弃、不设上限。
+            if now >= self._next_cam_retry:
+                self._next_cam_retry = now + self.LINK_RETRY_S
+                self._reopen_camera()
             return
         # ── 数据开关（2026-10-09 用户定案：ESP32 主动操控上行）──
         # 三个模式**都**照常取帧/检测/上屏，只有"发不发 VISION_RESULT"不同：
@@ -265,7 +326,7 @@ class DetectOnly(Component):
         uplink = (self._cap_mode == arm_uart.CAP_PERIODIC or
                   (self._cap_mode == arm_uart.CAP_ON_DEMAND
                    and self._pending_verify))
-        img = self._cam.read()
+        img = self._read_frame()
         if img is None:
             return
         rings, balls = [], []
@@ -285,7 +346,8 @@ class DetectOnly(Component):
                 if uplink:
                     self._upload(rings, balls)
             except Exception as exc:
-                print(f"[detect] 检测失败: {exc!r}", flush=True)
+                self._det_err += 1
+                print(f"[detect] 检测失败 #{self._det_err}: {exc!r}", flush=True)
                 self._detect_ms = -1
         # ── 绘制 + 上屏：只在"该上屏的那一帧"做 ──────────────────────
         # draw_result（逐目标画框 + 中文字体）与 show()（整帧提交）都**只为显示
@@ -339,6 +401,129 @@ class DetectOnly(Component):
                   flush=True)
             self._last_log = now
 
+    # ── 长时运行健康与恢复（安全检查 2026-10-16）──────────────────────
+    def _rss_kb(self):
+        """本进程 RSS（kB）；读不到返回 -1。用于让长时内存退化可见。"""
+        try:
+            with open("/proc/self/statm") as f:
+                return int(f.read().split()[1]) * (os.sysconf("SC_PAGE_SIZE") // 1024)
+        except Exception:
+            return -1
+
+    def _health_log(self, now):
+        """固定周期健康行：**无论检测/上行是否正常都必须出现**。
+
+        起因（实机取证 2026-10-16）：相机 read() 返回 None 时旧代码直接 return，
+        不计数、不打印，2s 的 [detect] 行又在 step 末尾——取帧失败或链路抛异常时
+        日志里只剩"什么都没有"，现场无法区分"没有环"与"相机坏了"。
+        """
+        if now - self._health_ms < self.HEALTH_PERIOD_S:
+            return
+        self._health_ms = now
+        if self._fps_ms > 0.0:
+            self._fps = (self._frame_cnt - self._fps_cnt) / (now - self._fps_ms)
+        self._fps_ms = now
+        self._fps_cnt = self._frame_cnt
+        try:
+            with open(self.HEARTBEAT, "w") as f:
+                f.write("%d" % int(time.time()))
+        except Exception:
+            pass
+        print("[health] rss=%dkB fps=%.1f cam_none=%d cam_err=%d cam_reopen=%d det_err=%d "
+              "link_err=%d link=%s mode=%d detect_ms=%.0f rings=%d"
+              % (self._rss_kb(), self._fps, self._cam_none, self._cam_err,
+                 self._cam_reopen, self._det_err, self._link_err,
+                 "up" if self._uart is not None else "down",
+                 self._cap_mode, self._detect_ms, self._detect_n), flush=True)
+
+    def _mem_guard(self, now):
+        """长时运行内存护栏：把"迟早被内核 OOM 强杀"换成"安全窗口内主动优雅重启"。
+
+        红线对照：**不是**失败判据、不设时长/次数上限；只在 ESP32 不需要数据的
+        窗口（STANDBY 且无待发请求）或超过硬阈值时才动作；动作后由监督者拉起，
+        剩余步骤照常继续。动作窗口内一律让路（禁止无根据中断）。
+        """
+        soft = float(getattr(params, "RSS_RESTART_SOFT_MB", 0.0) or 0.0)
+        if soft <= 0.0:
+            return
+        rss_mb = self._rss_kb() / 1024.0
+        if rss_mb < soft:
+            self._over_soft_since = 0.0
+            return
+        hard_mb = float(getattr(params, "RSS_RESTART_HARD_MB", 0.0) or 0.0)
+        hard = hard_mb > 0.0 and rss_mb >= hard_mb
+        safe = (self._cap_mode == arm_uart.CAP_STANDBY) and not self._pending_verify
+        if not hard and not safe:
+            return                    # 动作窗口内：绝不中断，等窗口过去
+        if self._over_soft_since == 0.0:
+            self._over_soft_since = now
+        if not hard and now - self._over_soft_since < params.RSS_RESTART_DWELL_S:
+            return                    # 连续超限满 dwell 才动手
+        self._mem_restart += 1
+        print("[mem!] rss=%.1fMB 达%s阈值（%s）：优雅重启 #%d，由监督者拉起"
+              % (rss_mb, "硬" if hard else "软",
+                 "超过硬阈值，无条件" if hard else "当前不在动作窗口", self._mem_restart),
+              flush=True)
+        self._send_error(2)
+        try:
+            from maix import app as maix_app
+            maix_app.set_exit_flag(True)   # 与"退出按钮"同一路径：走正常 teardown
+        except Exception as exc:
+            print("[mem!] 设置退出标志失败: %r" % (exc,), flush=True)
+
+    def _read_frame(self):
+        """取帧，异常/None 都计数；连续失败达阈值触发相机重建（含恢复路径）。"""
+        try:
+            img = self._cam.read()
+        except Exception as exc:
+            self._cam_err += 1
+            self._cam_streak += 1
+            print("[cam!] 取帧异常 #%d（连续 %d）: %r"
+                  % (self._cam_err, self._cam_streak, exc), flush=True)
+            if self._cam_streak >= self.CAM_STREAK_RECOVER:
+                self._reopen_camera()
+            return None
+        if img is None:
+            self._cam_none += 1
+            self._cam_streak += 1
+            if self._cam_streak >= self.CAM_STREAK_RECOVER:
+                self._reopen_camera()
+            return None
+        self._cam_streak = 0
+        self._frame_cnt += 1
+        return img
+
+    def _reopen_camera(self):
+        """重建 Camera（恢复路径）。失败也只报告，下一拍继续试，永不放弃。"""
+        self._cam_reopen += 1
+        self._cam_streak = 0
+        print("[cam!] 重建相机 #%d（失败也继续下一拍再试）" % self._cam_reopen, flush=True)
+        try:
+            if self._cam is not None:
+                try:
+                    self._cam.close()
+                except Exception:
+                    pass
+            from maix import camera, image
+            self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
+            self._send_error(1)      # 通知 ESP32：本机刚发生过相机故障
+        except Exception as exc:
+            print("[cam!] 重建失败（下一拍继续试）: %r" % (exc,), flush=True)
+            self._cam = None
+
+    def _send_error(self, code):
+        """1Hz 限流的 MSG_ERROR：让 ESP32 能把"相机坏了"与"画面里没有环"分开。"""
+        if self._uart is None:
+            return
+        now = time.monotonic()
+        if now - self._err_tx_ms < 1.0:
+            return
+        self._err_tx_ms = now
+        try:
+            self._uart.send(arm_uart.MSG_ERROR, bytes([code & 0xFF]))
+        except Exception:
+            pass
+
     def _check_touch(self):
         """检测触控释放，在退出按钮区域内则设退出标志（优雅关闭）。"""
         if self._touch_ts is None or self._disp_w == 0:
@@ -374,5 +559,14 @@ class DetectOnly(Component):
                 pass
             self._uart.close()
             self._uart = None
-        self._cam = None
-        self._disp = None
+        # 显式 close 而不是只丢引用：VI/display 是进程级资源，只丢引用等于把
+        # 释放交给 GC 时机；deploy 的 stop 依赖 teardown 释放相机，否则下一个
+        # 进程 camera 初始化会失败（deploy.py 注释里的同一个坑）。
+        for attr in ("_cam", "_disp"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+            setattr(self, attr, None)

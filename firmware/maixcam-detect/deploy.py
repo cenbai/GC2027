@@ -39,6 +39,9 @@ REMOTE = '/maixapp/apps/' + APP_ID
 AUTO_START = '/maixapp/auto_start.txt'
 LAUNCHER_DAEMON = '/maixapp/apps/launcher/launcher_daemon'
 RUN_LOG = '/maixapp/tmp/last_run.log'
+# 进程监督（tools/ring_detect_watchdog.sh）的暂停开关：本脚本停 app 时按下、
+# 启动 app 时松开，避免监督者把维护操作当成"app 挂了"而立刻拉回来。
+WATCHDOG_PAUSE = '/maixapp/tmp/watchdog.pause'
 
 # 本 app 的文件清单：入口 + app 包 + fw 框架 + 模型。
 PRODUCTION_FILES = frozenset({
@@ -155,6 +158,7 @@ def connect():
 
 def stop_app(ssh):
     """停止 app + 清 auto_start + 恢复桌面。"""
+    _exec(ssh, 'touch %s' % WATCHDOG_PAUSE, timeout=3)   # 先暂停监督者
     _exec(ssh, 'rm -f %s' % AUTO_START, timeout=3)
     pids = _app_pids(ssh)
     if pids:
@@ -199,6 +203,7 @@ def run_app(ssh):
     早已改掉的旧标记，报出假的"已就绪"（实机踩过）。
     """
     _exec(ssh, ': > %s' % RUN_LOG, timeout=3)
+    _exec(ssh, 'rm -f %s' % WATCHDOG_PAUSE, timeout=3)   # 松开监督者
     _exec(ssh, 'echo %s > %s' % (APP_ID, AUTO_START), timeout=3)
     _exec(ssh, 'killall launcher_daemon 2>/dev/null', timeout=3)
     time.sleep(0.5)
