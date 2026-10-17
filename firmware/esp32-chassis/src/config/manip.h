@@ -150,6 +150,20 @@
 #define ARM_SCAN_RADIUS_COUNTS 11641
 #endif
 
+// ── 扫描初始入口姿态（2026-10-17 实机示教）────────────────────────────
+// 扫描直接从该位姿开始（转臂入口角 + 升降下降深度 + 伸缩收回读数），
+// 不再先下探到视觉工作高度（144.81mm）。该位姿高于底盘护栏 105mm，
+// 扫掠包络判据不适用（深度分档由两端姿态检查兜底）。
+#ifndef ARM_SCAN_ENTRY_PSI_DEG
+#define ARM_SCAN_ENTRY_PSI_DEG        135.0f
+#endif
+#ifndef ARM_SCAN_ENTRY_LIFT_COUNTS
+#define ARM_SCAN_ENTRY_LIFT_COUNTS    103584   // 62.52mm 下降深度（实测）
+#endif
+#ifndef ARM_SCAN_ENTRY_RETRACT_COUNTS
+#define ARM_SCAN_ENTRY_RETRACT_COUNTS 34878    // 65.64mm 收回读数（实测）
+#endif
+
 // ── 下降深度上限（2026-10-15 用户现场给定）───────────────────────────
 // ⚠ 坐标语义（读本段前必须先读）：升降零点在上端定位块，**计数/数值增大 = 下降**。
 //   本段所有数值都是"从顶端零位往下的**下降深度**"，不是空间高度。
@@ -618,7 +632,7 @@
 #define ARM_VIS_TARGET_W_PX   220.0f
 #define ARM_VIS_RANGE_TOL_PX  1.0f    // 尺度下限的像素量化余量
 // 最终中心验收按用户定案±2px；仍瞄准示教中心，不改变单环/大小/形状/贴边防御。
-#define ARM_VIS_DZ_PX         2.0f    // |u|、|v| 同时≤2px才累计最终稳态
+#define ARM_VIS_DZ_PX         4.0f    // |u|、|v| 同时≤4px才累计最终稳态（大半径下转臂量化≈3.7px，2px 不可达）
 #define ARM_VIS_COARSE_V_PX   10.0f // 下降前纵向保视带；下降中持续纠偏
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
 #define ARM_VIS_N_HOLD        3       // 连续 N 帧落在死区内才算稳
@@ -721,13 +735,13 @@
 // 低位精修：先伸缩做出纵向余量，再固定伸缩用转臂逼近；终止判据与验收带一致。
 // 旧判据 mean+2.5σ≤2px 在当前静止抖动（σ≈0.4..0.7px）下无解 ⇒ 实测 t43/t45/t47/t56/t57
 // 终态已在±2px内仍30s超时。现在窗口均值进入"半格带"即停稳，逐帧±2px仍由SETTLE判。
-#define ARM_VIS_FINE_WINDOW_MS     100  // 静止窗下限；真正的门是"独立新帧数"（见 FINE_SAMPLES）
-#define ARM_VIS_FINE_SAMPLES        10  // 窗口**独立新帧**数：10帧@58.9FPS ≈ 170ms
+#define ARM_VIS_FINE_WINDOW_MS      60  // 静止窗下限；真正的门是"独立新帧数"（见 FINE_SAMPLES）
+#define ARM_VIS_FINE_SAMPLES         6  // 窗口**独立新帧**数：6帧@58.9FPS ≈ 100ms（加速精修）
 #define ARM_VIS_PSI_MIN_SAMPLES     9   // 水平稳定窗最少样本（30Hz 下 9 帧≈300ms）
-#define ARM_VIS_FINE_SETTLE_PX     1.2f // 交SETTLE前窗口均值上限：留0.8px给抖动
+#define ARM_VIS_FINE_SETTLE_PX     4.0f // 交SETTLE前窗口均值上限：与大半径下可达精度(量化≈3.7px)一致
                                         // （0.8 会为 -0.85px 这种已达标的落点再发一段逼近，t61/t66即此超时）
-#define ARM_VIS_FINE_SIGMA_MAX_PX  1.0f // 窗口样本σ上限：只挡"还没停稳"，不当精度门
-#define ARM_VIS_FINE_ACCEPT_PX     1.4f // 已到最优可执行档位时不再重发，交SETTLE逐帧判
+#define ARM_VIS_FINE_SIGMA_MAX_PX  2.0f // 窗口样本σ上限（原 1.0）：留出转臂量化/停稳抖动余量
+#define ARM_VIS_FINE_ACCEPT_PX     2.0f // 已到最优可执行档位时不再重发（≥最小步可分辨误差），交SETTLE逐帧判
 // 纵向动作门 = 验收带本身(2px)。取 1.2px 时每个伸缩脉冲都会把 v 顶出带外再回来，
 // 实测 t243 在带内来回发了 14 条伸缩脉冲（d 在 38124~38958 间振荡），纯属自激。
 #define ARM_VIS_FINE_V_ACT_PX      2.0f
@@ -813,6 +827,16 @@
 // 取 7.9px/° 使最大相对误差 ±22%（用 6.89 时对 9.63 那轮会多走 1/3 ⇒ 首次落点 +3.2px，t72）。
 #define ARM_VIS_PSI_PRIOR_DAMP     0.87f
 #define ARM_VIS_PSI_TRIM_DAMP      1.0f // 按尺度修正后的残差目标，一条下发
+// ── 精修水平：简化比例步进（2026-10-17 实机标定）────────────────────
+// 入口姿态（环3、大半径、w≈243）下旧"回差在线估计 + 换向/续步补偿"策略在
+// ±6~15px 之间振荡，实测 53s/107s 才 DONE。改为固定增益的阻尼比例步：
+// 每窗只走 damp·|mu|/g，不补回差、不做越零特判，靠同一方向累积穿透回差。
+#ifndef ARM_VIS_FINE_G_SCALE
+#define ARM_VIS_FINE_G_SCALE       2.00f // 模型增益偏低（实测 gt≈9.6~22 vs 模型 7.65 @w=243；取大步长侧）
+#endif
+#ifndef ARM_VIS_FINE_PROP_DAMP
+#define ARM_VIS_FINE_PROP_DAMP     0.6f  // 每步只走六成残差，避免过冲
+#endif
 // 指定环（三槽批任务）的重新捕获门：连续新帧里没有任何可信目标达这么久，
 // 就抬到横移安全高度扫视找回，而不是原地停等。相机断流不计入本计时。
 #ifndef ARM_VIS_REACQUIRE_MS

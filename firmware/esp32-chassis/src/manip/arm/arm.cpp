@@ -71,7 +71,7 @@ void arm_tick(void) {
     ctrl_tick();        // 器件巡检 + 20ms 闭环（含停止补发）
     arm_scan_tick();    // 扫描状态机（0x38 调试入口或 getring 启动）
     align_tick();       // 视觉对准状态机（0x2E 调试入口或 getring/task 启动）
-    getring_tick();     // 定位协调：scan 结果 → 逐个 align → 交付位姿
+    getring_tick();     // 定位协调（骨架）：发现 → 精对齐 → 交付位姿
     arm_task_tick();    // 取放任务序列
 }
 
@@ -154,11 +154,9 @@ bool arm_scan_run(float rotate_lo_deg, float rotate_hi_deg, float step_deg) {
     cfg.rotate_start_deg = rotate_lo_deg;
     cfg.rotate_end_deg   = rotate_hi_deg;
     cfg.step_deg         = step_deg;
-    // 扫描期间的固定构型 = 工作高度 + 包络内半径（Rm(185°)=38.891mm 最紧）。
-    cfg.lower_mm   = ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
-    cfg.retract_mm = ARM_SCAN_RADIUS_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
-    cfg.expected_ring_count = 3;
-    cfg.max_hints = 8;
+    // 扫描期间的固定构型 = 初始入口姿态（实机示教：62.52mm / 65.64mm）。
+    cfg.lower_mm   = ARM_SCAN_ENTRY_LIFT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
+    cfg.retract_mm = ARM_SCAN_ENTRY_RETRACT_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
     return arm_scan_start(&cfg);
 }
 void arm_scan_stop(void) { arm_scan_abort(); }

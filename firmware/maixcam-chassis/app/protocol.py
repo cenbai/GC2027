@@ -33,7 +33,7 @@ RPT_BOOT = 0x0A
 RPT_GYRO_SCALE = 0x0B
 RPT_OBST = 0x2C        # 障碍物（场地系），每条一帧
 RPT_RADAR = 0x2D       # 雷达统计（雷达位姿 + 点云/剔除/簇计数），每次更新一帧
-RPT_ARM_SCAN = 0x39    # 连续扫描状态（发现器）：state/reason/psi/步数/环数/几何残差/三环角
+RPT_ARM_SCAN = 0x39    # 连续扫描状态（发现原语）：state/reason/psi/步数/确认环数/待取观测数/耗时
 
 CMD_MOVE = 0x01
 CMD_STOP = 0x02
@@ -444,13 +444,11 @@ def parse_report(frame):
                 "w_px": struct.unpack(">H", frame[12:14])[0],
                 "ring_no": frame[14]}
     if cmd == RPT_ARM_SCAN:
-        # payload(13) = FE 39 state reason psi steps seen ok rel100 psi0 psi1 psi2 sec rsv rsv
+        # payload(11 数据) = FE 39 state reason psi steps seen hints rsv rsv rsv rsv sec
         return {"kind": "arm_scan",
                 "state": frame[4], "reason": frame[5],
                 "psi_cmd": frame[6], "steps": frame[7],
-                "rings_seen": frame[8], "rings_ok": frame[9],
-                "rel_dev": frame[10] / 100.0,
-                "ring_psi": [frame[11], frame[12], frame[13]],
+                "rings_seen": frame[8], "hints_pending": frame[9],
                 "elapsed_s": frame[14]}
     if cmd == RPT_STATUS:
         x, y = struct.unpack(">ii", frame[4:12])

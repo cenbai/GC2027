@@ -416,8 +416,9 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
     }
 
     // 0x38 ARM_SCAN [sub] / [sub=0][lo_cdeg i16][hi_cdeg i16][step_ddeg u16][dir i8][rsv]
-    //   连续扫描（发现器）：单向步进 + 逐帧记录剔除 + 近似共线等间距判据。
-    //   sub=0 启动  sub=1 中止  sub=2 读状态 ⇒ 0x39。只发现，不做任何 u/v 收敛。
+    //   连续扫描（发现原语）：在调用方给定窗口内单向步进 + 逐帧记录剔除，
+    //   只输出观测（方位角/像素/观测位姿），不做几何判据、不做 u/v 收敛。
+    //   sub=0 启动  sub=1 中止  sub=2 读状态 ⇒ 0x39。
     case 0x38: {
         const uint8_t sub = (len >= 3) ? d[2] : 0xFF;
         if (sub == 0 && len == 11) {
@@ -431,29 +432,25 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
                                            (float)st / 10.0f);
             link_ack(ok ? 1 : 0);
         } else if (sub == 3 && len == 16) {
-            // 旧 sub=3"一趟走完（边扫边对中）"已随旧模块删除：那条路径每发现一个环
-            // 就地付一次完整对中，是扫描耗时失控的结构性来源。新设计由 getring 统一
-            // 组织"扫一次 → 逐个对齐"。此处如实拒绝，不再有等价实现可走。
+            // 旧 sub=3"一趟走完（边扫边对中）"已删除：扫描只做发现，对中由上层
+            // （getring / 新策略）按需逐条组织。此处如实拒绝，不再有等价实现可走。
             Serial.println("[AS] sub=3 边扫边对中已删除：请用 sub=0 扫描 + 对准接口");
             link_ack(0);
         } else if (sub == 1) {
             arm_scan_stop(); link_ack(1);
         } else if (sub == 2) {
             // 桥的上报帧是**定长 15 字节**（payload = FE cmd + 11B）⇒ 只能塞 11 个数据字节。
-            // 取舍：state/reason/psi/steps/环数/几何残差/三环角 是最需要的；轴计数与耗时
-            // 在 /arm_pos 与日志里已有，不挤进这帧。
-            // payload 必须恰 13 字节（FE 39 + 11 数据），与桥 REPORT_LEN=15 对齐；
-            // 之前误发 15 字节 payload，桥解析不到（实机表现为 arm_scan 恒 null）。
+            // 骨架字段：state/reason/psi/steps/确认环数/待取观测数/耗时。
+            // 旧策略的几何判据字段（rings_ok/rel_dev/三环角）已随策略删除；
+            // 轴计数看 /arm_pos、细节看日志，不挤进这帧。
+            // payload 必须恰 13 字节（FE 39 + 11 数据），与桥 REPORT_LEN=15 对齐。
             const arm_scan_status_t *v = arm_scan_status();
             uint8_t out[13];
             out[0] = 0xFE; out[1] = 0x39;
             out[2] = v->state; out[3] = v->reason;
             out[4] = (uint8_t)lroundf(v->psi_cmd);
-            out[5] = v->steps; out[6] = v->rings_seen; out[7] = v->rings_ok;
-            out[8] = (uint8_t)lroundf(v->rel_dev * 100.0f);
-            out[9] = (uint8_t)lroundf(v->ring_psi[0]);
-            out[10] = (uint8_t)lroundf(v->ring_psi[1]);
-            out[11] = (uint8_t)lroundf(v->ring_psi[2]);
+            out[5] = v->steps; out[6] = v->rings_seen; out[7] = v->hints_pending;
+            out[8] = 0; out[9] = 0; out[10] = 0; out[11] = 0;
             out[12] = (uint8_t)(v->elapsed_ms / 1000u);
             link_tx_usb(out, sizeof out);
             link_ack(1);

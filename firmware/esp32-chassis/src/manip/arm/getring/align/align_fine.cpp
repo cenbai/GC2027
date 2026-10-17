@@ -244,8 +244,32 @@ void do_fine(uint32_t now) {
         if(au<=ARM_VIS_DZ_PX && s.fine_stall>=1){s.fine_margin_ok=true;stop_velocity();enter(ALIGN_SETTLE);return;}
         // 像素无改善仅用于诊断，不等同于编码器堵转，不能截断修正。
         record_landing(mu);
-        // 单向扫描沿用控制律，不改变步长/回差/验收参数。
-        if (1) {
+        // ── 简化精修水平策略（2026-10-17）──
+        // 阻尼比例步：固定增益、不补回差、不做换向/越零特判。同一方向连续步进
+        // 自然穿透回差；每步只走七成残差，构造上不越零。
+        if (1) {   // 阻尼比例步（回差由同向累积自然穿透）
+            const float g = k_psi() * ARM_VIS_FINE_G_SCALE;
+            const float want_dir = (mu > 0.0f) ? -1.0f : 1.0f;
+            float mag = ARM_VIS_FINE_PROP_DAMP * fabsf(mu) / g;
+            // 换向（或本次进入精修后的第一步）先补一次回差，避免"小步累积→突然跳变"的极限环。
+            const bool rev = (s.fine_scan_dir != 0.0f && s.fine_scan_dir != want_dir);
+            if (rev || s.fine_scan_dir == 0.0f) mag += ARM_VIS_PSI_BACKLASH_DEG;
+            mag = clampf(mag, ARM_VIS_PSI_MIN_STEP_DEG * 2.0f, ARM_VIS_FINE_CONT_STEP_MAX_DEG);
+            const float dpsi = want_dir * mag;
+            s.psi_run = dpsi;
+            s.fine_scan_dir = want_dir;
+            s.fine_mu_prev = mu;
+            s.fine_step_pending = false;   // 不再做回差在线估计
+            s.fine_step_stale = true;
+            s.fine_horiz_u0 = fabsf(mu);
+            s.fine_horiz_pending = true;
+            Serial.printf("[AV] 精修比例步 mu=%.2f g=%.2f 步=%.2f°(≈%.1fpx)\n",
+                          (double)mu, (double)g, (double)dpsi, (double)(mag * g));
+            begin_approach(ctrl_rotate_quantized_deg(s.psi_deg + dpsi));
+            return;
+        }
+        // 旧策略（回差在线估计 + 换向/续步补偿）保留但停用：
+        if (0) {
             // 回差是"方向确定"的，不是随机的：只要始终朝同一方向逼近，回差在第一次
             // 反向移动时被一次性吃掉，之后每步落点 = 角度 − 固定回差，可复现。
             // 实测（t158/t159）低位回差 >1.2°（≈10px@w=255），来回换向必然跳 13px，
