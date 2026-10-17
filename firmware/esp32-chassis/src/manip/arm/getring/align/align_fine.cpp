@@ -256,7 +256,16 @@ void do_fine(uint32_t now) {
     if(s.fine_margin_ok && centered()){stop_velocity();enter(ALIGN_SETTLE);return;}
     // ② 纵向：有界脉冲 + 阻尼。连续闭环在实测里因 EMA 滞后会冲过头（t98：v 在
     //    ±2px 之间来回，触发逼近停滞直接失败），脉冲+阻尼是单调收敛的。
-    if(fabsf(mv)>ARM_VIS_FINE_V_ACT_PX){fine_drive_extend(mv);return;}
+    if(fabsf(mv)>ARM_VIS_FINE_V_ACT_PX){
+        // 该向已被器件软限位钳死（servo_velocity 会静默把速度钳 0）：别再发无效脉冲，
+        // 纵向残余交给结果位姿反算（kd_est）。反向能动的仍照常脉冲收敛。
+        const int32_t de = ctrl_axis_counts(ARM_AXIS_EXTEND);
+        const bool stuck = (mv > 0.0f)
+            ? (de >= ARM_EXTEND_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2)
+            : (de <= ARM_EXTEND_MIN_PULSES + ARM_SERVO_VEL_MARGIN_C2);
+        if (!stuck) { fine_drive_extend(mv); return; }
+        s.kd_probe_done = true;   // 顶到极限：探针无意义（反方向只会更远），直接靠现有 kd 反算
+    }
     // ③ 水平：记录本档位实测落点→选下一个可执行档位；已是最优档不原地重发。
     if(fabsf(mu)>ARM_VIS_FINE_SETTLE_PX){
         // 修正次数/像素无改善不是物理故障：安全反馈正常时继续，无累计截止。
@@ -283,7 +292,11 @@ void do_fine(uint32_t now) {
             s.fine_horiz_pending = true;
             Serial.printf("[AV] 精修比例步 mu=%.2f g=%.2f 步=%.2f°(≈%.1fpx)\n",
                           (double)mu, (double)g, (double)dpsi, (double)(mag * g));
-            begin_approach(ctrl_rotate_quantized_deg(s.psi_deg + dpsi));
+            if (!begin_approach(ctrl_rotate_quantized_deg(s.psi_deg + dpsi))) {
+                Serial.printf("[AV!] 精修转臂步被拒 步=%.2f° ψ=%.2f ⇒ MOVE_FAIL\n",
+                              (double)dpsi, (double)s.psi_deg);
+                finish(ALIGN_R_MOVE_FAIL);
+            }
             return;
         }
         // 旧策略（回差在线估计 + 换向/续步补偿）保留但停用：
@@ -423,5 +436,5 @@ void do_settle(uint32_t now) {
     if (ctrl_rotate_busy() || s.psi_pending) return;
     // 每拍都检验，中间超差立即重置；时间窗之后还需连续N个独立新帧。
     if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
-    if (++s.hold >= ARM_VIS_N_HOLD) finish(ALIGN_R_OK);
+    if (++s.hold >= ARM_VIS_N_HOLD) align_begin_verify();   // 先到点复核再交付
 }

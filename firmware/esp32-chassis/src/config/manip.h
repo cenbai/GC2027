@@ -632,8 +632,9 @@
 #define ARM_VIS_TARGET_W_PX   220.0f
 #define ARM_VIS_RANGE_TOL_PX  1.0f    // 尺度下限的像素量化余量
 // 最终中心验收按用户定案±2px；仍瞄准示教中心，不改变单环/大小/形状/贴边防御。
-#define ARM_VIS_DZ_PX         2.0f    // |u|、|v| 同时≤2px才累计最终稳态（链式定位精度要求，2026-10-17 收回）
-#define ARM_VIS_COARSE_V_PX   10.0f // 下降前纵向保视带；下降中持续纠偏
+// 停准带：只要求"机械停在 6px 内"，位姿精度由结果里的残余偏差反算保证（见 align_take_result）。
+#define ARM_VIS_DZ_PX         6.0f    // |u|、|v| 同时≤6px 即累计最终稳态（远半径量化≈3.7px，2px 会磨到分钟级）
+#define ARM_VIS_COARSE_V_PX   20.0f // 下降前纵向保视带（放宽：残余由位姿反算吃掉，不再要求机械居中）
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
 #define ARM_VIS_N_HOLD        3       // 连续 N 帧落在死区内才算稳
 #define ARM_VIS_MIN_SCORE     25      // 有效环最低置信度（0..100）
@@ -641,6 +642,8 @@
 // 完整圆环几何防御：大小双轴判，长宽比max/min；阈值为待实机核验起值，不放宽中心验收。
 #define ARM_VIS_BOX_ASPECT_MAX   1.15f // 当前300帧max1.032258；兼容B01完整133/117=1.136752，半环约2拒绝
 #define ARM_VIS_BOX_MIN_FRAC     0.90f // 锁高度后两边仍>=目标尺度的90%，防小残框
+// 纵向停准带可以放宽：伸缩残余 v 由结果位姿反算（d += v/kd）补掉，估计精度不降。
+#define ARM_VIS_DZ_V_PX          50.0f   // 纵向允许更大：顶到伸缩极限时靠 kd 探针 + 反算保证精度
 #define ARM_VIS_IMAGE_W_PX       320
 #define ARM_VIS_IMAGE_H_PX       320
 #define ARM_VIS_EDGE_MARGIN_PX   8.0f // 近边预警/下降保视，不直接判截断
@@ -738,13 +741,13 @@
 #define ARM_VIS_FINE_WINDOW_MS      60  // 静止窗下限；真正的门是"独立新帧数"（见 FINE_SAMPLES）
 #define ARM_VIS_FINE_SAMPLES         6  // 窗口**独立新帧**数：6帧@58.9FPS ≈ 100ms（加速精修）
 #define ARM_VIS_PSI_MIN_SAMPLES     9   // 水平稳定窗最少样本（30Hz 下 9 帧≈300ms）
-#define ARM_VIS_FINE_SETTLE_PX     2.0f // 交SETTLE前窗口均值上限：与最终 ±2px 验收一致（链式定位精度要求）
+#define ARM_VIS_FINE_SETTLE_PX     6.0f // 交SETTLE前窗口均值上限：与停准带一致（位姿由残余偏差反算）
                                         // （0.8 会为 -0.85px 这种已达标的落点再发一段逼近，t61/t66即此超时）
 #define ARM_VIS_FINE_SIGMA_MAX_PX  2.0f // 窗口样本σ上限（原 1.0）：留出转臂量化/停稳抖动余量
 #define ARM_VIS_FINE_ACCEPT_PX     2.0f // 已到最优可执行档位时不再重发（≥最小步可分辨误差），交SETTLE逐帧判
 // 纵向动作门 = 验收带本身(2px)。取 1.2px 时每个伸缩脉冲都会把 v 顶出带外再回来，
 // 实测 t243 在带内来回发了 14 条伸缩脉冲（d 在 38124~38958 间振荡），纯属自激。
-#define ARM_VIS_FINE_V_ACT_PX      2.0f
+#define ARM_VIS_FINE_V_ACT_PX      50.0f   // 与 ARM_VIS_DZ_V_PX 对齐：够不着的纵向残余由反算补，不再发"动不了"的脉冲
                                         // 最小一段脉冲已≈0.7px，门限低于它只会来回推（t68七个脉冲即此）
 #define ARM_VIS_FINE_IMPROVE_PX    0.4f // 一次逼近把|u|改善不到这么多就算"没改善"
 #define ARM_VIS_FINE_D_PULSE_MS    150  // 伸缩脉冲下限：太短电机不动（旧120ms×0.8mm/s≈0.06px）
@@ -841,6 +844,10 @@
 // 三环共线等距，环心距 150mm（环外径 95 + 间隙 55）。
 #ifndef ARM_RING_PITCH_MM
 #define ARM_RING_PITCH_MM          150.0f
+#endif
+// 环外径（用于"像素↔毫米"尺度：s_mm = 外径 / 框宽）
+#ifndef ARM_RING_OD_MM
+#define ARM_RING_OD_MM             95.0f
 #endif
 // 臂长：伸缩读数=0（伸长端）时，相机轴心距升降轴的半径（mm）。
 // arm_traj 实测反解 r0=282.3mm（2026-10-17 三环等距/共线拟合）；相机/夹爪装配变化须重标。

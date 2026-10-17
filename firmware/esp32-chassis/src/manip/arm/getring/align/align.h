@@ -44,6 +44,7 @@ typedef enum {
     ALIGN_EXCLUSIVE,
     ALIGN_FINE,
     ALIGN_SETTLE,
+    ALIGN_VERIFY,
     ALIGN_DONE,
     ALIGN_FAIL,
 } align_state_t;

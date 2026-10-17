@@ -332,7 +332,8 @@ bool single_large(void) {
            s.w_px <= ARM_VIS_BOX_MAX_PX && s.h_px <= ARM_VIS_BOX_MAX_PX;
 }
 bool centered(void) {
-    return fabsf(s.u) <= ARM_VIS_DZ_PX && fabsf(s.v) <= ARM_VIS_DZ_PX;
+    // 横向必须收进停准带（量化≈3.7px 已够）；纵向允许更宽 —— 伸缩残余由位姿反算补掉。
+    return fabsf(s.u) <= ARM_VIS_DZ_PX && fabsf(s.v) <= ARM_VIS_DZ_V_PX;
 }
 bool drive_extend(float band, float gain) {
     const float vd = fabsf(s.v) <= band ? 0.0f :

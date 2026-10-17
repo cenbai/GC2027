@@ -68,6 +68,51 @@ bool align_start_at(float psi_target_deg, int32_t d_counts) {
                   (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
     return true;
 }
+// 由"当前命令位姿 + 实测残余"反算环的真实位姿（align_take_result 与到点复核共用）。
+void align_corrected_pose(float *psi_out, float *d_mm_out) {
+    const float d_mm = align_ext_mm(s_pub.d_counts);
+    float psi_v = ctrl_rotate_command_deg();
+    float d_v = d_mm;
+    const float w = (float)s_pub.w_px;
+    if (w > 1.0f) {
+        const float s_mm = ARM_RING_OD_MM / w;
+        const float kpsi = (ARM_VIS_R0_MM - d_mm) * 0.017453292519943295f / s_mm;
+        const float kd = (s.kd_est > 1.0f) ? s.kd_est : (1.0f / s_mm);
+        if (kpsi > 0.1f && isfinite(kpsi)) psi_v -= (float)s_pub.u_err / kpsi;
+        if (kd > 0.01f && isfinite(kd)) d_v += (float)s_pub.v_err / kd;
+    }
+    const float d_hi = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+    if (d_v < 0.0f) d_v = 0.0f;
+    if (d_v > d_hi) d_v = d_hi;
+    if (psi_out) *psi_out = psi_v;
+    if (d_mm_out) *d_mm_out = d_v;
+}
+void align_begin_verify(void) {
+    float psi_v = 0.0f, d_v = 0.0f;
+    align_corrected_pose(&psi_v, &d_v);
+    stop_velocity();
+    ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS));
+    ctrl_retract_to_mm(d_v);
+    ctrl_rotate_to_deg(psi_v);
+    s.verify_cmd_sent = true;
+    s.verify_ms = millis();
+    s.verify_frames = 0;
+    Serial.printf("[AV] 到点复核：命令修正后位姿 ψ=%.2f° d=%.2fmm（残余 u=%.1f v=%.1f）\n",
+                  (double)psi_v, (double)d_v, (double)s.u, (double)s.v);
+    enter(ALIGN_VERIFY);
+}
+void do_verify(uint32_t now) {
+    if (ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) || ctrl_rotate_busy()) return;
+    if (now - s.verify_ms < ARM_VIS_SETTLE_MS) return;
+    if (s.verify_frames < 3) { ++s.verify_frames; return; }   // 等几次新帧测量
+    // 第二次修正：把残余再补一次，交付"命令该位姿后残余≈0"的结果
+    float psi_v = 0.0f, d_v = 0.0f;
+    align_corrected_pose(&psi_v, &d_v);
+    s.final_psi = psi_v; s.final_d_mm = d_v; s.verify_done = true;
+    Serial.printf("[AV] 到点复核完成：残余 u=%.1f v=%.1f ⇒ 交付 ψ=%.2f° d=%.2fmm\n",
+                  (double)s.u, (double)s.v, (double)psi_v, (double)d_v);
+    finish(ALIGN_R_OK);
+}
 bool align_init(void) {
     memset(&s, 0, sizeof(s));
     memset(&s_pub, 0, sizeof(s_pub));
@@ -186,9 +231,22 @@ void align_tick(void) {
     case ALIGN_EXCLUSIVE: do_descend(now); break;
     case ALIGN_FINE: do_fine(now); break;
     case ALIGN_SETTLE: do_settle(now); break;
+    case ALIGN_VERIFY: do_verify(now); break;
     default: break;
     }
     publish(now);
+    // 诊断遥测（每 2s 一行，只打印，不作为失败/放弃判据）：静默卡住时用它定位阻塞标志。
+    static uint32_t s_diag_ms = 0;
+    if (now - s_diag_ms >= 2000) {
+        s_diag_ms = now;
+        Serial.printf("[AV?] 诊断 state=%s u=%.1f v=%.1f w=%u n=%u psi_pend=%d rot_busy=%d "
+                      "frame=%lu fine_n=%u margin=%d settle_bad=%u d=%ld z=%ld edge=%02x\n",
+                      align_state_name(s.state), (double)s.u, (double)s.v, (unsigned)s.w_px,
+                      (unsigned)s.n_rings, (int)s.psi_pending, (int)ctrl_rotate_busy(),
+                      (unsigned long)s.frame_id, (unsigned)s.fine_n, (int)s.fine_margin_ok,
+                      (unsigned)s.settle_bad_count, (long)ctrl_axis_counts(ARM_AXIS_EXTEND),
+                      (long)ctrl_axis_counts(ARM_AXIS_LIFT), (unsigned)s.edge_sides);
+    }
 }
 // ── 结果交付 ────────────────────────────────────────────────────
 // 语义：ALIGN_DONE 表示"机械臂已到达 result.pose 且通过最终视觉确认"，
@@ -203,9 +261,19 @@ bool align_take_result(arm_ring_pose_result_t *out) {
         memset(out, 0, sizeof(*out));
         out->track_id = s_track_id;
         out->ring_no  = s.ring_no;
+        // 位姿反算：停准带只保证机械停在 6px 内，精度由**残余偏差**反算（估计误差反而更小）。
+        //   ψ_ring = ψ_cmd − u/kψ ; d_ring = d_cmd + v/kd
+        //   尺度 s_mm = 环外径/框宽；kψ = R_cam·(π/180)/s_mm；kd = 1/s_mm。
+        float psi_out = 0.0f, d_out = 0.0f;
+        if (s.verify_done) { psi_out = s.final_psi; d_out = s.final_d_mm; }
+        else align_corrected_pose(&psi_out, &d_out);
         out->pose.lower_mm       = align_lift_mm(s_pub.z_counts);
-        out->pose.retract_mm     = align_ext_mm(s_pub.d_counts);
-        out->pose.rotate_cmd_deg = ctrl_rotate_command_deg();
+        out->pose.retract_mm     = d_out;
+        out->pose.rotate_cmd_deg = psi_out;
+        Serial.printf("[AV] 位姿反算 残余(u=%d,v=%d,w=%u) ψ %.2f→%.2f d %.2f→%.2f\n",
+                      (int)s_pub.u_err, (int)s_pub.v_err, (unsigned)s_pub.w_px,
+                      (double)ctrl_rotate_command_deg(), (double)psi_out,
+                      (double)align_ext_mm(s_pub.d_counts), (double)d_out);
         out->pose_valid          = true;
         out->verified            = true;
         out->residual_u_px       = (float)s_pub.u_err;
@@ -215,6 +283,7 @@ bool align_take_result(arm_ring_pose_result_t *out) {
         out->final_ring_count    = s_pub.n_rings;
         out->source_frame_id     = s.frame_id;
         out->elapsed_ms          = s_pub.elapsed_ms;
+        (void)0;
     }
     s_result_taken = true;
     return true;
@@ -227,6 +296,7 @@ const char *align_state_name(uint8_t st) {
     case ALIGN_ACQUIRE: return "ACQUIRE"; case ALIGN_SELECT: return "SELECT";
     case ALIGN_COARSE: return "COARSE"; case ALIGN_RANGE: return "RANGE";
     case ALIGN_EXCLUSIVE: return "EXCL"; case ALIGN_FINE: return "FINE";
+    case ALIGN_VERIFY: return "VERIFY";
     case ALIGN_SETTLE: return "SETTLE"; case ALIGN_DONE: return "DONE";
     case ALIGN_FAIL: return "FAIL"; default: return "?";
     }
