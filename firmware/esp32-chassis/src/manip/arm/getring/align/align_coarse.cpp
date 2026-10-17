@@ -129,6 +129,15 @@ static float coarse_step_deg(float u) {
     //   vs 改动前 69%，但 median 4.45s 反而比 4.06s 差）。已回退，不要重复这一改。
     return coarse_damp() * clampf(-u / k, -lim, lim);
 }
+// 伸缩已到行程端却还被要求继续同向外移 ⇒ 目标机械上不可达（真实故障：软限位）。
+// 之前这里会静默空转（目标超出最大伸展时 COARSE 卡死 100s+，只有零星"低位剔除小环"日志），
+// 现在如实失败交上层上报，不把"够不着"伪装成等待。
+static bool extend_at_limit(void) {
+    const int32_t d = ctrl_axis_counts(ARM_AXIS_EXTEND);
+    if (s.v < -ARM_VIS_COARSE_V_PX && d <= ARM_EXTEND_MIN_PULSES + ARM_SERVO_DEAD_COUNTS) return true;
+    if (s.v > ARM_VIS_COARSE_V_PX && d >= ARM_EXTEND_MAX_PULSES - ARM_SERVO_DEAD_COUNTS) return true;
+    return false;
+}
 static void coarse_arm(void) {
     s.coarse_u0 = s.u; s.coarse_psi0 = s.psi_deg;
     s.coarse_d0 = ctrl_axis_counts(ARM_AXIS_EXTEND); s.coarse_have = true;
@@ -199,7 +208,16 @@ void do_coarse(uint32_t now) {
     }
     // 一次只修一轴：纵向没进带就先做纵向（连续速度，快到），进了带再动转臂。
     // 两轴同时动会让"框宽→转臂增益"一直在变，水平永远收不敛。
-    if (fabsf(s.v) > ARM_VIS_COARSE_V_PX) { if (!drive_extend(ARM_VIS_COARSE_V_PX)) return; return; }
+    if (fabsf(s.v) > ARM_VIS_COARSE_V_PX) {
+        if (extend_at_limit()) {
+            Serial.printf("[AV!] 目标超出伸缩行程 v=%.1f d=%ld（不可达）⇒ MOVE_FAIL\n",
+                          (double)s.v, (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
+            finish(ALIGN_R_MOVE_FAIL);
+            return;
+        }
+        if (!drive_extend(ARM_VIS_COARSE_V_PX)) return;
+        return;
+    }
     if (fabsf(s.u) > coarse_u_band()) {
         if (fabsf(s.u) > ARM_VIS_DZ_PX) {
             stop_velocity();

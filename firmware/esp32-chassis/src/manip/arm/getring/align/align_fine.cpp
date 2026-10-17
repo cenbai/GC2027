@@ -22,6 +22,24 @@ float k_d_px_per_mm(void){
 // 旧实现 gain×px×120ms ≈ 0.06px，等于没动，纵向残差永远消不掉。
 bool fine_drive_extend(float mv){
     s.fine_step_stale=true;   // 脉冲会耦合改 u，之后不能再用旧落点判水平步有效性
+    // 上一条脉冲走完后核对"是否真的动了"：连续无进展=真实故障（软限位/丢帧/堵转），
+    // 如实失败而不是无限发脉冲（实测曾因伸缩顶到行程端卡死 4 分钟无任何结论）。
+    if (s.fine_d_pulse_active) {
+        if (millis() - s.fine_drive_ms < s.fine_drive_dur_ms + 80U) return true; // 上一脉冲还在走
+        const int32_t dnow = ctrl_axis_counts(ARM_AXIS_EXTEND);
+        const int32_t moved = dnow > s.fine_d_pulse_start ? dnow - s.fine_d_pulse_start
+                                                          : s.fine_d_pulse_start - dnow;
+        if (moved <= 40) {
+            if (++s.fine_d_no_prog >= 3U) {
+                Serial.printf("[AV!] 伸缩脉冲连续无进展（d=%ld 不动）⇒ MOVE_FAIL\n", (long)dnow);
+                finish(ALIGN_R_MOVE_FAIL);
+                return false;
+            }
+        } else {
+            s.fine_d_no_prog = 0;
+        }
+        s.fine_d_pulse_active = false;
+    }
     // 阻尼 0.7：实测 kd 在 2.6..3.9px/mm 之间跳，满量修正必然过冲（t98 振荡→停滞失败）；
     // 0.7 让每段只走七成残差，2~3 段单调收敛，比来回振荡快。
     // 大残差（>3px）用满量修正：脉冲本身受"最小 150ms + 斜坡"限制会欠交付，
@@ -43,7 +61,9 @@ bool fine_drive_extend(float mv){
     // ⚠ 2026-10-11 试过反号（据 t333 的 d/mv 序列推断"d 增大⇒v 更负"），实测 6/6 跑飞：
     //    v 一路掉到 −22px、d 从 37k 冲到 41k 后超时。那条推断把 d 的变化错记在脉冲头上，
     //    实际是粗段纵向回收在动 d。**本行符号是实测正确的，不要再按日志推断翻它。**
-    if(!velocity(ARM_AXIS_EXTEND,mv>0?sp:-sp))return false;
+    s.fine_d_pulse_start=ctrl_axis_counts(ARM_AXIS_EXTEND);
+    s.fine_d_pulse_active=true;
+    if(!velocity(ARM_AXIS_EXTEND,mv>0?sp:-sp)){ s.fine_d_pulse_active=false; return false; }
     ++s.fine_d_n;
     s.fine_drive_ms=millis();s.fine_drive_dur_ms=(uint32_t)ms;
     // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。

@@ -19,12 +19,15 @@
 #define SCAN_K_PSI      7.70f    // px/°（实测均值：Δψ 9.35° → Δu 74px / 5° → 37.5px）
 #define SCAN_K_D        1.58f    // px/mm（实测：Δd −57.17mm → Δv 90.5px）
 
+// 入口姿态到位后先静置一小段再取帧：避免用到升降/伸缩收尾期间的旧帧
+// （实测旧帧会让"最大框"偏小、Δd 算出超出伸缩行程的负目标 → 命令被拒 → 对中卡死）。
+#define SCAN_FRAME_SETTLE_MS 200
 typedef struct {
     uint8_t  state;
     uint8_t  reason;
     float    psi;          // 入口/目标转臂命令角
-    uint8_t  phase;        // 0=等入口姿态到位 1=等一帧 2=等本次移动到位
-    uint32_t t0, last_tick;
+    uint8_t  phase;        // 0=等入口姿态到位 1=静置等新帧 2=取一帧计算 3=等本次移动到位
+    uint32_t t0, last_tick, t_settle;
 } ScanCtx;
 
 static ScanCtx sc;
@@ -140,8 +143,16 @@ static void move_box_to_center(const arm_cam_item_t &box) {
 
     arm_state_t st;
     if (!ctrl_get_arm_state(&st)) return;
-    const float tgt_psi = ctrl_rotate_command_deg() + dpsi;
-    const float tgt_d_mm = st.measured_pose.retract_mm + dd_mm;
+    float tgt_psi = ctrl_rotate_command_deg() + dpsi;
+    float tgt_d_mm = st.measured_pose.retract_mm + dd_mm;
+    // 目标限幅到机构行程内：一次开环也必须是可执行命令（宁可少走，不能命令被拒后停在旧位）。
+    const float psi_lo = 0.0f, psi_hi = ARM_ROT_SOFT_MAX_DEG;
+    const float d_lo = (float)ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+    const float d_hi = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+    if (tgt_psi < psi_lo) tgt_psi = psi_lo;
+    if (tgt_psi > psi_hi) tgt_psi = psi_hi;
+    if (tgt_d_mm < d_lo) tgt_d_mm = d_lo;
+    if (tgt_d_mm > d_hi) tgt_d_mm = d_hi;
 
     Serial.printf("[AS] 粗定位 框%ux%u cu=%.1f cv=%.1f → Δψ=%.2f° Δd=%.2fmm (ψ→%.1f d→%.1f)\n",
                   (unsigned)box.w_px, (unsigned)box.h_px, (double)box.cu_px,
@@ -162,14 +173,21 @@ void arm_scan_tick(void) {
                            ctrl_axis_busy(ARM_AXIS_EXTEND) || ctrl_rotate_busy();
     if (sc.phase == 0) {
         if (axes_busy) { publish(now); return; }
-        // 入口姿态到位 → 开相机取一帧
+        // 入口姿态到位 → 开相机、清队列，先静置一小段让收尾期间的旧帧走完
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         arm_cam_clear_queue();
+        sc.t_settle = now;
         sc.phase = 1;
         publish(now);
         return;
     }
     if (sc.phase == 1) {
+        if (now - sc.t_settle < SCAN_FRAME_SETTLE_MS) { publish(now); return; }
+        sc.phase = 2;
+        publish(now);
+        return;
+    }
+    if (sc.phase == 2) {
         arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
         uint8_t n = 0;
         uint32_t age = 0, fid = 0;
@@ -179,13 +197,13 @@ void arm_scan_tick(void) {
             const arm_cam_item_t *box = pick_largest_box(items, n);
             if (box) {
                 move_box_to_center(*box);
-                sc.phase = 2;
+                sc.phase = 3;
             }
         }
         publish(now);
         return;
     }
-    // phase 2：本次移动到位即结束
+    // phase 3：本次移动到位即结束
     if (axes_busy) { publish(now); return; }
     finish(ARM_SCAN_R_OK, now);
 }

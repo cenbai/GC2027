@@ -35,6 +35,7 @@ typedef enum {
     GETRING_SCANNING,        // 发现中（无观测时持续恢复扫描）
     GETRING_ALIGNING,        // 把一条观测交给 align 精对齐
     GETRING_SWEEPING,        // 环3 定位完成后：沿环2 可能出现弧扫掠寻找环2
+    GETRING_PRED_MOVE,       // 环1 预测后移动到预测位（到位后结束）
     GETRING_RESULT_READY,    // 有已验证结果可取
     GETRING_DONE,            // 本轮结束
     GETRING_FAILED,          // 真实故障/中止

@@ -80,6 +80,11 @@ struct AlignContext {
     float fine_best_u;
     uint8_t fine_stall;
     bool fine_seen_u;
+    // 伸缩脉冲"有驱动无进展"检测：脉冲走完后位置没变 ⇒ 软限位/丢帧/堵转，
+    // 连续 N 次如实失败（真实故障允许终止，不能无限空转 —— 实测曾卡 4 分钟）。
+    bool fine_d_pulse_active;
+    uint8_t fine_d_no_prog;
+    int32_t fine_d_pulse_start;
 };
 
 // 本轮结果的轨迹标识（由 getring 在启动时写入，供结果回带）

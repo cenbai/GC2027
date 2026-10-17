@@ -632,7 +632,7 @@
 #define ARM_VIS_TARGET_W_PX   220.0f
 #define ARM_VIS_RANGE_TOL_PX  1.0f    // 尺度下限的像素量化余量
 // 最终中心验收按用户定案±2px；仍瞄准示教中心，不改变单环/大小/形状/贴边防御。
-#define ARM_VIS_DZ_PX         4.0f    // |u|、|v| 同时≤4px才累计最终稳态（大半径下转臂量化≈3.7px，2px 不可达）
+#define ARM_VIS_DZ_PX         2.0f    // |u|、|v| 同时≤2px才累计最终稳态（链式定位精度要求，2026-10-17 收回）
 #define ARM_VIS_COARSE_V_PX   10.0f // 下降前纵向保视带；下降中持续纠偏
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
 #define ARM_VIS_N_HOLD        3       // 连续 N 帧落在死区内才算稳
@@ -738,7 +738,7 @@
 #define ARM_VIS_FINE_WINDOW_MS      60  // 静止窗下限；真正的门是"独立新帧数"（见 FINE_SAMPLES）
 #define ARM_VIS_FINE_SAMPLES         6  // 窗口**独立新帧**数：6帧@58.9FPS ≈ 100ms（加速精修）
 #define ARM_VIS_PSI_MIN_SAMPLES     9   // 水平稳定窗最少样本（30Hz 下 9 帧≈300ms）
-#define ARM_VIS_FINE_SETTLE_PX     4.0f // 交SETTLE前窗口均值上限：与大半径下可达精度(量化≈3.7px)一致
+#define ARM_VIS_FINE_SETTLE_PX     2.0f // 交SETTLE前窗口均值上限：与最终 ±2px 验收一致（链式定位精度要求）
                                         // （0.8 会为 -0.85px 这种已达标的落点再发一段逼近，t61/t66即此超时）
 #define ARM_VIS_FINE_SIGMA_MAX_PX  2.0f // 窗口样本σ上限（原 1.0）：留出转臂量化/停稳抖动余量
 #define ARM_VIS_FINE_ACCEPT_PX     2.0f // 已到最优可执行档位时不再重发（≥最小步可分辨误差），交SETTLE逐帧判

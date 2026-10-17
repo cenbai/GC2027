@@ -25,6 +25,11 @@ static arm_ring_pose_result_t pending;   // 已算出但尚未被取走的结果
 static bool             pending_valid;
 static uint32_t         t0;
 
+// 环1 预测 → 移动 → 对中（链路最后一环，做完整验收）
+static float s_pred_psi_deg, s_pred_d_mm, s_pred_z_mm;
+static bool  s_ring1_aligning;
+static arm_ring_pose_result_t s_ring3_res, s_ring2_res;   // 验收时显式配对（视觉环号可能误读）
+
 // 已定位环表（本轮；不跨轮持久化）。表项在结果"通过最终确认"时写入。
 static getring_ring_t s_rings[GETRING_RING_SLOTS];
 static uint8_t        s_ring_n;
@@ -125,6 +130,9 @@ static struct {
     bool     active;
     uint8_t  arc_i, step;
     bool     moving;
+    bool     aligning_ring2;       // 正在对中扫到的环2
+    bool     ring2_aligned;        // 环2 已对中（不再重复）
+    float    station_psi;          // 当前站转臂命令角
     uint8_t  hits;                 // 环2 观测计数
     arm_ring_pose_result_t ring3;  // 扫完再交付的环3 结果
     ring_arc_t arc[2];
@@ -133,6 +141,7 @@ static struct {
 
 static bool axes_idle(void);          // 定义在下方（扫掠需要判"本站已停"）
 static void fail(uint8_t reason);    // 定义在下方
+static bool start_align(const arm_ring_hint_t *h);   // 定义在下方（扫弧中对中环2 用）
 
 static void sweep_cam_off(void) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
@@ -181,6 +190,7 @@ static bool sweep_begin(const arm_ring_pose_result_t &res, const ring_arc_t arc[
     s_sweep.psi3_deg = res.pose.rotate_cmd_deg;
     s_sweep.R3_mm = ARM_VIS_R0_MM - res.pose.retract_mm;
     s_sweep.arc_i = 0; s_sweep.step = 0; s_sweep.moving = false; s_sweep.hits = 0;
+    s_sweep.aligning_ring2 = false; s_sweep.ring2_aligned = false; s_sweep.station_psi = 0.0f;
     if (!s_sweep.arc[0].valid && !s_sweep.arc[1].valid) return false;
     sweep_build_path();
     for (int i = 0; i < 2; ++i) {
@@ -243,24 +253,41 @@ static void sweep_step(void) {
             s_sweep.step = 0;
             ++s_sweep.arc_i;
         }
+        // 扫到环2 ⇒ 就地接入对中，拿到环2 精确坐标后继续扫完剩余弧。
+        if (hit2 && !s_sweep.ring2_aligned && !s_sweep.aligning_ring2 &&
+            sweep_next_valid_arc()) {
+            memset(&s_hint, 0, sizeof(s_hint));
+            s_hint.bearing_deg = s_sweep.station_psi;   // 当前站角作粗方位
+            s_hint.observe_retract_mm = 0.0f;           // <=0：保持当前半径
+            s_hint_valid = true;
+            if (start_align(&s_hint)) {
+                aligning = true;
+                s_sweep.aligning_ring2 = true;
+                sweep_cam_off();
+                s.state = GETRING_ALIGNING;
+                Serial.printf("[GR] 扫弧站看到环2 → 就地起对中（ψ=%.1f°）\n",
+                              (double)s_sweep.station_psi);
+                return;
+            }
+        }
         if (!sweep_next_valid_arc()) {
             sweep_cam_off();
             s_sweep.active = false;
-            Serial.printf("[GR] 扫弧结束：环2 命中 %u 次 ⇒ 交付环3 位姿\n", (unsigned)s_sweep.hits);
-            pending = s_sweep.ring3;
-            pending_valid = true;
             ring_table_add(s_sweep.ring3);
-            s.state = GETRING_RESULT_READY;
+            Serial.printf("[GR] 搜环结束：环2 命中 %u 次，环3 入表（不交付取放序列）\n",
+                          (unsigned)s_sweep.hits);
+            s.state = GETRING_DONE;
+            active = false;
         }
         return;
     }
-    if (!sweep_next_valid_arc()) {          // 没有弧可扫（直接交付）
+    if (!sweep_next_valid_arc()) {          // 没有弧可扫（只入环表，不交付）
         sweep_cam_off();
         s_sweep.active = false;
-        pending = s_sweep.ring3;
-        pending_valid = true;
         ring_table_add(s_sweep.ring3);
-        s.state = GETRING_RESULT_READY;
+        Serial.println("[GR] 搜环结束：无可用扫弧，环3 入表（不交付取放序列）");
+        s.state = GETRING_DONE;
+        active = false;
         return;
     }
     const uint8_t arc_i = s_sweep.arc_i;
@@ -270,6 +297,7 @@ static void sweep_step(void) {
     Serial.printf("[GR] 扫弧-> 弧%u 站%u/%u t=%.2f ψ=%.1f° d=%.1fmm\n",
                   (unsigned)arc_i, (unsigned)s_sweep.step + 1, (unsigned)s_path_n,
                   (double)t, (double)psi, (double)d_mm);
+    s_sweep.station_psi = psi;
     const bool ok = ctrl_retract_to_mm(d_mm) && ctrl_rotate_to_deg(psi);
     if (!ok) {
         // 单站命令被拒：不让整条搜索中断，跳过该站继续画弧。
@@ -341,6 +369,79 @@ static bool start_align(const arm_ring_hint_t *h) {
     return true;
 }
 
+// 环1 预测（不做对中）：三环共线等距，环2 是环1/环3 的中点 ⇒ P1 = 2·P2 − P3。
+// 只做几何递推，输出预测的（ψ, 伸缩读数, 半径）并在环表里按"未验证"记录。
+static void predict_ring1(void) {
+    const getring_ring_t *r3 = NULL;
+    const getring_ring_t *r2 = NULL;
+    for (uint8_t i = 0; i < s_ring_n; ++i) {
+        if (s_rings[i].ring_no == 3) r3 = &s_rings[i];
+        else if (s_rings[i].ring_no == 2) r2 = &s_rings[i];
+    }
+    if (!r3 || !r2) return;
+    const float deg2rad = 0.017453292519943295f;
+    const float R3v = ARM_VIS_R0_MM - r3->pose.retract_mm;
+    const float R2v = ARM_VIS_R0_MM - r2->pose.retract_mm;
+    const float a3 = r3->pose.rotate_cmd_deg * deg2rad;
+    const float a2 = r2->pose.rotate_cmd_deg * deg2rad;
+    const float p3x = R3v * cosf(a3), p3y = R3v * sinf(a3);
+    const float p2x = R2v * cosf(a2), p2y = R2v * sinf(a2);
+    const float p1x = 2.0f * p2x - p3x, p1y = 2.0f * p2y - p3y;
+    const float R1 = sqrtf(p1x * p1x + p1y * p1y);
+    float psi1 = atan2f(p1y, p1x) / deg2rad;
+    if (psi1 < 0.0f) psi1 += 360.0f;
+    const float d1 = ARM_VIS_R0_MM - R1;
+    const float z1 = r2->pose.lower_mm;      // 三环同一平面：沿用环2 的深度
+    Serial.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
+                  (double)psi1, (double)d1, (double)R1, (double)z1);
+    s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1;
+    // 移动到预测位置（先径向到位再转臂，避免深位大角度横摆带载扫过底盘），
+    // 到位后接对中做精修（预测只做粗种子）。
+    Serial.println("[GR] → 移动到环1 预测位，随后对中环1");
+    ctrl_lower_to_mm(z1);
+    ctrl_retract_to_mm(d1);
+    ctrl_rotate_to_deg(psi1);
+}
+
+// 完整验收：环1 预测误差 + 三环共线/等距自检（都在机械臂极坐标口径内）。
+static void log_chain_acceptance(const arm_ring_pose_result_t &r1) {
+    const float deg2rad = 0.017453292519943295f;
+    const float R0 = ARM_VIS_R0_MM;
+    const float Rp = R0 - s_pred_d_mm, Ra = R0 - r1.pose.retract_mm;
+    const float ppx = Rp * cosf(s_pred_psi_deg * deg2rad);
+    const float ppy = Rp * sinf(s_pred_psi_deg * deg2rad);
+    const float apx = Ra * cosf(r1.pose.rotate_cmd_deg * deg2rad);
+    const float apy = Ra * sinf(r1.pose.rotate_cmd_deg * deg2rad);
+    Serial.printf("[GR] 环1 预测误差：Δψ=%.2f° Δd=%.2fmm 平面=%.2fmm\n",
+                  (double)(r1.pose.rotate_cmd_deg - s_pred_psi_deg),
+                  (double)(r1.pose.retract_mm - s_pred_d_mm),
+                  (double)sqrtf((apx-ppx)*(apx-ppx) + (apy-ppy)*(apy-ppy)));
+    // 显式用"环3/环2/环1"各自的对中结果配对（视觉环号会误读，不能拿环号查表）。
+    const float R3v = R0 - s_ring3_res.pose.retract_mm;
+    const float R2v = R0 - s_ring2_res.pose.retract_mm;
+    const float a3 = s_ring3_res.pose.rotate_cmd_deg * deg2rad;
+    const float a2 = s_ring2_res.pose.rotate_cmd_deg * deg2rad;
+    const float a1 = r1.pose.rotate_cmd_deg * deg2rad;
+    const float p3x = R3v*cosf(a3), p3y = R3v*sinf(a3);
+    const float p2x = R2v*cosf(a2), p2y = R2v*sinf(a2);
+    const float p1x = Ra*cosf(a1),  p1y = Ra*sinf(a1);
+    const float d32 = sqrtf((p3x-p2x)*(p3x-p2x) + (p3y-p2y)*(p3y-p2y));
+    const float d21 = sqrtf((p2x-p1x)*(p2x-p1x) + (p2y-p1y)*(p2y-p1y));
+    const float resx = p1x - 2.0f*p2x + p3x, resy = p1y - 2.0f*p2y + p3y;
+    Serial.printf("[GR] 三环验收：间距 3-2=%.1fmm 2-1=%.1fmm 共线残差=%.2fmm\n",
+                  (double)d32, (double)d21, (double)sqrtf(resx*resx + resy*resy));
+}
+
+// 环2 对中结束（成功/失败）后回到扫弧，继续画完剩余弧段。
+static void sweep_resume_after_align(void) {
+    s_sweep.aligning_ring2 = false;
+    aligning = false;
+    s_hint_valid = false;
+    arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+    arm_cam_clear_queue();
+    s.state = GETRING_SWEEPING;
+}
+
 static void aligning_step(void) {
     if (pending_valid) { s.state = GETRING_RESULT_READY; return; }
 
@@ -357,6 +458,40 @@ static void aligning_step(void) {
     if (align_result_available()) {
         arm_ring_pose_result_t res;
         if (align_take_result(&res) && res.pose_valid && res.verified) {
+            if (s_ring1_aligning) {
+                // 环1 对中成功 ⇒ 三环全部精确坐标到手，做完整验收后结束。
+                s_ring1_aligning = false;
+                ring_table_add(res);
+                Serial.printf("[GR] 环1 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm\n",
+                              (double)res.pose.rotate_cmd_deg, (double)res.pose.lower_mm,
+                              (double)res.pose.retract_mm);
+                log_chain_acceptance(res);
+                Serial.printf("[GR] 搜环结束：环3/环2/环1 已入环表（不交付取放序列）\n");
+                aligning = false;
+                s_hint_valid = false;
+                s.state = GETRING_DONE;
+                active = false;
+                return;
+            }
+            if (s_sweep.active && s_sweep.aligning_ring2) {
+                // 扫弧中发现的环2 对中成功：记精确坐标 ⇒ 扫弧到此结束，不再继续扫。
+                ring_table_add(res);
+                s_ring2_res = res;
+                s_sweep.ring2_aligned = true;
+                Serial.printf("[GR] 环2 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm ⇒ 扫弧结束\n",
+                              (double)res.pose.rotate_cmd_deg, (double)res.pose.lower_mm,
+                              (double)res.pose.retract_mm);
+                // 搜索阶段：结果只入环表，不交付取放序列（不触发后续取放动作）。
+                ring_table_add(s_sweep.ring3);
+                predict_ring1();      // 环3/环2 ⇒ 递推环1 预测位姿并移动到预测位（暂不对中）
+                sweep_cam_off();
+                s_sweep.active = false;
+                aligning = false;
+                s_hint_valid = false;
+                Serial.println("[GR] 搜环结束：环3/环2 已入环表（不交付取放序列）");
+                s.state = GETRING_PRED_MOVE;   // 等预测位到位；期间保持 busy 防任务侧停臂
+                return;
+            }
             Serial.printf("[GR] 环%d 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm\n",
                           (unsigned)res.ring_no, (double)res.pose.rotate_cmd_deg,
                           (double)res.pose.lower_mm, (double)res.pose.retract_mm);
@@ -370,6 +505,7 @@ static void aligning_step(void) {
                                   (double)arc[i].r_a_mm, (double)arc[i].psi_b,
                                   (double)arc[i].d_b_mm, (double)arc[i].r_b_mm);
                 }
+                s_ring3_res = res;
                 if (sweep_begin(res, arc)) {   // 沿弧扫掠找环2，扫完再交付环3
                     aligning = false;
                     s.state = GETRING_SWEEPING;
@@ -382,6 +518,20 @@ static void aligning_step(void) {
             aligning = false;
             s.state = GETRING_RESULT_READY;
         } else {
+            if (s_ring1_aligning) {
+                s_ring1_aligning = false;
+                Serial.println("[GR] 环1 对中未通过确认 ⇒ 结束（保留环1 预测位姿）");
+                aligning = false;
+                s_hint_valid = false;
+                s.state = GETRING_DONE;
+                active = false;
+                return;
+            }
+            if (s_sweep.active && s_sweep.aligning_ring2) {
+                Serial.println("[GR] 环2 对中未通过确认 ⇒ 继续扫弧");
+                sweep_resume_after_align();
+                return;
+            }
             // 位姿未通过最终确认：这不是器件故障，丢弃该观测重新发现（恢复路径）。
             Serial.println("[GR] 精对齐结果未通过确认 ⇒ 重新发现");
             aligning = false; s_hint_valid = false; scan_step();
@@ -394,6 +544,22 @@ static void aligning_step(void) {
         Serial.printf("[GR!] 精对齐真实故障（state=%u reason=%u）\n",
                       (unsigned)as->state, (unsigned)as->reason);
         fail(3);
+        return;
+    }
+    if (s_ring1_aligning) {
+        s_ring1_aligning = false;
+        Serial.printf("[GR] 环1 对中未成（state=%u reason=%u）⇒ 结束（保留环1 预测位姿）\n",
+                      (unsigned)as->state, (unsigned)as->reason);
+        aligning = false;
+        s_hint_valid = false;
+        s.state = GETRING_DONE;
+        active = false;
+        return;
+    }
+    if (s_sweep.active && s_sweep.aligning_ring2) {
+        Serial.printf("[GR] 环2 对中未成（state=%u reason=%u）⇒ 继续扫弧\n",
+                      (unsigned)as->state, (unsigned)as->reason);
+        sweep_resume_after_align();
         return;
     }
     // 候选不成立（NO_RING 等观测类失败）：不是器件故障 ⇒ 丢弃观测、重新发现。
@@ -437,6 +603,27 @@ void getring_tick(void) {
         return;
     }
 
+    if (s.state == GETRING_PRED_MOVE) {
+        if (ctrl_is_faulted()) { fail(3); return; }
+        if (!axes_idle()) return;
+        Serial.println("[GR] 环1 预测位已到位 → 对中环1");
+        // 以预测位为粗种子起对中（保当前半径），精修后得到环1 精确坐标。
+        memset(&s_hint, 0, sizeof(s_hint));
+        s_hint.bearing_deg = s_pred_psi_deg;
+        s_hint.observe_retract_mm = 0.0f;
+        s_hint_valid = true;
+        if (start_align(&s_hint)) {
+            aligning = true;
+            s_ring1_aligning = true;
+            s.state = GETRING_ALIGNING;
+            Serial.printf("[GR] 环1 对中启动（ψ=%.1f°，保半径）\n", (double)s_pred_psi_deg);
+        } else {
+            Serial.println("[GR!] 环1 对中启动被拒 ⇒ 结束");
+            s.state = GETRING_DONE;
+            active = false;
+        }
+        return;
+    }
     if (s.state == GETRING_SWEEPING) { sweep_step(); return; }
     if (s.state == GETRING_ALIGNING || s.state == GETRING_RESULT_READY) aligning_step();
 }
@@ -464,6 +651,10 @@ bool getring_start(const getring_request_t *r) {
     s_delivered = 0; pending_valid = false;
     memset(&s_hint, 0, sizeof(s_hint));
     memset(&s_sweep, 0, sizeof(s_sweep));
+    s_ring1_aligning = false;
+    s_pred_psi_deg = s_pred_d_mm = s_pred_z_mm = 0.0f;
+    memset(&s_ring3_res, 0, sizeof(s_ring3_res));
+    memset(&s_ring2_res, 0, sizeof(s_ring2_res));
     ring_table_clear();
     s.state = GETRING_SCANNING;
     s.reason = 0;
