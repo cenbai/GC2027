@@ -837,6 +837,26 @@
 #ifndef ARM_VIS_FINE_PROP_DAMP
 #define ARM_VIS_FINE_PROP_DAMP     0.6f  // 每步只走六成残差，避免过冲
 #endif
+// ── 环间几何（环2 搜索弧）────────────────────────────────────────────
+// 三环共线等距，环心距 150mm（环外径 95 + 间隙 55）。
+#ifndef ARM_RING_PITCH_MM
+#define ARM_RING_PITCH_MM          150.0f
+#endif
+// 臂长：伸缩读数=0（伸长端）时，相机轴心距升降轴的半径（mm）。
+// arm_traj 实测反解 r0=282.3mm（2026-10-17 三环等距/共线拟合）；相机/夹爪装配变化须重标。
+#ifndef ARM_VIS_R0_MM
+#define ARM_VIS_R0_MM              282.3f
+#endif
+// 环2 扫弧：伸缩可达上限取实测缩回极限 117.27mm（收回读数）。
+#ifndef ARM_RING2_SWEEP_RETRACT_MAX_MM
+#define ARM_RING2_SWEEP_RETRACT_MAX_MM   117.27f
+#endif
+// 环列方向先验：环2 只会在环3 的同一侧（环列是一条直线，环3 是端点，
+// 另一侧没有环）。+1 = 环2 在环3 的 ψ 增大侧（本机对位实测：环3 ψ≈131 时环2 ψ≈170）；
+// 若换发车区/对位方向相反，改为 −1。
+#ifndef ARM_RING2_ARC_SIDE
+#define ARM_RING2_ARC_SIDE               1.0f
+#endif
 // 指定环（三槽批任务）的重新捕获门：连续新帧里没有任何可信目标达这么久，
 // 就抬到横移安全高度扫视找回，而不是原地停等。相机断流不计入本计时。
 #ifndef ARM_VIS_REACQUIRE_MS

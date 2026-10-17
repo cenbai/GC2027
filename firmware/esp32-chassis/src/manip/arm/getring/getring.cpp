@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "chassis_config.h"
+#include "link/arm_cam.h"
 #include "manip/arm/ctrl/ctrl.h"
 
 static getring_status_t s;
@@ -41,10 +42,249 @@ static void ring_table_add(const arm_ring_pose_result_t &res) {
     ++s_ring_n;
 }
 
+// ── 环2 搜索弧：由环3 精确位姿 + 环心距 + 臂长可达范围推出 ────────────
+// 环2 在"以环3 为圆心、环心距 G 为半径"的圆上；该圆与臂的可达半径环带
+// [Rlo,Rhi]（R = ARM_VIS_R0_MM − 伸缩读数，伸缩 ∈ [0, 最大行程]）相交，
+// 得到环2 可能出现的位置弧（只取环列方向先验的一侧）。输出该弧的 ψ 端点与对应伸缩读数。
+typedef struct {
+    bool  valid;
+    float sign;             // 相对环3 方位的方向（−1/+1）
+    float phi_lo, phi_hi;   // 相对角范围（rad，已带方向）
+    float psi_a, psi_b;     // 弧端点（转臂命令角，度）
+    float d_a_mm, d_b_mm;   // 端点对应伸缩读数（收回读数，mm）
+    float r_a_mm, r_b_mm;   // 端点对应距升降轴半径（mm）
+} ring_arc_t;
+
+static float clampf_local(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static void ring2_arc_from_ring3(const arm_ring_pose_result_t &r3,
+                                 ring_arc_t out[2]) {
+    out[0].valid = out[1].valid = false;
+    const float psi3 = r3.pose.rotate_cmd_deg;
+    const float R3 = ARM_VIS_R0_MM - r3.pose.retract_mm;   // 环3 距升降轴
+    const float G = ARM_RING_PITCH_MM;
+    // 扫弧可达的伸缩上限：机械软限位与实测可缩回极限取小（深位缩回会顶底盘）。
+    const float d_soft = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+    const float d_max = (ARM_RING2_SWEEP_RETRACT_MAX_MM < d_soft)
+                            ? ARM_RING2_SWEEP_RETRACT_MAX_MM : d_soft;
+    const float Rhi = ARM_VIS_R0_MM;          // 伸缩读数 0（伸长端）
+    const float Rlo = ARM_VIS_R0_MM - d_max;  // 伸缩到扫弧可达极限
+    if (!(R3 > 0.0f) || !(G > 0.0f)) return;
+
+    // 环2 相对环3 的位移方向角 φ（相对环3 方位）满足：
+    //   R² = R3² + G² + 2·R3·G·cosφ ∈ [Rlo², Rhi²]
+    // ⇒ cosφ ∈ [clo, chi]
+    const float den = 2.0f * R3 * G;
+    float clo = (Rlo * Rlo - R3 * R3 - G * G) / den;
+    float chi = (Rhi * Rhi - R3 * R3 - G * G) / den;
+    if (clo > chi) { const float t = clo; clo = chi; chi = t; }
+    clo = clampf_local(clo, -1.0f, 1.0f);
+    chi = clampf_local(chi, -1.0f, 1.0f);
+    if (clo > chi) return;
+    const float phi_lo = acosf(chi);   // 相对角下界（rad）
+    const float phi_hi = acosf(clo);   // 相对角上界（rad）
+
+    // 环2 只出现在环3 的同一侧（环列是一条直线、环3 是端点）⇒ 只算先验侧一条弧。
+    for (int side = 0; side < 2; ++side) {
+        const float sgn = (side == 0) ? -1.0f : 1.0f;
+        if (sgn != ARM_RING2_ARC_SIDE) continue;
+        const float phis[2] = { sgn * phi_lo, sgn * phi_hi };
+        float psis[2], ds[2], rs[2];
+        bool ok = true;
+        for (int k = 0; k < 2; ++k) {
+            const float vdir = psi3 * 0.017453292519943295f + phis[k];  // 位移方向
+            const float px = R3 * cosf(psi3 * 0.017453292519943295f) + G * cosf(vdir);
+            const float py = R3 * sinf(psi3 * 0.017453292519943295f) + G * sinf(vdir);
+            const float R = sqrtf(px * px + py * py);
+            psis[k] = atan2f(py, px) / 0.017453292519943295f;
+            rs[k] = R;
+            ds[k] = ARM_VIS_R0_MM - R;
+            if (R < Rlo - 1.0f || R > Rhi + 1.0f) ok = false;
+        }
+        if (!ok) continue;
+        out[side].valid = true;
+        out[side].sign = sgn;
+        out[side].phi_lo = phi_lo; out[side].phi_hi = phi_hi;
+        out[side].psi_a = psis[0]; out[side].psi_b = psis[1];
+        out[side].d_a_mm = ds[0]; out[side].d_b_mm = ds[1];
+        out[side].r_a_mm = rs[0]; out[side].r_b_mm = rs[1];
+    }
+}
+
+// ── 环2 扫掠：沿上述弧（环2 可能出现的位置）逐站画弧、逐站取帧找环2 ────
+// 臂端沿"以环3 为圆心、环心距为半径"的圆走 → 环2 必在该圆上，走一遍就能看到。
+// 扫弧路径：先从弧中点出发向内端（伸缩加大、半径变小）扫，再反向扫到外端。
+#define RING2_SWEEP_INNER_STEPS 4
+#define RING2_SWEEP_OUTER_STEPS 8
+#define RING2_SWEEP_PATH_MAX    (1 + RING2_SWEEP_INNER_STEPS + RING2_SWEEP_OUTER_STEPS)
+static float   s_path_t[RING2_SWEEP_PATH_MAX];   // 弧参数 t ∈ [0,1]：0=外端(d=0)，1=内端(d_max)
+static uint8_t s_path_n;
+static struct {
+    bool     active;
+    uint8_t  arc_i, step;
+    bool     moving;
+    uint8_t  hits;                 // 环2 观测计数
+    arm_ring_pose_result_t ring3;  // 扫完再交付的环3 结果
+    ring_arc_t arc[2];
+    float    psi3_deg, R3_mm;
+} s_sweep;
+
+static bool axes_idle(void);          // 定义在下方（扫掠需要判"本站已停"）
+static void fail(uint8_t reason);    // 定义在下方
+
+static void sweep_cam_off(void) {
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+    arm_cam_clear_queue();
+}
+
+// 弧参数 t（0=外端 d=0，1=内端 d_max）处的（ψ, 伸缩读数）
+static void sweep_station(const ring_arc_t &arc, float t, float *psi, float *d_mm) {
+    const float deg2rad = 0.017453292519943295f;
+    const float phi = arc.phi_lo + (arc.phi_hi - arc.phi_lo) * t;       // rad（相对角）
+    const float vdir = s_sweep.psi3_deg * deg2rad + arc.sign * phi;     // 环2−环3 位移方向
+    const float px = s_sweep.R3_mm * cosf(s_sweep.psi3_deg * deg2rad) +
+                     ARM_RING_PITCH_MM * cosf(vdir);
+    const float py = s_sweep.R3_mm * sinf(s_sweep.psi3_deg * deg2rad) +
+                     ARM_RING_PITCH_MM * sinf(vdir);
+    const float R = sqrtf(px * px + py * py);
+    const float d_soft = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+    const float d_max = (ARM_RING2_SWEEP_RETRACT_MAX_MM < d_soft)
+                            ? ARM_RING2_SWEEP_RETRACT_MAX_MM : d_soft;
+    *psi = atan2f(py, px) / deg2rad;
+    *d_mm = clampf_local(ARM_VIS_R0_MM - R, 0.0f, d_max);
+}
+
+static void sweep_build_path(void) {
+    uint8_t n = 0;
+    s_path_t[n++] = 0.5f;                                  // 先到弧中点
+    for (int k = 1; k <= RING2_SWEEP_INNER_STEPS; ++k)     // 中点 → 内端
+        s_path_t[n++] = 0.5f + 0.5f * (float)k / (float)RING2_SWEEP_INNER_STEPS;
+    for (int k = 1; k <= RING2_SWEEP_OUTER_STEPS; ++k)     // 内端 → 中点 → 外端
+        s_path_t[n++] = 1.0f - (float)k / (float)RING2_SWEEP_OUTER_STEPS;
+    s_path_n = n;
+}
+
+static bool sweep_next_valid_arc(void) {
+    while (s_sweep.arc_i < 2 && !s_sweep.arc[s_sweep.arc_i].valid) ++s_sweep.arc_i;
+    return s_sweep.arc_i < 2;
+}
+
+// 开始扫弧：相机切周期采集，准备逐站运动。返回 false=无可用弧（直接交付环3）。
+static bool sweep_begin(const arm_ring_pose_result_t &res, const ring_arc_t arc[2]) {
+    if (!arc[0].valid && !arc[1].valid) return false;
+    s_sweep.active = true;
+    s_sweep.ring3 = res;
+    s_sweep.arc[0] = arc[0];
+    s_sweep.arc[1] = arc[1];
+    s_sweep.psi3_deg = res.pose.rotate_cmd_deg;
+    s_sweep.R3_mm = ARM_VIS_R0_MM - res.pose.retract_mm;
+    s_sweep.arc_i = 0; s_sweep.step = 0; s_sweep.moving = false; s_sweep.hits = 0;
+    if (!s_sweep.arc[0].valid && !s_sweep.arc[1].valid) return false;
+    sweep_build_path();
+    for (int i = 0; i < 2; ++i) {
+        ring_arc_t &a = s_sweep.arc[i];
+        if (!a.valid) continue;
+        float psi_o = 0.0f, d_o = 0.0f, psi_m = 0.0f, d_m = 0.0f, psi_i = 0.0f, d_i = 0.0f;
+        sweep_station(a, 0.0f, &psi_o, &d_o);   // 外端
+        sweep_station(a, 0.5f, &psi_m, &d_m);   // 中点
+        sweep_station(a, 1.0f, &psi_i, &d_i);   // 内端
+        Serial.printf("[GR] 扫弧 弧%d：中点 ψ=%.1f°(d=%.1f) → 内端 ψ=%.1f°(d=%.1f) → 外端 ψ=%.1f°(d=%.1f)\n",
+                      i, (double)psi_m, (double)d_m, (double)psi_i, (double)d_i,
+                      (double)psi_o, (double)d_o);
+    }
+    // 保持对中结束时的深度（视觉工作高度）直接扫弧；不额外抬升降。
+    arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+    arm_cam_clear_queue();
+    Serial.println("[GR] 扫弧开始：从中点出发先向内弧扫，再扫外弧");
+    return true;
+}
+
+// 扫弧一拍：下发下一站 → 等轴停 → 取最新帧找环2 → 下一站；两条弧走完交付环3。
+static void sweep_step(void) {
+    if (!s_sweep.active) return;
+    if (ctrl_is_faulted()) {
+        sweep_cam_off();
+        fail(3);
+        return;
+    }
+    if (s_sweep.moving) {
+        if (!axes_idle()) return;               // 本站还在动
+        s_sweep.moving = false;
+
+        // 取最新一帧：记录本站在视场里的环号，环号 2 即环2 候选。
+        arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
+        uint8_t n = 0, m = 0;
+        uint32_t age = 0, fid = 0;
+        bool have = false;
+        while (arm_cam_pop(items, &n, &age, &fid)) { m = n; have = true; }
+        const float cur_d = (float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
+        char rings[32];
+        int rl = 0;
+        bool hit2 = false;
+        for (uint8_t i = 0; i < m; ++i) {
+            if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
+            if (items[i].ring_no != 0 && rl < (int)sizeof(rings) - 2)
+                rings[rl++] = (char)('0' + (items[i].ring_no % 10));
+            if (items[i].ring_no == 2) hit2 = true;
+        }
+        rings[rl] = 0;
+        if (hit2) {
+            if (s_sweep.hits < 255) ++s_sweep.hits;
+            Serial.printf("[GR] 扫弧 弧%u 站%u：看到环2（d=%.1fmm）\n",
+                          (unsigned)s_sweep.arc_i, (unsigned)s_sweep.step, (double)cur_d);
+        } else {
+            Serial.printf("[GR] 扫弧 弧%u 站%u：环=%s\n", (unsigned)s_sweep.arc_i,
+                          (unsigned)s_sweep.step, have ? rings : "无帧");
+        }
+        (void)age; (void)fid;
+        if (++s_sweep.step >= s_path_n) {
+            s_sweep.step = 0;
+            ++s_sweep.arc_i;
+        }
+        if (!sweep_next_valid_arc()) {
+            sweep_cam_off();
+            s_sweep.active = false;
+            Serial.printf("[GR] 扫弧结束：环2 命中 %u 次 ⇒ 交付环3 位姿\n", (unsigned)s_sweep.hits);
+            pending = s_sweep.ring3;
+            pending_valid = true;
+            ring_table_add(s_sweep.ring3);
+            s.state = GETRING_RESULT_READY;
+        }
+        return;
+    }
+    if (!sweep_next_valid_arc()) {          // 没有弧可扫（直接交付）
+        sweep_cam_off();
+        s_sweep.active = false;
+        pending = s_sweep.ring3;
+        pending_valid = true;
+        ring_table_add(s_sweep.ring3);
+        s.state = GETRING_RESULT_READY;
+        return;
+    }
+    const uint8_t arc_i = s_sweep.arc_i;
+    const float t = (s_sweep.step < s_path_n) ? s_path_t[s_sweep.step] : 0.0f;
+    float psi = 0.0f, d_mm = 0.0f;
+    sweep_station(s_sweep.arc[arc_i], t, &psi, &d_mm);
+    Serial.printf("[GR] 扫弧-> 弧%u 站%u/%u t=%.2f ψ=%.1f° d=%.1fmm\n",
+                  (unsigned)arc_i, (unsigned)s_sweep.step + 1, (unsigned)s_path_n,
+                  (double)t, (double)psi, (double)d_mm);
+    const bool ok = ctrl_retract_to_mm(d_mm) && ctrl_rotate_to_deg(psi);
+    if (!ok) {
+        // 单站命令被拒：不让整条搜索中断，跳过该站继续画弧。
+        Serial.println("[GR!] 扫弧站命令被拒，跳过该站");
+        if (++s_sweep.step >= s_path_n) { s_sweep.step = 0; ++s_sweep.arc_i; }
+        return;
+    }
+    s_sweep.moving = true;
+}
+
 bool getring_init(void) {
     memset(&s, 0, sizeof(s));
     memset(&req, 0, sizeof(req));
     memset(&s_hint, 0, sizeof(s_hint));
+    memset(&s_sweep, 0, sizeof(s_sweep));
     s.state = GETRING_IDLE;
     active = false; aligning = false; s_hint_valid = false;
     s_delivered = 0; pending_valid = false;
@@ -117,12 +357,28 @@ static void aligning_step(void) {
     if (align_result_available()) {
         arm_ring_pose_result_t res;
         if (align_take_result(&res) && res.pose_valid && res.verified) {
-            pending = res;
-            pending_valid = true;
-            ring_table_add(res);      // 已验证位姿入表（几何递推/多环交付用）
             Serial.printf("[GR] 环%d 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm\n",
                           (unsigned)res.ring_no, (double)res.pose.rotate_cmd_deg,
                           (double)res.pose.lower_mm, (double)res.pose.retract_mm);
+            if (res.ring_no == 3 || res.ring_no == 0) {
+                ring_arc_t arc[2];
+                ring2_arc_from_ring3(res, arc);
+                for (int i = 0; i < 2; ++i) {
+                    if (!arc[i].valid) continue;
+                    Serial.printf("[GR] 环2 搜索弧%d：ψ=%.1f°(d=%.1fmm,r=%.1f) → ψ=%.1f°(d=%.1fmm,r=%.1f)\n",
+                                  i, (double)arc[i].psi_a, (double)arc[i].d_a_mm,
+                                  (double)arc[i].r_a_mm, (double)arc[i].psi_b,
+                                  (double)arc[i].d_b_mm, (double)arc[i].r_b_mm);
+                }
+                if (sweep_begin(res, arc)) {   // 沿弧扫掠找环2，扫完再交付环3
+                    aligning = false;
+                    s.state = GETRING_SWEEPING;
+                    return;
+                }
+            }
+            pending = res;
+            pending_valid = true;
+            ring_table_add(res);      // 已验证位姿入表（几何递推/多环交付用）
             aligning = false;
             s.state = GETRING_RESULT_READY;
         } else {
@@ -181,6 +437,7 @@ void getring_tick(void) {
         return;
     }
 
+    if (s.state == GETRING_SWEEPING) { sweep_step(); return; }
     if (s.state == GETRING_ALIGNING || s.state == GETRING_RESULT_READY) aligning_step();
 }
 
@@ -206,6 +463,7 @@ bool getring_start(const getring_request_t *r) {
     aligning = false; s_hint_valid = false;
     s_delivered = 0; pending_valid = false;
     memset(&s_hint, 0, sizeof(s_hint));
+    memset(&s_sweep, 0, sizeof(s_sweep));
     ring_table_clear();
     s.state = GETRING_SCANNING;
     s.reason = 0;
@@ -221,6 +479,8 @@ bool getring_start(const getring_request_t *r) {
 void getring_abort(void) {
     arm_scan_abort();
     align_abort();
+    if (s_sweep.active) sweep_cam_off();
+    s_sweep.active = false;
     s.state = GETRING_FAILED;
     s.reason = 2;
     active = false;
@@ -267,7 +527,7 @@ bool getring_locate_hint(const arm_ring_hint_t *hint) {
 }
 
 bool getring_locate_busy(void) {
-    return active && s.state == GETRING_ALIGNING;
+    return active && (s.state == GETRING_ALIGNING || s.state == GETRING_SWEEPING);
 }
 
 bool getring_result_available(void) {

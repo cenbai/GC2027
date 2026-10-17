@@ -251,9 +251,7 @@ void do_fine(uint32_t now) {
             const float g = k_psi() * ARM_VIS_FINE_G_SCALE;
             const float want_dir = (mu > 0.0f) ? -1.0f : 1.0f;
             float mag = ARM_VIS_FINE_PROP_DAMP * fabsf(mu) / g;
-            // 换向（或本次进入精修后的第一步）先补一次回差，避免"小步累积→突然跳变"的极限环。
-            const bool rev = (s.fine_scan_dir != 0.0f && s.fine_scan_dir != want_dir);
-            if (rev || s.fine_scan_dir == 0.0f) mag += ARM_VIS_PSI_BACKLASH_DEG;
+            // 不回差补偿：固定加回差会在"每步都换向"时把极限环放大（实测 ±10px 振荡）。
             mag = clampf(mag, ARM_VIS_PSI_MIN_STEP_DEG * 2.0f, ARM_VIS_FINE_CONT_STEP_MAX_DEG);
             const float dpsi = want_dir * mag;
             s.psi_run = dpsi;
