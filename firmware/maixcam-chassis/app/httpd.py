@@ -11,6 +11,9 @@
   POST /turn      {heading_deg}
   POST /servo     {id, angle_deg}     → 0x21 舵机直控（0=转臂 1=雷达 2=物料盘 3=夹爪）
   POST /stop                        → 0x02 停机（清队列，不发 ARRIVED）
+  POST /locate_start {ring_no}      → 0x20 MANIP_ACTION(6,ring_no) 的同路径生产入口，
+                                      只额外登记触发时刻（T_loc 归零点）；计时证据看
+                                      GET /status 的 locate/locate_log（固件 [T] 行）
   POST /run       {zone, steps[]}   → 标定序列：入口先重置【航向+odom】(带航向 0x06)，
                                       再按序原样执行 steps 里的 turn/move，每条等到位；
                                       任一步失败即中止。zone=1|2 必填（坐标见 params.ZONES），
@@ -30,9 +33,18 @@
 
 import json
 import struct
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import params, protocol, sequence
+
+# 固件 manip_action_t（见 firmware/esp32-chassis/src/manip/arm/task/task.h）：
+#   6 = 车载取料 PICK_ONBOARD —— 一次扫描后**只消费第 1 个**已验证位姿，接着闭爪搬运放料。
+#   8 = 三环批量定位 LOCATE_RINGS —— **纯定位，不取放**：一次扫描内逐个对中，
+#       交付最多 3 个**互异候选**的已验证位姿（三环批量定位取证的唯一入口）。
+#       /locate_start 默认走它；显式 {"action":6,...} 仍可走原取放臂做 A/B 对照。
+MANIP_ACTION_PICK_ONBOARD = 6
+MANIP_ACTION_LOCATE_RINGS = 8
 
 
 def make_server(bridge, panel, flash=None):
@@ -509,6 +521,58 @@ def make_server(bridge, panel, flash=None):
                 self._reply_cmd("onboard_batch", written, acked, status,
                                 {"ring_for_slot": mapping, "note": "仅已受理，查/status.batch_progress及action_result"},
                                 "ESP32拒绝三槽任务（参数/正忙/未校准）")
+                return
+
+            if self.path.startswith("/locate_start"):
+                # POST /locate_start {"ring_no":0..3[,"action":6|8]}：**生产三环定位的计时入口**。
+                # 默认 action=8（LOCATE_RINGS：一次扫描交付最多 3 个互异位姿）——
+                # 这是三环批量定位的生产入口；显式 {"action":6} 仍走原 PICK_ONBOARD
+                # （一次扫描只消费第 1 个位姿、接着搬运放料），留作 A/B 对照臂，
+                # 不静默改掉任何既有语义。
+                # 只多记一笔触发时刻供 T_loc 归零（T_loc = 固件 [T] LOC_END − 本端点 t0）。
+                # 不新增任何超时/重试/失败判据：结果仍由 0x29 事件 +
+                # snapshot["action_result"] 表达，[T] 行见 snapshot["locate_log"]。
+                try:
+                    ring_no = int(body.get("ring_no", 0))
+                    if not 0 <= ring_no <= 3:
+                        raise ValueError("ring_no 需 0..3")
+                    action = int(body.get("action", MANIP_ACTION_LOCATE_RINGS))
+                    if action not in (MANIP_ACTION_PICK_ONBOARD, MANIP_ACTION_LOCATE_RINGS):
+                        raise ValueError("action 只能是 6(PICK_ONBOARD) 或 8(LOCATE_RINGS)")
+                    payload = protocol.pack_manip_action(action, ring_no)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"ring_no":0..3,'
+                                         '"action":6|8}'
+                                         '（0=任一环 1..3=指定环）：%s' % exc}, 400)
+                    return
+                t0 = time.time()
+                written, acked, status = bridge.send(
+                    "MANIP_ACTION(%d,%d)" % (action, ring_no), payload)
+                # 只有真正写进串口才登记会话：否则会留下一个永远等不到 [T] 的 t0。
+                if written:
+                    mono0 = time.monotonic()
+                    with bridge._lock:
+                        bridge.locate = {
+                            "ring_no": ring_no, "action": action,
+                            "cmd": "MANIP_ACTION(%d,%d)" % (action, ring_no),
+                            "t0": t0, "mono0": mono0, "at": t0}
+                        # 每次触发往时间线里插一条**宿主侧**标记（前缀 [TL] 与固件的
+                        # [T] 区分），而不是清空。[T] 行只有固件 millis()（本地时基），
+                        # 三环总耗时 = 末环 LOC_END − 首环触发，必须保留跨环时间线；
+                        # 解析方按最后一条 [TL] 切窗口即可，历史证据也不丢。
+                        # 标记里带上实际 action，便于核查"这一轮走的是 8 还是 6"。
+                        bridge.locate_log.append({
+                            "mono": mono0, "at": t0, "host": True,
+                            "line": "[TL] LOCATE_START ring=%d action=%d cmd=%s" % (
+                                ring_no, action, "MANIP_ACTION(%d,%d)" % (
+                                    action, ring_no))})
+                self._reply_cmd("locate_start", written, acked, status,
+                                {"ring_no": ring_no, "action": action, "param": ring_no,
+                                 "trigger": "MANIP_ACTION(%d,%d)" % (action, ring_no),
+                                 "t0": t0,
+                                 "note": "T_loc 数据看 GET /status 的 locate/locate_log（固件 [T] 行）"},
+                                "ESP32 拒绝定位启动（未校准/离线/轴忙/构型非法）")
                 return
 
             if self.path.startswith("/manip"):

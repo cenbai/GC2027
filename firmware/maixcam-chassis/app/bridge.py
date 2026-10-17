@@ -71,6 +71,14 @@ class Bridge:
         self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
         self.arm_scan = None     # 连续扫描状态（固件 0x39；0x38 启动/读状态即得）
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
+        # 定位计时（POST /locate_start）。只记"谁在什么时候触发了生产定位入口"
+        # 与桥收到的 [T] 固件日志（time.monotonic 基准），用于算 T_loc；
+        # 桥不参与任何控制/判据，也不因此发第二条命令。
+        self.locate = None       # 最近一次触发：{"ring_no","t0","mono0","cmd"}
+        # 定位计时时间线：固件 [T] 行（getring）与每次触发的宿主标记 [TL]
+        # 混排，都带桥本地到达/发生时刻（time.monotonic，抗校时跳变）。
+        # 跨环保留（不清空）：三环总耗时 = 末条 LOC_END − 首条 [TL] LOCATE_START。
+        self.locate_log = []
         self.batch_progress = []  # 本次0x33已完成的槽/环事件（仅指令序列完成）
         self._batch_pending = False  # 写出0x33后先等ACK/事件，不丢弃旧证据
         self.arrived = None
@@ -269,8 +277,18 @@ class Bridge:
         with self._lock:
             for line in lines:
                 line = line.rstrip("\r").rstrip()
-                if line:
-                    self.raw_lines.append((now, line[:params.RAWLOG_LINE_MAX]))
+                if not line:
+                    continue
+                self.raw_lines.append((now, line[:params.RAWLOG_LINE_MAX]))
+                # [T] 是定位计时埋点（getring）：单独留一份带**单调钟**时间戳的
+                # 副本。串口行只有固件 millis()（本地时基），跨机换算必须配桥的
+                # 到达时刻；用 time.monotonic 记账不受系统校时影响。
+                if line.startswith("[T]"):
+                    self.locate_log.append({
+                        "mono": time.monotonic(), "at": now,
+                        "line": line[:params.RAWLOG_LINE_MAX]})
+                    if len(self.locate_log) > params.LOCATE_LOG_KEEP:
+                        del self.locate_log[:-params.LOCATE_LOG_KEEP]
 
     @staticmethod
     def _reset_planner_planset(reason):
@@ -374,6 +392,8 @@ class Bridge:
                 self.arm_vis = None                 # 复位后状态机回 IDLE
                 self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
+                self.locate = None                  # 复位后定位计时会话作废
+                self.locate_log = []
                 self.batch_progress = []
                 self._batch_pending = False
                 self._radar_batch = []
@@ -518,6 +538,8 @@ class Bridge:
             arm_calib = dict(self.arm_calib) if self.arm_calib else None
             arm_vis = dict(self.arm_vis) if self.arm_vis else None
             action_result = dict(self.action_result) if self.action_result else None
+            locate = dict(self.locate) if self.locate else None
+            locate_log = [dict(v) for v in self.locate_log]
             batch_progress = [dict(v) for v in self.batch_progress]
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
@@ -543,6 +565,16 @@ class Bridge:
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
         snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
+        # 定位计时口径（POST /locate_start 触发；[T] 行由固件 getring 打印）：
+        #   locate.t0/mono0   = 桥触发那一刻（host 时基，命令写出前）
+        #   locate_log[]      = [T] 行 + 桥本地到达的单调时刻（算 T_loc 用）
+        # 纯只读统计：不含任何超时/次数/失败判据，也不参与控制。
+        if locate:
+            locate["age_s"] = now - locate["at"]
+            locate["t_last_log_s"] = (locate_log[-1]["at"] - locate["at"]
+                                      if locate_log else None)
+        snap["locate"] = locate
+        snap["locate_log"] = locate_log
         snap["batch_progress"] = batch_progress
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
