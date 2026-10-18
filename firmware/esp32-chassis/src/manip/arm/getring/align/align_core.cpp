@@ -81,6 +81,22 @@ bool velocity(uint8_t axis, float mm_s) {
     const bool ok = (axis==ARM_AXIS_EXTEND) ? ctrl_retract_velocity(mm_s)
                                             : ctrl_lower_velocity(mm_s);
     if (ok) return true;
+    // 器件拒绝速度命令有两种性质，必须分开：
+    //  ① 该方向已到软限位余量内（device 方向性拒）——不是故障，缩到 0 由上层
+    //     "够不着就接受/反算"的分支处理（实测：顶到极限时直接判失败会让整轮对中
+    //     在 2 条命令后报废）；
+    //  ② 其它（离线/未校准/故障锁存/回读失联）——真实故障，如实失败。
+    if (axis == ARM_AXIS_EXTEND) {
+        const int32_t d = ctrl_axis_counts(ARM_AXIS_EXTEND);
+        const bool pinned = (mm_s < 0.0f) ? (d <= ARM_EXTEND_MIN_PULSES + ARM_SERVO_VEL_MARGIN_C2)
+                                          : (d >= ARM_EXTEND_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2);
+        if (pinned) return true;   // 钳为 0：不动作，但不算失败
+    } else {
+        const int32_t z = ctrl_axis_counts(ARM_AXIS_LIFT);
+        const bool pinned = (mm_s > 0.0f) ? (z >= ARM_LIFT_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2)
+                                          : (z <= ARM_LIFT_MIN_PULSES + ARM_SERVO_VEL_MARGIN_C2);
+        if (pinned) return true;
+    }
     Serial.printf("[AV!] @velocity axis=%d %.2fmm/s u=%.1f v=%.1f\n",(int)axis,(double)mm_s,(double)s.u,(double)s.v);
     finish(ALIGN_R_MOVE_FAIL);
     return false;

@@ -85,6 +85,7 @@ struct AlignContext {
     bool verify_cmd_sent, verify_done;
     uint32_t verify_ms;
     uint8_t verify_frames;
+    uint8_t verify_iter;      // 到点复核追加修正次数（收敛式，上限 2）
     float final_psi, final_d_mm;
     bool fine_d_pulse_active;
     uint8_t fine_d_no_prog;

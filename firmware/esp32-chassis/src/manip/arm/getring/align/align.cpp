@@ -105,7 +105,19 @@ void do_verify(uint32_t now) {
     if (ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) || ctrl_rotate_busy()) return;
     if (now - s.verify_ms < ARM_VIS_SETTLE_MS) return;
     if (s.verify_frames < 3) { ++s.verify_frames; return; }   // 等几次新帧测量
-    // 第二次修正：把残余再补一次，交付"命令该位姿后残余≈0"的结果
+    // 追加修正只在"能真正改善"的方向做：
+    //  · 纵向：伸缩已钳在行程端时重发同一个 d 毫无收益（实测连续三次都是 d=0.00），
+    //    直接用反算记账，不再重发命令；
+    //  · 横向：只追 1 次，且必须真的超带（伺服 0.17°≈2px 量化，多追反而放大抖动）。
+    const bool over_band = (fabsf(s.u) > ARM_VIS_DZ_PX) || (fabsf(s.v) > ARM_VIS_DZ_PX);
+    if (over_band && s.verify_iter < 2) {
+        ++s.verify_iter;
+        Serial.printf("[AV] 到点复核残余超带（u=%.1f v=%.1f）⇒ 第 %u 次追加修正\n",
+                      (double)s.u, (double)s.v, (unsigned)s.verify_iter);
+        align_begin_verify();
+        return;
+    }
+    // 收敛或到次数上限：最后一次数学修正后交付"命令该位姿后残余≈0"的结果
     float psi_v = 0.0f, d_v = 0.0f;
     align_corrected_pose(&psi_v, &d_v);
     s.final_psi = psi_v; s.final_d_mm = d_v; s.verify_done = true;

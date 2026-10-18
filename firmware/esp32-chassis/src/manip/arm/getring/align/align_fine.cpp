@@ -436,5 +436,5 @@ void do_settle(uint32_t now) {
     if (ctrl_rotate_busy() || s.psi_pending) return;
     // 每拍都检验，中间超差立即重置；时间窗之后还需连续N个独立新帧。
     if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
-    if (++s.hold >= ARM_VIS_N_HOLD) align_begin_verify();   // 先到点复核再交付
+    if (++s.hold >= ARM_VIS_N_HOLD) { s.verify_iter = 0; align_begin_verify(); }   // 先到点复核再交付
 }
