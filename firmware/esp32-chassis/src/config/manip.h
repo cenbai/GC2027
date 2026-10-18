@@ -167,6 +167,17 @@
 #define ARM_SAFE_DEPTH_CHASSIS_MM  72.0f
 #define ARM_SAFE_DEPTH_OUTSIDE_MM 170.0f
 
+// ── 伸缩包络（"末端会不会伸进底盘投影区"）的适用场景开关（2026-10-18 用户定案）──
+// 包络表 safe_geometry.cpp 的 k_envelope[] 是"**降到底盘高度以下**时末端不得伸进
+// 底盘投影区"的实测数据；它只在"臂已经在低处"时才有意义。
+// 车载物料盘取料是在**底盘上方**作业（实测 lower=65.34mm < ARM_SAFE_DEPTH_CHASSIS_MM），
+// 此时无论伸缩多远都不会撞底盘 —— 拿低处的包络去拦它是不合理的限制。
+// 语义：lower_mm ≤ 本值时视为"在底盘上方作业"，伸缩包络不参与判定（仍受行程软限位约束）。
+// 实测标定期间可临时调大；定案后按下发的真实取料构型填。
+#ifndef ARM_SAFE_ENVELOPE_MIN_DEPTH_MM
+#define ARM_SAFE_ENVELOPE_MIN_DEPTH_MM  72.0f
+#endif
+
 #ifndef ARM_ROT_SOFT_MAX_DEG
 #define ARM_ROT_SOFT_MAX_DEG 230.0f
 #endif
@@ -385,8 +396,13 @@
 // 531.35 counts/mm × 20mm = 10627 counts ⇒ 上限 = 77046 − 10627 = 66419 counts（≈125.02mm）。
 // ⚠ 这与 ARM_TRAVEL_MARGIN_COUNTS(1500) 是两个不同口径：那是"防顶挡块的通用余量"，
 //   这是"缩回端独立的安全行程上限"（缩回端无挡块，所以余量按用户要求单独给足）。
+// ⚠ 2026-10-19 用户现场定案：余量收到 400 counts（≈0.75mm）。
+//   原因：物料盘舵机行程 270° 实测不足以把物料2 转到物料1 的取料位，槽2 只能靠
+//   伸缩多伸 38.6mm 补偿；实测槽2 需要 76094 counts，而全行程 77046 ⇒ 只剩 952 counts。
+//   原 10627(20mm) 余量会把槽2 挡在门外（上限只有 66419），所以必须让出这段行程。
+//   代价：缩回侧安全余量从 20mm 降到 0.75mm，缩回端**没有机械挡块**，全靠本软限位兜住。
 #ifndef ARM_EXTEND_SAFE_MARGIN_COUNTS
-#define ARM_EXTEND_SAFE_MARGIN_COUNTS 10627
+#define ARM_EXTEND_SAFE_MARGIN_COUNTS 400
 #endif
 #ifndef ARM_EXTEND_MAX_PULSES
 #define ARM_EXTEND_MAX_PULSES (ARM_EXTEND_TRAVEL_COUNTS - ARM_EXTEND_SAFE_MARGIN_COUNTS)
@@ -556,16 +572,43 @@
 #define ARM_ONBOARD_CLEARANCE_COUNTS ((int32_t)(ARM_ONBOARD_CLEARANCE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 #define ARM_ONBOARD_TRANSFER_PULSES (ARM_ONBOARD_LIFT_PULSES - ARM_ONBOARD_CLEARANCE_COUNTS)
 
-// 车载三物料呈120°均布：以用户指定槽1=0°为固定抓取位推算另外两槽。
-// 舵机为270°行程；实际旋转方向、端点与线束避让待逐槽实机核验。
+// 物料盘槽位角（2026-10-18 用户现场口径）：**槽1 与槽2 都是 0°**。
+// 槽2 的 120° 是早期"三槽 120° 均布"的推算值，与实机不符：转臂固定 41° 取料时，
+// 物料盘把目标槽转到同一取料位即可 ⇒ 槽1/槽2 的盘角相同，不需要 120° 偏移。
+// 槽3 尚未实测，保留推算值，实机标定后改。
 #ifndef TRAY_SLOT1_DEG
 #define TRAY_SLOT1_DEG 0.0f
 #endif
 #ifndef TRAY_SLOT2_DEG
-#define TRAY_SLOT2_DEG 120.0f
+#define TRAY_SLOT2_DEG 0.0f
 #endif
+// ── 逐槽取料位姿（2026-10-18 现场示教，桥回读真值）──────────────────
+// 运动序列三槽共用（降到安全高度→转臂→伸到→夹爪50°→降到抓取高度→闭爪→提料），
+// 每槽只差两个数：转臂角、伸缩读数。升降抓取高度三槽相同。
+//   槽1：ψ=41°、伸缩 55592(104.62mm)
+//   槽2：ψ=63°、伸缩 76094(143.21mm)
+//   槽3：待实测（暂沿用槽1 值，未标定）
+#ifndef ARM_ROT_TURNTABLE_SLOT1_DEG
+#define ARM_ROT_TURNTABLE_SLOT1_DEG 41.0f
+#endif
+#ifndef ARM_ROT_TURNTABLE_SLOT2_DEG
+#define ARM_ROT_TURNTABLE_SLOT2_DEG 63.0f
+#endif
+#ifndef ARM_ROT_TURNTABLE_SLOT3_DEG
+#define ARM_ROT_TURNTABLE_SLOT3_DEG 41.0f   // 与槽1 相同（用户现场口径）
+#endif
+#ifndef ARM_EXTEND_PICK_SLOT1_PULSES
+#define ARM_EXTEND_PICK_SLOT1_PULSES 55592
+#endif
+#ifndef ARM_EXTEND_PICK_SLOT2_PULSES
+#define ARM_EXTEND_PICK_SLOT2_PULSES 76094
+#endif
+#ifndef ARM_EXTEND_PICK_SLOT3_PULSES
+#define ARM_EXTEND_PICK_SLOT3_PULSES 55592   // 未实测
+#endif
+// 槽3：物料盘转到 170°（用户 2026-10-18 现场口径），转臂/伸缩位姿与槽1 相同。
 #ifndef TRAY_SLOT3_DEG
-#define TRAY_SLOT3_DEG 240.0f
+#define TRAY_SLOT3_DEG 170.0f
 #endif
 #ifndef TRAY_MIN_US
 #define TRAY_MIN_US 500

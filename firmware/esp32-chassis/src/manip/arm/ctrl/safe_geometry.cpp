@@ -95,9 +95,13 @@ bool safe_geometry_check_pose(float lower_mm, float retract_mm, float rotate_cmd
         if (why) *why = ARM_GEO_DEPTH_LIMIT;
         return false;
     }
-    // ① 包络：末端已在底盘投影区内却还想深降 ⇒ 先把升降抬上去。
+    // ① 包络只在"臂已降到可能撞底盘的高度"时才适用：包络表本身是
+    //    "降到底盘高度以下、末端不得伸进底盘投影区"的实测数据。
+    //    臂在底盘上方（lower_mm ≤ ARM_SAFE_ENVELOPE_MIN_DEPTH_MM）作业时，
+    //    伸缩再远也撞不到底盘（车载物料盘取料即此构型），此时不判包络。
+    const bool low_enough = lower_mm > ARM_SAFE_ENVELOPE_MIN_DEPTH_MM;
     const bool over = safe_geometry_lift_over_chassis(rotate_cmd_deg, retract_mm);
-    if (over && lower_mm > ARM_SAFE_DEPTH_CHASSIS_MM) {
+    if (over && low_enough) {
         if (why) *why = ARM_GEO_SWEEP_ENVELOPE;
         return false;
     }

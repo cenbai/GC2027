@@ -103,7 +103,21 @@ static const arm_task_step_t s_tmpl_place[] = {
     ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG),
 };
 
-#define PICK_STEP_TRAY_ANGLE 0   // s_tmpl_pick 中槽位角的步索引
+// 步索引必须与 s_tmpl_pick[] 的下标严格对应（差一位就会改错参数：
+// 2026-10-19 实测槽2 伸缩没生效的根因就是 EXTEND 写成 4，实际是下标 3）。
+//   [0]槽位角 [1]降45mm [2]转臂 [3]伸缩 [4]夹爪50° [5]降抓取高 [6]闭爪 [7]稳定 [8]提料
+#define PICK_STEP_TRAY_ANGLE 0
+#define PICK_STEP_ROTATE     2
+#define PICK_STEP_EXTEND     3
+
+// 逐槽取料参数：三槽运动序列相同，只有转臂角与伸缩读数不同（2026-10-18 现场示教）。
+static void pick_slot_params(uint8_t slot, float *rot_deg, int32_t *ext_pulses) {
+    switch (slot) {
+    case 1:  *rot_deg = ARM_ROT_TURNTABLE_SLOT1_DEG; *ext_pulses = ARM_EXTEND_PICK_SLOT1_PULSES; break;
+    case 2:  *rot_deg = ARM_ROT_TURNTABLE_SLOT2_DEG; *ext_pulses = ARM_EXTEND_PICK_SLOT2_PULSES; break;
+    default: *rot_deg = ARM_ROT_TURNTABLE_SLOT3_DEG; *ext_pulses = ARM_EXTEND_PICK_SLOT3_PULSES; break;
+    }
+}
 #define PLACE_STEP_LIFT      2   // s_tmpl_place 中放料高的步索引
 
 // PICK_ONBOARD：张爪→车载夹取位上方50mm→扫描并对中记录→抬回横移安全高度
@@ -199,6 +213,11 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
         if (slot_deg < 0.0f) return 0;
         memcpy(s_steps, s_tmpl_pick, sizeof s_tmpl_pick);
         s_steps[PICK_STEP_TRAY_ANGLE].angle_deg = slot_deg;
+        float rot_deg = ARM_ROT_TURNTABLE_SLOT1_DEG;
+        int32_t ext_pulses = ARM_EXTEND_PICK_SLOT1_PULSES;
+        pick_slot_params(param, &rot_deg, &ext_pulses);
+        s_steps[PICK_STEP_ROTATE].angle_deg = rot_deg;
+        s_steps[PICK_STEP_EXTEND].mm = (float)ext_pulses / ARM_EXTEND_COUNTS_PER_MM;
         return sizeof s_tmpl_pick / sizeof s_tmpl_pick[0];
     }
 
