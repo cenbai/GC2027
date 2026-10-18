@@ -876,6 +876,16 @@
 #ifndef ARM_RING_OD_MM
 #define ARM_RING_OD_MM             95.0f
 #endif
+// 伸缩读数→真实半径的系统性修正（2026-10-18 三环实测反解）：
+// 直接用 d 换算时三环共线残差 10.7mm、间距 147/144（标称 150）；
+// 按 d_true = 0.905*d + 5.0 修正后残差 3.65mm、间距 146.7/145.0。
+// 只用于"位姿↔平面坐标"换算（链条预测/验收日志），不改变运动控制。
+#ifndef ARM_RING_D_SCALE
+#define ARM_RING_D_SCALE           0.905f
+#endif
+#ifndef ARM_RING_D_OFFSET_MM
+#define ARM_RING_D_OFFSET_MM       5.0f
+#endif
 // 臂长：伸缩读数=0（伸长端）时，相机轴心距升降轴的半径（mm）。
 // arm_traj 实测反解 r0=282.3mm（2026-10-17 三环等距/共线拟合）；相机/夹爪装配变化须重标。
 #ifndef ARM_VIS_R0_MM

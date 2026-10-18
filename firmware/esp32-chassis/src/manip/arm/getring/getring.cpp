@@ -34,6 +34,11 @@ static arm_ring_pose_result_t s_ring3_res, s_ring2_res;   // 验收时显式配�
 static getring_ring_t s_rings[GETRING_RING_SLOTS];
 static uint8_t        s_ring_n;
 
+// 伸缩读数 → 真实平面半径（含系统性比例/零点修正，见 ARM_RING_D_SCALE 注释）。
+static float ring_radius_mm(float d_read_mm) {
+    return ARM_VIS_R0_MM - (ARM_RING_D_SCALE * d_read_mm + ARM_RING_D_OFFSET_MM);
+}
+
 static void ring_table_clear(void) {
     memset(s_rings, 0, sizeof(s_rings));
     s_ring_n = 0;
@@ -380,8 +385,8 @@ static void predict_ring1(void) {
     }
     if (!r3 || !r2) return;
     const float deg2rad = 0.017453292519943295f;
-    const float R3v = ARM_VIS_R0_MM - r3->pose.retract_mm;
-    const float R2v = ARM_VIS_R0_MM - r2->pose.retract_mm;
+    const float R3v = ring_radius_mm(r3->pose.retract_mm);
+    const float R2v = ring_radius_mm(r2->pose.retract_mm);
     const float a3 = r3->pose.rotate_cmd_deg * deg2rad;
     const float a2 = r2->pose.rotate_cmd_deg * deg2rad;
     const float p3x = R3v * cosf(a3), p3y = R3v * sinf(a3);
@@ -390,7 +395,8 @@ static void predict_ring1(void) {
     const float R1 = sqrtf(p1x * p1x + p1y * p1y);
     float psi1 = atan2f(p1y, p1x) / deg2rad;
     if (psi1 < 0.0f) psi1 += 360.0f;
-    const float d1 = ARM_VIS_R0_MM - R1;
+    // 反算预测伸缩读数（把平面半径按同一标定换回读数）
+    const float d1 = (ARM_VIS_R0_MM - R1 - ARM_RING_D_OFFSET_MM) / ARM_RING_D_SCALE;
     const float z1 = r2->pose.lower_mm;      // 三环同一平面：沿用环2 的深度
     Serial.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
                   (double)psi1, (double)d1, (double)R1, (double)z1);
@@ -407,7 +413,7 @@ static void predict_ring1(void) {
 static void log_chain_acceptance(const arm_ring_pose_result_t &r1) {
     const float deg2rad = 0.017453292519943295f;
     const float R0 = ARM_VIS_R0_MM;
-    const float Rp = R0 - s_pred_d_mm, Ra = R0 - r1.pose.retract_mm;
+    const float Rp = ring_radius_mm(s_pred_d_mm), Ra = ring_radius_mm(r1.pose.retract_mm);
     const float ppx = Rp * cosf(s_pred_psi_deg * deg2rad);
     const float ppy = Rp * sinf(s_pred_psi_deg * deg2rad);
     const float apx = Ra * cosf(r1.pose.rotate_cmd_deg * deg2rad);
@@ -417,8 +423,8 @@ static void log_chain_acceptance(const arm_ring_pose_result_t &r1) {
                   (double)(r1.pose.retract_mm - s_pred_d_mm),
                   (double)sqrtf((apx-ppx)*(apx-ppx) + (apy-ppy)*(apy-ppy)));
     // 显式用"环3/环2/环1"各自的对中结果配对（视觉环号会误读，不能拿环号查表）。
-    const float R3v = R0 - s_ring3_res.pose.retract_mm;
-    const float R2v = R0 - s_ring2_res.pose.retract_mm;
+    const float R3v = ring_radius_mm(s_ring3_res.pose.retract_mm);
+    const float R2v = ring_radius_mm(s_ring2_res.pose.retract_mm);
     const float a3 = s_ring3_res.pose.rotate_cmd_deg * deg2rad;
     const float a2 = s_ring2_res.pose.rotate_cmd_deg * deg2rad;
     const float a1 = r1.pose.rotate_cmd_deg * deg2rad;
