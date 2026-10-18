@@ -74,6 +74,16 @@ float device_tray_slot_deg(uint8_t slot);    // 槽位角（越界 -1）
 bool device_servo_set_deg(uint8_t servo_id, float deg);
 bool device_servo_busy(uint8_t servo_id);   // 无位置反馈：按命令+斜坡估算
 
+// ── 台架实测：软限位全旁路（RAM 开关；复位恢复默认=安全）───────────────
+// 用途：人工把机构开到机械极限做实测（标定 / 量机 / 重做几何地图）。
+// on=1 旁路：① 升降/伸缩行程软限位（预检 + 启动 + 每拍兜底 + 逼近余量）
+//            ② 转臂软件上限 ARM_ROT_SOFT_MAX_DEG
+//            ③ "转臂角不足不得深下降"时序护栏
+//            ④ 几何安全地图（实测包络表 + 深度分档 72/170）
+// on=0 全部恢复（默认）。不旁路真实故障前置：未校准/维护态/离线/故障/停止未确认。
+bool device_set_soft_limit_bypass(bool on);
+bool device_soft_limit_bypassed(void);
+
 // 停两轴（停止帧 + 补发至 ACK）；不越界去停底盘或其他子系统。
 bool device_stop_all(void);
 

@@ -97,6 +97,9 @@ bool arm_servo_set_deg(uint8_t id, float deg);
 bool arm_move_mm(uint8_t dir, uint16_t mm);
 // 维护态失能/恢复（人工摆位；失能期间位置与零点全部不可信）
 bool arm_set_released(bool released);
+// 台架实测：软限位全旁路（行程/转臂上限/时序护栏/几何地图）。RAM 开关，复位恢复默认。
+bool arm_set_soft_limit_bypass(bool on);
+bool arm_soft_limit_bypassed(void);
 // 车载物料盘槽位（1..3）
 bool arm_tray_select(uint8_t slot);
 
@@ -108,6 +111,11 @@ float   arm_axis_mm(uint8_t axis);
 bool    arm_axis_present(uint8_t axis);
 bool    arm_axis_busy(uint8_t axis);
 bool    arm_axis_failed(uint8_t axis);
+
+// 转臂舵机只读（0x27 轴 2）：该路无位置反馈，返回**最后命令角**（度）；
+// 从未命令过返回 -1。busy 是舵机驱动的斜坡估算，不代表机械已到位。
+float   arm_rotate_command_deg(void);
+bool    arm_rotate_busy(void);
 
 #ifdef __cplusplus
 }

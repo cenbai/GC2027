@@ -19,6 +19,21 @@
 #include "devices/servo/servo.h"         // 四路舵机驱动
 #include "mecanum.h"                     // 维护态恢复：重新使能四轮（广播失能会一起关掉）
 
+// ── 台架实测：软限位全旁路（RAM 开关；复位即恢复默认=安全）────────────
+// 用途：人工把机构开到机械极限做实测。只解除"软件限位"类判据；
+// 未校准/维护态/离线/故障/停止未确认等真实故障前置不受影响。
+static bool s_limit_bypass = false;
+
+bool device_set_soft_limit_bypass(bool on) {
+    s_limit_bypass = on;
+    Serial.printf("[A!] 软限位旁路(台架实测)=%s（RAM 开关，复位恢复默认；"
+                  "行程/转臂上限/时序护栏/几何地图 %s）\n",
+                  on ? "ON" : "OFF", on ? "全部旁路" : "全部恢复");
+    return true;
+}
+
+bool device_soft_limit_bypassed(void) { return s_limit_bypass; }
+
 // ── 下发预检：器件安全 + 几何地图（台并成一次判完）────────────────────
 // 语义与理由见 device.h 声明处注释。本段只判不发，与下面真正的下发路径共用同一批
 // 器件快照与软限位常量，因此"预检说能发"与"下发不拒绝"不会互相矛盾。
@@ -44,8 +59,10 @@ bool device_check_lower(float lower_mm, arm_safe_error_t *e) {
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
     // 上界由"软限位计数 ÷ 标定比"换算，避免公共层出现 counts；NaN 一并挡掉。
-    if (!isfinite(lower_mm) || lower_mm < 0.0f ||
-        lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM) {
+    // 范围判据属"软限位"，台架实测可旁路（device_set_soft_limit_bypass）。
+    if (!isfinite(lower_mm) ||
+        (!s_limit_bypass && (lower_mm < 0.0f ||
+                             lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM))) {
         if (e) *e = ARM_SAFE_LOWER_RANGE;
         return false;
     }
@@ -56,8 +73,9 @@ bool device_check_retract(float retract_mm, arm_safe_error_t *e) {
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
-    if (!isfinite(retract_mm) || retract_mm < 0.0f ||
-        retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM) {
+    if (!isfinite(retract_mm) ||
+        (!s_limit_bypass && (retract_mm < 0.0f ||
+                             retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM))) {
         if (e) *e = ARM_SAFE_RETRACT_RANGE;
         return false;
     }
@@ -69,8 +87,9 @@ bool device_check_rotate(float rotate_cmd_deg, arm_safe_error_t *e) {
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
     // 上端用"软件上限"而不是映射量程：量程是 deg_to_duty 的脉宽标度，改它等于改标度。
-    if (!isfinite(rotate_cmd_deg) || rotate_cmd_deg < ARM_ROT_MIN_DEG ||
-        rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG) {
+    if (!isfinite(rotate_cmd_deg) ||
+        (!s_limit_bypass && (rotate_cmd_deg < ARM_ROT_MIN_DEG ||
+                             rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG))) {
         if (e) *e = ARM_SAFE_ROTATE_RANGE;
         return false;
     }
@@ -84,24 +103,27 @@ bool device_check_pose(const arm_pose_t *pose, arm_safe_error_t *e) {
     if (!device_check_retract(pose->retract_mm, e)) return false;
     if (!device_check_rotate(pose->rotate_cmd_deg, e)) return false;
 
-    arm_state_t st = {};
-    device_get_state(&st);
-    // ② 组合时序：转臂没到安全角之前不能深下降（"目标合法"不代表"路径安全"）。
-    //    转臂仍在走、命令角无效、或当前命令角未越过护栏角，都算"未就位"。
-    if (pose->lower_mm > ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM &&
-        (pose->rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG || st.rotate_busy ||
-         !st.rotate_command_valid ||
-         st.commanded_pose.rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG)) {
-        if (e) *e = ARM_SAFE_MECHANICAL_GUARD;
-        return false;
-    }
-    // ③ 几何安全地图（safe，纯几何）：包络 Rm(ψ) + 深度分档（105 / 144.81）。
-    arm_geo_result_t why = ARM_GEO_OK;
-    if (!safe_geometry_check_pose(pose->lower_mm, pose->retract_mm, pose->rotate_cmd_deg,
-                                  &why)) {
-        if (e) *e = (why == ARM_GEO_SWEEP_ENVELOPE) ? ARM_SAFE_SWEEP_ENVELOPE
-                                                    : ARM_SAFE_DEPTH_LIMIT;
-        return false;
+    // ②/③ 属"软件限位"（时序护栏 + 几何地图），台架实测可整段旁路。
+    if (!s_limit_bypass) {
+        arm_state_t st = {};
+        device_get_state(&st);
+        // ② 组合时序：转臂没到安全角之前不能深下降（"目标合法"不代表"路径安全"）。
+        //    转臂仍在走、命令角无效、或当前命令角未越过护栏角，都算"未就位"。
+        if (pose->lower_mm > ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM &&
+            (pose->rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG || st.rotate_busy ||
+             !st.rotate_command_valid ||
+             st.commanded_pose.rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG)) {
+            if (e) *e = ARM_SAFE_MECHANICAL_GUARD;
+            return false;
+        }
+        // ③ 几何安全地图（safe，纯几何）：实测包络表 + 深度分档（72 / 170）。
+        arm_geo_result_t why = ARM_GEO_OK;
+        if (!safe_geometry_check_pose(pose->lower_mm, pose->retract_mm,
+                                      pose->rotate_cmd_deg, &why)) {
+            if (e) *e = (why == ARM_GEO_SWEEP_ENVELOPE) ? ARM_SAFE_SWEEP_ENVELOPE
+                                                        : ARM_SAFE_DEPTH_LIMIT;
+            return false;
+        }
     }
     return true;
 }

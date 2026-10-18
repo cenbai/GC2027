@@ -81,7 +81,7 @@ typedef enum {
     ARM_SAFE_STOP_PENDING,     // 停止帧未 ACK
     ARM_SAFE_MECHANICAL_GUARD, // 组合位姿会在转臂未就位时深下降
     ARM_SAFE_SWEEP_ENVELOPE,   // 位姿越出"转臂角↔安全伸缩"实测包络
-    ARM_SAFE_DEPTH_LIMIT,      // 下降深度超过该角段/该构型的实测上限（底盘105 / 扫描144.81）
+    ARM_SAFE_DEPTH_LIMIT,      // 下降深度超过该构型实测上限（底盘投影内 72 / 底盘外 170）
     ARM_SAFE_BUSY,             // 状态不可判（未取到快照）
 } arm_safe_error_t;
 

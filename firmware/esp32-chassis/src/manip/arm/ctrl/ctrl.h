@@ -132,6 +132,9 @@ bool    ctrl_axis_failed(uint8_t axis);
 bool ctrl_calibrate(arm_calib_result_t *out);
 bool ctrl_set_released(bool released);
 bool ctrl_is_released(void);
+// 台架实测：软限位全旁路（RAM 开关，复位恢复默认；语义见 device.h）。
+bool ctrl_set_soft_limit_bypass(bool on);
+bool ctrl_soft_limit_bypassed(void);
 bool ctrl_is_calibrated(void);
 bool ctrl_is_present(void);      // 两轴都在线
 bool ctrl_is_busy(void);         // 任一轴未停（含停止未 ACK）

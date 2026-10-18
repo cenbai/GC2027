@@ -1,10 +1,9 @@
-// ── safe_geometry 实现：纯几何地图判定（ctrl 私有），不接触任何器件状态 ──
-// 语义（下降深度 / 收回读数 / 转臂命令角）见 safe_geometry.h 顶部声明，读比较式前先读那段。
+// ── safe_geometry 实现：实测扫掠包络表 + 两档深度上限（纯几何，不碰器件状态）──
+// 语义（下降深度 / 收回读数 / 转臂命令角）见 safe_geometry.h 顶部声明。
 //
-// 三个常量都来自实测，定义在 config/manip.h：
-//   ARM_SAFE_EDGE_*    ：转臂角↔安全伸缩包络（两实测点 + 直边极坐标解）
-//   ARM_SAFE_DEPTH_CHASSIS_MM      ：底盘投影区内的最深下降（105mm）
-//   ARM_SAFE_DEPTH_SCAN_WINDOW_MM  ：[140,230] 且 r<=Rm 时的最深下降（144.81mm）
+// 数据来源：2026-10-18 实机逐点实测（用户现场给定；每个点都是"末端刚好在底盘
+//   投影区外、再往里就进底盘"的转臂角 + 伸缩收回读数）。深度上限两档同样是实测：
+//   底盘投影区内 72mm、底盘投影区外 170mm（宏在 config/manip.h 的 ARM_SAFE_* 段）。
 
 #include "manip/arm/ctrl/safe_geometry.h"
 
@@ -12,70 +11,92 @@
 
 #include "chassis_config.h"
 
-static bool in_sweep_window(float deg) {
-    return isfinite(deg) &&
-           deg >= ARM_SAFE_EDGE_PSI_LO_DEG && deg <= ARM_SAFE_EDGE_PSI_HI_DEG;
-}
+// ── 实测扫掠包络表：转臂命令角 ψ(°) → 允许的最大收回读数(mm) ────────────
+// 收回读数超过该值 ⇒ 末端进入底盘投影区。相邻实测点之间线性插值。
+static const struct {
+    float psi_deg;
+    float retract_mm;
+} k_envelope[] = {
+    {115.0f,  36.09f},
+    {125.0f,  42.99f},
+    {130.0f,  60.37f},
+    {140.0f,  82.15f},
+    {150.0f,  99.77f},
+    {160.0f, 116.68f},
+    {170.0f, 121.39f},
+    {180.0f, 126.09f},
+    {190.0f, 120.54f},
+    {200.0f, 114.96f},
+    {210.0f, 102.34f},
+    {220.0f,  74.63f},
+    {230.0f,  49.43f},
+};
+static const int k_envelope_count = (int)(sizeof k_envelope / sizeof k_envelope[0]);
 
-float safe_geometry_edge_radius_mm(float deg) {
-    if (!in_sweep_window(deg)) return 0.0f;   // 区间外：直线模型不成立
-    const float c = cosf((deg - ARM_SAFE_EDGE_PSI0_DEG) * 0.017453292519943295f);
-    if (!(c > 0.05f)) return 0.0f;            // 贴近法向侧：模型退化
-    return ARM_SAFE_EDGE_PERP_MM / c;
-}
-
-float safe_geometry_edge_radius_over_range(float lo, float hi) {
-    if (!isfinite(lo) || !isfinite(hi) || !(hi >= lo)) return 0.0f;
-    // 与 [140,230] 无交集 ⇒ 本模型不适用
-    if (hi < ARM_SAFE_EDGE_PSI_LO_DEG || lo > ARM_SAFE_EDGE_PSI_HI_DEG) return 0.0f;
-    const float a = lo < ARM_SAFE_EDGE_PSI_LO_DEG ? ARM_SAFE_EDGE_PSI_LO_DEG : lo;
-    const float b = hi > ARM_SAFE_EDGE_PSI_HI_DEG ? ARM_SAFE_EDGE_PSI_HI_DEG : hi;
-    // Rm 在 ψ=185° 取最小 ⇒ 区间覆盖 185° 就用它，否则取离它较近的端点。
-    const float worst =
-        (a <= ARM_SAFE_EDGE_PSI0_DEG && ARM_SAFE_EDGE_PSI0_DEG <= b)
-            ? ARM_SAFE_EDGE_PSI0_DEG
-            : (fabsf(ARM_SAFE_EDGE_PSI0_DEG - a) < fabsf(b - ARM_SAFE_EDGE_PSI0_DEG) ? a : b);
-    return safe_geometry_edge_radius_mm(worst);
-}
-
-bool safe_geometry_lift_over_chassis(float deg, float retract_mm) {
-    if (!isfinite(deg)) return true;                 // 角不可判 ⇒ 保守当作在底盘上方
-    // θ<90：夹爪在底盘正上方，无条件（这条一直由既有 100° 护栏保守实现）。
-    if (deg < ARM_LIFT_PSI_GUARD_DEG) return true;
-    // [140,230]：由 Rm 判 —— r>Rm 即末端缩回进投影区。
-    if (in_sweep_window(deg)) {
-        const float rm = safe_geometry_edge_radius_mm(deg);
-        return rm > 0.0f && isfinite(retract_mm) && retract_mm > rm;
+float safe_geometry_envelope_mm(float deg) {
+    const float first = k_envelope[0].psi_deg;
+    const float last = k_envelope[k_envelope_count - 1].psi_deg;
+    if (!isfinite(deg) || deg < first || deg > last) return 0.0f;   // 未测角段
+    for (int i = 1; i < k_envelope_count; ++i) {
+        if (deg <= k_envelope[i].psi_deg) {
+            const float p0 = k_envelope[i - 1].psi_deg;
+            const float p1 = k_envelope[i].psi_deg;
+            const float r0 = k_envelope[i - 1].retract_mm;
+            const float r1 = k_envelope[i].retract_mm;
+            const float t = (p1 > p0) ? (deg - p0) / (p1 - p0) : 0.0f;
+            return r0 + (r1 - r0) * t;
+        }
     }
-    // 90<θ<140 与 θ>230：用靠内一侧（140°/230°）的临界 Rm 外推。
-    const float rm = (deg < ARM_SAFE_EDGE_PSI_LO_DEG)
-                         ? safe_geometry_edge_radius_mm(ARM_SAFE_EDGE_PSI_LO_DEG)
-                         : safe_geometry_edge_radius_mm(ARM_SAFE_EDGE_PSI_HI_DEG);
-    return rm > 0.0f && isfinite(retract_mm) && retract_mm > rm;
+    return k_envelope[k_envelope_count - 1].retract_mm;
 }
 
-float safe_geometry_depth_cap_mm(float deg, float retract_mm) {
-    // 两个上限都是"允许下降的最大深度"（数值越大允许越深）：
-    //   底盘投影区内 ⇒ 105mm；[140,230] 且 r<=Rm ⇒ 144.81mm。
-    return safe_geometry_lift_over_chassis(deg, retract_mm)
-               ? ARM_SAFE_DEPTH_CHASSIS_MM
-               : ARM_SAFE_DEPTH_SCAN_WINDOW_MM;
+float safe_geometry_envelope_over_range(float lo, float hi) {
+    if (!isfinite(lo) || !isfinite(hi) || !(hi >= lo)) return 0.0f;
+    const float first = k_envelope[0].psi_deg;
+    const float last = k_envelope[k_envelope_count - 1].psi_deg;
+    if (hi < first || lo > last) return 0.0f;   // 与实测区间无交集
+    const float a = lo < first ? first : lo;
+    const float b = hi > last ? last : hi;
+    // 分段线性 ⇒ 区间最小值只可能落在两端点或区间内部的实测折点上。
+    float worst = safe_geometry_envelope_mm(a);
+    const float at_b = safe_geometry_envelope_mm(b);
+    if (at_b < worst) worst = at_b;
+    for (int i = 0, n = k_envelope_count; i < n; ++i) {
+        const float p = k_envelope[i].psi_deg;
+        if (p > a && p < b && k_envelope[i].retract_mm < worst) {
+            worst = k_envelope[i].retract_mm;
+        }
+    }
+    return worst;
+}
+
+bool safe_geometry_lift_over_chassis(float rotate_cmd_deg, float retract_mm) {
+    if (!isfinite(rotate_cmd_deg) || !isfinite(retract_mm)) return true;   // 判不了 ⇒ 保守当作在内
+    const float envelope = safe_geometry_envelope_mm(rotate_cmd_deg);
+    if (envelope <= 0.0f) return true;    // 未测角段：没有包络 ⇒ 不放开深降
+    return retract_mm > envelope;         // 收回超过包络 ⇒ 末端在底盘投影区内
+}
+
+float safe_geometry_depth_cap_mm(float rotate_cmd_deg, float retract_mm) {
+    return safe_geometry_lift_over_chassis(rotate_cmd_deg, retract_mm)
+               ? ARM_SAFE_DEPTH_CHASSIS_MM     // 72mm
+               : ARM_SAFE_DEPTH_OUTSIDE_MM;    // 170mm
 }
 
 bool safe_geometry_check_pose(float lower_mm, float retract_mm, float rotate_cmd_deg,
-                         arm_geo_result_t *why) {
+                              arm_geo_result_t *why) {
     if (!isfinite(lower_mm) || !isfinite(retract_mm) || !isfinite(rotate_cmd_deg)) {
         if (why) *why = ARM_GEO_DEPTH_LIMIT;
         return false;
     }
-    // ① 包络：末端已在底盘投影区内却还想深下降 ⇒ 该先把升降抬上去。
+    // ① 包络：末端已在底盘投影区内却还想深降 ⇒ 先把升降抬上去。
     const bool over = safe_geometry_lift_over_chassis(rotate_cmd_deg, retract_mm);
     if (over && lower_mm > ARM_SAFE_DEPTH_CHASSIS_MM) {
         if (why) *why = ARM_GEO_SWEEP_ENVELOPE;
         return false;
     }
-    // ② 深度上限：按是否在底盘投影区分档。
-    const float cap = safe_geometry_depth_cap_mm(rotate_cmd_deg, retract_mm);
+    // ② 深度上限：按是否在底盘投影区分档（72 / 170）。
+    const float cap = over ? ARM_SAFE_DEPTH_CHASSIS_MM : ARM_SAFE_DEPTH_OUTSIDE_MM;
     if (lower_mm > cap) {
         if (why) *why = ARM_GEO_DEPTH_LIMIT;
         return false;

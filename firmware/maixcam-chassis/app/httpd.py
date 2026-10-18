@@ -631,6 +631,23 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝（旧固件不支持 0x37？）")
                 return
 
+            if self.path.startswith("/arm_limits"):
+                # 0x2B ARM_LIMITS：台架实测软限位全旁路（RAM，ESP32 复位恢复默认）。
+                # 用途：人工把机构开到机械极限做实测；恢复只需 {"bypass":0} 或让 ESP32 复位。
+                try:
+                    bypass = int(body.get("bypass", 1))
+                    payload = protocol.pack_arm_limits(bypass)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"bypass":0|1}（1=解除软限位 0=恢复）：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_LIMITS(%d)" % bypass, payload)
+                self._reply_cmd("arm_limits", written, acked, status, {"bypass": bypass},
+                                "ESP32 拒绝（旧固件不支持 0x2B？）")
+                return
+
             if self.path.startswith("/arm_pos"):
                 # 0x27 ARM_POS：只读遥测（标定必需——0x36 位置应答在事件层被静默）。
                 # 查询后应答帧 0x28 由 reader 收录进 snapshot["arm_pos"]。

@@ -301,6 +301,18 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x2B ARM_LIMITS [state] —— 台架实测：软限位全旁路开关（RAM，复位恢复默认）
+    //   state=1 旁路：升降/伸缩行程软限位、转臂软件上限、"转臂角不足不得深下降"
+    //     时序护栏、几何安全地图（实测包络表 + 深度分档 72/170）；
+    //   state=0 全部恢复（默认）。不旁路真实故障前置（未校准/维护态/离线/故障/
+    //   停止未确认），也不改电机侧保护（堵转/失联/停止补发）。
+    //   payload = FE 2B state = 3 字节。
+    case 0x2B:
+        if (len == 3) {
+            link_ack(arm_set_soft_limit_bypass(d[2] != 0) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
     // 0x26 ARM_MOVE_MM [dir][mm_u16] —— 臂唯一运动入口：上升/降低/伸长/收回 N mm
     //   payload = FE 26 dir(1) mm(2) = 5 字节；dir 0=上升 1=降低 2=伸长 3=收回
     //   底层（arm_move_mm）自己完成 mm→编码器计数（标定比）、相对位置模式、软限位
@@ -335,18 +347,34 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // 15 字节定长帧；帧长不符会被当垃圾日志丢掉）：
         //   0xAA 0x0D 0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
         //   flags bit0=在线 bit1=运动中 bit2=故障 bit3=已校准
-        if (len == 3 && d[2] < ARM_AXIS_COUNT) {
+        // 轴号：0=升降 1=伸缩（编码器回读）；2=转臂舵机 —— 该路无位置反馈，
+        //   回**最后命令角**：pos_mm_x100 字段承载 命令角×100（0.01°），
+        //   pos_counts 恒 0，bit0=命令角有效（从未命令过则 0 且值为 0）。
+        if (len == 3 && d[2] <= 2) {
             const uint8_t ax = d[2];
-            const int32_t pos = arm_axis_counts(ax);
-            const float mm = arm_axis_mm(ax);
-            const int32_t mm100 = (int32_t)(mm * 100.0f + (mm >= 0.0f ? 0.5f : -0.5f));
+            int32_t pos = 0;
+            int32_t mm100 = 0;
+            uint8_t flags = 0;
+            if (ax < ARM_AXIS_COUNT) {
+                pos = arm_axis_counts(ax);
+                const float mm = arm_axis_mm(ax);
+                mm100 = (int32_t)(mm * 100.0f + (mm >= 0.0f ? 0.5f : -0.5f));
+                flags = (uint8_t)((arm_axis_present(ax) ? 1 : 0) |
+                                  (arm_axis_busy(ax) ? 2 : 0) |
+                                  (arm_axis_failed(ax) ? 4 : 0) |
+                                  (arm_is_calibrated() ? 8 : 0));
+            } else {
+                const float deg = arm_rotate_command_deg();
+                const bool valid_cmd = deg >= 0.0f;
+                mm100 = valid_cmd ? (int32_t)(deg * 100.0f + 0.5f) : 0;
+                flags = (uint8_t)((valid_cmd ? 1 : 0) |
+                                  (arm_rotate_busy() ? 2 : 0) |
+                                  (arm_is_calibrated() ? 8 : 0));
+            }
             uint8_t out[13];
             out[0] = 0xFE; out[1] = 0x28;
-            out[2] = d[2];
-            out[3] = (uint8_t)((arm_axis_present(ax) ? 1 : 0) |
-                               (arm_axis_busy(ax) ? 2 : 0) |
-                               (arm_axis_failed(ax) ? 4 : 0) |
-                               (arm_is_calibrated() ? 8 : 0));
+            out[2] = ax;
+            out[3] = flags;
             out[4] = (uint8_t)(mm100 >> 24); out[5] = (uint8_t)(mm100 >> 16);
             out[6] = (uint8_t)(mm100 >> 8);  out[7] = (uint8_t)mm100;
             out[8] = (uint8_t)(pos >> 24); out[9] = (uint8_t)(pos >> 16);

@@ -186,6 +186,9 @@ bool arm_move_mm(uint8_t dir, uint16_t mm) {
 }
 
 bool arm_set_released(bool released) { return ctrl_set_released(released); }
+// 台架实测：软限位全旁路（RAM 开关；复位恢复默认）。
+bool arm_set_soft_limit_bypass(bool on) { return ctrl_set_soft_limit_bypass(on); }
+bool arm_soft_limit_bypassed(void)      { return ctrl_soft_limit_bypassed(); }
 bool arm_tray_select(uint8_t slot) { return effector_tray_select(slot); }
 
 // ── 只读回读 ────────────────────────────────────────────────────
@@ -194,3 +197,7 @@ float   arm_axis_mm(uint8_t axis)      { return ctrl_axis_mm(axis); }
 bool    arm_axis_present(uint8_t axis) { return ctrl_axis_present(axis); }
 bool    arm_axis_busy(uint8_t axis)    { return ctrl_axis_busy(axis); }
 bool    arm_axis_failed(uint8_t axis)  { return ctrl_axis_failed(axis); }
+
+// 转臂：命令角语义（该路无位置反馈），供 0x27 轴 2 回读；从未命令过返回 -1。
+float arm_rotate_command_deg(void) { return ctrl_rotate_command_deg(); }
+bool  arm_rotate_busy(void)        { return ctrl_rotate_busy(); }

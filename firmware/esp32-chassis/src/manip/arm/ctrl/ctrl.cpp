@@ -47,15 +47,15 @@ bool ctrl_geometry_ok(float lower_mm, float retract_mm, float rotate_cmd_deg,
     if (reason) {
         *reason = (why == ARM_GEO_SWEEP_ENVELOPE)
                       ? "收回读数超出该转臂角的安全包络（末端进入底盘投影区）"
-                      : "下降深度超过该构型上限（底盘投影区 105mm / 扫描窗口 144.81mm）";
+                      : "下降深度超过该构型上限（底盘投影内 72mm / 底盘外 170mm）";
     }
     return false;
 }
 
 bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
                             float psi_lo, float psi_hi, const char **reason) {
-    // ① 固定半径扫掠：先按区间最紧点判包络（r <= Rm）。
-    const float rm = safe_geometry_edge_radius_over_range(psi_lo, psi_hi);
+    // ① 固定半径扫掠：先按区间最紧点判包络（r <= 该区间最小实测包络）。
+    const float rm = safe_geometry_envelope_over_range(psi_lo, psi_hi);
     if (rm > 0.0f && retract_mm > rm) {
         if (reason) *reason = "扫描半径超出该区间最紧安全包络";
         return false;
@@ -259,6 +259,9 @@ bool    ctrl_axis_failed(uint8_t axis)  { return device_axis_failed(axis); }
 bool ctrl_calibrate(arm_calib_result_t *out) { return device_calibrate(out); }
 bool ctrl_set_released(bool released)        { return device_set_released(released); }
 bool ctrl_is_released(void)                  { return device_is_released(); }
+// 台架实测：软限位全旁路（透传 device；RAM 开关，复位恢复默认）。
+bool ctrl_set_soft_limit_bypass(bool on)     { return device_set_soft_limit_bypass(on); }
+bool ctrl_soft_limit_bypassed(void)          { return device_soft_limit_bypassed(); }
 bool ctrl_is_calibrated(void)                { return device_is_calibrated(); }
 bool ctrl_is_present(void)                   { return device_is_present(); }
 bool ctrl_is_busy(void)                      { return device_is_busy(); }

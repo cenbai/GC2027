@@ -143,14 +143,17 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
         return false;
     }
     // 越限【拒绝】不钳位：钳位会让轴真的走到边界（见 docs/机械臂模块设计.md §9.4）
-    if (target < st->min_counts || target > st->max_counts) {
+    // 台架实测（device_set_soft_limit_bypass）整段旁路：允许开到机械极限。
+    if (!device_soft_limit_bypassed() &&
+        (target < st->min_counts || target > st->max_counts)) {
         Serial.printf("[A!] %s 目标 %ld counts 越软限位[%ld,%ld]，拒绝\n",
                       st->name, (long)target, (long)st->min_counts, (long)st->max_counts);
         return false;
     }
     // 转臂角不足时的大行程下降：夹爪在底盘正上方，必须先转臂再下降（用户 2026-10-11）。
     // 放在这里而不是调用方：这是机械几何约束，任何入口都绕不过去。
-    if (axis == ARM_AXIS_LIFT && target > ARM_LIFT_PSI_GUARD_COUNTS) {
+    if (!device_soft_limit_bypassed() &&
+        axis == ARM_AXIS_LIFT && target > ARM_LIFT_PSI_GUARD_COUNTS) {
         const float psi = servo_get_deg(SERVO_ARM_ROTATE);
         if (!isfinite(psi) || psi < ARM_LIFT_PSI_GUARD_DEG) {
             Serial.printf("[A!] %s 下降拒绝：转臂当前 %.1f°<%.0f°，夹爪在底盘上方，"
@@ -303,8 +306,10 @@ void device_servo_tick(void) {
             continue;
         }
         // 公共兜底 ②：软限位每拍判（带允许越界带，见 config/manip.h）
-        if (st->pos < st->min_counts - ARM_SERVO_LIMIT_SLACK_C2 ||
-            st->pos > st->max_counts + ARM_SERVO_LIMIT_SLACK_C2) {
+        // 台架实测可旁路（否则永远到不了机械极限）。
+        if (!device_soft_limit_bypassed() &&
+            (st->pos < st->min_counts - ARM_SERVO_LIMIT_SLACK_C2 ||
+             st->pos > st->max_counts + ARM_SERVO_LIMIT_SLACK_C2)) {
             servo_finish(i, true, "越软限位");
             continue;
         }
@@ -337,8 +342,8 @@ void device_servo_tick(void) {
                 device_servo_send(st, 0);
                 continue;
             }
-            // 逼近软限位：强制 0（调用方给的方向可能还在往外）
-            if (sv->cmd_rpm != 0) {
+            // 逼近软限位：强制 0（调用方给的方向可能还在往外）；台架实测可旁路
+            if (!device_soft_limit_bypassed() && sv->cmd_rpm != 0) {
                 const bool outward = (sv->cmd_rpm > 0)
                     ? (st->pos >= st->max_counts - ARM_SERVO_VEL_MARGIN_C2)
                     : (st->pos <= st->min_counts + ARM_SERVO_VEL_MARGIN_C2);

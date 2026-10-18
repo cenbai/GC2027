@@ -47,6 +47,7 @@ CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
 CMD_SERVO_SET = 0x21
 CMD_SERVO_US = 0x2A    # 脉宽直控（舵机量程标定；绕过脉宽↔角度映射）
+CMD_ARM_LIMITS = 0x2B  # 台架实测：软限位全旁路 [state] 1=旁路 0=恢复（RAM，复位恢复）
 CMD_ARM_CALIBRATE = 0x25  # 唯一校准入口：升降回零→转臂舵机0→伸缩回零→双轴编码器归零
 CMD_ARM_MOVE_MM = 0x26    # 臂唯一运动入口：上升/降低/伸长/收回 N mm（底层换算+软限位）
 CMD_ARM_POS = 0x27        # 只读回读：位移 mm×100 + 编码器计数 + 状态位
@@ -187,6 +188,16 @@ def pack_arm_pos(axis):
         raise ValueError("axis 超出 1 字节（0~255）")
     return struct.pack(">BBB", STREAM, CMD_ARM_POS, axis)
 
+
+
+def pack_arm_limits(state):
+    # 0x2B ARM_LIMITS：台架实测软限位全旁路开关（RAM 标志，ESP32 复位即恢复默认）。
+    # state=1 旁路 升降/伸缩行程软限位 + 转臂软件上限 + 时序护栏 + 几何安全地图；
+    # state=0 全部恢复。真实故障前置（未校准/维护态/离线/故障/停止未确认）不旁路。
+    state = int(state)
+    if state not in (0, 1):
+        raise ValueError("state 只能是 0 或 1")
+    return struct.pack(">BBB", STREAM, CMD_ARM_LIMITS, state)
 
 
 def pack_arm_cam_ctl(sub, arg):
