@@ -413,8 +413,21 @@
 #ifndef ARM_LIFT_STOW_PULSES
 #define ARM_LIFT_STOW_PULSES 15000      // 收拢待机位：零点下方留余量（实测此值电流 1692→85mA）
 #endif
-#ifndef ARM_LIFT_PREPICK_PULSES
-#define ARM_LIFT_PREPICK_PULSES -100000 // 取料预降（环/料上方）
+// ── 车载物料抓取位姿（2026-10-18 用户现场示教，桥回读取真值）───────────
+//   转臂 ψ=41°、升降 108254 counts（桥显示 65.34mm）、伸缩 55592 counts（104.62mm）。
+// 取值一律用**计数真值**（mm 只是桥的显示口径）。
+//
+// 抓取序列的四个高度（用户 2026-10-18 定的完整稳健序列）：
+//   ① 转臂前的安全高度 45mm：夹爪正好在物料上方、转臂扫过时打不到物料；
+//   ② 抓取高度 65.34mm；
+//   ③ 提起后停 9.05mm（= ARM_LIFT_STOW_PULSES 15000 counts）：撞壁不会打倒其他物料。
+// ⚠ 不取 lower_mm=0：零点＝顶死上端定位块，实测持续堵转 1692~1860mA（见根 AGENTS.md）。
+#ifndef ARM_LIFT_TURNTABLE_SAFE_MM
+#define ARM_LIFT_TURNTABLE_SAFE_MM  45.0f
+#endif
+#define ARM_LIFT_TURNTABLE_SAFE_PULSES ((int32_t)(ARM_LIFT_TURNTABLE_SAFE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+#ifndef ARM_LIFT_PICK_PULSES
+#define ARM_LIFT_PICK_PULSES        108254   // 抓取高度（示教真值）
 #endif
 // 未码垛的场地物料操作高度：2026-10-10放料示教，用户确认原料区/加工区抓取释放通用。
 // 原始升降回读239924 counts，桥显示144.81mm；以计数作为唯一执行真值。
@@ -433,12 +446,15 @@
 
 #define ARM_LIFT_GROUND_CONTACT_COUNTS 239924
 #endif
-#ifndef ARM_LIFT_PICK_PULSES
-#define ARM_LIFT_PICK_PULSES ARM_LIFT_GROUND_CONTACT_COUNTS // 未码垛抓取高度
+
+// 提料后的收拢高度（用户 2026-10-18 现场定案）：
+//   9.05mm(15000 counts) 会**打到物块**，2mm 是极限。
+//   取 2mm = 3314 counts：既在"撞壁不碰其它物料"的安全高度，也不压上端定位块。
+//   ⚠ 不能用 lower_mm=0：零点＝顶死定位块，实测持续堵转 1692~1860mA。
+#ifndef ARM_LIFT_CARRY_MM
+#define ARM_LIFT_CARRY_MM           2.0f
 #endif
-#ifndef ARM_LIFT_CARRY_PULSES
-#define ARM_LIFT_CARRY_PULSES -60000    // 持料运输高度
-#endif
+#define ARM_LIFT_CARRY_PULSES       ((int32_t)(ARM_LIFT_CARRY_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 #ifndef ARM_LIFT_RING_BASE_PULSES
 #define ARM_LIFT_RING_BASE_PULSES ARM_LIFT_GROUND_CONTACT_COUNTS // 未码垛释放高度，与抓取同源
 #endif
@@ -453,7 +469,7 @@
 #define ARM_EXTEND_HOME_PULSES 15000    // 占位余量（沿用升降已验证的卸载量级，非 #6 标定值）
 #endif
 #ifndef ARM_EXTEND_PICK_PULSES
-#define ARM_EXTEND_PICK_PULSES 150000   // 占位：新口径下＝缩回 150000，不是"伸出取料位"
+#define ARM_EXTEND_PICK_PULSES      55592    // 抓取位伸缩读数（示教真值，＝从伸长端缩回 104.62mm）
 #endif
 #ifndef ARM_EXTEND_PLACE_PULSES
 #define ARM_EXTEND_PLACE_PULSES 120000  // 占位：新口径下＝缩回 120000，不是"伸出放料位"
@@ -462,6 +478,13 @@
 // ── 舵机角（单位 °；夹爪10°单次完整取放实测成功，重复可靠性待验）──────────
 // 张开90°；夹取10°。仅夹取时闭合，上电/收拢使用张开位。
 // 齿轮相位/松紧改变后必须重新逐档试夹，软件角度不等于夹持力。
+#ifndef SERVO_GRIPPER_APPROACH_DEG
+// 取料时"伸进去"的临时开度（用户 2026-10-18 定案）：
+//   90° 张太开，伸进物料盘时会打倒其他物料 ⇒ 取料前先收到 50°。
+//   ⚠ 50° 只能用作取料过程中的过渡开度，**平时的开/安全位仍是 90°**，
+//     不得把 50° 当成默认张爪角。
+#define SERVO_GRIPPER_APPROACH_DEG 50.0f
+#endif
 #ifndef SERVO_GRIPPER_OPEN_DEG
 #define SERVO_GRIPPER_OPEN_DEG 90.0f    // 实机标定：90° = 张开（安全位）
                                         // ⚠ 2026-10-10：60° 时爪片会入镜、干扰臂端相机的圆环识别，
@@ -493,7 +516,7 @@
 #define ARM_ROT_HOME_DEG 135.0f    // 转臂收拢（行程中位）
 #endif
 #ifndef ARM_ROT_TURNTABLE_DEG
-#define ARM_ROT_TURNTABLE_DEG 15.0f  // 转臂对准转盘取料位
+#define ARM_ROT_TURNTABLE_DEG 41.0f  // 转臂对准车载物料盘取料位（2026-10-18 示教）
 #endif
 #ifndef ARM_ROT_RING_DEG
 // ⚠ 2026-10-14：原 255° 被新的 ARM_ROT_SOFT_MAX_DEG=230° 挡在门外，若不改，
@@ -727,6 +750,16 @@
 #define ARM_SERVO_LIMIT_SLACK_C2 3000
 // 减速提前量：把规划减速度的起点往前挪，减少撞硬端的过冲
 #define ARM_SERVO_STOP_MARGIN_C2 1500
+// 进死区后的"稳住"拍数：到位不能立刻摘闭环。
+// 实测（2026-10-18 车载取料）：目标 3314 counts，报到位时 3412（残差 -98 在死区内），
+// 但摘闭环后电机按内部斜坡继续滑行，最终停在 1562（冲过头 1752 counts ≈1.06mm），
+// 2mm 的收拢高度直接变成 0.94mm。修法：进死区先零速保持 N 拍，位置稳定才收尾。
+#ifndef ARM_SERVO_HOLD_TICKS
+#define ARM_SERVO_HOLD_TICKS 12      // 50Hz 闭环 ⇒ 240ms 零速保持
+#endif
+#ifndef ARM_SERVO_HOLD_TOL_C2
+#define ARM_SERVO_HOLD_TOL_C2 40     // 保持期间允许的位置抖动（counts）
+#endif
 
 // ── 阶段内控制参数（所有行为由 arm 域消费）────────────────────────
 #define ARM_VIS_TRACK_GATE_PX     80.0f  // 同一目标的帧间最近邻门；失配停车、不换环

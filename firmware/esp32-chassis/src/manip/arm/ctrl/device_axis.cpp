@@ -370,7 +370,28 @@ void device_servo_tick(void) {
             if (err < 0) v = -v;
         }
         if (v == 0) {
-            servo_finish(i, false, "");    // 进死区：停车 + 报告到位
+            // 进死区不能立刻收尾：rpm=0 之后电机仍按内部斜坡减速滑行，
+            // 实测目标 3314 会停到 1562（冲过 1752 counts ≈1.06mm）。
+            // 先零速保持 ARM_SERVO_HOLD_TICKS 拍，位置稳定才报到位；
+            // 期间若还在明显滑动，就继续闭环纠正（超容差则重新给速度）。
+            if (sv->cmd_rpm != 0) {
+                if (!device_servo_send(st, 0)) {
+                    servo_finish(i, true, "零速命令TX失败");
+                    continue;
+                }
+                sv->cmd_rpm = 0;
+                sv->hold_ticks = 0;
+                sv->hold_pos = st->pos;
+                continue;
+            }
+            if (labs(st->pos - sv->hold_pos) > ARM_SERVO_HOLD_TOL_C2) {
+                // 还在滑：更新基准重新数拍（超容差也把位置纠回来，不再直接收尾）
+                sv->hold_pos = st->pos;
+                sv->hold_ticks = 0;
+                continue;
+            }
+            if (++sv->hold_ticks < ARM_SERVO_HOLD_TICKS) continue;
+            servo_finish(i, false, "");    // 真停稳：报告到位
             continue;
         }
         const int32_t rpm = servo_rpm_of(v);

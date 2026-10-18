@@ -72,19 +72,22 @@ static const arm_task_step_t s_tmpl_stow[] = {
     ST_LIFT(ARM_LIFT_STOW_PULSES),
 };
 
-// PICK_TURNTABLE(slot)：盘转槽位 → 转臂对准 → 预降 → 伸出 → 下探
-// → 闭爪 → 稳定 → 提起 → 缩回 → 转回（持料运输姿态）。
+// PICK_TURNTABLE(slot)：盘转槽位 → 降到转臂安全高度 → 转臂对准 → 伸出
+// → 收到 50° 开度 → 降到抓取高度 → 闭爪 → 稳定 → 提到收拢高度（持料运输姿态）。
+// 每一步都是安全前提，不是多余动作：
+//   ① 先降到 45mm 再转臂：夹爪在物料上方、转臂扫过时打不到物料；
+//   ② 伸到位后把夹爪收到 50°：90° 张开伸进物料盘会打倒相邻物料；
+//   ③ 提起后停 2mm（收拢位）：撞壁/转身不会打倒其它物料。
 static const arm_task_step_t s_tmpl_pick[] = {
     ST_SERVO(ARM_SERVO_TRAY, 0.0f /*槽位角运行时代入*/),
+    ST_LIFT(ARM_LIFT_TURNTABLE_SAFE_PULSES),
     ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_TURNTABLE_DEG),
-    ST_LIFT(ARM_LIFT_PREPICK_PULSES),
     ST_EXTEND(ARM_EXTEND_PICK_PULSES),
+    ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_APPROACH_DEG), // 伸到位后收到 50°：90° 会打倒相邻物料
     ST_LIFT(ARM_LIFT_PICK_PULSES),
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),
     ST_WAIT(GRIP_SETTLE_MS),
     ST_LIFT(ARM_LIFT_CARRY_PULSES),
-    ST_EXTEND(ARM_EXTEND_HOME_PULSES),
-    ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG),
 };
 
 // PLACE_RING / STACK(level)：转臂对准 → 伸出 → 降到放料高 → 松爪 →

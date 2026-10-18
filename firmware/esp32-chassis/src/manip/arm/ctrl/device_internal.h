@@ -62,6 +62,10 @@ typedef struct {
     int32_t  pos_start;
     int32_t  pos_lo;
     int32_t  pos_hi;
+    // 进死区后的零速保持（见 device_axis.cpp）：摘闭环前必须确认真的停稳，
+    // 否则电机的减速斜坡会让它继续滑行（实测冲过 1752 counts）。
+    uint8_t  hold_ticks;
+    int32_t  hold_pos;
 } arm_servo_t;
 
 extern arm_servo_t s_srv[ARM_AXIS_COUNT];
