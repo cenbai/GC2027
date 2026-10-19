@@ -120,7 +120,7 @@ X3 M_CTR<- ESP32 GPIO7   (LEDC 10kHz，3.3V 直连，无需电平转换)   ← �
 - **雷达在【车体】上的安装外参不在这里**：外参（车体系安装位姿 + 原始 0° 相对车头的偏角）
   是"坐标层"参数，在 `src/config/lidar.h`（`RADAR_MOUNT_X/Y_MM`、`RADAR_ZERO_CW_CDEG`），
   换算在 `map.cpp` `map_radar_to_field()`（红线：场地系只归 map）——2026-10-06 新增；
-  推导/标定靶/不确定度见 `docs/架构梳理与技术债.md` §9.29 与 `temp/lidar_calib/radar_calib_check.py`。
+  推导/标定靶/不确定度见 `temp/lidar_calib/radar_calib_check.py` 与 `src/radar_obst.cpp` 头注。
 - 解析耗时的逐项拆分（校验 vs 插值 vs atanf vs 入库）没单独计时；当前总量 0.7% 单核，够用。
 - 分桶/最近距离环、急停阈值、绕行策略尚未实现（等阶段转换后再做）。
 - `X3_UPLINK_HZ` / 工作点 duty 目前写死 2Hz / 50%，底盘里应由上层按需设定。

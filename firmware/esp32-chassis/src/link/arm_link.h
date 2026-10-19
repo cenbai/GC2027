@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 // ── 臂端 MaixCAM 链路：UART0（GPIO43=TX → 相机RX / GPIO44=RX ← 相机TX）──────
-// 设计落点：docs/操纵子系统设计.md §二「臂端 MaixCAM #2：俯视视觉 → 偏差回传」；
+// 设计落点：docs/机械臂模块设计.md §7.3（像素观测；换算只在 ESP32 align）；
 // 协议全文：docs/机械臂模块设计.md §7（帧格式 §7.1 / 消息全集 §7.2 / VISION_RESULT §7.3）；
 // 引脚登记见 app/pins.h（ARM_CAM_TX_PIN/ARM_CAM_RX_PIN，UART0 原生脚位）。
 //

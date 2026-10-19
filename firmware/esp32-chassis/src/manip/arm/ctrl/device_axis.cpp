@@ -172,7 +172,7 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
         Serial.printf("[A!] %s 速度闭环进行中，新命令拒绝\n", st->name);
         return false;
     }
-    // 越限【拒绝】不钳位：钳位会让轴真的走到边界（见 docs/机械臂模块设计.md §9.4）
+    // 越限【拒绝】不钳位：钳位会让轴真的走到边界（见 docs/机械臂模块设计.md §5.4）
     // 台架实测（device_set_soft_limit_bypass）整段旁路：允许开到机械极限。
     if (!device_soft_limit_bypassed() &&
         (target < st->min_counts || target > st->max_counts)) {

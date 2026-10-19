@@ -131,7 +131,7 @@ bool nav_turn_to(int32_t target_c) {
 void nav_set_arrived_cb(nav_arrived_cb_t cb) { arrived_cb = cb; }
 
 // 新增（additive，2026-09-29）：NAV 忙查询，供 exec 互锁
-// "nav 忙 → 拒绝一切 manip 动作"（docs/操纵子系统设计.md §三）。
+// "nav 忙 → 拒绝一切 manip 动作"（docs/机械臂模块设计.md §6（互锁归 exec））。
 // NAV_SETTLING（到位静止确认中）也算忙：避免确认窗口内插入操纵动作。
 bool nav_is_busy(void) { return nav_state != NAV_IDLE; }
 

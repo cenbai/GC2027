@@ -8,11 +8,11 @@
 extern "C" {
 #endif
 
-// ── 底盘 → 上位机事件帧（0xAA 0x0D 0xFE ...，双通道 USB + UART1）────
+// ── 底盘 → 上位机事件帧（0xAA 0x0D 0xFE ...，单通道 USB CDC）────
 // 帧打包集中在此，main 只调语义化入口。
 
 // ARRIVED 事件帧 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]。
-// reason：0=平移到位 1=转向到位 2=看门狗超时。
+// reason：0=平移到位 1=转向到位 2=进展/边界/TX 安全故障（见 0x09 语义）。
 // 注册给 map 层（map_set_arrived_cb）。
 void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c);
 

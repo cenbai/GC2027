@@ -116,7 +116,7 @@ def _wait_arrival(bridge, since, context=None):
 
 
 def _preflight_guard(bridge, plan_id):
-    """真实运行前的 plan_id / 时效守卫（docs/避障与路径规划设计.md §4.4.3）。
+    """真实运行前的 plan_id / 时效守卫（app/planner.py / app/sequence.py 头注（行为以源码为准） §4.4.3）。
 
     - plan_id is None：**完全跳过**（兼容红线：script/*.py 裸发 steps 行为与今日一致）。
     - 给了 plan_id：用当前快照重算计划 ID，不一致 → SeqError（HTTP 409），

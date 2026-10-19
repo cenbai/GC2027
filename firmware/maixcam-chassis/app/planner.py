@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""避障路径规划器（桥内决策核）——照《避障与路径规划设计.md》第三章（B 篇）实现。
+"""避障路径规划器（桥内决策核）——行为以本文件与 tests/test_planner.py 为准。
 
 定位（第一章 §1 K4 裁决）：决策落在桥内本模块，直读 bridge.snapshot()、直调
 sequence.run_sequence()，不走 HTTP；前端只显示 + 播预演 + 触发。

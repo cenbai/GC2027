@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """避障规划 HTTP 契约测试（A §11 契约类 1-7）—— 假桥 + 真 httpd/sequence/bridge，不需要硬件。
 
-依据：docs/避障与路径规划设计.md
+依据：app/planner.py / app/sequence.py 头注（行为以源码为准）
   · A §11 契约类 1-7（/status.radar 派生字段、/plan、/plan/eval、/run 的 plan_id 守卫、
     不带 plan_id 的兼容红线、并发 409、批次收尾/truncated/boot 清空）
   · A §4.3（radar.complete / batch_seq / obstacle_count / truncated 定义）

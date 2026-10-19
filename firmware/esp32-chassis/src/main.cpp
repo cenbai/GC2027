@@ -13,7 +13,7 @@
 #include "app/pins.h"
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
-#include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/操纵子系统设计.md）
+#include "devices/servo/servo.h"   // 舵机 4 路（0x21 直控；操纵子系统见 docs/机械臂模块设计.md）
 #include "devices/x3_lidar/x3_lidar.h"  // X3 雷达：UART2=GPIO6 收流 + GPIO7 M_CTR PWM（台架验证驱动迁移）
 #include "radar_obst.h"        // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
 #include "manip/arm/arm.h"      // 机械臂子系统唯一门面（scan/align/task/ctrl 全在其内）
@@ -246,7 +246,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         break;
 
     case 0x21: // SERVO_SET [id][angle_ddeg_i16] —— 舵机直控（0.1°，调试通道）
-        // 操纵子系统 P1（docs/操纵子系统设计.md §四）：逐路点名动作，
+        // 操纵子系统 P1（docs/机械臂模块设计.md §7.5）：逐路点名动作，
         // 组合动作（取放序列）由 manip 模块以同一驱动编排。
         if (len == 5 && d[2] < ARM_SERVO_COUNT && exec_manip_allowed()) {
             const float deg = (float)link_read_i16(&d[3]) / 10.0f;

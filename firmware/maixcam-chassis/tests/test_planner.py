@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """避障规划器（app/planner.py）离线回归测试 —— 不需要硬件、无第三方依赖。
 
-依据（现行案）：docs/避障与路径规划设计.md
+依据（现行案）：app/planner.py / app/sequence.py 头注（行为以源码为准）
   · 第三章 §12.2 金标准向量（11 条：封点集合 + 断路集合逐条比对）
   · 第三章 §12.3 双障碍向量（5 条：验证「仅断走廊」路径）
   · 第三章 §9.1 单元判据 U1–U11 / §3.3 门槛 / §3.6 统一口径(D1) / §3.8 虚拟边(D2) / §4.4 走廊复核
@@ -800,7 +800,7 @@ def t_freshness():
 
 
 def main():
-    print("避障规划器离线回归测试（docs/避障与路径规划设计.md §12.2/§12.3/§9.1）")
+    print("避障规划器离线回归测试（app/planner.py / app/sequence.py 头注（行为以源码为准） §12.2/§12.3/§9.1）")
     if not PLANNER_READY:
         print("  [SKIP] 待实现：app/planner.py 尚未落地，跳过全部用例")
         print("  SKIP 待实现（import 失败：%s）" % _IMPORT_ERROR)

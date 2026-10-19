@@ -11,7 +11,7 @@ extern "C" {
 // ── 雷达障碍物识别：场地系聚类 + 近场剔除 + 上报 ──────────────────
 // 消费 x3_lidar 的点云，用 map_radar_to_field() 换算到场地系，按角度跳变并簇，
 // 多圈确认后经 link_tx_usb 上报（0x2C 每条障碍一帧 + 0x2D 统计一帧）。
-// 上报格式见 src/radar_obst.cpp 顶部注释与 docs/架构梳理与技术债.md §9.30。
+// 上报格式见 src/radar_obst.cpp 顶部注释与 src/radar_obst.cpp 头注。
 void radar_obst_tick(void);          // 主循环周期调用（内部按 RADAR_OBST_PERIOD_MS 节流）
 
 // 清空多圈累积栅格。**标定/搬车后必须调用**：累积格是按当时的场地系基准投的，

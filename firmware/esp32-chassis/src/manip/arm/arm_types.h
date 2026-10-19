@@ -2,7 +2,7 @@
 #define MANIP_ARM_TYPES_H
 
 // ── arm 模块公共数据类型（唯一口径）───────────────────────────────────
-// 设计全文 docs/new/机械臂模块重构设计.md。
+// 设计全文 docs/机械臂模块设计.md。
 //
 // 本文件是 ctrl / device / safe / scan / align / getring / task 共用的数据面：
 //   · 姿态只认"校准零点坐标下的绝对位姿"，单位 mm 与度；

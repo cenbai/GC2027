@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 // ── 雷达收放：单舵机 up/down ──────────────────────────────────
-// 设计全文见 docs/操纵子系统设计.md §二：与导航/取放的联动由 manip
+// 设计全文见 docs/机械臂模块设计.md §二：与导航/取放的联动由 manip
 // 序列显式编排，本模块只提供 up/down 两个动作，不搞隐式联动。
 // 角度在 config/manip.h（MAST_UP_DEG / MAST_DOWN_DEG，待实机标定）。
 

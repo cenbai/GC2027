@@ -325,8 +325,8 @@ float device_rotate_command_deg(void) { return servo_get_deg(SERVO_ARM_ROTATE); 
 float device_rotate_quantized_deg(float deg) { return servo_quantized_deg(SERVO_ARM_ROTATE, deg); }
 
 // ── 末端与物料盘 ────────────────────────────────────────────────
-// 夹爪角度语义（2026-10-10 齿轮重装后）：0°=闭合、60°=张开；
-// 上电必须去张开侧，去闭合会持续堵转（见 config/manip.h）。
+// 夹爪角度语义以宏为准：SERVO_GRIPPER_OPEN_DEG=90°（张开安全位）、
+// SERVO_GRIPPER_CLOSE_DEG=10°（闭合夹取）；上电必须去张开侧，去闭合会持续堵转。
 bool device_gripper_set_deg(float deg) { return servo_set_deg(SERVO_GRIPPER, deg); }
 bool device_gripper_open(void)  { return device_gripper_set_deg(SERVO_GRIPPER_OPEN_DEG); }
 bool device_gripper_close(void) { return device_gripper_set_deg(SERVO_GRIPPER_CLOSE_DEG); }

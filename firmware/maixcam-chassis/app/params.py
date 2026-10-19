@@ -72,7 +72,7 @@ RUN_DEFAULT_HEADING_DEG = 180.0
 SEQ_RESET_WAIT_S = 0.4          # 重置后等状态帧刷新再回读校验
 SEQ_RESET_TOL_DEG = 1.0         # 重置后航向回读容差（超过即中止，不带坏基准跑）
 
-# ── 避障规划（docs/避障与路径规划设计.md；用户裁决 K1–K7 优先）──────────
+# ── 避障规划（app/planner.py / app/sequence.py 头注（行为以源码为准）；用户裁决 K1–K7 优先）──────────
 # 决策在桥内 planner.py（不在前端、不在 ESP32）。
 # ⚠ **门限常量只有一份事实源：app/planner.py**（它不 import 本文件，保证可离线单测）。
 #   这里只放"桥编排层"自己的参数；若需要 planner 的常量，用 planner.<NAME> 引用，

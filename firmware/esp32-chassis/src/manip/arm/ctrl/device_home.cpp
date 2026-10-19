@@ -1,6 +1,6 @@
 // ── device 校准：软接触回零 + 完整校准 ────────────────────────────────
 // 从旧 arm_home.cpp 迁入，判据/阈值/顺序一字未改。
-// 设计全文 docs/机械臂模块设计.md §10（零点获取）与 docs/操纵子系统设计.md §五。
+// 设计全文 docs/机械臂模块设计.md §2/§9.3。
 
 #include "manip/arm/ctrl/device_internal.h"
 
