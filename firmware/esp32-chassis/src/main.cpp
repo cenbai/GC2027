@@ -328,6 +328,18 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x3A CHAIN_MAP [环1槽][环2槽][环3槽] —— 链式取放的环→槽映射（运行时）
+    //   语义：map[i] = 环 i+1 使用的物料槽（1..3），必须是 1..3 的一个排列。
+    //   为什么必须运行时下发：命题里物料按任务码的颜色/顺序摆放，环号与物料槽的
+    //   对应关系由任务码决定，不是常量。
+    //   payload = FE 3A m1 m2 m3 ⇒ len（含 FE 与 cmd）= 5。
+    case 0x3A:
+        if (len == 5) {
+            const uint8_t map[3] = { d[2], d[3], d[4] };
+            link_ack(arm_chain_set_map(map) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
     // 0x37 ARM_RELEASE [state] —— 维护态失能/恢复（人工摆位用，2026-10-13）
     //   state=1：ZDT 广播失能（#5/#6 + 四轮一起松轴）+ 四路舵机脉宽归 0 ⇒ 人手可自由搬动；
     //   state=0：四轮重新使能 + 舵机回到失能前目标角（臂两轴仍需 0x25 校准才可信）。

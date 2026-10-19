@@ -204,8 +204,9 @@ void device_tick(void) {
 
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         arm_axis_state_t *st = &s_ax[i];
-        // 停止未 ACK 前不发普通查询，避免挤占停止帧与喂心跳。
-        if (s_stop[i].pending) continue;
+        // 停止未 ACK 期间**仍要读位置**：位置回读是"停止是否已生效"的独立证据
+        // （见 device_axis.cpp service_pending_stops 的判据②）。读命令很轻，
+        // 20ms 一拍的停止补发不会被它挤掉。
         zdt_read_position(st->addr);
         zdt_read_motor_status(st->addr);
 
@@ -222,7 +223,7 @@ void device_tick(void) {
     if (now - last_hb_ms >= ARM_HB_READBACK_MS) {
         last_hb_ms = now;
         for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-            if (!s_stop[i].pending) zdt_read_heartbeat_timeout(s_ax[i].addr);
+            zdt_read_heartbeat_timeout(s_ax[i].addr);
         }
     }
 }

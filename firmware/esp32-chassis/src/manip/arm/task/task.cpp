@@ -22,6 +22,7 @@
 #include "manip/arm/ctrl/ctrl.h"     // 唯一运动入口
 #include "manip/arm/task/effector.h"    // 末端与物料盘（2026-10-15 从 ctrl 迁入本层）
 #include "manip/arm/getring/getring.h"  // 定位结果（取环路径的唯一来源）
+#include "manip/arm/task/chain.h"       // 链式取放（三环：定位→取料→放料，轨迹连续）
 
 // ── 步定义 ─────────────────────────────────────────────────
 typedef enum {
@@ -118,6 +119,20 @@ static void pick_slot_params(uint8_t slot, float *rot_deg, int32_t *ext_pulses) 
     default: *rot_deg = ARM_ROT_TURNTABLE_SLOT3_DEG; *ext_pulses = ARM_EXTEND_PICK_SLOT3_PULSES; break;
     }
 }
+
+// 对外复用入口（chain.cpp 用它，保证"取料位姿只有一份口径"）。
+bool arm_task_pick_slot_params(uint8_t slot, float *rot_deg, int32_t *ext_pulses) {
+    if (slot < 1 || slot > ARM_TRAY_SLOT_COUNT || !rot_deg || !ext_pulses) return false;
+    pick_slot_params(slot, rot_deg, ext_pulses);
+    return true;
+}
+bool arm_task_pick_slot_tray_deg(uint8_t slot, float *tray_deg) {
+    if (slot < 1 || slot > ARM_TRAY_SLOT_COUNT || !tray_deg) return false;
+    const float deg = effector_tray_slot_deg(slot);
+    if (deg < 0.0f) return false;
+    *tray_deg = deg;
+    return true;
+}
 #define PLACE_STEP_LIFT      2   // s_tmpl_place 中放料高的步索引
 
 // PICK_ONBOARD：张爪→车载夹取位上方50mm→扫描并对中记录→抬回横移安全高度
@@ -192,7 +207,7 @@ bool arm_task_init(void) {
     return true;
 }
 
-bool arm_task_busy(void)   { return s_running; }
+bool arm_task_busy(void)   { return s_running || chain_busy(); }
 
 // 展开动作模板到 s_steps。返回步数；0 = 动作/参数非法。
 // 本函数**只构建步骤表，不产生任何副作用**（尤其不得置零，见上注）。
@@ -252,7 +267,23 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
 }
 
 bool arm_task_start(uint8_t action, uint8_t param) {
-    if (s_running || getring_busy()) return false;
+    // 拒绝原因必须可见：静默 false 只会让上层看到"启动失败"，无法区分
+    // "序列在跑 / 定位链没清干净 / 参数非法"。
+    if (s_running) {
+        Serial.printf("[P!] %s 启动被拒：上一序列还在跑\n", arm_task_action_name(action));
+        return false;
+    }
+    if (getring_busy()) {
+        Serial.printf("[P!] %s 启动被拒：定位链仍在跑（未清干净）\n",
+                      arm_task_action_name(action));
+        return false;
+    }
+    // 链式取放由自己的状态机推进（步表在运行时按每环的位姿构建），不走静态步表。
+    if (action == ARM_TASK_CHAIN_PICK) {
+        if (!chain_start()) return false;
+        s_action = action;
+        return true;
+    }
     const uint8_t n = build_steps(action, param);
     if (n == 0) return false;
     s_count = n;
@@ -351,6 +382,19 @@ static void issue_step(const arm_task_step_t *st) {
 }
 
 void arm_task_tick(void) {
+    // 链式取放走自己的状态机（步表运行时构建）；与静态步表互斥，不会同时跑。
+    chain_tick();
+    // 链式结束（完成/失败）由这里转成 0x29 上报 —— 与静态步表同一出口，
+    // 上位机不需要区分两条链的结果口径。被 0x02 STOP 冻结的不上报。
+    {
+        uint8_t cres = ARM_TASK_RES_OK;
+        if (chain_take_result(&cres)) {
+            Serial.printf("[P] %s → %s\n",
+                          arm_task_action_name(ARM_TASK_CHAIN_PICK),
+                          arm_task_result_name(cres));
+            if (s_cb) s_cb(ARM_TASK_CHAIN_PICK, cres);
+        }
+    }
     if (!s_running || s_idx >= s_count) return;
     arm_task_step_t *st = &s_steps[s_idx];
 
@@ -458,6 +502,10 @@ void arm_task_tick(void) {
 }
 
 void arm_task_abort_freeze(void) {
+    if (chain_busy()) {
+        chain_freeze();   // 冻结：臂停轴、不再推进、不回报（0x02 STOP 语义）
+        return;
+    }
     if (!s_running) return;
     s_running = false;   // 冻结：不再推进、不回报（设计 §三 0x02 STOP 语义）
     Serial.printf("[P] %s 被 STOP 冻结（无 0x29 回报）\n",
@@ -472,6 +520,7 @@ const char *arm_task_action_name(uint8_t action) {
     case ARM_TASK_STOW:           return "STOW";
     case ARM_TASK_HOME:           return "HOME";
     case ARM_TASK_PICK_ONBOARD:   return "PICK_ONBOARD";
+    case ARM_TASK_CHAIN_PICK:     return "CHAIN_PICK";
     default:                       return "?";
     }
 }

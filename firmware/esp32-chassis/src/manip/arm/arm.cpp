@@ -15,6 +15,7 @@
 #include "manip/arm/getring/getring.h"
 #include "manip/arm/getring/scan/scan.h"
 #include "manip/arm/task/task.h"
+#include "manip/arm/task/chain.h"      // 链式取放（环→槽映射入口）
 #include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
 #include "nav/nav.h"
 
@@ -124,6 +125,10 @@ bool arm_action_start(uint8_t action, uint8_t param) {
 }
 void arm_action_abort_freeze(void) { arm_task_abort_freeze(); }
 bool arm_action_busy(void) { return arm_task_busy(); }
+
+// 链式取放的环→槽映射（0x3A）：合法性（1..3 的排列）在 chain 内判，非法不改值。
+bool arm_chain_set_map(const uint8_t map[3]) { return chain_set_map(map); }
+bool arm_chain_get_map(uint8_t out[3])      { return chain_get_map(out); }
 const char *arm_action_name(uint8_t action) { return arm_task_action_name(action); }
 const char *arm_action_result_name(uint8_t result) { return arm_task_result_name(result); }
 void arm_set_action_result_cb(arm_action_result_cb_t cb) { arm_task_set_result_cb(cb); }

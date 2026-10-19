@@ -30,6 +30,16 @@ static float s_pred_psi_deg, s_pred_d_mm, s_pred_z_mm;
 static bool  s_ring1_aligning;
 static arm_ring_pose_result_t s_ring3_res, s_ring2_res;   // 验收时显式配对（视觉环号可能误读）
 
+// ── 链式交付模式（上层 task/chain 用）──────────────────────────────
+// 语义：每定位出一环就交一个结果，交完暂停（GETRING_PAUSED）等上层来取；
+//       上层取走后做完该环的取放，再调 getring_next() 从这里继续下一环。
+// 为什么必须逐环交付：定位出来的坐标要立刻用于取放，等三环都定位完再动臂
+// 等于让定位与动作串成两段，且看不到"哪一环定位失败"。
+// step 用**定位顺序**而不是视觉环号：视觉环号会误读（实测有），而几何链的
+// 顺序（环3→环2→环1）是流程自身决定的，可靠性更高。
+static bool    s_chain_mode;
+static uint8_t s_chain_step;      // 0=下一个是环3 1=环2 2=环1 3=链已走完
+
 // 已定位环表（本轮；不跨轮持久化）。表项在结果"通过最终确认"时写入。
 static getring_ring_t s_rings[GETRING_RING_SLOTS];
 static uint8_t        s_ring_n;
@@ -67,6 +77,16 @@ typedef struct {
 
 static float clampf_local(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+// 转臂命令角归一化到 [0,360)：atan2f 返回 (-180,180]，环列转过 180° 时会给
+// 出负角（实测 ψ=-172.6°，而转臂量程是 0..ARM_ROT_SOFT_MAX_DEG）⇒ 命令被拒、
+// 整条扫弧白扫。归一化后才与量程同口径。
+static float norm_psi_deg(float deg) {
+    if (!isfinite(deg)) return deg;
+    while (deg < 0.0f) deg += 360.0f;
+    while (deg >= 360.0f) deg -= 360.0f;
+    return deg;
 }
 
 static void ring2_arc_from_ring3(const arm_ring_pose_result_t &r3,
@@ -108,7 +128,7 @@ static void ring2_arc_from_ring3(const arm_ring_pose_result_t &r3,
             const float px = R3 * cosf(psi3 * 0.017453292519943295f) + G * cosf(vdir);
             const float py = R3 * sinf(psi3 * 0.017453292519943295f) + G * sinf(vdir);
             const float R = sqrtf(px * px + py * py);
-            psis[k] = atan2f(py, px) / 0.017453292519943295f;
+            psis[k] = norm_psi_deg(atan2f(py, px) / 0.017453292519943295f);
             rs[k] = R;
             ds[k] = ARM_VIS_R0_MM - R;
             if (R < Rlo - 1.0f || R > Rhi + 1.0f) ok = false;
@@ -137,6 +157,7 @@ static struct {
     bool     moving;
     bool     aligning_ring2;       // 正在对中扫到的环2
     bool     ring2_aligned;        // 环2 已对中（不再重复）
+    bool     hit_center_pending;   // 看到环2 后已下发居中，等它停稳再起对中
     float    station_psi;          // 当前站转臂命令角
     uint8_t  hits;                 // 环2 观测计数
     arm_ring_pose_result_t ring3;  // 扫完再交付的环3 结果
@@ -147,6 +168,23 @@ static struct {
 static bool axes_idle(void);          // 定义在下方（扫掠需要判"本站已停"）
 static void fail(uint8_t reason);    // 定义在下方
 static bool start_align(const arm_ring_hint_t *h);   // 定义在下方（扫弧中对中环2 用）
+static void chain_deliver(const arm_ring_pose_result_t &res);   // 定义在下方
+
+// ── 链式交付原语 ───────────────────────────────────────────────
+// 把一个已验证位姿放进 pending 队列并进入"已交付"状态：上层取走后，
+// 定位链暂停（GETRING_PAUSED），等上层调 getring_next() 再继续下一环。
+// 相机在这一刻就该退掉周期采集 —— 上层要动臂去取放，画面在这段时间没有用途，
+// 留着周期上行只会白占 UART（实测断流/丢帧都与之相关）。
+static void chain_deliver(const arm_ring_pose_result_t &res) {
+    pending = res;
+    pending_valid = true;
+    aligning = false;
+    s_hint_valid = false;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+    arm_cam_clear_queue();
+    s.state = GETRING_RESULT_READY;
+    active = false;        // busy 由 arm_scan_busy/align_busy 兜住；这里不再自占
+}
 
 static void sweep_cam_off(void) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
@@ -166,7 +204,7 @@ static void sweep_station(const ring_arc_t &arc, float t, float *psi, float *d_m
     const float d_soft = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
     const float d_max = (ARM_RING2_SWEEP_RETRACT_MAX_MM < d_soft)
                             ? ARM_RING2_SWEEP_RETRACT_MAX_MM : d_soft;
-    *psi = atan2f(py, px) / deg2rad;
+    *psi = norm_psi_deg(atan2f(py, px) / deg2rad);
     *d_mm = clampf_local(ARM_VIS_R0_MM - R, 0.0f, d_max);
 }
 
@@ -228,6 +266,27 @@ static void sweep_step(void) {
         if (!axes_idle()) return;               // 本站还在动
         s_sweep.moving = false;
 
+        // 上一拍是"看到环2 后先居中"：居中已到位 ⇒ 现在起对中（用居中后的位姿作种子）。
+        if (s_sweep.hit_center_pending) {
+            s_sweep.hit_center_pending = false;
+            memset(&s_hint, 0, sizeof(s_hint));
+            s_hint.bearing_deg = ctrl_rotate_command_deg();   // 居中后的实际命令角
+            s_hint.observe_retract_mm = 0.0f;                 // <=0：保持当前半径
+            s_hint_valid = true;
+            if (start_align(&s_hint)) {
+                aligning = true;
+                s_sweep.aligning_ring2 = true;
+                sweep_cam_off();
+                s.state = GETRING_ALIGNING;
+                Serial.printf("[GR] 环2 已居中 → 起对中（ψ=%.1f°）\n",
+                              (double)ctrl_rotate_command_deg());
+            } else {
+                // 轴还在收尾：保留标记，下拍再试（不是失败）。
+                s_sweep.hit_center_pending = true;
+            }
+            return;
+        }
+
         // 取最新一帧：记录本站在视场里的环号，环号 2 即环2 候选。
         arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
         uint8_t n = 0, m = 0;
@@ -261,6 +320,30 @@ static void sweep_step(void) {
         // 扫到环2 ⇒ 就地接入对中，拿到环2 精确坐标后继续扫完剩余弧。
         if (hit2 && !s_sweep.ring2_aligned && !s_sweep.aligning_ring2 &&
             sweep_next_valid_arc()) {
+            // ⚠ 先做一次开环居中（与扫描同一组实测增益），再起对中。
+            // 扫弧站看到的环2 经常贴在画面边缘（实测 v=73px 贴下边）：
+            // 直接把这种候选交给 align，它横向纵向都判"贴边"，会一路纵向回收
+            // 直到伸缩软限位才失败（实测 FAIL reason=9，d 已顶到 144.25mm）。
+            // 居中后再对中，候选就在画面中心附近，精修窗才拿得到可信的 u/v。
+            const arm_cam_item_t *hit_box = NULL;
+            uint8_t best_area = 0;
+            for (uint8_t i = 0; i < m; ++i) {
+                if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
+                if (items[i].ring_no != 2) continue;
+                if (items[i].w_px == 0 || items[i].h_px == 0) continue;
+                const uint32_t area = (uint32_t)items[i].w_px * items[i].h_px;
+                if (area > best_area) { best_area = area; hit_box = &items[i]; }
+            }
+            if (hit_box) {
+                arm_scan_center_box(hit_box);
+                // 居中是一段真实运动：标成"本站还在动"，下拍等它停稳再起对中。
+                s_sweep.moving = true;
+                s_sweep.hit_center_pending = true;
+                Serial.printf("[GR] 扫弧站看到环2（cu=%.0f cv=%.0f）→ 先开环居中再对中\n",
+                              (double)hit_box->cu_px, (double)hit_box->cv_px);
+                return;
+            }
+            // 拿不到框（理论上不会走到：hit2 就是从框里来的）：退回按站角起对中。
             memset(&s_hint, 0, sizeof(s_hint));
             s_hint.bearing_deg = s_sweep.station_psi;   // 当前站角作粗方位
             s_hint.observe_retract_mm = 0.0f;           // <=0：保持当前半径
@@ -279,6 +362,15 @@ static void sweep_step(void) {
             sweep_cam_off();
             s_sweep.active = false;
             ring_table_add(s_sweep.ring3);
+            if (s_chain_mode) {
+                // 链式：环2 是整条链的必需一环，扫完所有站都没找到 ⇒ 如实失败。
+                // 不静默结束：少一环等于少放一个物料，必须让上层知道（赛时仍要能
+                // 继续跑剩下的环，但状态必须如实反映）。
+                Serial.printf("[GR!] 链式：扫完全部弧仍未找到环2（命中 %u 次）⇒ 链中止\n",
+                              (unsigned)s_sweep.hits);
+                fail(3);
+                return;
+            }
             Serial.printf("[GR] 搜环结束：环2 命中 %u 次，环3 入表（不交付取放序列）\n",
                           (unsigned)s_sweep.hits);
             s.state = GETRING_DONE;
@@ -290,6 +382,11 @@ static void sweep_step(void) {
         sweep_cam_off();
         s_sweep.active = false;
         ring_table_add(s_sweep.ring3);
+        if (s_chain_mode) {
+            Serial.println("[GR!] 链式：无可扫弧，环2 无法定位 ⇒ 链中止");
+            fail(3);
+            return;
+        }
         Serial.println("[GR] 搜环结束：无可用扫弧，环3 入表（不交付取放序列）");
         s.state = GETRING_DONE;
         active = false;
@@ -303,6 +400,9 @@ static void sweep_step(void) {
                   (unsigned)arc_i, (unsigned)s_sweep.step + 1, (unsigned)s_path_n,
                   (double)t, (double)psi, (double)d_mm);
     s_sweep.station_psi = psi;
+    // 站点半径上限已在 ring2_arc_from_ring3 里按"深位缩回会顶底盘"的实测值封顶
+    // （ARM_RING2_SWEEP_RETRACT_MAX_MM），这里不再重复叠一层几何地图判定：
+    // 那张地图是"降到底盘高度以下"的口径，套到工作深度上会拒掉实测可用的站点。
     const bool ok = ctrl_retract_to_mm(d_mm) && ctrl_rotate_to_deg(psi);
     if (!ok) {
         // 单站命令被拒：不让整条搜索中断，跳过该站继续画弧。
@@ -376,6 +476,27 @@ static bool start_align(const arm_ring_hint_t *h) {
 
 // 环1 预测（不做对中）：三环共线等距，环2 是环1/环3 的中点 ⇒ P1 = 2·P2 − P3。
 // 只做几何递推，输出预测的（ψ, 伸缩读数, 半径）并在环表里按"未验证"记录。
+static void predict_ring1_from(const arm_ring_pose_result_t &r3res,
+                               const arm_ring_pose_result_t &r2res) {
+    const float deg2rad = 0.017453292519943295f;
+    const float R3v = ring_radius_mm(r3res.pose.retract_mm);
+    const float R2v = ring_radius_mm(r2res.pose.retract_mm);
+    const float a3 = r3res.pose.rotate_cmd_deg * deg2rad;
+    const float a2 = r2res.pose.rotate_cmd_deg * deg2rad;
+    const float p3x = R3v * cosf(a3), p3y = R3v * sinf(a3);
+    const float p2x = R2v * cosf(a2), p2y = R2v * sinf(a2);
+    const float p1x = 2.0f * p2x - p3x, p1y = 2.0f * p2y - p3y;
+    const float R1 = sqrtf(p1x * p1x + p1y * p1y);
+    const float psi1 = norm_psi_deg(atan2f(p1y, p1x) / deg2rad);
+    // 反算预测伸缩读数（把平面半径按同一标定换回读数）
+    const float d1 = (ARM_VIS_R0_MM - R1 - ARM_RING_D_OFFSET_MM) / ARM_RING_D_SCALE;
+    const float z1 = r2res.pose.lower_mm;    // 三环同一平面：沿用环2 的深度
+    Serial.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
+                  (double)psi1, (double)d1, (double)R1, (double)z1);
+    s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1;
+}
+
+// 环1 预测 + 移动（非链式口径：搜索阶段走完一次完整链）。
 static void predict_ring1(void) {
     const getring_ring_t *r3 = NULL;
     const getring_ring_t *r2 = NULL;
@@ -384,29 +505,21 @@ static void predict_ring1(void) {
         else if (s_rings[i].ring_no == 2) r2 = &s_rings[i];
     }
     if (!r3 || !r2) return;
-    const float deg2rad = 0.017453292519943295f;
-    const float R3v = ring_radius_mm(r3->pose.retract_mm);
-    const float R2v = ring_radius_mm(r2->pose.retract_mm);
-    const float a3 = r3->pose.rotate_cmd_deg * deg2rad;
-    const float a2 = r2->pose.rotate_cmd_deg * deg2rad;
-    const float p3x = R3v * cosf(a3), p3y = R3v * sinf(a3);
-    const float p2x = R2v * cosf(a2), p2y = R2v * sinf(a2);
-    const float p1x = 2.0f * p2x - p3x, p1y = 2.0f * p2y - p3y;
-    const float R1 = sqrtf(p1x * p1x + p1y * p1y);
-    float psi1 = atan2f(p1y, p1x) / deg2rad;
-    if (psi1 < 0.0f) psi1 += 360.0f;
-    // 反算预测伸缩读数（把平面半径按同一标定换回读数）
-    const float d1 = (ARM_VIS_R0_MM - R1 - ARM_RING_D_OFFSET_MM) / ARM_RING_D_SCALE;
-    const float z1 = r2->pose.lower_mm;      // 三环同一平面：沿用环2 的深度
-    Serial.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
-                  (double)psi1, (double)d1, (double)R1, (double)z1);
-    s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1;
+    arm_ring_pose_result_t a = {}, b = {};
+    a.pose = r3->pose; b.pose = r2->pose;
+    predict_ring1_from(a, b);
     // 移动到预测位置（先径向到位再转臂，避免深位大角度横摆带载扫过底盘），
     // 到位后接对中做精修（预测只做粗种子）。
     Serial.println("[GR] → 移动到环1 预测位，随后对中环1");
-    ctrl_lower_to_mm(z1);
-    ctrl_retract_to_mm(d1);
-    ctrl_rotate_to_deg(psi1);
+    // 同链式：安全高度上改半径/角度，工作深度的下降交给 align 的预置③。
+    const float safe_z = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    const bool ok_l = ctrl_lower_to_mm(safe_z);
+    const bool ok_d = ctrl_retract_to_mm(s_pred_d_mm);
+    const bool ok_p = ctrl_rotate_to_deg(s_pred_psi_deg);
+    if (!ok_l || !ok_d || !ok_p) {
+        Serial.printf("[GR!] 环1 预测位命令被拒（lift=%d ext=%d rot=%d）\n",
+                      (int)ok_l, (int)ok_d, (int)ok_p);
+    }
 }
 
 // 完整验收：环1 预测误差 + 三环共线/等距自检（都在机械臂极坐标口径内）。
@@ -465,14 +578,20 @@ static void aligning_step(void) {
         arm_ring_pose_result_t res;
         if (align_take_result(&res) && res.pose_valid && res.verified) {
             if (s_ring1_aligning) {
-                // 环1 对中成功 ⇒ 三环全部精确坐标到手，做完整验收后结束。
+                // 环1 对中成功。
                 s_ring1_aligning = false;
                 ring_table_add(res);
                 Serial.printf("[GR] 环1 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm\n",
                               (double)res.pose.rotate_cmd_deg, (double)res.pose.lower_mm,
                               (double)res.pose.retract_mm);
                 log_chain_acceptance(res);
-                Serial.printf("[GR] 搜环结束：环3/环2/环1 已入环表（不交付取放序列）\n");
+                if (s_chain_mode) {
+                    // 链式：环1 立即交付，链走完。
+                    s_chain_step = 3;
+                    chain_deliver(res);
+                    return;
+                }
+                Serial.println("[GR] 搜环结束：环3/环2/环1 已入环表（不交付取放序列）");
                 aligning = false;
                 s_hint_valid = false;
                 s.state = GETRING_DONE;
@@ -487,13 +606,18 @@ static void aligning_step(void) {
                 Serial.printf("[GR] 环2 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm ⇒ 扫弧结束\n",
                               (double)res.pose.rotate_cmd_deg, (double)res.pose.lower_mm,
                               (double)res.pose.retract_mm);
-                // 搜索阶段：结果只入环表，不交付取放序列（不触发后续取放动作）。
                 ring_table_add(s_sweep.ring3);
-                predict_ring1();      // 环3/环2 ⇒ 递推环1 预测位姿并移动到预测位（暂不对中）
                 sweep_cam_off();
                 s_sweep.active = false;
                 aligning = false;
                 s_hint_valid = false;
+                if (s_chain_mode) {
+                    // 链式：环2 立即交付，上层取放完再来要环1。
+                    s_chain_step = 2;
+                    chain_deliver(res);
+                    return;
+                }
+                predict_ring1();      // 环3/环2 ⇒ 递推环1 预测位姿并移动到预测位（暂不对中）
                 Serial.println("[GR] 搜环结束：环3/环2 已入环表（不交付取放序列）");
                 s.state = GETRING_PRED_MOVE;   // 等预测位到位；期间保持 busy 防任务侧停臂
                 return;
@@ -501,6 +625,39 @@ static void aligning_step(void) {
             Serial.printf("[GR] 环%d 精确坐标 ψ=%.2f° z=%.2fmm d=%.2fmm\n",
                           (unsigned)res.ring_no, (double)res.pose.rotate_cmd_deg,
                           (double)res.pose.lower_mm, (double)res.pose.retract_mm);
+            if (s_chain_mode) {
+                // ── 链式模式：按定位顺序逐环交付 ─────────────────────
+                // step 0 ⇒ 这是环3（链的第一环）：交付，并把环2 的搜索弧算好备用；
+                // step 2 ⇒ 这是环1（链的最后一环）：交付，链走完。
+                // step 1（环2）在扫弧分支里交付，走不到这里。
+                if (s_chain_step == 0) {
+                    ring_arc_t arc[2];
+                    ring2_arc_from_ring3(res, arc);
+                    s_sweep.arc[0] = arc[0];
+                    s_sweep.arc[1] = arc[1];
+                    s_sweep.psi3_deg = res.pose.rotate_cmd_deg;
+                    s_sweep.R3_mm = ARM_VIS_R0_MM - res.pose.retract_mm;
+                    s_ring3_res = res;
+                    s_chain_step = 1;
+                    ring_table_add(res);
+                    chain_deliver(res);
+                    return;
+                }
+                if (s_chain_step == 2) {
+                    s_chain_step = 3;
+                    ring_table_add(res);
+                    chain_deliver(res);
+                    return;
+                }
+                // 链式模式下位置不对的结果（例如视觉把环2 读成了别的号）：
+                // 不入表、不交付，继续按几何链往下走（这里交回上层也没用）。
+                Serial.println("[GR] 链式：本条结果不合链序，丢弃后继续按几何链推进");
+                aligning = false;
+                s_hint_valid = false;
+                s.state = GETRING_PAUSED;
+                active = false;
+                return;
+            }
             if (res.ring_no == 3 || res.ring_no == 0) {
                 ring_arc_t arc[2];
                 ring2_arc_from_ring3(res, arc);
@@ -632,6 +789,9 @@ void getring_tick(void) {
     }
     if (s.state == GETRING_SWEEPING) { sweep_step(); return; }
     if (s.state == GETRING_ALIGNING || s.state == GETRING_RESULT_READY) aligning_step();
+    // GETRING_PAUSED：链式模式下一环已交付、等上层做完取放再 getring_next()。
+    // 这里刻意什么都不做（不重扫、不推进）：推进权在上层，避免定位链自己
+    // 在臂正忙着取料的时候抢轴。
 }
 
 bool getring_make_pick_request(uint8_t ring_no, getring_request_t *out) {
@@ -666,11 +826,100 @@ bool getring_start(const getring_request_t *r) {
     s.reason = 0;
     s.hints_found = 0;
     s.poses_verified = 0;
+    s_chain_mode = (r->chain_mode != 0);
+    s_chain_step = 0;
     t0 = millis();
     s.elapsed_ms = 0;
+    if (s_chain_mode) Serial.println("[GR] 链式模式：逐环交付（环3→环2→环1）");
     scan_step();
     if (s.state == GETRING_FAILED) { active = false; return false; }
     return true;
+}
+
+// ── 链式模式：一环已交付并取走后，继续找下一环 ────────────────────
+// 从**当前臂位姿**接着走（不回入口姿态）：上层取放结束后臂就停在该环的
+// 精确位姿上，扫弧/预测直接从这里接 —— 这是轨迹连续性的落点。
+//   环3 之后 ⇒ 沿环2 可能出现弧扫掠（sweep 已由环3 结果算好）
+//   环2 之后 ⇒ P1 = 2P2 − P3 预测环1，移动到预测位后对中
+//   环1 之后 ⇒ false（链走完）
+bool getring_next(void) {
+    if (pending_valid) return false;             // 上一结果还没被取走
+    if (s_chain_step >= 3) {
+        // 链走完：三环都已交付。这里返回 false 让上层收尾。
+        s.state = GETRING_DONE;
+        active = false;
+        return false;
+    }
+    if (!axes_ready()) { fail(3); return false; }
+    if (!axes_idle()) return false;              // 轴在收尾：下拍再试（不是失败）
+
+    active = true;
+    t0 = millis();
+    aligning = false;
+    s_hint_valid = false;
+    s.reason = 0;
+
+    if (s_chain_step == 1) {
+        // 环3 已交付 ⇒ 扫弧找环2。环3 结果与弧参数在交付时已存进 s_sweep。
+        ring_arc_t arc[2] = { s_sweep.arc[0], s_sweep.arc[1] };
+        arm_ring_pose_result_t r3 = s_ring3_res;
+        // ⚠ 扫弧必须在**视觉工作深度**上进行：扫弧站的伸缩/像素增益都是在那个深度
+        // 标定的。链式流程里臂刚在环面放下料并抬离（≈94mm），不回到工作深度就扫，
+        // 框尺度/增益全错，扫到了也对不上。非链式流程本来就停在工作深度，不用动。
+        if (!ctrl_lower_to_mm((float)ARM_LIFT_GROUND_CONTACT_COUNTS /
+                              ARM_LIFT_COUNTS_PER_MM)) {
+            Serial.println("[GR!] 链式：扫弧前回到工作深度的命令被拒");
+            fail(3);
+            return false;
+        }
+        Serial.printf("[GR] 链式：扫弧前回到工作深度 z=%.2fmm\n",
+                      (double)((float)ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM));
+        if (!sweep_begin(r3, arc)) {
+            // 没有可用弧（环3 在可达边缘、半径推不出环2 的圆）：如实结束链，
+            // 不静默跳过 —— 少一环就是少放一个物料，必须让上层知道。
+            Serial.println("[GR!] 链式：无可用的环2 搜索弧，链无法继续");
+            fail(3);
+            return false;
+        }
+        s.state = GETRING_SWEEPING;
+        // 标成"本站还在动"：上面刚下发了回到工作深度的升降命令，
+        // sweep_step 会等轴停稳后才取第一帧/下发第一站。
+        // 否则会在升降还在下降时就用旧深度画面判环2（框尺度与增益全错）。
+        s_sweep.moving = true;
+        Serial.println("[GR] 链式：环3 已交付 ⇒ 扫弧找环2");
+        return true;
+    }
+
+    if (s_chain_step == 2) {
+        // 环2 已交付 ⇒ 预测环1 并移动到预测位（movement 由 tick 的 PRED_MOVE 接）。
+        // 预测用**保存的环3/环2 结果**，不查环表（视觉环号会误读）。
+        predict_ring1_from(s_ring3_res, s_ring2_res);
+        Serial.println("[GR] 链式：环2 已交付 ⇒ 预测环1 并移动到预测位");
+        // ⚠ 只在**安全高度**上把半径与角度对到预测值，**不**在工作深度上做径向移动。
+        // 为什么：在工作深度（≈144.8mm，末端贴环面）横着改半径，末端会直接顶在
+        // 环壁/地面上 ⇒ 电机瞬时堵转（实测 t50：EXT 目标 23147、位置 24918，
+        // 99ms 内一步没动，堵转保护置位 ⇒ 整条链中止）。
+        // 正确顺序：抬到转臂安全高度 → 改半径 → 转臂 → 再下降（下降由 align 的
+        // 预置③"工作高度"完成，它保留当前半径，正好接上这一步摆好的构型）。
+        const float safe_z = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
+        const bool ok_l = ctrl_lower_to_mm(safe_z);
+        const bool ok_d = ctrl_retract_to_mm(s_pred_d_mm);
+        const bool ok_p = ctrl_rotate_to_deg(s_pred_psi_deg);
+        if (!ok_l || !ok_d || !ok_p) {
+            Serial.printf("[GR!] 链式：环1 预测位命令被拒（lift=%d ext=%d rot=%d）\n",
+                          (int)ok_l, (int)ok_d, (int)ok_p);
+            fail(3);
+            return false;
+        }
+        Serial.printf("[GR] 链式：在安全高度 z=%.1fmm 摆好环1 预测构型（d=%.2f ψ=%.2f），"
+                      "随后由对中下降到工作深度\n",
+                      (double)safe_z, (double)s_pred_d_mm, (double)s_pred_psi_deg);
+        s.state = GETRING_PRED_MOVE;
+        return true;
+    }
+
+    fail(3);
+    return false;
 }
 
 void getring_abort(void) {
@@ -744,7 +993,14 @@ bool getring_take_result(arm_ring_pose_result_t *out) {
     if (out) *out = pending;
     pending_valid = false;
     if (++s_delivered > 255) s_delivered = 255;
-    // 骨架：一次流程交付一个位姿；新策略的多环链式交付在多目标状态机里扩展。
+    if (s_chain_mode) {
+        // 链式：取走一环不等于整轮结束，暂停等上层做完该环的取放再 getring_next()。
+        // 这里**不能**置 active=false 后就地 DONE：上层还要回来要下一环。
+        s.state = GETRING_PAUSED;
+        active = false;
+        return true;
+    }
+    // 非链式：一次流程交付一个位姿，取走即结束。
     if (active) { s.state = GETRING_DONE; active = false; }
     return true;
 }

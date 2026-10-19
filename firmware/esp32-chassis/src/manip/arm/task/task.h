@@ -28,7 +28,8 @@ typedef enum {
     ARM_TASK_STOW           = 4,  // 收拢
     ARM_TASK_HOME           = 5,  // 回零 + 收拢
     ARM_TASK_PICK_ONBOARD   = 6,  // 车载物料取放：param=0任一环，1..3指定环；扫描→对中→搬运放料
-    ARM_TASK_COUNT          = 6,
+    ARM_TASK_CHAIN_PICK     = 7,  // 三环链式取放：定位一环→取料→放料→下一环（按定位顺序）
+    ARM_TASK_COUNT          = 8,
 } arm_task_type_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置）
@@ -56,6 +57,13 @@ void arm_task_abort_freeze(void);
 bool arm_task_busy(void);
 const char *arm_task_action_name(uint8_t action);
 const char *arm_task_result_name(uint8_t result);
+
+// 逐槽取料参数（**唯一定义**在 task.cpp：槽号 → 转臂命令角 / 伸缩编码器计数）。
+// 链式取放（chain.cpp）复用同一份现场示教值，避免出现两套取料位姿口径。
+// false = 槽号越界。
+bool arm_task_pick_slot_params(uint8_t slot, float *rot_deg, int32_t *ext_pulses);
+// 槽号 → 物料盘角度（唯一来源是 effector 的槽位表）。
+bool arm_task_pick_slot_tray_deg(uint8_t slot, float *tray_deg);
 
 #ifdef __cplusplus
 }

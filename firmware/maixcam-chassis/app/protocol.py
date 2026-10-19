@@ -330,6 +330,24 @@ def pack_onboard_batch(ring_for_slot):
     return bytes((STREAM, CMD_ONBOARD_BATCH, *ring_for_slot))
 
 
+CMD_CHAIN_MAP = 0x3A   # 链式取放的环→槽映射 [环1槽][环2槽][环3槽]
+
+
+def pack_chain_map(ring_for_slot):
+    """0x3A CHAIN_MAP [环1槽][环2槽][环3槽]：链式取放的环→物料槽映射。
+
+    语义：ring_for_slot[i] = **环 i+1** 使用的物料槽（1..3），必须是 1..3 的排列。
+    为什么必须运行时下发：命题里物料按任务码的颜色/顺序摆放，环号与物料槽的
+    对应关系由任务码决定，不是常量（固件默认占位 1→1 / 2→2 / 3→3）。
+    """
+    if not isinstance(ring_for_slot, (list, tuple)) or len(ring_for_slot) != 3:
+        raise ValueError("ring_for_slot 必须是三个槽号的数组（按环1/环2/环3 排列）")
+    if any(type(v) is not int or v not in (1, 2, 3) for v in ring_for_slot) \
+            or set(ring_for_slot) != {1, 2, 3}:
+        raise ValueError("环1/2/3 对应的槽号必须是 1/2/3 的排列")
+    return bytes((STREAM, CMD_CHAIN_MAP, *ring_for_slot))
+
+
 def pack_arm_calibrate():
     """0x25 ARM_CALIBRATE：完整校准（升降回零→转臂舵机回0→伸缩回零→双轴编码器归零）。
 

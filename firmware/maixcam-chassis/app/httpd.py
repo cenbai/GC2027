@@ -523,6 +523,26 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32拒绝三槽任务（参数/正忙/未校准）")
                 return
 
+            if self.path.startswith("/chain_map"):
+                # POST /chain_map {"ring_for_slot":[环1槽,环2槽,环3槽]}：链式取放的环→槽映射。
+                # 语义：ring_for_slot[i] = 环 i+1 使用的物料槽（1..3，必须是排列）。
+                # 为什么是运行时：命题里物料按任务码的颜色/顺序摆放，环号与物料槽的
+                # 对应关系由任务码决定，不是常量（固件默认占位 1→1/2→2/3→3）。
+                try:
+                    mapping = body["ring_for_slot"]
+                    payload = protocol.pack_chain_map(mapping)
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._json({"ok": False,
+                                "error": "需要ring_for_slot:[环1槽,环2槽,环3槽]（1..3 的排列）：%s" % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send("CHAIN_MAP(%s)" % mapping, payload)
+                self._reply_cmd("chain_map", written, acked, status,
+                                {"ring_for_slot": mapping,
+                                 "note": "0x3A：改了之后链式取放（action=7）按新映射执行"},
+                                "ESP32 拒绝环→槽映射（非法排列/旧固件）")
+                return
+
             if self.path.startswith("/locate_start"):
                 # POST /locate_start {"ring_no":0..3[,"action":6|8]}：**生产三环定位的计时入口**。
                 # 默认 action=8（LOCATE_RINGS：一次扫描交付最多 3 个互异位姿）——

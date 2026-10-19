@@ -24,9 +24,13 @@ extern "C" {
 #endif
 
 typedef struct {
-    // 保留占位：请求环号（0=不限，1..3=指定）。旧策略用它筛选候选；
-    // 新策略的环号/顺序语义由几何链式流程重定义，当前骨架**不使用**该字段。
+    // 保留占位：请求环号（0=不限，1..3=指定）。
     uint8_t  requested_ring_no;
+    // 链式交付模式：1 = 每定位出一环就交一个结果（环3→环2→环1 的顺序），
+    // 交完暂停等上层调 getring_next() 继续找下一环；0 = 一次流程走完三环
+    // 只在最后交一个结果（旧的搜索/验收口径）。
+    // 上层（task/chain）每取走一环就要真正去取放，所以必须逐环交付。
+    uint8_t  chain_mode;
     scan_config_t scan;            // 本轮"发现"窗口配置（区间/步长/固定位姿）
 } getring_request_t;
 
@@ -37,6 +41,7 @@ typedef enum {
     GETRING_SWEEPING,        // 环3 定位完成后：沿环2 可能出现弧扫掠寻找环2
     GETRING_PRED_MOVE,       // 环1 预测后移动到预测位（到位后结束）
     GETRING_RESULT_READY,    // 有已验证结果可取
+    GETRING_PAUSED,          // 链式：一环已交付，暂停等 getring_next() 继续
     GETRING_DONE,            // 本轮结束
     GETRING_FAILED,          // 真实故障/中止
 } getring_state_t;
@@ -71,6 +76,13 @@ void getring_tick(void);
 // 构建默认发现窗口请求；0=任一环，1..3=指定环（当前骨架不参与筛选，见上）。
 bool getring_make_pick_request(uint8_t requested_ring_no, getring_request_t *out);
 bool getring_start(const getring_request_t *request);
+// 链式模式专用：一环已交付并取走后，接着找下一环。
+// 语义：从**当前臂位姿**继续（不回入口姿态），按几何链推进：
+//   环3 交付后 → 沿环2 可能出现弧扫掠找环2；
+//   环2 交付后 → 由 P1 = 2P2 − P3 预测环1 并移动到预测位后对中；
+//   环1 交付后 → false（链已走完）。
+// 返回 false = 链已结束或无法继续（上层据此如实上报，不空转）。
+bool getring_next(void);
 void getring_abort(void);
 bool getring_busy(void);
 bool getring_get_status(getring_status_t *out);

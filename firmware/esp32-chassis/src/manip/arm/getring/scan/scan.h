@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "link/arm_cam.h"        // arm_cam_item_t（粗定位入参）
 #include "manip/arm/arm_types.h"
 
 #ifdef __cplusplus
@@ -69,6 +70,12 @@ bool arm_scan_get_status(arm_scan_status_t *out);
 // 观测队列接口保留为空骨架（新策略接入观测时再实现）。
 bool arm_scan_hint_available(void);
 bool arm_scan_pop_hint(arm_ring_hint_t *out);
+
+// 一次开环粗定位：把给定框中心移到画面中心（只算一次，只动伸缩+转臂）。
+// getring 的扫弧在"站点看到环2"时用它先把环2 拉进画面中心，再交给 align 精修。
+// 为什么必须先粗定位：扫弧站的框常常贴在画面边缘（实测 v=73px 贴下边），
+// align 收到横向/纵向都贴边的候选会一路做纵向回收直到伸缩软限位才失败。
+void arm_scan_center_box(const arm_cam_item_t *box);
 
 #ifdef __cplusplus
 }

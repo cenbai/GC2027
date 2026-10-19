@@ -163,6 +163,13 @@ static void move_box_to_center(const arm_cam_item_t &box) {
     sc.psi = tgt_psi;
 }
 
+// 对外的"一次开环居中"：行为与扫描里的粗定位完全相同（同一组实测增益），
+// 差别只在于入参由调用方给定、且不改扫描状态机。
+void arm_scan_center_box(const arm_cam_item_t *box) {
+    if (!box) return;
+    move_box_to_center(*box);
+}
+
 void arm_scan_tick(void) {
     if (!arm_scan_busy()) return;
     const uint32_t now = millis();

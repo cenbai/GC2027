@@ -40,11 +40,22 @@ bool device_request_stop(int i) {
         stop.enqueued = false;
         stop.ack_before = s_stop_ack[i].load();
         stop.last_log_ms = 0;
+        // 位置静止判据的初值：从"当前已知位置"起算，之后由回读更新。
+        stop.still_tracking = false;
+        stop.still_pos = s_ax[i].pos;
+        stop.still_since_ms = 0;
     }
     return send_pending_stop(i);
 }
 
 // 停止帧补发：已入队但 ACK 未确认就持续补发（幂等 FE 停止）。
+// 解除 pending 的**两个**独立判据（满足其一即可）：
+//   ① 收到 FE 停止 ACK；
+//   ② 位置回读连续 ARM_STOP_STILL_MS 不变 ⇒ 轴确实没在动，停止事实上生效。
+// 为什么必须有②：ACK 会丢（CAN ERR_PASSIVE / no_ack=0 实测可复现），而 pending
+// 期间该轴**拒绝一切新运动**，于是整条取放流程被一条丢失的 ACK 卡死
+// （实测：链式在环2→环1 之间卡住，EXT 一直"待停"、后续命令全被拒）。
+// ② 不是时间/次数门：判据是"位置真的不动了"，只是用一个短窗口排除减速斜坡中的平台。
 static void service_pending_stops(void) {
     for (int i = 0; i < ARM_AXIS_COUNT; ++i) {
         ArmStopPending &stop = s_stop[i];
@@ -52,9 +63,28 @@ static void service_pending_stops(void) {
         if (stop.enqueued && s_stop_ack[i].load() != stop.ack_before) {
             stop.pending = false;
             Serial.printf("[A] %s 停止命令已ACK（非机械静止反馈）\n", s_ax[i].name);
-        } else if (millis() - stop.last_tx_ms >= ARM_SERVO_TICK_MS) {
-            send_pending_stop(i);
+            continue;
         }
+        // ② 位置回读静止判据（只在回读新鲜时采信，断电/离线不冒充静止）。
+        const uint32_t now = millis();
+        const bool fb_fresh =
+            device_feedback_age_ms(now, s_feedback_ms[i].load()) < ARM_OFFLINE_MS;
+        if (fb_fresh) {
+            if (!stop.still_tracking || s_ax[i].pos != stop.still_pos) {
+                stop.still_tracking = true;
+                stop.still_pos = s_ax[i].pos;
+                stop.still_since_ms = now;
+            } else if ((uint32_t)(now - stop.still_since_ms) >= ARM_STOP_STILL_MS) {
+                stop.pending = false;
+                Serial.printf("[A] %s 停止未ACK但位置已静止 %ld（%lums 未变）⇒ 视为已停\n",
+                              s_ax[i].name, (long)s_ax[i].pos,
+                              (unsigned long)(now - stop.still_since_ms));
+                continue;
+            }
+        } else {
+            stop.still_tracking = false;
+        }
+        if ((uint32_t)(now - stop.last_tx_ms) >= ARM_SERVO_TICK_MS) send_pending_stop(i);
     }
     for (int i = 0; i < ARM_AXIS_COUNT; ++i) {
         ArmStopPending &stop = s_stop[i];

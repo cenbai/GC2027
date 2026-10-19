@@ -212,6 +212,12 @@
 #ifndef ARM_HEARTBEAT_MS
 #define ARM_HEARTBEAT_MS 500
 #endif
+// 停止未 ACK 时，用"位置回读连续不变"作为停止已生效的独立证据。
+// 200ms ≈ 10 拍闭环周期：足以排除减速斜坡中的短暂平台，又远短于任何人工介入。
+#ifndef ARM_STOP_STILL_MS
+#define ARM_STOP_STILL_MS 200
+#endif
+
 #ifndef ARM_POLL_MS
 #define ARM_POLL_MS 200        // 位置回读周期：喂心跳 + 到位跟踪
 #endif
@@ -610,6 +616,41 @@
 #ifndef TRAY_SLOT3_DEG
 #define TRAY_SLOT3_DEG 170.0f
 #endif
+
+// ── 链式取放（一环一链：定位 → 取料 → 放料 → 下一环；轨迹连续）───────────
+// 语义：按**定位顺序**（环3→环2→环1）逐环闭环，不回 HOME 重来。
+// 环号 ↔ 物料槽不是固定对应（命题：物料按任务码颜色/顺序摆放、转盘停位随机），
+// 所以映射必须是**运行时**量；默认占位 1↔1 / 2↔2 / 3↔3。
+// 下发入口：0x3A CHAIN_MAP [环1槽][环2槽][环3槽]（桥 POST /chain_map）。
+// 放料高度偏移：放料落点就是该环自己搜到的精确位姿（lower_mm 来自环表）。
+#ifndef ARM_CHAIN_PLACE_EXTRA_MM
+#define ARM_CHAIN_PLACE_EXTRA_MM 0.0f
+#endif
+
+// 放料后抬离量：放料落点＝环心平面（物料底面可视为贴桌面），爪张开后必须
+// 先抬起来再横摆，否则爪指会把刚放好的物料推倒。取 50mm（远高于物料高度）。
+#ifndef ARM_CHAIN_LIFT_AFTER_PLACE_MM
+#define ARM_CHAIN_LIFT_AFTER_PLACE_MM 50.0f
+#endif
+
+// 链内夹爪时序（与取料段同源语义）：
+//   90°(安全/不挡相机) → 50°(伸入物料盘时收窄) → 10°(闭合夹持)
+// 放料后必须回 90° 才能横摆（张爪状态下带料横摆会扫倒相邻物料）。
+#ifndef ARM_CHAIN_GRIPPER_APPROACH_DEG
+#define ARM_CHAIN_GRIPPER_APPROACH_DEG SERVO_GRIPPER_APPROACH_DEG
+#endif
+
+// 环与槽的默认映射（占位：1→1、2→2、3→3）。运行时用 0x3A 覆盖。
+#ifndef ARM_CHAIN_SLOT_OF_RING1
+#define ARM_CHAIN_SLOT_OF_RING1 1
+#endif
+#ifndef ARM_CHAIN_SLOT_OF_RING2
+#define ARM_CHAIN_SLOT_OF_RING2 2
+#endif
+#ifndef ARM_CHAIN_SLOT_OF_RING3
+#define ARM_CHAIN_SLOT_OF_RING3 3
+#endif
+
 #ifndef TRAY_MIN_US
 #define TRAY_MIN_US 500
 #endif

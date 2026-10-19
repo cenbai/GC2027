@@ -66,6 +66,13 @@ bool arm_locate_take_result(arm_ring_pose_result_t *out);
 bool arm_action_start(uint8_t action, uint8_t param);
 void arm_action_abort_freeze(void);            // 0x02 STOP：冻结任务，不发结果
 bool arm_action_busy(void);
+
+// ── 链式取放的环→槽映射（0x3A CHAIN_MAP）────────────────────────
+// 环号↔物料槽不是固定对应（命题：物料按任务码颜色/顺序摆放、转盘停位随机），
+// 所以必须是运行时量。map[i] = 环 i+1 使用的槽位，必须 1..3 的排列；
+// 默认占位 1→1 / 2→2 / 3→3。非法映射拒绝并且不改变现有值。
+bool arm_chain_set_map(const uint8_t map[3]);
+bool arm_chain_get_map(uint8_t out[3]);
 const char *arm_action_name(uint8_t action);
 const char *arm_action_result_name(uint8_t result);
 typedef void (*arm_action_result_cb_t)(uint8_t action, uint8_t result);

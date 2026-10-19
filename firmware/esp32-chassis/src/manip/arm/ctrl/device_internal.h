@@ -76,6 +76,14 @@ extern std::atomic<bool> s_motor_fault[ARM_AXIS_COUNT];
 struct ArmStopPending {
     bool pending, enqueued;
     uint32_t ack_before, last_tx_ms, last_log_ms;
+    // 除"停止 ACK"之外的第二个解除判据：**位置回读不再变化**。
+    // 为什么必须有它：FE 停止帧的 ACK 会丢（实测 CAN 上 ERR_PASSIVE、no_ack=0），
+    // 而 pending 会让该轴永久拒绝一切新运动 ⇒ 整条流程卡死。位置回读是独立证据：
+    // 连续多拍位置读数不变 ⇒ 轴确实没在动，停止事实上已经生效。
+    // 这不是"超时/次数门"：判据是"位置真的不动了"，不是"等了多久"。
+    int32_t  still_pos;
+    uint32_t still_since_ms;
+    bool     still_tracking;
 };
 extern ArmStopPending s_stop[ARM_AXIS_COUNT];
 
