@@ -175,16 +175,20 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         break;
 
     case 0x06: // CALIBRATE [map_x_4B][map_y_4B]（可选 [heading_c_4B 0.01°]）——标定位置，不触发移动
+        // 重播种后坐标系被重新锚定：站点精定位的像素残差（KF 状态）随之作废，同批清掉，
+        // 否则下一次测量会带着上一段坐标系的旧新息。
         if (len == 10) {
             const int32_t cx = link_read_i32(&d[2]);
             const int32_t cy = link_read_i32(&d[6]);
             map_calibrate(cx, cy);
+            station_align_on_calibrate();
             link_ack(1);
         } else if (len == 14) {  // 带航向：web /calibrate 传 heading_deg 时
             const int32_t cx = link_read_i32(&d[2]);
             const int32_t cy = link_read_i32(&d[6]);
             const int32_t hc = link_read_i32(&d[10]);
             map_calibrate_heading(cx, cy, hc);
+            station_align_on_calibrate();
             link_ack(1);
         } else link_ack(0);
         break;

@@ -69,7 +69,8 @@ RPT_ACTION_RESULT = 0x29  # 上行：0xFE 0x29 [action][result]（原子动作�
 RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
 RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
-RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du_0p01px_i16][dv_0p01px_i16]
+RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
+RPT_KF_STATE = 0x3C       # 卡尔曼滤波器状态（1Hz）：[fid][flags][upd_u16][x0][x1][P00]，各 0.01
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
@@ -493,7 +494,7 @@ def split_reports_ex(buf):
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
                       RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
-                      RPT_ARM_SCAN, RPT_STATION_ALIGN)]
+                      RPT_ARM_SCAN, RPT_STATION_ALIGN, RPT_KF_STATE)]
     while True:
         i = -1
         for tag in tags:
@@ -557,12 +558,25 @@ def parse_report(frame):
                 "w_px": struct.unpack(">H", frame[12:14])[0],
                 "ring_no": frame[14]}
     if cmd == RPT_STATION_ALIGN:
-        # payload(13) = FE 3B code iters du_i16 dv_i16 rsv×5（见 app/chassis_events.cpp）
+        # payload(13) = FE 3B code iters du_i16 dv_i16 df0_i16 dr0_i16 rsv
+        #   du/dv   = 收尾残余像素误差（闭环已压到 tol 内，不能当走偏量看）
+        #   df0/dr0 = **首次修正量**（车体系 0.1mm）= 这一程走偏量，跨轮次误差辨识用它
         return {"kind": "station_align",
                 "code": frame[4], "iters": frame[5],
                 "du_px": struct.unpack(">h", frame[6:8])[0] / 100.0,
                 "dv_px": struct.unpack(">h", frame[8:10])[0] / 100.0,
+                "df0_mm": struct.unpack(">h", frame[10:12])[0] / 10.0,
+                "dr0_mm": struct.unpack(">h", frame[12:14])[0] / 10.0,
                 "note": STATION_ALIGN_CODE.get(frame[4], "?")}
+    if cmd == RPT_KF_STATE:
+        # payload(13) = FE 3C fid flags upd_u16 x0_i16 x1_i16 P00_u16 rsv
+        # x 单位 px、P 单位 px²，均按 0.01 上报（固件 est/kf_registry.cpp 的 kf_send_report）
+        return {"kind": "kf_state", "filter": frame[4],
+                "healthy": bool(frame[5] & 0x01),
+                "updates": struct.unpack(">H", frame[6:8])[0],
+                "x": [struct.unpack(">h", frame[8:10])[0] / 100.0,
+                      struct.unpack(">h", frame[10:12])[0] / 100.0],
+                "p_diag": struct.unpack(">H", frame[12:14])[0] / 100.0}
     if cmd == RPT_ARM_SCAN:
         # payload(11 数据) = FE 39 state reason psi steps seen hints rsv rsv rsv rsv sec
         return {"kind": "arm_scan",

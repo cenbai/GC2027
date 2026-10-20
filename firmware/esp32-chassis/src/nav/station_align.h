@@ -24,6 +24,8 @@ bool station_align_start(void);   // 启动；false = 条件不允许（未标�
 void station_align_abort(void);   // 中止（0x02 STOP 用；不发结果帧）
 void station_align_tick(void);    // 主循环入口（map_tick 之后调用）
 bool station_align_busy(void);    // 互锁查询
+// 0x06 重播种后调用：坐标系重锚 ⇒ 旧的像素残差（KF 状态）作废，清掉。
+void station_align_on_calibrate(void);
 
 // 结果码（0x3B 事件帧 code；桥侧 protocol.py 的 RPT_STATION_ALIGN 同批维护）
 #define SA_CODE_OK           0   // 已进精度带（剩余修正 ≤ tol，验收 1cm）

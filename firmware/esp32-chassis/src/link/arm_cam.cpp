@@ -74,11 +74,22 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
         it->flags       = p[13];
         it->cu_px       = be_i16(p + 14)*center_scale;
         it->cv_px       = be_i16(p + 16)*center_scale;
-        // 站点像素误差滤波器（est/station_kf）：每个 VALID 且非 IS_BALL 的项都是一次
-        // 环心量测。物料球不是环、无效框是噪声，喂进去只会把环心状态拖偏。
-        if ((it->flags & ARM_CAM_IF_VALID) && !(it->flags & ARM_CAM_IF_IS_BALL)) {
-            station_kf_update_px(it->cu_px, it->cv_px);
+    }
+    // 站点像素误差滤波器（est/station_kf）的量测选择：**每帧只喂面积最大的那一项**。
+    // 同一帧里除了真环还会有误检小框（实测 41×41、50×36 出现在画面角上），以及环内物料球
+    // （IS_BALL，已排除）。观测位姿下真环~180×180，比误检大一个数量级；以前"每项都喂"
+    // 会把 KF 拉进假量测（实测：环偏到画面左缘时，误检与预测的残差正好落在 200px 门限内，
+    // KF 状态被拖偏 → 精定位闭环来回乱走，code=1）。面积最大法在该位姿下等价于"就是那个环"。
+    {
+        uint8_t best = 0xFF;
+        uint32_t best_area = 0;
+        for (uint8_t i = 0; i < keep; ++i) {
+            const arm_cam_item_t *it = &s_st.items[i];
+            if (!(it->flags & ARM_CAM_IF_VALID) || (it->flags & ARM_CAM_IF_IS_BALL)) continue;
+            const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
+            if (area >= best_area) { best_area = area; best = i; }
         }
+        if (best != 0xFF) station_kf_update_px(s_st.items[best].cu_px, s_st.items[best].cv_px);
     }
     s_st.n_items = keep;
     s_st.vision_items += keep;
