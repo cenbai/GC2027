@@ -55,8 +55,9 @@ X3 M_CTR<- ESP32 GPIO7   (LEDC 10kHz，3.3V 直连，无需电平转换)   ← �
 
 `x3_lidar_take_scan()` 用**单一游标**（`s_taken_seq`），多个消费者会互相抢圈：
 障碍物聚类（`src/radar_obst.cpp`，200ms 周期）接入后，2s 周期的 `[RD]` 判读行
-**整段消失**。规则：**只有主消费者调 take**（当前是障碍物聚类），旁路/诊断一律
-用 `x3_lidar_peek_scan()`（读最新已发布圈、不推进游标）。
+**整段消失**。规则：**只有主消费者调 take**（当前是障碍物聚类，运行在 core0 的
+`radar` 任务里 ⇒ 与解析任务同核），旁路/诊断一律用 `x3_lidar_peek_scan()`
+（读最新已发布圈、不推进游标；主循环的 `[RD]` 判读行仍用它，默认关）。
 
 ## 5. 实测数据（本模块口径）
 
@@ -111,15 +112,16 @@ X3 M_CTR<- ESP32 GPIO7   (LEDC 10kHz，3.3V 直连，无需电平转换)   ← �
 1. 库已在 `lib/x3_lidar/`（PlatformIO 自动按 `#include "x3_lidar.h"` 链接）；配置宏就地改或用 `-D` 覆盖。
 2. `setup()`：在 `map_set_arrived_cb` 之后加 `x3_lidar_init()`（它自己建任务，core0/prio5）。
 3. `loop()`：加 `x3_lidar_tick()`（纯内存操作，不阻塞）。
-4. 消费端（下一步）：`x3_lidar_take_scan()` → 分桶成最近距离环（车体系）→ 走廊检查/急停判据；
-   涉及场地系与位置的部分一律交给 `map.cpp`（红线）。
+4. 消费端（已接入）：`x3_lidar_take_scan()` 由 `radar_obst.cpp` 的 core0 `radar` 任务调用（单消费者）；
+   涉及场地系与位置的部分一律交给 `map.cpp` 的位姿快照换算（红线）。
 5. 编译验证：`pio run`；实机验证：烧录后看 `[X3]` 两行 init 日志、`chkErr=0`、`bufmax` 几百字节内、`drop_pts=0`。
 
 ## 8. 还没做 / 待定
 
 - **雷达在【车体】上的安装外参不在这里**：外参（车体系安装位姿 + 原始 0° 相对车头的偏角）
   是"坐标层"参数，在 `src/config/lidar.h`（`RADAR_MOUNT_X/Y_MM`、`RADAR_ZERO_CW_CDEG`），
-  换算在 `map.cpp` `map_radar_to_field()`（红线：场地系只归 map）——2026-10-06 新增；
+  换算在 `map.cpp`（红线：场地系只归 map）：`map_radar_to_field()` 取当前位姿，
+  `map_radar_to_field_at()` 用 core1 发布的位姿快照（core0 聚类任务用）；
   推导/标定靶/不确定度见 `temp/lidar_calib/radar_calib_check.py` 与 `src/radar_obst.cpp` 头注。
 - 解析耗时的逐项拆分（校验 vs 插值 vs atanf vs 入库）没单独计时；当前总量 0.7% 单核，够用。
 - 分桶/最近距离环、急停阈值、绕行策略尚未实现（等阶段转换后再做）。

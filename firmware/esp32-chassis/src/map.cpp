@@ -148,37 +148,95 @@ static void body_to_field(float hdeg, float bx, float by, float *fx, float *fy) 
     *fy = bx * s - by * c;
 }
 
-// 取当前位姿（车场地坐标 + 车头视觉角）并换算雷达安装位置；未标定返回 false。
-static bool radar_pose(float *cx, float *cy, float *hdeg, float *ox, float *oy) {
+// 取当前位姿（车场地坐标 + 车头视觉角）并换算雷达安装位置，填进快照结构。
+// 未标定时只置 calib_done=0（结构仍完整：消费端据此把点全部剔除）。
+static bool radar_pose_fill(map_radar_pose_t *p) {
+    memset(p, 0, sizeof *p);
+    p->calib_done = calib_done ? 1u : 0u;
     if (!calib_done) return false;
     mecanum_odom_t o;
     mecanum_get_odom(&o);
-    odom_to_map(&o, cx, cy);
-    *hdeg = map_heading_deg(&o);
-    body_to_field(*hdeg, (float)RADAR_MOUNT_X_MM, (float)RADAR_MOUNT_Y_MM, ox, oy);
-    *ox += *cx;
-    *oy += *cy;
+    float cx, cy;
+    odom_to_map(&o, &cx, &cy);
+    const float hdeg = map_heading_deg(&o);
+    float ox, oy;
+    body_to_field(hdeg, (float)RADAR_MOUNT_X_MM, (float)RADAR_MOUNT_Y_MM, &ox, &oy);
+    ox += cx;
+    oy += cy;
+    p->cx = (int32_t)lroundf(cx);
+    p->cy = (int32_t)lroundf(cy);
+    p->ox = (int32_t)lroundf(ox);
+    p->oy = (int32_t)lroundf(oy);
+    p->h_cdeg = (int32_t)lroundf(hdeg * 100.0f);
     return true;
 }
 
-bool map_radar_origin(int32_t *fx, int32_t *fy) {
-    float cx, cy, h, ox, oy;
-    if (!radar_pose(&cx, &cy, &h, &ox, &oy)) return false;
-    if (fx) *fx = (int32_t)lroundf(ox);
-    if (fy) *fy = (int32_t)lroundf(oy);
-    return true;
+// ── 雷达位姿快照（跨核：单写者 core1 → core0 雷达聚类任务）────────────
+// seqlock：写者序号变奇数→写→变偶数；读者两次读到同一偶数才采信。
+// 内存序：两核对内部 RAM 是同一份物理内存，不需要 cache 维护，但编译器和
+// CPU 都可能重排，所以写/读两侧各插 __sync_synchronize()（Xtensa 的 memw）
+// 建立 release/acquire 语义。有界重试：主循环每 10ms 发布一次，读失败只可能
+// 撞上写入窗口，返回 false 让 core0 下拍再读——绝不在 core0 阻塞等 core1。
+#define MAP_RADAR_POSE_PUB_MS 10
+static map_radar_pose_t  s_radar_pose;
+static volatile uint32_t s_radar_pose_seq;      // 偶数=稳定（seqlock 奇偶约定，初值 0）
+static volatile bool     s_radar_pose_ready;    // 首次发布前读者拿 false，不把全零当有效位姿
+
+void map_publish_radar_pose(void) {
+    static uint32_t last_ms = 0;
+    const uint32_t now = millis();
+    if (now - last_ms < MAP_RADAR_POSE_PUB_MS) return;
+    last_ms = now;
+    map_radar_pose_t p;
+    radar_pose_fill(&p);
+    s_radar_pose_seq++;             // 奇数：写入中
+    __sync_synchronize();
+    s_radar_pose = p;
+    __sync_synchronize();
+    s_radar_pose_seq++;             // 偶数：稳定
+    __sync_synchronize();
+    s_radar_pose_ready = true;      // 首次发布完成；只用于挡"从未发布"的全零快照
 }
 
-bool map_radar_to_field(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx, int32_t *fy) {
-    float cx, cy, h, ox, oy;
-    if (!radar_pose(&cx, &cy, &h, &ox, &oy)) return false;
+bool map_get_radar_pose(map_radar_pose_t *out) {
+    if (out == NULL || !s_radar_pose_ready) return false;
+    for (uint32_t i = 0; i < 64; i++) {
+        const uint32_t s1 = s_radar_pose_seq;
+        if (s1 & 1u) continue;      // 正在写，重试
+        __sync_synchronize();
+        const map_radar_pose_t p = s_radar_pose;
+        __sync_synchronize();
+        if (s1 == s_radar_pose_seq) { *out = p; return true; }
+    }
+    return false;                   // 极端情况；调用方下拍再试
+}
+
+// 纯换算：与 map_radar_to_field 同一份数学，只是位姿由调用方给（core0 任务用）。
+bool map_radar_to_field_at(const map_radar_pose_t *pose, int32_t ang_cdeg, int32_t dist_mm,
+                           int32_t *fx, int32_t *fy) {
+    if (pose == NULL || !pose->calib_done) return false;
+    const float h = (float)pose->h_cdeg / 100.0f;
     // 符号见本段顶部：raw 增 = 俯视逆时针，与场地系视觉角相反 ⇒ 相减
     const float gamma = h + ((float)RADAR_ZERO_CW_CDEG - (float)ang_cdeg) / 100.0f;
     const float gr = gamma * (float)M_PI / 180.0f;
     const float d = (float)dist_mm;
-    if (fx) *fx = (int32_t)lroundf(ox + d * cosf(gr));
-    if (fy) *fy = (int32_t)lroundf(oy + d * sinf(gr));
+    if (fx) *fx = (int32_t)lroundf((float)pose->ox + d * cosf(gr));
+    if (fy) *fy = (int32_t)lroundf((float)pose->oy + d * sinf(gr));
     return true;
+}
+
+bool map_radar_origin(int32_t *fx, int32_t *fy) {
+    map_radar_pose_t p;
+    if (!radar_pose_fill(&p)) return false;
+    if (fx) *fx = p.ox;
+    if (fy) *fy = p.oy;
+    return true;
+}
+
+bool map_radar_to_field(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx, int32_t *fy) {
+    map_radar_pose_t p;
+    if (!radar_pose_fill(&p)) return false;
+    return map_radar_to_field_at(&p, ang_cdeg, dist_mm, fx, fy);
 }
 
 // ── 运动命令：包装层，委托给 nav 模块的 NAV 速度闭环状态机 ─────
@@ -206,6 +264,12 @@ void map_nav_report(uint8_t reason) { nav_report(reason); }
 // 周期状态帧：0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]
 void map_tick(void) {
     const uint32_t now = millis();
+
+#if RADAR_OBST_EN
+    // 雷达位姿快照：core0 的雷达聚类任务只读这份快照（见 map.h 快照段）。
+    // 放在 nav_tick 之前：本圈 mecanum_tick 刚更新完 odom，位姿最新；内部 10ms 节流。
+    map_publish_radar_pose();
+#endif
 
     // 到位状态机（NAV 控制环 + ARRIVED 上报）必须每圈都进来：它自己按
     // NAV_CTRL_PERIOD_MS(50ms=20Hz) 节流。【2026-09-27 修复】此前它被下面的

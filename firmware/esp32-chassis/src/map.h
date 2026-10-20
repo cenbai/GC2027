@@ -61,6 +61,27 @@ bool map_radar_origin(int32_t *fx, int32_t *fy);
 // 雷达原始点（ang_cdeg 0.01°、dist_mm mm）→ 场地系坐标（mm）。
 bool map_radar_to_field(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx, int32_t *fy);
 
+// ── 雷达位姿快照（双核：单写者 core1 → core0 雷达聚类任务读）──────────
+// 为什么要有快照：core0 的聚类任务不能直接读 core1 的 map/mecanum 状态（跨核
+// 无同步读）。core1 每圈把"车/雷达位姿 + 标定状态"一次性发布成不可变快照，
+// core0 用 seqlock 读一致快照后自己换算——场地系换算仍只有 map.cpp 一处实现。
+typedef struct {
+    int32_t cx, cy;      // 车中心场地坐标（mm）
+    int32_t ox, oy;      // 雷达安装点场地坐标（mm）
+    int32_t h_cdeg;      // 车头场地视觉角（0.01°，与 map_heading_deg 同口径，不归一化）
+    uint8_t calib_done;  // 0/1：未标定时消费端把点全部剔除（与 map_radar_to_field 语义一致）
+} map_radar_pose_t;
+
+// core1：发布一帧快照（内部 10ms 节流）。map_tick 每圈调用；单次约几 µs
+//（推断，未单独实测：2 组 sinf/cosf + odom 读取 + 结构复制）。
+void map_publish_radar_pose(void);
+// 任一核：读最近一次一致快照。seqlock 有界重试（不阻塞）：读不到返回 false，
+// 调用方下拍再试（正常情况下主循环每 10ms 发布一次，不会失败）。
+bool map_get_radar_pose(map_radar_pose_t *out);
+// 用快照把雷达原始点换算到场地系（纯函数，不读任何全局状态）；未标定返回 false。
+bool map_radar_to_field_at(const map_radar_pose_t *pose, int32_t ang_cdeg, int32_t dist_mm,
+                           int32_t *fx, int32_t *fy);
+
 // 主循环周期入口：按 ODOM_PERIOD_MS 发送状态帧到 USB CDC
 // （0xAA 0x0D 0xFE 0x05 [map_x_i32][map_y_i32][yaw_i16 0.01°][flags]）。
 void map_tick(void);

@@ -590,6 +590,10 @@ void setup() {
     // X3 雷达（UART2 收 GPIO6 / M_CTR PWM GPIO7）：上电即按 50% 占空比起转，
     // 解析在 core0 独立任务（prio5），主循环只取统计快照。init 内部自打 [X3] 配置行。
     if (!x3_lidar_init()) Serial.println("[X3] !! UART init FAIL");
+    // 雷达聚类在 core0 后台任务（双核主线第一块下放）：取圈+聚类在 core0，
+    // core1 主循环只读结果快照并发 0x2C/0x2D（USB 单写者）。任务创建失败
+    // 自动回退 loop 内联（行为与旧实现一致）。
+    radar_obst_init();
 
     // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
     // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
