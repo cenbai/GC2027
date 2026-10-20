@@ -6,7 +6,7 @@
 
 APP_ID = "chassis_bridge"
 APP_NAME = "底盘调试桥"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 
 # ── 链路参数 ───────────────────────────────────────────────
 HTTP_BIND = "0.0.0.0"

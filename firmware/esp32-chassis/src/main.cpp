@@ -645,7 +645,7 @@ void setup() {
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     // 固件身份：烧录后先核对这一行，再谈任何实机结论（技术债 §12.13 的教训）。
-    Serial.println("[M] FW build 2026-10-15 arm=modules(ctrl/scan/align/task)");
+    Serial.println("[M] FW build 2026-10-20 path=0x0C-0x0F traj arm=modules(ctrl/scan/align/task)");
     Serial.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）

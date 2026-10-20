@@ -269,8 +269,9 @@ bool traj_build(traj_plan_t *p, const traj_wp_t *wps, uint8_t n,
 
         if (ph->kind == TRAJ_PH_TURN) {
             ph->t_acc_s = ph->t_cr_s = ph->t_dec_s = 0.0f;
-            const float dur = fabsf(ph->d_head_deg) / cfg->w_max_deg_s;
-            ph->t1_s = t + dur;
+            ph->t_ramp_s = fabsf(ph->d_head_deg) / cfg->w_max_deg_s;
+            const float settle = (cfg->turn_settle_s > 0.0f) ? cfg->turn_settle_s : 0.0f;
+            ph->t1_s = t + ph->t_ramp_s + settle;
         } else if (ph->kind == TRAJ_PH_LINE) {
             line_time_profile(ph, caps[k], cfg);
             ph->t1_s = t + ph->t_acc_s + ph->t_cr_s + ph->t_dec_s;
@@ -366,8 +367,8 @@ void traj_pose_at(const traj_plan_t *p, float t_s, float *x_mm, float *y_mm,
         if (heading_deg) *heading_deg = ph->h0_deg + ph->d_head_deg * r;
         return;
     }
-    // TURN：位置不变
-    const float dur = ph->t1_s - ph->t0_s;
+    // TURN：位置不变（航向按名义斜坡，settle 段保持目标）
+    const float dur = (ph->t_ramp_s > 1e-6f) ? ph->t_ramp_s : (ph->t1_s - ph->t0_s);
     const float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
     if (x_mm) *x_mm = ph->x0_mm;
     if (y_mm) *y_mm = ph->y0_mm;
@@ -399,10 +400,22 @@ void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out)
 
     if (ph->kind == TRAJ_PH_TURN || ph->kind == TRAJ_PH_ARC) {
         const float dur = ph->t1_s - ph->t0_s;
-        const float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
+        float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
+        float rate_dur = dur;
+        if (ph->kind == TRAJ_PH_TURN && ph->t_ramp_s > 1e-6f) {
+            // 名义斜坡结束后保持目标角（settle 段），避免 P 环尾巴把下一段截短
+            r = clampf(tau / ph->t_ramp_s, 0.0f, 1.0f);
+            rate_dur = ph->t_ramp_s;
+        }
         out->v_mm_s = (ph->kind == TRAJ_PH_TURN) ? 0.0f : ph->v0_mm_s;
         out->heading_deg = ph->h0_deg + ph->d_head_deg * r;
-        out->heading_rate_deg_s = (dur > 0.0f) ? ph->d_head_deg / dur : 0.0f;
+        if (ph->kind == TRAJ_PH_TURN) {
+            // settle 段（r=1 之后）不再有参考角速度：执行器据此判断"转向还没收完"
+            out->heading_rate_deg_s =
+                (tau < ph->t_ramp_s) ? (ph->d_head_deg / ph->t_ramp_s) : 0.0f;
+        } else {
+            out->heading_rate_deg_s = (rate_dur > 0.0f) ? ph->d_head_deg / rate_dur : 0.0f;
+        }
         return;
     }
 

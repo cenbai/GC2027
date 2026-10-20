@@ -25,6 +25,7 @@
 ```sh
 # 底盘固件（PlatformIO；产物 .pio/build/esp32-s3-devkitc-1/firmware.bin）
 (cd firmware/esp32-chassis && pio run)
+(cd firmware/esp32-chassis && pio run -e esp32-s3-devkitc-1-move)   # 上车运动构建（唯一差异：CHASSIS_MOVE_LOCK=0）
 (cd firmware/esp32-chassis && pio run -t upload --upload-port <port>)   # 直连 ESP 原生 USB；硬件变更，需授权
 
 # 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）

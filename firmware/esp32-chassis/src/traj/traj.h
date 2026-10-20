@@ -47,6 +47,7 @@ typedef struct {
     float w_max_deg_s;       // 航向角速度上限
     float corner_radius_mm;  // 拐角混合半径（规划器必须用同一值复核走廊）
     float turn_threshold_deg;// 小于该转角视为直行（不减速、不插圆弧）
+    float turn_settle_s;     // 原地转向的余量：|Δ|/w_max 之后保持目标角，等 P 环收尾
 } traj_cfg_t;
 
 typedef enum {
@@ -65,6 +66,7 @@ typedef struct {
     float   v0_mm_s, v1_mm_s;// 相位起/终速度
     float   v_cruise_mm_s;   // LINE 的巡航速度（ARC 不用）
     float   t_acc_s, t_cr_s, t_dec_s; // LINE 内部分段（相对 t0）
+    float   t_ramp_s;                 // TURN：名义斜坡时长（超出部分为 settle 保持）
 } traj_phase_t;
 
 typedef struct {

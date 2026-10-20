@@ -227,5 +227,17 @@
 #ifndef NAV_PATH_TURN_THRESH_DEG
 #define NAV_PATH_TURN_THRESH_DEG 5.0f
 #endif
+// 原地转向余量：实测 P 环收尾比 |Δ|/w_max 慢约 0.1~0.3s，不加余量会把后续段截短
+#ifndef NAV_PATH_TURN_SETTLE_S
+#define NAV_PATH_TURN_SETTLE_S 0.30f
+#endif
+// 转向 settle 段判定：航向误差超过该带就冻结计划时钟（实测 P 环收尾 0.3~0.5s）
+#ifndef NAV_PATH_TURN_HOLD_DEG
+#define NAV_PATH_TURN_HOLD_DEG 1.5f
+#endif
+// 冻结上限：超过则继续推进（仍不判失败，只如实缩短后续段）
+#ifndef NAV_PATH_LAG_MAX_S
+#define NAV_PATH_LAG_MAX_S 2.0f
+#endif
 
 #endif // CONFIG_NAV_H
