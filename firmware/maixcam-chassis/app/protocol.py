@@ -42,6 +42,10 @@ CMD_TURN = 0x04
 CMD_CALIBRATE = 0x06
 CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
+CMD_PATH_BEGIN = 0x0C    # 点位序列：开始收点 [ver][n][flags]
+CMD_PATH_POINT = 0x0D    # [ver][idx][x_i16][y_i16][flags][speed_u16]
+CMD_PATH_COMMIT = 0x0E   # [ver] 编译并起步（ESP 生成执行序列）
+CMD_PATH_ABORT = 0x0F    # [ver] 停车并清运行态
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
@@ -100,6 +104,32 @@ def pack_calibrate(x, y, heading_c=None):
 def pack_move_to(tx, ty, speed):
     """0x07 MOVE_TO：移动到地图目标点。"""
     return struct.pack(">BBiiH", STREAM, CMD_MOVE_TO, int(tx), int(ty), int(speed))
+
+
+PATH_WP_STOP = 0x01     # 点位 flags bit0：到点停稳；其余为通过点
+
+
+def pack_path_begin(ver, n, flags=0):
+    """开始收点位序列（0x0C）。ver 0..255，n 1..16。"""
+    return struct.pack(">BBBBB", STREAM, CMD_PATH_BEGIN,
+                       int(ver) & 0xFF, int(n) & 0xFF, int(flags) & 0xFF)
+
+
+def pack_path_point(ver, idx, x, y, flags=0, speed=0):
+    """点位（0x0D）：场地系 mm + STOP/VIA + 该点限速（0=不限）。"""
+    return struct.pack(">BBBBhhBH", STREAM, CMD_PATH_POINT,
+                       int(ver) & 0xFF, int(idx) & 0xFF,
+                       int(x), int(y), int(flags) & 0xFF, int(speed))
+
+
+def pack_path_commit(ver):
+    """提交并起步（0x0E）：ESP 用当前位姿编译点位序列。"""
+    return struct.pack(">BBB", STREAM, CMD_PATH_COMMIT, int(ver) & 0xFF)
+
+
+def pack_path_abort(ver):
+    """中止路径（0x0F）：停车并清运行态（不发 ARRIVED）。"""
+    return struct.pack(">BBB", STREAM, CMD_PATH_ABORT, int(ver) & 0xFF)
 
 
 def pack_turn_to(heading_c):

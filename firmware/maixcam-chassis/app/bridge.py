@@ -41,6 +41,7 @@ class Bridge:
         self._ser = None
         self._maintenance = False      # 维护态：串口让给烧录，reader 停止抢读/重开
         self._sequence_epoch = 0        # STOP/BOOT/维护/退出使执行上下文失效
+        self._path_ver = 0              # 点位序列版本号（0..255 自增；执行器按版本换序列）
         self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
         self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
@@ -481,6 +482,42 @@ class Bridge:
                     self.cmds["last"] = "%s → 被拒绝" % name
                     self.log("命令 %s 被 ESP32 拒绝（ACK=0）" % name)
             return True, status is not None, status
+
+    # ── 路径：点位序列 ────────────────────────────────────
+    def send_path(self, waypoints, timeout=None):
+        """下发一条点位序列（0x0C/0x0D/0x0E）。不等到位，只等 COMMIT 的 ACK。
+
+        waypoints = [{"x": mm, "y": mm, "stop": bool, "speed": mm_s}, ...]
+        返回 (written, acked, status)，语义同 send()。
+        中途任一帧被拒/超时 → 尽力发 0x0F ABORT，避免执行器停在半条序列上。
+        """
+        with self._lock:
+            ver = self._path_ver
+            self._path_ver = (self._path_ver + 1) & 0xFF
+        n = len(waypoints)
+        if not (1 <= n <= 16):
+            return False, False, 0     # 与固件上限一致：桥上先挡，不发半条序列
+        written, acked, status = self.send(
+            "PATH_BEGIN[%d]" % n, protocol.pack_path_begin(ver, n), timeout=timeout)
+        if not (written and acked and status == 1):
+            return written, acked, status
+        for idx, wp in enumerate(waypoints):
+            payload = protocol.pack_path_point(
+                ver, idx, int(wp.get("x", 0)), int(wp.get("y", 0)),
+                protocol.PATH_WP_STOP if wp.get("stop") else 0,
+                int(wp.get("speed", 0)))
+            written, acked, status = self.send(
+                "PATH_POINT[%d]" % idx, payload, timeout=timeout)
+            if not (written and acked and status == 1):
+                self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
+                return written, acked, status
+        return self.send("PATH_COMMIT", protocol.pack_path_commit(ver), timeout=timeout)
+
+    def path_abort(self):
+        """中止当前路径（失败也返回，不抛）。"""
+        with self._lock:
+            ver = self._path_ver
+        return self.send("PATH_ABORT", protocol.pack_path_abort(ver))
 
     def last_arrived(self):
         """最近一次 ARRIVED 事件的副本（标定序列用它判"是否出现新的到位"）。"""

@@ -760,6 +760,34 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝转向（未标定？）")
                 return
 
+            if self.path.startswith("/path_abort"):
+                # 中止当前点位序列（0x0F）：停车并清运行态；不等到位事件。
+                written, acked, status = bridge.path_abort()
+                self._json({"ok": bool(written and acked and status == 1),
+                            "written": written, "acked": acked, "status": status})
+                return
+
+            if self.path.startswith("/path"):
+                # 下发一条点位序列（0x0C/0x0D/0x0E）：场地系 mm + STOP/VIA + 限速。
+                # 执行序列由 ESP32 生成；本接口只等 COMMIT 的 ACK，到位看 /status.arrived。
+                try:
+                    wps = body["waypoints"]
+                    if not isinstance(wps, list) or not (1 <= len(wps) <= 16):
+                        raise ValueError("waypoints 需 1..16 个")
+                    norm = []
+                    for w in wps:
+                        norm.append({"x": int(w["x"]), "y": int(w["y"]),
+                                     "stop": bool(w.get("stop", False)),
+                                     "speed": int(w.get("speed", 0))})
+                except Exception:
+                    self._json({"error": 'bad body: {"waypoints":[{"x","y","stop","speed"}]}'}, 400)
+                    return
+                written, acked, status = bridge.send_path(norm)
+                self._reply_cmd("path", written, acked, status,
+                                {"n": len(norm)},
+                                "ESP32 拒绝路径（未标定/收点不全/忙）")
+                return
+
             if self.path.startswith("/imu_calib"):
                 # 0x11 陀螺校准：ACK=1 只说明帧已发出，IMU 在不在线看 /rawlog 的
                 # "[I] calib resp cmd=0x70 status=1 OK"。车必须完全静止！
