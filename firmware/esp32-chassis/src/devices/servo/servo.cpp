@@ -8,6 +8,7 @@
 #include "chassis_config.h"   // config/manip.h 经统一入口引入
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 
 #define SERVO_LEDC_FREQ_HZ   50
 #define SERVO_LEDC_RES_BITS  14
@@ -96,16 +97,16 @@ bool servo_init(void) {
     for (int i = 0; i < SERVO_COUNT; i++) {
         if (!s_boot_en[i]) {
             // 不驱动：duty 保持 0（舵机松轴）。如实打印，不假装已确定。
-            Serial.printf("[S] %s 上电【不驱动】(按路开关=0)：松轴，需人工摆到安全位\n",
+            LOG.printf("[S] %s 上电【不驱动】(按路开关=0)：松轴，需人工摆到安全位\n",
                           s_ch[i].name);
             continue;
         }
         s_ch[i].active = true;
         s_ch[i].tgt_deg = s_boot_deg[i];
         write_deg(&s_ch[i], s_boot_deg[i]);
-        Serial.printf("[S] %s 上电 -> %.1f°（直写）\n", s_ch[i].name, s_boot_deg[i]);
+        LOG.printf("[S] %s 上电 -> %.1f°（直写）\n", s_ch[i].name, s_boot_deg[i]);
     }
-    Serial.println("[S] 上电舵机初始化完成（按路开关；未驱动路=松轴）");
+    LOG.println("[S] 上电舵机初始化完成（按路开关；未驱动路=松轴）");
 #endif
     return true;
 }
@@ -114,7 +115,7 @@ bool servo_release(bool released) {
     if (released) {
         for (int i = 0; i < SERVO_COUNT; i++) ledcWrite(s_ch[i].ch, 0);
         s_released = true;
-        Serial.println("[S] 维护态：四路舵机失能（脉宽=0，松轴）；恢复用 servo_release(false)");
+        LOG.println("[S] 维护态：四路舵机失能（脉宽=0，松轴）；恢复用 servo_release(false)");
         return true;
     }
     s_released = false;
@@ -122,11 +123,11 @@ bool servo_release(bool released) {
         // 只恢复"曾出过命令"的路：从未命令过的路（如上电不驱动的转臂）
         // 若在这里被写默认角，就是一次无人预期的直写跳变（历史上撞毁过夹爪）。
         if (!s_ch[i].active) {
-            Serial.printf("[S] %s 直接恢复为松轴（从未出过命令，不写默认角）\n", s_ch[i].name);
+            LOG.printf("[S] %s 直接恢复为松轴（从未出过命令，不写默认角）\n", s_ch[i].name);
             continue;
         }
         write_deg(&s_ch[i], s_ch[i].tgt_deg);
-        Serial.printf("[S] %s 恢复 -> %.1f°\n", s_ch[i].name, s_ch[i].tgt_deg);
+        LOG.printf("[S] %s 恢复 -> %.1f°\n", s_ch[i].name, s_ch[i].tgt_deg);
     }
     return true;
 }
@@ -141,7 +142,7 @@ bool servo_set_deg(servo_id_t id, float deg) {
     // 桥不做量程校验（避免两端抄两份、改一处漏一处），所以这里越界必须**明确拒绝**
     // 并打印原因；若静默钳位，上层会收到 ok:true 却执行了另一个角度（更危险）。
     if (deg < c->min_deg || deg > c->max_deg) {
-        Serial.printf("[S!] %s 命令 %.1f° 越本路量程[%.0f,%.0f]，拒绝\n",
+        LOG.printf("[S!] %s 命令 %.1f° 越本路量程[%.0f,%.0f]，拒绝\n",
                       c->name, deg, (double)c->min_deg, (double)c->max_deg);
         return false;
     }
@@ -155,7 +156,7 @@ bool servo_set_deg(servo_id_t id, float deg) {
     float d = deg - from;
     if (d < 0) d = -d;
     c->arrive_ms = millis() + (uint32_t)lroundf(d / SERVO_SPEED_DPS * 1000.0f);
-    Serial.printf("[S] %s -> %.1f°\n", c->name, deg);
+    LOG.printf("[S] %s -> %.1f°\n", c->name, deg);
     return true;
 }
 
@@ -175,7 +176,7 @@ bool servo_set_us(servo_id_t id, uint16_t us) {
     c->cur_deg = c->tgt_deg = (us_span == 0.0f) ? c->min_deg
                  : c->min_deg + ((float)us - (float)c->min_us) / us_span * span;
     c->raw_us = us;
-    Serial.printf("[S] %s <- %u us（脉宽直控/标定）\n", c->name, (unsigned)us);
+    LOG.printf("[S] %s <- %u us（脉宽直控/标定）\n", c->name, (unsigned)us);
     return true;
 }
 

@@ -5,6 +5,7 @@
 #include "manip/arm/ctrl/device_internal.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 #include "chassis_config.h"
@@ -37,7 +38,7 @@ bool device_home_axis(arm_axis_t axis) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT || s_stop[axis].pending) return false;
     arm_axis_state_t *st = &s_ax[axis];
     if (!zdt_zero_current_position(st->addr)) {
-        Serial.printf("[A!] %s 置零命令 TX FAIL\n", st->name);
+        LOG.printf("[A!] %s 置零命令 TX FAIL\n", st->name);
         return false;
     }
     st->pos = 0;
@@ -46,7 +47,7 @@ bool device_home_axis(arm_axis_t axis) {
     st->fail = false;
     s_srv[axis].active = false;
     s_srv[axis].cmd_rpm = 0;
-    Serial.printf("[A] %s 置零：当前位置 = 0（无运动）\n", st->name);
+    LOG.printf("[A] %s 置零：当前位置 = 0（无运动）\n", st->name);
     return true;
 }
 
@@ -73,7 +74,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
     // ARM_HEARTBEAT_MS，否则轴会在途中被心跳保护判"无命令"而停机。
     if (rpm == 0 || poll_ms == 0 || poll_ms > 1000 || stall_win == 0 ||
         stall_eps_counts < 0 || timeout_ms == 0 || max_travel_counts < 0) {
-        Serial.printf("[A!] %s 软接触参数非法（rpm/poll_ms(<=1000)/stall_win/timeout_ms 不得为 0）\n",
+        LOG.printf("[A!] %s 软接触参数非法（rpm/poll_ms(<=1000)/stall_win/timeout_ms 不得为 0）\n",
                       st->name);
         if (reason_out) *reason_out = 3;
         return false;
@@ -81,7 +82,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
     if (!st->present) { if (reason_out) *reason_out = 2; return false; }
     if (st->moving)   { if (reason_out) *reason_out = 5; return false; }
 
-    Serial.printf("[A] %s 软接触回零开始：dir=%u rpm=%u 判据(%s) 超时%ums\n",
+    LOG.printf("[A] %s 软接触回零开始：dir=%u rpm=%u 判据(%s) 超时%ums\n",
                   st->name, (unsigned)direction, (unsigned)rpm,
                   hit_ma ? "电流为主" : "位置停滞", (unsigned)timeout_ms);
 
@@ -90,7 +91,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
     s_soft_home_abort = false;
     const zdt_direction_t dir = direction ? ZDT_CCW : ZDT_CW;
     if (!zdt_set_speed(st->addr, dir, rpm, ARM_MOVE_ACCEL, false)) {
-        Serial.printf("[A!] %s 软接触：速度命令 TX FAIL\n", st->name);
+        LOG.printf("[A!] %s 软接触：速度命令 TX FAIL\n", st->name);
         if (reason_out) *reason_out = 4;
         return false;
     }
@@ -160,7 +161,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
 
     if (!hit) {
         if (reason_out && *reason_out == 0) *reason_out = abort_reason ? abort_reason : 1;
-        Serial.printf("[A!] %s 软接触未命中（%lums，末次 pos=%ld mA=%ld，全程峰值 %umA，reason=%u）——本轴已停\n",
+        LOG.printf("[A!] %s 软接触未命中（%lums，末次 pos=%ld mA=%ld，全程峰值 %umA，reason=%u）——本轴已停\n",
                       st->name, (unsigned long)(millis() - t0),
                       (long)st->pos, (long)last_ma, (unsigned)ma_peak,
                       reason_out ? (unsigned)*reason_out : 0);
@@ -169,7 +170,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
         return true;
     }
 
-    Serial.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%ld，全程峰值 %umA）→ 置零\n",
+    LOG.printf("[A] %s 软接触命中（%lums，pos=%ld mA=%ld，全程峰值 %umA）→ 置零\n",
                   st->name, (unsigned long)(millis() - t0), (long)st->pos,
                   (long)last_ma, (unsigned)ma_peak);
 
@@ -180,7 +181,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
         return false;
     }
     zdt_clear_fault(st->addr);   // 解除本轴堵转/过热/过流保护
-    Serial.printf("[A] %s 软接触回零完成：pos=0\n", st->name);
+    LOG.printf("[A] %s 软接触回零完成：pos=0\n", st->name);
     return true;
 }
 
@@ -189,7 +190,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
 // 完成后两轴停在各自零点，不回待机位。第 ① 步失败即中止：升降高度是后续动作的前提。
 bool device_calibrate(arm_calib_result_t *out) {
     if (s_released) {
-        Serial.println("[A!] 校准被拒：维护态失能中（先恢复）");
+        LOG.println("[A!] 校准被拒：维护态失能中（先恢复）");
         return false;
     }
     arm_calib_result_t res = {};
@@ -197,7 +198,7 @@ bool device_calibrate(arm_calib_result_t *out) {
 
     // 前提：两轴在线且空闲。离线/正忙一律不执行——半途停下会留下未知位姿。
     if (!device_is_present() || device_is_busy()) {
-        Serial.printf("[A!] 完整校准未执行：%s\n",
+        LOG.printf("[A!] 完整校准未执行：%s\n",
                       device_is_present() ? "有轴在运动" : "有轴离线");
         if (out) *out = res;
         return false;
@@ -205,7 +206,7 @@ bool device_calibrate(arm_calib_result_t *out) {
 
     // ① 升降：向上顶收拢端定位块 → 命中即就地置零
     uint8_t hit = 0, reason = 0;
-    Serial.printf("[A] 完整校准 ①/④ 升降软接触回零（hit_ma=%u）\n",
+    LOG.printf("[A] 完整校准 ①/④ 升降软接触回零（hit_ma=%u）\n",
                   (unsigned)ARM_CAL_HIT_MA_LIFT);
     if (!device_soft_home(ARM_AXIS_LIFT, ARM_CAL_RPM, ARM_CAL_POLL_MS,
                           ARM_CAL_STALL_EPS_COUNTS, ARM_CAL_STALL_WIN,
@@ -219,7 +220,7 @@ bool device_calibrate(arm_calib_result_t *out) {
     res.lift_hit = hit;
     res.lift_reason = reason;
     if (!hit) {                         // 升降高度是后续动作的前提：没顶到就不继续
-        Serial.printf("[A!] 完整校准中止于第 ① 步（reason=%u）\n", (unsigned)reason);
+        LOG.printf("[A!] 完整校准中止于第 ① 步（reason=%u）\n", (unsigned)reason);
         res.elapsed_ms = millis() - t0;
         if (out) *out = res;
         return true;
@@ -240,13 +241,13 @@ bool device_calibrate(arm_calib_result_t *out) {
         rot_wait_ms = millis() - t_rot;
         if (rot_wait_ms >= ARM_CAL_ROT_WAIT_MS) res.rot_ok = 2;
     }
-    Serial.printf("[A] 完整校准 ②/④ 转臂舵机回 %.1f° %s（等待 %lums）\n",
+    LOG.printf("[A] 完整校准 ②/④ 转臂舵机回 %.1f° %s（等待 %lums）\n",
                   (double)ARM_CAL_ROT_DEG,
                   res.rot_ok == 1 ? "已到位" : (res.rot_ok == 2 ? "等待超时" : "失败"),
                   (unsigned long)rot_wait_ms);
 
     // ③ 伸缩：伸长顶硬限位 → 命中即就地置零
-    Serial.printf("[A] 完整校准 ③/④ 伸缩软接触回零（hit_ma=%u）\n",
+    LOG.printf("[A] 完整校准 ③/④ 伸缩软接触回零（hit_ma=%u）\n",
                   (unsigned)ARM_CAL_HIT_MA_EXT);
     if (device_soft_home(ARM_AXIS_EXTEND, ARM_CAL_RPM, ARM_CAL_POLL_MS,
                          ARM_CAL_STALL_EPS_COUNTS, ARM_CAL_STALL_WIN,
@@ -262,7 +263,7 @@ bool device_calibrate(arm_calib_result_t *out) {
 
     s_calibrated = (res.lift_hit && res.ext_hit && res.zeroed == 0x03);
     res.elapsed_ms = millis() - t0;
-    Serial.printf("[A] 完整校准%s：升降 hit=%u reason=%u / 舵机=%u / 伸缩 hit=%u reason=%u / zeroed=0x%X / %lums\n",
+    LOG.printf("[A] 完整校准%s：升降 hit=%u reason=%u / 舵机=%u / 伸缩 hit=%u reason=%u / zeroed=0x%X / %lums\n",
                   s_calibrated ? "完成" : "未完成", (unsigned)res.lift_hit,
                   (unsigned)res.lift_reason, (unsigned)res.rot_ok,
                   (unsigned)res.ext_hit, (unsigned)res.ext_reason,

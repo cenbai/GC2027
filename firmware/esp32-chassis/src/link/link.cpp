@@ -1,6 +1,7 @@
 #include "link.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 
 // ── 0xAA 帧解析状态机（USB CDC 单通道，逐字节喂入）──────────────────
 enum { ST_HDR, ST_LEN, ST_DAT };
@@ -36,9 +37,15 @@ void link_feed(link_parser_t *p, uint8_t b) {
 
 void link_tx_usb(const uint8_t *d, uint8_t len) {
     if (d == NULL || len == 0) return;
-    Serial.write(0xAA);
-    Serial.write(len);
-    Serial.write(d, len);
+    if (len > LINK_MAX_PAYLOAD) len = LINK_MAX_PAYLOAD;
+    // 整帧入队，由 core0 的 usbtx 任务独占 Serial 发送（见 link/usb_tx.h）：
+    // 入队非阻塞 ⇒ 调用者（loop / CAN RX）不再被 USB 写拖住；帧之间不会被文本/
+    // 他帧插断。注意端到端：HWCDC 在主机不取数时会内部丢字节（桥端按 tag 重同步）。
+    uint8_t f[LINK_MAX_PAYLOAD + 2];
+    f[0] = 0xAA;
+    f[1] = len;
+    memcpy(&f[2], d, len);
+    usb_tx_frame(f, (size_t)len + 2);
 }
 
 void link_ack(uint8_t status) {

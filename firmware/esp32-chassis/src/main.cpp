@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "link/usb_tx.h"
 
 #include "chassis_config.h"      // 全部参数宏统一入口（config/manip.h 的 ARM_* 等）
 #include "can.h"
@@ -49,7 +50,7 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
     // data[0]=0x36 功能码），其余帧静默——避免打印风暴阻塞。
     if (len >= 6 && data[0] == 0x36 &&
         (can_id == 0x100 || can_id == 0x200 || can_id == 0x300 || can_id == 0x400)) {
-        Serial.printf("[C←] ID=0x%03lX 36 %02X %02X %02X %02X %02X\n",
+        LOG.printf("[C←] ID=0x%03lX 36 %02X %02X %02X %02X %02X\n",
                       can_id, data[1], data[2], data[3], data[4], data[5]);
     }
 #endif
@@ -68,12 +69,12 @@ static bool nav_gate(const char *what) {
     // L4 底盘运动总锁（台架保护，见 config/safety.h）。放在互锁之前：它是硬拦截，
     // 与"操纵序列是否在进行"无关。
     if (CHASSIS_MOVE_LOCK) {
-        Serial.printf("[X!] 底盘运动已锁定，拒绝 %s（台架保护，config/safety.h）\n", what);
+        LOG.printf("[X!] 底盘运动已锁定，拒绝 %s（台架保护，config/safety.h）\n", what);
         link_ack(0);
         return false;
     }
     if (exec_nav_allowed()) return true;
-    Serial.printf("[X] 互锁拒绝 %s：操纵序列进行中\n", what);
+    LOG.printf("[X] 互锁拒绝 %s：操纵序列进行中\n", what);
     link_ack(0);
     return false;
 }
@@ -216,7 +217,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
                            (float)link_read_i16(&d[6]) / 10000.0f);
         float cw = 0.0f, ccw = 0.0f, coarse = 0.0f;
         imu_get_gyro_scale(&cw, &ccw, &coarse);
-        Serial.printf("[I] GYRO SCALE cw=%.5f ccw=%.5f coarse=%.5f（运行时，复位回宏值）\n",
+        LOG.printf("[I] GYRO SCALE cw=%.5f ccw=%.5f coarse=%.5f（运行时，复位回宏值）\n",
                       cw, ccw, coarse);
         app_send_gyro_scale_report();
         link_ack(1);
@@ -229,7 +230,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // 只存 RAM，复位回 X3_DUTY_DEFAULT。
         if (len == 3 && d[2] <= 100) {
             x3_lidar_set_duty(d[2]);
-            Serial.printf("[X3] M_CTR duty=%u%%（实测曲线见 x3_lidar/README §5）\n",
+            LOG.printf("[X3] M_CTR duty=%u%%（实测曲线见 x3_lidar/README §5）\n",
                           (unsigned)d[2]);
             link_ack(1);
         } else link_ack(0);
@@ -261,14 +262,14 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // exec 互斥锁：nav 忙（车在动）→ 拒绝一切操纵动作（两状态机不并发）。
         if (len == 4) {
             if (!exec_manip_allowed()) {
-                Serial.printf("[X] 互锁拒绝 %s：nav 或臂域忙\n",
+                LOG.printf("[X] 互锁拒绝 %s：nav 或臂域忙\n",
                               arm_action_name(d[2]));
                 link_ack(0);
                 break;
             }
             const bool ok = arm_action_start(d[2], d[3]);
             if (!ok) {
-                Serial.printf("[X] %s(param=%u) 启动失败：动作/参数非法\n",
+                LOG.printf("[X] %s(param=%u) 启动失败：动作/参数非法\n",
                               arm_action_name(d[2]), (unsigned)d[3]);
             }
             link_ack(ok ? 1 : 0);
@@ -474,7 +475,7 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else if (sub == 3 && len == 16) {
             // 旧 sub=3"一趟走完（边扫边对中）"已删除：扫描只做发现，对中由上层
             // （getring / 新策略）按需逐条组织。此处如实拒绝，不再有等价实现可走。
-            Serial.println("[AS] sub=3 边扫边对中已删除：请用 sub=0 扫描 + 对准接口");
+            LOG.println("[AS] sub=3 边扫边对中已删除：请用 sub=0 扫描 + 对准接口");
             link_ack(0);
         } else if (sub == 1) {
             arm_scan_stop(); link_ack(1);
@@ -546,13 +547,25 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
 
 // ── Setup ──────────────────────────────────────────────────
 void setup() {
+    // USB CDC 发送/接收环与超时（须在 begin 前设置）：
+    //  · TX 环 1KB + tx_timeout 10ms：写者是 core0 的 usbtx 任务，主机不读时只拖慢写者；
+    //  · RX 环 4KB：主机命令突发容错（裸机实测 1KB 环 >~85 条连发会丢命令）。
+    Serial.setTxBufferSize(1024);
+    Serial.setRxBufferSize(4096);
+    Serial.setTxTimeoutMs(10);
     Serial.begin(UART_BAUD_RATE); delay(1500);
-    Serial.println("\n=== ESP32 Chassis Controller ===");
+
+    // USB 发送单写者（双核下放）：协议帧与文本日志只入队，由 core0 usbtx 任务独占
+    // Serial 发送——core1 实时路径不再进入 USB 写路径；固件侧帧整帧入队、帧之间不被
+    // 文本/他帧插断（HWCDC 在主机不取数时仍可能丢字节，桥端按 tag 重同步）。
+    usb_tx_init();
+
+    LOG.println("\n=== ESP32 Chassis Controller ===");
 
     // 上位机链路 = USB CDC 单通道（PC 烧录与底盘 MaixCAM 调试桥共用原生 USB，
     // 分时插拔）。UART1（GPIO15/16）已让给 IWT603 IMU，此处不再初始化 Serial1。
     usb_p.last_byte_ms = millis();
-    Serial.println("[U] USB link only (UART1 -> IMU)");
+    LOG.println("[U] USB link only (UART1 -> IMU)");
 
     link_set_cmd_handler(handle_uart_cmd);
     zdt_set_event_callback(app_zdt_event);  // ACK/故障/状态打串口 + 里程计转发
@@ -560,36 +573,36 @@ void setup() {
 
     // CAN 初始化
     if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {
-        Serial.println("[C] CAN OK @500K");
+        LOG.println("[C] CAN OK @500K");
         can_set_rx_callback(on_can_rx);
         can_start_rx_task();
     } else {
-        Serial.println("[C] CAN init FAIL");
+        LOG.println("[C] CAN init FAIL");
     }
 
     // 开机初始化：使能四台电机 + 逐台读 3A 状态自检（结果经 [Z] 回调打印）。
     // 此前固件只在收到上位机 ENABLE 命令时使能，上电后电机可能一直松轴。
-    Serial.println(mecanum_init() ? "[M] Motors ENABLE ok"
+    LOG.println(mecanum_init() ? "[M] Motors ENABLE ok"
                    : "[M] Motors ENABLE FAIL");
 #if CHASSIS_MOVE_LOCK
-    Serial.println("[M!] ★ 底盘运动总锁 = 开：0x01/0x04/0x07/0x08 一律拒绝（台架保护）");
-    Serial.println("[M!]    上车跑图前把 config/safety.h 的 CHASSIS_MOVE_LOCK 改为 0");
+    LOG.println("[M!] ★ 底盘运动总锁 = 开：0x01/0x04/0x07/0x08 一律拒绝（台架保护）");
+    LOG.println("[M!]    上车跑图前把 config/safety.h 的 CHASSIS_MOVE_LOCK 改为 0");
 #else
-    Serial.println("[M] 底盘运动总锁 = 关（正常跑图模式）");
+    LOG.println("[M] 底盘运动总锁 = 关（正常跑图模式）");
 #endif
 
     // 舵机 4 路（LEDC 50Hz）：**上电即驱动到各自确定默认位，不允许悬空**
     // （2026-10-06 用户定案：舵机无型号手册/无位置反馈，悬空位姿任意；
     //  雷达那一路会让外参失效并可能造出稳定假障碍，见 config/manip.h）。
-    Serial.println(servo_init() ? "[S] Servo x4 OK（已到默认位）"
+    LOG.println(servo_init() ? "[S] Servo x4 OK（已到默认位）"
                    : "[S] Servo init FAIL");
     // 雷达收放：单独确认一次并打印（它是外参成立的前提）
-    Serial.println(mast_init() ? "[S] MAST 已到确定位（雷达外参以此为前提）"
+    LOG.println(mast_init() ? "[S] MAST 已到确定位（雷达外参以此为前提）"
                    : "[S] !! MAST 驱动失败：雷达安装角不确定，外参不可信");
 
     // X3 雷达（UART2 收 GPIO6 / M_CTR PWM GPIO7）：上电即按 50% 占空比起转，
     // 解析在 core0 独立任务（prio5），主循环只取统计快照。init 内部自打 [X3] 配置行。
-    if (!x3_lidar_init()) Serial.println("[X3] !! UART init FAIL");
+    if (!x3_lidar_init()) LOG.println("[X3] !! UART init FAIL");
     // 雷达聚类在 core0 后台任务（双核主线第一块下放）：取圈+聚类在 core0，
     // core1 主循环只读结果快照并发 0x2C/0x2D（USB 单写者）。任务创建失败
     // 自动回退 loop 内联（行为与旧实现一致）。
@@ -597,7 +610,7 @@ void setup() {
 
     // 臂机构（ZDT 5/6）：写入 2000ms 心跳保护 + 回读核对 + 状态自检。
     // 臂电机不在总线时心跳写入会 TX 失败——日志可见，不阻塞启动。
-    Serial.println(arm_init() ? "[A] arm init OK"
+    LOG.println(arm_init() ? "[A] arm init OK"
                    : "[A] arm init FAIL（臂电机未上总线？）");
 
     // 取放序列结果经 0x29 上报（与 0x09 ARRIVED 平行，app 层打包）。
@@ -609,18 +622,18 @@ void setup() {
     // 第二条 0xAA 链路。arm_link=成帧+CRC，arm_cam=消息层（VISION_RESULT 缓存）。
     const bool ac_ok = arm_link_init();
     arm_cam_init();
-    Serial.println(ac_ok ? "[AC] ArmCam UART0 OK @115200 (TX=43 RX=44)"
+    LOG.println(ac_ok ? "[AC] ArmCam UART0 OK @115200 (TX=43 RX=44)"
                          : "[AC] !! ArmCam UART0 init FAIL");
 
     display_init();
     display_show_task_code(BOOT_TASK_CODE);  // 开机示例任务码，验证显示
-    Serial.println("[D] Display task started");
+    LOG.println("[D] Display task started");
 
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     // 固件身份：烧录后先核对这一行，再谈任何实机结论（技术债 §12.13 的教训）。
-    Serial.println("[M] FW build 2026-10-15 arm=modules(ctrl/scan/align/task)");
-    Serial.println("Ready.");
+    LOG.println("[M] FW build 2026-10-15 arm=modules(ctrl/scan/align/task)");
+    LOG.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）
 }
@@ -663,7 +676,7 @@ void loop() {
             static uint32_t last_can_down_log_ms=0;
             if(millis()-last_can_down_log_ms>=1000) {
                 last_can_down_log_ms=millis();
-                Serial.println("[Z] CAN bus not operational（恢复中）");
+                LOG.println("[Z] CAN bus not operational（恢复中）");
             }
         }
     }
@@ -685,7 +698,7 @@ void loop() {
         if (zdt_poll_idx < 4) {
             const zdt_addr_t a = (zdt_addr_t)(1 + zdt_poll_idx);
             if (!zdt_read_motor_status(a)) {
-                Serial.printf("[Z] A%u read TX FAIL\n", a);
+                LOG.printf("[Z] A%u read TX FAIL\n", a);
             }
         } else if (zdt_poll_idx < 8) {
             // 心跳保护时间回读（0x16，见 [Z] A%u HEARTBEAT=%lu ms）：确认 L1 兜底
@@ -712,9 +725,9 @@ void loop() {
         last_ac_rep_ms = millis();
         const arm_link_stats_t *a = arm_link_stats();
         if (a->last_rx_ms == 0) {
-            Serial.println("[AC] ArmCam UART0: 尚未收到任何帧（TX=43 RX=44，115200）");
+            LOG.println("[AC] ArmCam UART0: 尚未收到任何帧（TX=43 RX=44，115200）");
         } else {
-            Serial.printf("[AC] ArmCam rxB=%lu rxF=%lu drop=%lu txF=%lu last=%uB idle=%lums\n",
+            LOG.printf("[AC] ArmCam rxB=%lu rxF=%lu drop=%lu txF=%lu last=%uB idle=%lums\n",
                           (unsigned long)a->rx_bytes, (unsigned long)a->rx_frames,
                           (unsigned long)a->rx_drops, (unsigned long)a->tx_frames,
                           (unsigned)a->last_rx_len,
@@ -730,7 +743,7 @@ void loop() {
         const x3_stats_t *s = x3_lidar_stats();
         const uint32_t idle = x3_lidar_ms_since_data();
         if (idle == 0xFFFFFFFFul) {
-            Serial.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
+            LOG.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
                           "sf=%.1fHz chkerr=%lu idle=never\n",
                           (int)x3_lidar_inited(), (int)x3_lidar_pwm_ok(),
                           x3_lidar_pwm_hz(),
@@ -738,7 +751,7 @@ void loop() {
                           (unsigned long)s->samples, (unsigned long)s->scans,
                           s->sf_hz, (unsigned long)s->chkerr);
         } else {
-            Serial.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
+            LOG.printf("[R] X3 init=%d pwm=%d/%dHz bytes=%lu pkt=%lu pts=%lu scans=%lu "
                           "sf=%.1fHz chkerr=%lu idle=%lums\n",
                           (int)x3_lidar_inited(), (int)x3_lidar_pwm_ok(),
                           x3_lidar_pwm_hz(),
@@ -765,7 +778,7 @@ void loop() {
             int32_t ox, oy;
             map_get(&cx, &cy, &yaw_c);
             if (!map_radar_origin(&ox, &oy)) {
-                Serial.println("[RD] !! 未标定：先发 0x06 CALIBRATE(x,y,heading) 再判读");
+                LOG.println("[RD] !! 未标定：先发 0x06 CALIBRATE(x,y,heading) 再判读");
             } else {
                 // near = 全点集里离靶最近（常被车体自回波占住）
                 // far  = 距离 ≥ RADAR_DIAG_MIN_MM 里离靶最近（排除自回波）
@@ -792,7 +805,7 @@ void loop() {
                 }
                 const int32_t miss = (best == 0x7FFFFFFF) ? -1 : (int32_t)lroundf(sqrtf((float)best));
                 const int32_t fmiss = (fbest == 0x7FFFFFFF) ? -1 : (int32_t)lroundf(sqrtf((float)fbest));
-                Serial.printf("[RD] car(%ld,%ld) yaw=%d.%02d radar(%ld,%ld) n=%u "
+                LOG.printf("[RD] car(%ld,%ld) yaw=%d.%02d radar(%ld,%ld) n=%u "
                               "near raw=%u.%02u d=%umm -> (%ld,%ld) miss=%ldmm | "
                               "far(d %d..%d) raw=%u.%02u d=%umm -> (%ld,%ld) miss=%ldmm\n",
                               (long)cx, (long)cy, yaw_c / 100, abs(yaw_c % 100), (long)ox, (long)oy,
@@ -802,7 +815,7 @@ void loop() {
                               (int)RADAR_DIAG_MIN_MM, (int)RADAR_DIAG_MAX_MM,
                               (unsigned)(fba / 100), (unsigned)(fba % 100), (unsigned)fbd,
                               (long)fbfx, (long)fbfy, (long)fmiss);
-                Serial.printf("[RD2] prof5deg 每格=桶内最小距离/100mm('.'=无点) raw 0..355: %s\n", prof);
+                LOG.printf("[RD2] prof5deg 每格=桶内最小距离/100mm('.'=无点) raw 0..355: %s\n", prof);
             }
         }
     }

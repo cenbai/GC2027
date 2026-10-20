@@ -3,6 +3,7 @@
 // 设计全文 docs/机械臂视觉伺服对中设计.md（§四 预置与目标锁定、§五 状态机）。
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <string.h>
 
@@ -50,14 +51,14 @@ void finish(uint8_t reason) {
     s.state = reason == ALIGN_R_OK ? ALIGN_DONE : ALIGN_FAIL;
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     publish(millis());
-    for(uint8_t i=0;i<s.land_n;++i)Serial.printf("[AL] psi=%.3f u=%.3f\n",(double)s.land_deg[i],(double)s.land_u[i]);
+    for(uint8_t i=0;i<s.land_n;++i)LOG.printf("[AL] psi=%.3f u=%.3f\n",(double)s.land_deg[i],(double)s.land_u[i]);
     for(uint8_t j=0;j<s_acq_count;++j){
-        Serial.printf("[AQ] f%u age%lu",j,(unsigned long)s_acq_age[j]);
+        LOG.printf("[AQ] f%u age%lu",j,(unsigned long)s_acq_age[j]);
         for(uint8_t i=0;i<s_acq_n[j];++i){const auto &v=s_acq_log[j][i];
-            Serial.printf(" (%.3f,%.3f,%u,%u,s%u,no%u,f%02x)",(double)v.cu_px,(double)v.cv_px,v.w_px,v.h_px,v.score_pct,v.ring_no,v.flags);}
-        Serial.println();
+            LOG.printf(" (%.3f,%.3f,%u,%u,s%u,no%u,f%02x)",(double)v.cu_px,(double)v.cv_px,v.w_px,v.h_px,v.score_pct,v.ring_no,v.flags);}
+        LOG.println();
     }
-    Serial.printf("[AV] %s reason=%u u=%.1f v=%.1f w=%u 环=%u psi=%.2f cmds=%u z=%ld d=%ld t=%lums\n",
+    LOG.printf("[AV] %s reason=%u u=%.1f v=%.1f w=%u 环=%u psi=%.2f cmds=%u z=%ld d=%ld t=%lums\n",
                   reason == ALIGN_R_OK ? "DONE" : "FAIL", reason,
                   (double)s.u, (double)s.v, s.w_px, s.n_rings, (double)s.psi_deg,
                   s.psi_cmds, (long)s_pub.z_counts, (long)s_pub.d_counts,
@@ -67,7 +68,7 @@ void enter(uint8_t state) {
     s.state = state; s.t_state = millis(); s.hold = 0; s.quiet_ms = 0; s.fine_n = 0; s.fine_since=0; s.fine_drive_ms = 0; s.fine_drive_dur_ms = 0;
     if(state==ALIGN_SETTLE) s.settle_bad_count=0;
     if(state!=ALIGN_SETTLE)s.fine_margin_ok=false;
-    Serial.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
+    LOG.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
                   align_state_name(state), (double)s.u, (double)s.v,
                   s.w_px, s.n_rings, (long)ctrl_axis_counts(ARM_AXIS_LIFT));
 }
@@ -97,7 +98,7 @@ bool velocity(uint8_t axis, float mm_s) {
                                           : (z <= ARM_LIFT_MIN_PULSES + ARM_SERVO_VEL_MARGIN_C2);
         if (pinned) return true;
     }
-    Serial.printf("[AV!] @velocity axis=%d %.2fmm/s u=%.1f v=%.1f\n",(int)axis,(double)mm_s,(double)s.u,(double)s.v);
+    LOG.printf("[AV!] @velocity axis=%d %.2fmm/s u=%.1f v=%.1f\n",(int)axis,(double)mm_s,(double)s.u,(double)s.v);
     finish(ALIGN_R_MOVE_FAIL);
     return false;
 }
@@ -111,7 +112,7 @@ float k_psi(void) {
 bool command_psi(float delta, bool visual, bool quick) {
     const float want = s.psi_deg + delta;
     if (want < ARM_ROT_MIN_DEG || want > ARM_ROT_SOFT_MAX_DEG ||
-        !ctrl_rotate_to_deg(want)) { Serial.printf("[AV!] @command_psi want=%.2f cur=%.2f cal=%d\n",(double)want,(double)s.psi_deg,(int)ctrl_is_calibrated()); finish(ALIGN_R_MOVE_FAIL); return false; }
+        !ctrl_rotate_to_deg(want)) { LOG.printf("[AV!] @command_psi want=%.2f cur=%.2f cal=%d\n",(double)want,(double)s.psi_deg,(int)ctrl_is_calibrated()); finish(ALIGN_R_MOVE_FAIL); return false; }
     s.psi_direction = delta > 0.0f ? 1 : (delta < 0.0f ? -1 : s.psi_direction);
     s.psi_deg = want; s.psi_cmds++; s.command_ms = millis();
     s.psi_pending = visual; s.psi_quick = quick; s.psi_ms = millis(); s.psi_stable = 0; s.psi_seen = false;
@@ -301,7 +302,7 @@ bool read_target(void) {
     }
     if (dropped && (uint32_t)(millis() - s.drop_log_ms) > 500) {
         s.drop_log_ms = millis();
-        Serial.printf("[AV] 低位剔除小环 %u 个（本帧最大 %ux%u，阈值 %dpx）\n",
+        LOG.printf("[AV] 低位剔除小环 %u 个（本帧最大 %ux%u，阈值 %dpx）\n",
                       (unsigned)dropped, maxw, maxh, (int)ARM_VIS_DROP_SMALL_PX);
     }
     if (best < 0) return false;

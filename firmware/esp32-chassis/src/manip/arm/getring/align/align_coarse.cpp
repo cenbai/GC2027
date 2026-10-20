@@ -2,6 +2,7 @@
 // 从旧 arm_visual.cpp 按职责切出并迁入 align（判据与常量未变）。
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 #include "manip/arm/getring/align/align_internal.h"
@@ -40,7 +41,7 @@ void do_preset(uint32_t now) {
         if (s.d_preset > 0 &&
             !ctrl_retract_to_mm(align_ext_mm(s.d_preset))) { finish(ALIGN_R_MOVE_FAIL); return; }
         s.command_ms = now; ++s.preset_step;
-        Serial.printf("[AV] 预置① %s ∥ d=%d%s\n", swing_big?"抬离 z=15000":"免抬离",
+        LOG.printf("[AV] 预置① %s ∥ d=%d%s\n", swing_big?"抬离 z=15000":"免抬离",
                       (int)(s.d_preset > 0 ? s.d_preset : ctrl_axis_counts(ARM_AXIS_EXTEND)),
                       s.d_preset > 0 ? "" : "（保当前半径）"); break;
     }
@@ -50,7 +51,7 @@ void do_preset(uint32_t now) {
         if (fabsf(s.psi_preset_deg - s.psi_deg) < ARM_VIS_PSI_MIN_STEP_DEG) { ++s.preset_step; break; }
         if (!command_psi(s.psi_preset_deg - s.psi_deg, false)) return;
         s.command_ms = now; ++s.preset_step;
-        Serial.printf("[AV] 预置② ψ=%.1f°\n", (double)s.psi_preset_deg);
+        LOG.printf("[AV] 预置② ψ=%.1f°\n", (double)s.psi_preset_deg);
         break;
     }
     case 2: {
@@ -64,7 +65,7 @@ void do_preset(uint32_t now) {
         // 相机提前进入周期流：下降过程中就在收帧，到位那一刻就有可用帧，省掉接管延迟。
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         s.command_ms = now; ++s.preset_step;
-        Serial.printf("[AV] 预置③ 工作高度 z=%d ∥ ψ=%.1f°\n",
+        LOG.printf("[AV] 预置③ 工作高度 z=%d ∥ ψ=%.1f°\n",
                       (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)s.psi_target_deg); break;
     }
     default:
@@ -75,7 +76,7 @@ void do_preset(uint32_t now) {
         const bool lift_out = abs(ctrl_axis_counts(ARM_AXIS_LIFT) - ARM_LIFT_GROUND_CONTACT_COUNTS) > ARM_SERVO_DEAD_COUNTS;
         if (ext_out || lift_out) {
             if (s.preset_retries < UINT8_MAX) ++s.preset_retries; // 仅统计
-            Serial.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
+            LOG.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
                           (long)ctrl_axis_counts(ARM_AXIS_LIFT), (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
             if ((lift_out && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS))) ||
                 (ext_out && !ctrl_retract_to_mm(align_ext_mm(s.d_preset)))) {
@@ -161,7 +162,7 @@ static bool coarse_confirm(float u) {
         static uint32_t dbg_ms = 0;   // 诊断：确认门拒绝的频率（只打印）
         if (millis() - dbg_ms > 1000) {
             dbg_ms = millis();
-            Serial.printf("[AV?] confirm拒绝 u=%.1f cf=%.1f Δ=%.1f\n",
+            LOG.printf("[AV?] confirm拒绝 u=%.1f cf=%.1f Δ=%.1f\n",
                           (double)u, (double)s.coarse_cf_u, (double)fabsf(u - s.coarse_cf_u));
         }
         s.coarse_cf_u = u; return false;
@@ -205,7 +206,7 @@ void do_coarse(uint32_t now) {
             // 低位约8px/°，0.7°≈5.6px，正好把 ±5px 的贴边残差一次推回带内。
             const float minstep=right?-ARM_VIS_PSI_EDGE_MIN_DEG:ARM_VIS_PSI_EDGE_MIN_DEG;
             const float step=fabsf(need)<fabsf(minstep)?minstep:need;
-            Serial.printf("[AV] 贴边回收 u=%.1f v=%.1f w=%u 环=%u edge=%02x 步=%.1f°\n",
+            LOG.printf("[AV] 贴边回收 u=%.1f v=%.1f w=%u 环=%u edge=%02x 步=%.1f°\n",
                           (double)s.u,(double)s.v,s.w_px,s.n_rings,s.edge_sides,(double)step);
             // 回收阶段用快速观察：粗修不需要整段稳定窗，等它只会在车身偏移时耗尽时间。
             coarse_arm();
@@ -216,7 +217,7 @@ void do_coarse(uint32_t now) {
             // 完整环且纵向已进带：别再推（提示位来自源端近边预警，形状异常时不能据此停）。
             if (shape_ok(s.w_px,s.h_px) && fabsf(s.v) <= ARM_VIS_COARSE_V_PX) { stop_velocity(); return; }
             const float vd=clampf(-s.v*ARM_VIS_V_D_PER_PX,-ARM_VIS_V_D_MAX,ARM_VIS_V_D_MAX);
-            Serial.printf("[AV] 纵向回收 u=%.1f v=%.1f w=%u 环=%u edge=%02x\n",
+            LOG.printf("[AV] 纵向回收 u=%.1f v=%.1f w=%u 环=%u edge=%02x\n",
                           (double)s.u,(double)s.v,s.w_px,s.n_rings,s.edge_sides);
             velocity(ARM_AXIS_EXTEND, (bottom?1.0f:-1.0f)*fmaxf(fabsf(vd),ARM_VIS_EDGE_D_MM_S));
             (void)horiz;
@@ -237,7 +238,7 @@ void do_coarse(uint32_t now) {
                     s.kd_probe_v0 = s.v;
                     s.kd_probe_d0 = ctrl_axis_counts(ARM_AXIS_EXTEND);
                     const float d_t = (float)s.kd_probe_d0 / ARM_EXTEND_COUNTS_PER_MM + 4.0f;
-                    Serial.printf("[AV] 顶到伸缩极限：径向探针 +4mm 标定 kd（v=%.1f）\n", (double)s.v);
+                    LOG.printf("[AV] 顶到伸缩极限：径向探针 +4mm 标定 kd（v=%.1f）\n", (double)s.v);
                     ctrl_retract_to_mm(d_t);
                     return;
                 }
@@ -247,7 +248,7 @@ void do_coarse(uint32_t now) {
                 if (fabsf(dd) > 1.0f) {
                     const float kd = fabsf((s.v - s.kd_probe_v0) / dd);
                     if (kd > 1.2f && kd < 6.0f) s.kd_est = kd;
-                    Serial.printf("[AV] kd 探针：Δd=%.2fmm Δv=%.2fpx ⇒ kd=%.2fpx/mm\n",
+                    LOG.printf("[AV] kd 探针：Δd=%.2fmm Δv=%.2fpx ⇒ kd=%.2fpx/mm\n",
                                   (double)dd, (double)(s.v - s.kd_probe_v0), (double)kd);
                 }
                 s.kd_probe_active = false;
@@ -258,20 +259,20 @@ void do_coarse(uint32_t now) {
             if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
                 // 纵向够不着但可反算：不再走 RANGE/下降（会与 COARSE 互相踢），直接进精修，
                 // 由精修把横向收进 6px 后接受，纵向残余交给结果位姿反算。
-                Serial.printf("[AV] 伸缩该向已到极限 v=%.1f（反算带内）⇒ 直接进精修\n", (double)s.v);
+                LOG.printf("[AV] 伸缩该向已到极限 v=%.1f（反算带内）⇒ 直接进精修\n", (double)s.v);
                 s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false;
                 s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0;
                 stop_velocity();
                 enter(ALIGN_FINE);
             } else {
-                Serial.printf("[AV!] 伸缩已到极限且残余超带 v=%.1f d=%ld ⇒ MOVE_FAIL\n",
+                LOG.printf("[AV!] 伸缩已到极限且残余超带 v=%.1f d=%ld ⇒ MOVE_FAIL\n",
                               (double)s.v, (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
                 finish(ALIGN_R_MOVE_FAIL);
             }
             return;
         }
         if (extend_at_limit()) {
-            Serial.printf("[AV!] 目标超出伸缩行程 v=%.1f d=%ld（不可达）⇒ MOVE_FAIL\n",
+            LOG.printf("[AV!] 目标超出伸缩行程 v=%.1f d=%ld（不可达）⇒ MOVE_FAIL\n",
                           (double)s.v, (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
             finish(ALIGN_R_MOVE_FAIL);
             return;
@@ -280,12 +281,12 @@ void do_coarse(uint32_t now) {
             // 命令被拒 = 器件侧软限位/余量不足。若残余还在"位姿反算"能补的带内，
             // 就地接受（位姿精度由反算保证）；超带才如实失败，绝不静默空转。
             if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
-                Serial.printf("[AV] 伸缩已到极限 v=%.1f（在反算带内）⇒ 接受，继续\n", (double)s.v);
+                LOG.printf("[AV] 伸缩已到极限 v=%.1f（在反算带内）⇒ 接受，继续\n", (double)s.v);
                 stop_velocity();
                 enter(ALIGN_RANGE);
                 return;
             }
-            Serial.printf("[AV!] 纵向推进被拒且残余超带 v=%.1f d=%ld ⇒ MOVE_FAIL\n",
+            LOG.printf("[AV!] 纵向推进被拒且残余超带 v=%.1f d=%ld ⇒ MOVE_FAIL\n",
                           (double)s.v, (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
             finish(ALIGN_R_MOVE_FAIL);
             return;
@@ -301,11 +302,11 @@ void do_coarse(uint32_t now) {
                                         -ARM_VIS_PSI_COARSE_MAX_DEG,ARM_VIS_PSI_COARSE_MAX_DEG);
             if(fabsf(ctrl_rotate_quantized_deg(goal)-ctrl_rotate_quantized_deg(s.psi_deg))<0.01f)
                 goal=s.psi_deg+(s.u>0?-ARM_VIS_PSI_MIN_STEP_DEG:ARM_VIS_PSI_MIN_STEP_DEG);
-            Serial.printf("[AV] 粗修 u=%.1f v=%.1f w=%u 环=%u 步=%.1f°\n",
+            LOG.printf("[AV] 粗修 u=%.1f v=%.1f w=%u 环=%u 步=%.1f°\n",
                           (double)s.u,(double)s.v,s.w_px,s.n_rings,(double)(goal-s.psi_deg));
             coarse_arm();
             if (!command_psi(goal-s.psi_deg,true,true)) {   // 粗保视同样快速观察
-                Serial.printf("[AV!] 粗修转臂命令被拒 step=%.2f ψ=%.2f ⇒ MOVE_FAIL\n",
+                LOG.printf("[AV!] 粗修转臂命令被拒 step=%.2f ψ=%.2f ⇒ MOVE_FAIL\n",
                               (double)(goal-s.psi_deg), (double)s.psi_deg);
                 finish(ALIGN_R_MOVE_FAIL);
                 return;
@@ -335,7 +336,7 @@ void do_descend(uint32_t now) {
     if (!can_desc) {
         if(now-s.drop_log_ms>=ARM_VIS_STREAM_WD_MS){
             s.drop_log_ms=now;
-            Serial.printf("[AV] 下降边界暂停 can=%d w=%u h=%u rings=%u z=%ld\n",
+            LOG.printf("[AV] 下降边界暂停 can=%d w=%u h=%u rings=%u z=%ld\n",
                           (int)lift_can_descend(),s.w_px,s.h_px,s.n_rings,(long)ctrl_axis_counts(ARM_AXIS_LIFT));
         }
         // 禁止继续下降，停住等待有效单环恢复；无累计截止。
@@ -343,13 +344,13 @@ void do_descend(uint32_t now) {
     }
     if (ext_cannot_move((s.v > 0.0f) ? 1 : -1)) {
         if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
-            Serial.printf("[AV] 下降段伸缩该向已到极限 v=%.1f（反算带内）⇒ 转精修\n", (double)s.v);
+            LOG.printf("[AV] 下降段伸缩该向已到极限 v=%.1f（反算带内）⇒ 转精修\n", (double)s.v);
             s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false;
             s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0;
             stop_velocity();
             enter(ALIGN_FINE);
         } else {
-            Serial.printf("[AV!] 下降段伸缩已到极限且残余超带 v=%.1f ⇒ MOVE_FAIL\n", (double)s.v);
+            LOG.printf("[AV!] 下降段伸缩已到极限且残余超带 v=%.1f ⇒ MOVE_FAIL\n", (double)s.v);
             finish(ALIGN_R_MOVE_FAIL);
         }
         return;
@@ -357,14 +358,14 @@ void do_descend(uint32_t now) {
     if (!drive_extend(ARM_VIS_V_STOP_V_PX)) {
         // 伸缩已到行程极限：纵向残余由结果位姿反算补掉，直接进精修，不再空转。
         if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
-            Serial.printf("[AV] 下降段伸缩到极限 v=%.1f（在反算带内）⇒ 转精修\n", (double)s.v);
+            LOG.printf("[AV] 下降段伸缩到极限 v=%.1f（在反算带内）⇒ 转精修\n", (double)s.v);
             s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false;
             s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0;
             stop_velocity();
             enter(ALIGN_FINE);
             return;
         }
-        Serial.printf("[AV!] 下降段纵向推进被拒且残余超带 v=%.1f ⇒ MOVE_FAIL\n", (double)s.v);
+        LOG.printf("[AV!] 下降段纵向推进被拒且残余超带 v=%.1f ⇒ MOVE_FAIL\n", (double)s.v);
         finish(ALIGN_R_MOVE_FAIL);
         return;
     }
@@ -391,7 +392,7 @@ bool begin_approach(float goal) {
     }
     const float preload=fmaxf(goal,s.psi_deg)+ARM_VIS_PSI_APPROACH_DEG;
     if (goal < ARM_ROT_MIN_DEG || preload > ARM_ROT_SOFT_MAX_DEG) {
-        Serial.printf("[AV!] @approach goal=%.2f preload=%.2f\n",(double)goal,(double)preload);
+        LOG.printf("[AV!] @approach goal=%.2f preload=%.2f\n",(double)goal,(double)preload);
         finish(ALIGN_R_MOVE_FAIL); return false;
     }
     s.approach_goal=goal;s.approach_phase=1;s.fine_n=0;

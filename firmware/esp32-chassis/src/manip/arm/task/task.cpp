@@ -16,6 +16,7 @@
 #include "manip/arm/task/task.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 
 #include "chassis_config.h"        // 全部 MANIP_*/ARM_*/SERVO_* 宏
@@ -270,11 +271,11 @@ bool arm_task_start(uint8_t action, uint8_t param) {
     // 拒绝原因必须可见：静默 false 只会让上层看到"启动失败"，无法区分
     // "序列在跑 / 定位链没清干净 / 参数非法"。
     if (s_running) {
-        Serial.printf("[P!] %s 启动被拒：上一序列还在跑\n", arm_task_action_name(action));
+        LOG.printf("[P!] %s 启动被拒：上一序列还在跑\n", arm_task_action_name(action));
         return false;
     }
     if (getring_busy()) {
-        Serial.printf("[P!] %s 启动被拒：定位链仍在跑（未清干净）\n",
+        LOG.printf("[P!] %s 启动被拒：定位链仍在跑（未清干净）\n",
                       arm_task_action_name(action));
         return false;
     }
@@ -294,7 +295,7 @@ bool arm_task_start(uint8_t action, uint8_t param) {
     s_step_settled = false;
     s_step_fail = ARM_TASK_RES_OK;
     s_running = true;
-    Serial.printf("[P] %s(param=%u) 启动，%u 步\n",
+    LOG.printf("[P] %s(param=%u) 启动，%u 步\n",
                   arm_task_action_name(action), (unsigned)param, (unsigned)n);
     return true;
 }
@@ -308,12 +309,12 @@ static void recover_safe(void) {
         ctrl_retract_to_mm(ARM_EXTEND_HOME_PULSES / ARM_EXTEND_COUNTS_PER_MM);
         ctrl_lower_to_mm(ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM);
     }
-    Serial.println("[P!] 序列失败，已发回安全态命令（best-effort）");
+    LOG.println("[P!] 序列失败，已发回安全态命令（best-effort）");
 }
 
 static void finish(uint8_t result) {
     s_running = false;
-    Serial.printf("[P] %s → %s\n",
+    LOG.printf("[P] %s → %s\n",
                   arm_task_action_name(s_action), arm_task_result_name(result));
     if (s_cb) s_cb(s_action, result);
 }
@@ -323,7 +324,7 @@ static void fail_sequence(uint8_t result) {
         // 带料/低位失败不盲目松爪或横摆：保留夹爪目标，只停轴和定位流程。
         getring_abort();
         ctrl_stop();
-        Serial.println("[P!] PICK_ONBOARD 失败：停止，保留夹爪与转臂目标，等待人工处理");
+        LOG.println("[P!] PICK_ONBOARD 失败：停止，保留夹爪与转臂目标，等待人工处理");
     } else {
         recover_safe();
     }
@@ -335,7 +336,7 @@ static void issue_step(const arm_task_step_t *st) {
     if (s_action == ARM_TASK_PICK_ONBOARD && s_idx > 2 && !s_ring_pose_valid) {
         s_step_fail = ARM_TASK_RES_INTERNAL; return;
     }
-    Serial.printf("[P] %s 步%u/%u type=%u psi=%.3f pos=%ld\n",
+    LOG.printf("[P] %s 步%u/%u type=%u psi=%.3f pos=%ld\n",
                   arm_task_action_name(s_action), (unsigned)s_idx + 1, (unsigned)s_count,
                   (unsigned)st->type, (double)st->angle_deg, (double)st->mm);
     switch ((arm_task_step_type_t)st->type) {
@@ -360,7 +361,7 @@ static void issue_step(const arm_task_step_t *st) {
                       : ctrl_retract_to_mm(st->mm);
         if (!ctrl_is_present() || !ok) {
             s_step_fail = ARM_TASK_RES_ARM_ERR;
-            Serial.printf("[P!] %s 第 %u 步臂命令失败（offline/TX）\n",
+            LOG.printf("[P!] %s 第 %u 步臂命令失败（offline/TX）\n",
                           arm_task_action_name(s_action), (unsigned)s_idx + 1);
         }
         break;
@@ -372,7 +373,7 @@ static void issue_step(const arm_task_step_t *st) {
             if (!getring_make_pick_request(s_requested_ring_no, &request) ||
                 !getring_start(&request)) {
                 s_step_fail = ARM_TASK_RES_ARM_ERR;
-                Serial.println("[P!] PICK_ONBOARD 扫描定位启动被拒（未校准/离线/轴忙/构型非法）");
+                LOG.println("[P!] PICK_ONBOARD 扫描定位启动被拒（未校准/离线/轴忙/构型非法）");
             }
         }
         break;
@@ -389,7 +390,7 @@ void arm_task_tick(void) {
     {
         uint8_t cres = ARM_TASK_RES_OK;
         if (chain_take_result(&cres)) {
-            Serial.printf("[P] %s → %s\n",
+            LOG.printf("[P] %s → %s\n",
                           arm_task_action_name(ARM_TASK_CHAIN_PICK),
                           arm_task_result_name(cres));
             if (s_cb) s_cb(ARM_TASK_CHAIN_PICK, cres);
@@ -438,7 +439,7 @@ void arm_task_tick(void) {
                         clear_mm < ARM_ONBOARD_TRANSFER_PULSES / ARM_LIFT_COUNTS_PER_MM ||
                         ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) ||
                         ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
-                        Serial.println("[P!] PICK_ONBOARD 落点无效，拒绝继续夹取");
+                        LOG.println("[P!] PICK_ONBOARD 落点无效，拒绝继续夹取");
                         fail_sequence(ARM_TASK_RES_ARM_ERR); return;
                     }
                     s_ring_pose_valid = true;
@@ -447,15 +448,15 @@ void arm_task_tick(void) {
                     s_steps[ONBOARD_STEP_REST_PSI].angle_deg = s_ring_psi_deg;
                     s_steps[ONBOARD_STEP_REST_EXT].mm = s_ring_retract_mm;
                     s_steps[ONBOARD_STEP_REST_LIFT].mm = s_ring_lower_mm;
-                    Serial.printf("[P] 记录环位姿 psi=%.2f lower=%.2fmm retract=%.2fmm\n",
+                    LOG.printf("[P] 记录环位姿 psi=%.2f lower=%.2fmm retract=%.2fmm\n",
                                   (double)s_ring_psi_deg, (double)s_ring_lower_mm,
                                   (double)s_ring_retract_mm);
                 } else {
-                    Serial.println("[P!] PICK_ONBOARD 定位结果不可用（未通过最终确认）");
+                    LOG.println("[P!] PICK_ONBOARD 定位结果不可用（未通过最终确认）");
                     fail_sequence(ARM_TASK_RES_ARM_ERR); return;
                 }
             } else if (!getring_busy()) {
-                Serial.println("[P!] PICK_ONBOARD 定位中止或运动故障，无可执行位姿");
+                LOG.println("[P!] PICK_ONBOARD 定位中止或运动故障，无可执行位姿");
                 fail_sequence(ARM_TASK_RES_ARM_ERR); return;
             }
         }
@@ -508,7 +509,7 @@ void arm_task_abort_freeze(void) {
     }
     if (!s_running) return;
     s_running = false;   // 冻结：不再推进、不回报（设计 §三 0x02 STOP 语义）
-    Serial.printf("[P] %s 被 STOP 冻结（无 0x29 回报）\n",
+    LOG.printf("[P] %s 被 STOP 冻结（无 0x29 回报）\n",
                   arm_task_action_name(s_action));
 }
 

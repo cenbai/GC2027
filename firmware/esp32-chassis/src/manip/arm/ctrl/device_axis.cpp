@@ -13,6 +13,7 @@
 #include "manip/arm/ctrl/device_internal.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 #include "chassis_config.h"
@@ -62,7 +63,7 @@ static void service_pending_stops(void) {
         if (!stop.pending) continue;
         if (stop.enqueued && s_stop_ack[i].load() != stop.ack_before) {
             stop.pending = false;
-            Serial.printf("[A] %s 停止命令已ACK（非机械静止反馈）\n", s_ax[i].name);
+            LOG.printf("[A] %s 停止命令已ACK（非机械静止反馈）\n", s_ax[i].name);
             continue;
         }
         // ② 位置回读静止判据（只在回读新鲜时采信，断电/离线不冒充静止）。
@@ -76,7 +77,7 @@ static void service_pending_stops(void) {
                 stop.still_since_ms = now;
             } else if ((uint32_t)(now - stop.still_since_ms) >= ARM_STOP_STILL_MS) {
                 stop.pending = false;
-                Serial.printf("[A] %s 停止未ACK但位置已静止 %ld（%lums 未变）⇒ 视为已停\n",
+                LOG.printf("[A] %s 停止未ACK但位置已静止 %ld（%lums 未变）⇒ 视为已停\n",
                               s_ax[i].name, (long)s_ax[i].pos,
                               (unsigned long)(now - stop.still_since_ms));
                 continue;
@@ -90,7 +91,7 @@ static void service_pending_stops(void) {
         ArmStopPending &stop = s_stop[i];
         if (stop.pending && (stop.last_log_ms == 0 || millis() - stop.last_log_ms >= 1000)) {
             stop.last_log_ms = millis();
-            Serial.printf("[A!] %s 待停：停止ACK未确认，持续补发（TX入队=%d）\n",
+            LOG.printf("[A!] %s 待停：停止ACK未确认，持续补发（TX入队=%d）\n",
                           s_ax[i].name, (int)stop.enqueued);
         }
     }
@@ -134,14 +135,14 @@ static void servo_finish(int i, bool fault, const char *why) {
     }
     const long err = (long)(sv->target - st->pos);
     if (fault || st->fail) {
-        Serial.printf("[A!] %s 速度闭环停车：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
+        LOG.printf("[A!] %s 速度闭环停车：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
                       "目标=%ld 残差=%ld %lums 反馈龄=%lums）\n",
                       st->name, fault ? why : "零速TX失败", (long)sv->pos_start, (long)st->pos,
                       (long)sv->pos_lo, (long)sv->pos_hi, (long)sv->target, err,
                       (unsigned long)(millis() - sv->start_ms),
                       (unsigned long)device_feedback_age_ms(millis(), s_feedback_ms[i].load()));
     } else {
-        Serial.printf("[A] %s 到位 %ld（残差 %ld counts，%lums）\n",
+        LOG.printf("[A] %s 到位 %ld（残差 %ld counts，%lums）\n",
                       st->name, (long)st->pos, err,
                       (unsigned long)(millis() - sv->start_ms));
     }
@@ -157,26 +158,26 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     // ⇒ 限位判据完全失效 ⇒ 臂可能被开过真实机械极限，顶死堵转=大电流。
     // （实测事故：复位后发收缩 30mm 被接受并执行，仅因原始读数恰好落在区间内。）
     if (!s_calibrated || s_released) {
-        Serial.printf("[A!] %s 运动拒绝：未校准或维护态失能\n", st->name);
+        LOG.printf("[A!] %s 运动拒绝：未校准或维护态失能\n", st->name);
         return false;
     }
     if (!st->present) {
-        Serial.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
+        LOG.printf("[A!] %s 离线，运动命令拒绝\n", st->name);
         return false;
     }
     if (s_stop[axis].pending) {
-        Serial.printf("[A!] %s 拒绝新运动：停止未确认\n", st->name);
+        LOG.printf("[A!] %s 拒绝新运动：停止未确认\n", st->name);
         return false;
     }
     if (sv->active) {
-        Serial.printf("[A!] %s 速度闭环进行中，新命令拒绝\n", st->name);
+        LOG.printf("[A!] %s 速度闭环进行中，新命令拒绝\n", st->name);
         return false;
     }
     // 越限【拒绝】不钳位：钳位会让轴真的走到边界（见 docs/机械臂模块设计.md §5.4）
     // 台架实测（device_set_soft_limit_bypass）整段旁路：允许开到机械极限。
     if (!device_soft_limit_bypassed() &&
         (target < st->min_counts || target > st->max_counts)) {
-        Serial.printf("[A!] %s 目标 %ld counts 越软限位[%ld,%ld]，拒绝\n",
+        LOG.printf("[A!] %s 目标 %ld counts 越软限位[%ld,%ld]，拒绝\n",
                       st->name, (long)target, (long)st->min_counts, (long)st->max_counts);
         return false;
     }
@@ -186,7 +187,7 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
         axis == ARM_AXIS_LIFT && target > ARM_LIFT_PSI_GUARD_COUNTS) {
         const float psi = servo_get_deg(SERVO_ARM_ROTATE);
         if (!isfinite(psi) || psi < ARM_LIFT_PSI_GUARD_DEG) {
-            Serial.printf("[A!] %s 下降拒绝：转臂当前 %.1f°<%.0f°，夹爪在底盘上方，"
+            LOG.printf("[A!] %s 下降拒绝：转臂当前 %.1f°<%.0f°，夹爪在底盘上方，"
                           "先转臂再下降（目标 %ld counts）\n",
                           st->name, (double)psi, (double)ARM_LIFT_PSI_GUARD_DEG, (long)target);
             return false;
@@ -215,7 +216,7 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
     sv->cmd_rpm = 0;
     st->moving = true;
-    Serial.printf("[A] %s 速度闭环 -> %ld counts（当前 %ld，限速 %u rpm）\n",
+    LOG.printf("[A] %s 速度闭环 -> %ld counts（当前 %ld，限速 %u rpm）\n",
                   st->name, (long)target, (long)st->pos, (unsigned)sv->rpm_max);
     return true;
 }

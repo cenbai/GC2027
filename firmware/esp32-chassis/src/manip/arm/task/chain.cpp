@@ -24,6 +24,7 @@
 #include "manip/arm/task/chain.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <string.h>
 
@@ -94,14 +95,14 @@ bool chain_set_map(const uint8_t map[3]) {
     for (int i = 0; i < 3; ++i) {
         const uint8_t v = map[i];
         if (v < 1 || v > ARM_TRAY_SLOT_COUNT || seen[v]) {
-            Serial.printf("[C!] 环→槽映射非法：%u%u%u（须为 1..3 的排列）\n",
+            LOG.printf("[C!] 环→槽映射非法：%u%u%u（须为 1..3 的排列）\n",
                           (unsigned)map[0], (unsigned)map[1], (unsigned)map[2]);
             return false;
         }
         seen[v] = true;
     }
     memcpy(s_map, map, sizeof(s_map));
-    Serial.printf("[C] 环→槽映射：环1→槽%u 环2→槽%u 环3→槽%u\n",
+    LOG.printf("[C] 环→槽映射：环1→槽%u 环2→槽%u 环3→槽%u\n",
                   (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2]);
     return true;
 }
@@ -216,19 +217,19 @@ static void issue_step(const chain_step_t *st) {
     switch ((chain_step_type_t)st->type) {
     case CHAIN_STEP_LIFT:
         if (!ctrl_lower_to_mm(st->mm)) {
-            Serial.printf("[C!] 升降 →%.2fmm 命令被拒（越限/护栏/故障）\n", (double)st->mm);
+            LOG.printf("[C!] 升降 →%.2fmm 命令被拒（越限/护栏/故障）\n", (double)st->mm);
             s_fail = ARM_TASK_RES_ARM_ERR;
         }
         break;
     case CHAIN_STEP_EXTEND:
         if (!ctrl_retract_to_mm(st->mm)) {
-            Serial.printf("[C!] 伸缩 →%.2fmm 命令被拒（越限/故障）\n", (double)st->mm);
+            LOG.printf("[C!] 伸缩 →%.2fmm 命令被拒（越限/故障）\n", (double)st->mm);
             s_fail = ARM_TASK_RES_ARM_ERR;
         }
         break;
     case CHAIN_STEP_ROTATE:
         if (!ctrl_rotate_to_deg(st->angle)) {
-            Serial.printf("[C!] 转臂 →%.2f° 命令被拒（量程/未校准）\n", (double)st->angle);
+            LOG.printf("[C!] 转臂 →%.2f° 命令被拒（量程/未校准）\n", (double)st->angle);
             s_fail = ARM_TASK_RES_ARM_ERR;
         }
         break;
@@ -238,7 +239,7 @@ static void issue_step(const chain_step_t *st) {
         else if (st->servo == ARM_SERVO_GRIPPER) ok = effector_gripper_set_deg(st->angle);
         else if (st->servo == ARM_SERVO_TRAY)    ok = effector_tray_set_deg(st->angle);
         if (!ok) {
-            Serial.printf("[C!] 舵机 %u →%.1f° 命令被拒\n",
+            LOG.printf("[C!] 舵机 %u →%.1f° 命令被拒\n",
                           (unsigned)st->servo, (double)st->angle);
             s_fail = ARM_TASK_RES_INTERNAL;
         }
@@ -278,7 +279,7 @@ static void fail(uint8_t reason) {
     ctrl_stop();
     s_state = CHAIN_ST_FAILED;
     s_result_pending = true;
-    Serial.printf("[C!] 链式取放失败（第 %u 环，reason=%u）：已停轴，保留夹爪与转臂目标，"
+    LOG.printf("[C!] 链式取放失败（第 %u 环，reason=%u）：已停轴，保留夹爪与转臂目标，"
                   "等待人工处理\n", (unsigned)(s_round + 1), (unsigned)s_fail);
 }
 
@@ -286,7 +287,7 @@ static void finish_ok(void) {
     s_state = CHAIN_ST_DONE;
     s_fail = ARM_TASK_RES_OK;
     s_result_pending = true;
-    Serial.printf("[C] 链式取放完成：3 环全部取放到位（%.1fs）\n",
+    LOG.printf("[C] 链式取放完成：3 环全部取放到位（%.1fs）\n",
                   (double)((millis() - s_t0) / 1000.0f));
 }
 
@@ -303,7 +304,7 @@ static uint8_t resolve_ring_no(const arm_ring_pose_result_t *res) {
     const uint8_t by_order[3] = {3, 2, 1};
     const uint8_t rn = by_order[s_round < 3 ? s_round : 2];
     if (res->ring_no != rn) {
-        Serial.printf("[C!] 视觉环号=%u 与定位顺序环%u 不一致（按顺序执行；"
+        LOG.printf("[C!] 视觉环号=%u 与定位顺序环%u 不一致（按顺序执行；"
                       "若反复出现需核对视野/环号识别）\n",
                       (unsigned)res->ring_no, (unsigned)rn);
     }
@@ -324,19 +325,19 @@ void chain_freeze(void) {
     s_state = CHAIN_ST_FAILED;
     s_fail = ARM_TASK_RES_INTERNAL;
     s_frozen = true;
-    Serial.println("[C] 链式取放被 STOP 冻结（不回报 0x29）");
+    LOG.println("[C] 链式取放被 STOP 冻结（不回报 0x29）");
 }
 
 bool chain_start(void) {
     // 每条拒绝原因都要打出来：静默 return false 会让上层只看到"启动失败"，
     // 排查时无法区分"未校准"与"上一轮没清干净"（这是实机踩过的坑）。
     if (chain_busy()) {
-        Serial.printf("[C!] 链式启动被拒：上一轮还在跑（state=%u）\n", (unsigned)s_state);
+        LOG.printf("[C!] 链式启动被拒：上一轮还在跑（state=%u）\n", (unsigned)s_state);
         return false;
     }
-    if (!ctrl_is_calibrated()) { Serial.println("[C!] 链式启动被拒：臂未校准"); return false; }
-    if (!ctrl_is_present())    { Serial.println("[C!] 链式启动被拒：臂轴离线"); return false; }
-    if (ctrl_is_faulted())     { Serial.println("[C!] 链式启动被拒：臂轴故障锁存"); return false; }
+    if (!ctrl_is_calibrated()) { LOG.println("[C!] 链式启动被拒：臂未校准"); return false; }
+    if (!ctrl_is_present())    { LOG.println("[C!] 链式启动被拒：臂轴离线"); return false; }
+    if (ctrl_is_faulted())     { LOG.println("[C!] 链式启动被拒：臂轴故障锁存"); return false; }
 
     // 上一轮若留下未取走的定位结果或没清干净的定位链，先收干净：否则
     // getring_start 会被"already active/pending"拒掉，表现为"启动被拒"却查不出原因。
@@ -355,7 +356,7 @@ bool chain_start(void) {
     s_t0 = millis();
     s_state = CHAIN_ST_LOCATE;
 
-    Serial.printf("[C] 链式取放启动：按定位顺序（环3→环2→环1）逐环取放，"
+    LOG.printf("[C] 链式取放启动：按定位顺序（环3→环2→环1）逐环取放，"
                   "映射 %u/%u/%u\n",
                   (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2]);
     return true;
@@ -375,18 +376,18 @@ void chain_tick(void) {
             if (!getring_make_pick_request(0, &req)) { fail(ARM_TASK_RES_INTERNAL); return; }
             req.chain_mode = 1;      // 逐环交付：每定位出一环就交一个结果
             if (!getring_start(&req)) {
-                Serial.println("[C!] 定位启动被拒（未校准/离线/轴忙/构型非法）");
+                LOG.println("[C!] 定位启动被拒（未校准/离线/轴忙/构型非法）");
                 fail(ARM_TASK_RES_ARM_ERR);
                 return;
             }
             s_locate_first = false;
-            Serial.println("[C] 第 1 环（环3）定位启动");
+            LOG.println("[C] 第 1 环（环3）定位启动");
             return;
         }
         if (getring_result_available()) {
             arm_ring_pose_result_t res;
             if (!getring_take_result(&res) || !res.pose_valid || !res.verified) {
-                Serial.println("[C!] 定位结果不可用（未通过最终确认）");
+                LOG.println("[C!] 定位结果不可用（未通过最终确认）");
                 fail(ARM_TASK_RES_ARM_ERR);
                 return;
             }
@@ -397,7 +398,7 @@ void chain_tick(void) {
 
             const char *why = NULL;
             if (!ring_pose_ok(&res, &why)) {
-                Serial.printf("[C!] 环%u 位姿不可执行：%s（ψ=%.2f d=%.2f z=%.2f）\n",
+                LOG.printf("[C!] 环%u 位姿不可执行：%s（ψ=%.2f d=%.2f z=%.2f）\n",
                               (unsigned)s_ring_no, why ? why : "?",
                               (double)res.pose.rotate_cmd_deg,
                               (double)res.pose.retract_mm, (double)res.pose.lower_mm);
@@ -408,7 +409,7 @@ void chain_tick(void) {
             if (s_count == 0) { fail(ARM_TASK_RES_INTERNAL); return; }
             s_idx = 0; s_issued = false; s_fail = 0;
             s_state = CHAIN_ST_RUN;
-            Serial.printf("[C] 环%u 定位完成 ⇒ 用槽%u 取料后放回该环"
+            LOG.printf("[C] 环%u 定位完成 ⇒ 用槽%u 取料后放回该环"
                           "（ψ=%.2f° d=%.2fmm z=%.2fmm）\n",
                           (unsigned)s_ring_no, (unsigned)s_slot,
                           (double)res.pose.rotate_cmd_deg,
@@ -416,7 +417,7 @@ void chain_tick(void) {
             return;
         }
         if (!getring_busy()) {
-            Serial.println("[C!] 定位链中止（真实故障），无可执行位姿");
+            LOG.println("[C!] 定位链中止（真实故障），无可执行位姿");
             fail(ARM_TASK_RES_ARM_ERR);
         }
         return;
@@ -437,7 +438,7 @@ void chain_tick(void) {
         s_issued = false;
         if (s_idx >= s_count) {
             ++s_round;
-            Serial.printf("[C] 环%u 取放完成（%u/3，%.1fs）\n",
+            LOG.printf("[C] 环%u 取放完成（%u/3，%.1fs）\n",
                           (unsigned)s_ring_no, (unsigned)s_round,
                           (double)((millis() - s_t0) / 1000.0f));
             s_state = CHAIN_ST_NEXT;
@@ -456,13 +457,13 @@ void chain_tick(void) {
             getring_status_t gs = {};
             getring_get_status(&gs);
             if (gs.state == GETRING_FAILED) {
-                Serial.println("[C!] 定位链无法继续下一环（扫弧/预测不可用）");
+                LOG.println("[C!] 定位链无法继续下一环（扫弧/预测不可用）");
                 fail(ARM_TASK_RES_ARM_ERR);
             }
             return;
         }
         s_state = CHAIN_ST_LOCATE;
-        Serial.printf("[C] 第 %u 环定位启动（接着上一环的位姿继续）\n",
+        LOG.printf("[C] 第 %u 环定位启动（接着上一环的位姿继续）\n",
                       (unsigned)(s_round + 1));
         return;
     }

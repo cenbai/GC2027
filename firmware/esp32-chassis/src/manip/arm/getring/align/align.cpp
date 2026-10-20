@@ -3,6 +3,7 @@
 // 阶段实现分别在 align_core（感知与运动原语）、align_coarse（预置/粗修/下降排他）、
 // align_fine（低位精修/终态稳定）。
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <string.h>
 #include "chassis_config.h"
@@ -61,7 +62,7 @@ bool align_start_at(float psi_target_deg, int32_t d_counts) {
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();
     publish(s.t0);
-    Serial.printf("[AV] 启动（目标角 ψ%.1f°/预置 ψ%.1f°/d%d%s/z%d，精修带%.2fpx，无累计时间失败门）\n",
+    LOG.printf("[AV] 启动（目标角 ψ%.1f°/预置 ψ%.1f°/d%d%s/z%d，精修带%.2fpx，无累计时间失败门）\n",
                   (double)s.psi_target_deg,(double)s.psi_preset_deg,
                   (int)(s.d_preset > 0 ? s.d_preset : ctrl_axis_counts(ARM_AXIS_EXTEND)),
                   s.d_preset > 0 ? "" : "（保半径）",
@@ -97,7 +98,7 @@ void align_begin_verify(void) {
     s.verify_cmd_sent = true;
     s.verify_ms = millis();
     s.verify_frames = 0;
-    Serial.printf("[AV] 到点复核：命令修正后位姿 ψ=%.2f° d=%.2fmm（残余 u=%.1f v=%.1f）\n",
+    LOG.printf("[AV] 到点复核：命令修正后位姿 ψ=%.2f° d=%.2fmm（残余 u=%.1f v=%.1f）\n",
                   (double)psi_v, (double)d_v, (double)s.u, (double)s.v);
     enter(ALIGN_VERIFY);
 }
@@ -112,7 +113,7 @@ void do_verify(uint32_t now) {
     const bool over_band = (fabsf(s.u) > ARM_VIS_DZ_PX) || (fabsf(s.v) > ARM_VIS_DZ_PX);
     if (over_band && s.verify_iter < 2) {
         ++s.verify_iter;
-        Serial.printf("[AV] 到点复核残余超带（u=%.1f v=%.1f）⇒ 第 %u 次追加修正\n",
+        LOG.printf("[AV] 到点复核残余超带（u=%.1f v=%.1f）⇒ 第 %u 次追加修正\n",
                       (double)s.u, (double)s.v, (unsigned)s.verify_iter);
         align_begin_verify();
         return;
@@ -121,7 +122,7 @@ void do_verify(uint32_t now) {
     float psi_v = 0.0f, d_v = 0.0f;
     align_corrected_pose(&psi_v, &d_v);
     s.final_psi = psi_v; s.final_d_mm = d_v; s.verify_done = true;
-    Serial.printf("[AV] 到点复核完成：残余 u=%.1f v=%.1f ⇒ 交付 ψ=%.2f° d=%.2fmm\n",
+    LOG.printf("[AV] 到点复核完成：残余 u=%.1f v=%.1f ⇒ 交付 ψ=%.2f° d=%.2fmm\n",
                   (double)s.u, (double)s.v, (double)psi_v, (double)d_v);
     finish(ALIGN_R_OK);
 }
@@ -151,7 +152,7 @@ void align_tick(void) {
     if (!ctrl_is_present()) { finish(ALIGN_R_OFFLINE); return; }
     if (s.state == ALIGN_PRESET) { do_preset(now); publish(now); return; }
     if (ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
-        Serial.printf("[AV!] @axis_failed lift=%d ext=%d\n",(int)ctrl_axis_failed(ARM_AXIS_LIFT),(int)ctrl_axis_failed(ARM_AXIS_EXTEND));
+        LOG.printf("[AV!] @axis_failed lift=%d ext=%d\n",(int)ctrl_axis_failed(ARM_AXIS_LIFT),(int)ctrl_axis_failed(ARM_AXIS_EXTEND));
         finish(ALIGN_R_MOVE_FAIL); return;
     }
     uint32_t frame_id=0;
@@ -171,14 +172,14 @@ void align_tick(void) {
                 if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
                 arm_cam_set_capture_mode(ARM_CAP_STANDBY);          // 先落 0
                 s.stream_wd_phase = 1; s.stream_wd_edge_ms = now;
-                Serial.printf("[AV!] 相机断流 >%dms：落 STANDBY #%u\n",
+                LOG.printf("[AV!] 相机断流 >%dms：落 STANDBY #%u\n",
                               (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
             } else if (s.stream_wd_phase == 1 &&
                        now - s.stream_wd_edge_ms >= ARM_VIS_STREAM_DWELL_MS) {
                 arm_cam_set_capture_mode(ARM_CAP_PERIODIC);          // 停够 dwell 再回 1
                 arm_cam_clear_queue();
                 s.stream_wd_phase = 0; s.stream_retry_ms = now;
-                Serial.printf("[AV!] 相机断流：停 %dms 后回 PERIODIC #%u\n",
+                LOG.printf("[AV!] 相机断流：停 %dms 后回 PERIODIC #%u\n",
                               (int)ARM_VIS_STREAM_DWELL_MS, (unsigned)s.stream_wd_n);
             }
         } else if (s.stream_wd_phase) {
@@ -224,7 +225,7 @@ void align_tick(void) {
             if (s.state == ALIGN_SETTLE) s.t_state = now;
             if (s.bad_shape_ms == 0) {
                 s.bad_shape_ms = now;
-                Serial.printf("[AV] 暂停异常形状 w=%u h=%u cu=%.3f cv=%.3f\n", s.w_px, s.h_px, (double)s.cu, (double)s.cv);
+                LOG.printf("[AV] 暂停异常形状 w=%u h=%u cu=%.3f cv=%.3f\n", s.w_px, s.h_px, (double)s.cu, (double)s.cv);
             }
             publish(now); return; // 异常帧不行动、不累计；不拿旧误差填零
         }
@@ -251,7 +252,7 @@ void align_tick(void) {
     static uint32_t s_diag_ms = 0;
     if (now - s_diag_ms >= 2000) {
         s_diag_ms = now;
-        Serial.printf("[AV?] 诊断 state=%s u=%.1f v=%.1f w=%u n=%u psi_pend=%d rot_busy=%d "
+        LOG.printf("[AV?] 诊断 state=%s u=%.1f v=%.1f w=%u n=%u psi_pend=%d rot_busy=%d "
                       "frame=%lu fine_n=%u margin=%d settle_bad=%u d=%ld z=%ld edge=%02x\n",
                       align_state_name(s.state), (double)s.u, (double)s.v, (unsigned)s.w_px,
                       (unsigned)s.n_rings, (int)s.psi_pending, (int)ctrl_rotate_busy(),
@@ -282,7 +283,7 @@ bool align_take_result(arm_ring_pose_result_t *out) {
         out->pose.lower_mm       = align_lift_mm(s_pub.z_counts);
         out->pose.retract_mm     = d_out;
         out->pose.rotate_cmd_deg = psi_out;
-        Serial.printf("[AV] 位姿反算 残余(u=%d,v=%d,w=%u) ψ %.2f→%.2f d %.2f→%.2f\n",
+        LOG.printf("[AV] 位姿反算 残余(u=%d,v=%d,w=%u) ψ %.2f→%.2f d %.2f→%.2f\n",
                       (int)s_pub.u_err, (int)s_pub.v_err, (unsigned)s_pub.w_px,
                       (double)ctrl_rotate_command_deg(), (double)psi_out,
                       (double)align_ext_mm(s_pub.d_counts), (double)d_out);

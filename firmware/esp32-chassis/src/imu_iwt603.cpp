@@ -11,6 +11,7 @@
 //   · 垂直轴符号由策略层 IMU_VERT_SIGN 定（本 env 初值 +1，到货手转验证）
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 #include "imu_backend.h"
 #include "devices/imu_iwt603/imu_iwt603.h"
@@ -46,14 +47,14 @@ static bool iwt_init(void)
             delay(200);
         }
         if (wz_ok) {
-            Serial.printf("[I] IWT603 WZSTATIC readback=%u (0=zero-gate OFF, 期望 0)\n", rb[0]);
+            LOG.printf("[I] IWT603 WZSTATIC readback=%u (0=zero-gate OFF, 期望 0)\n", rb[0]);
             if (rb[0] != 0)
-                Serial.println("[I!] WZSTATIC 写 0 被拒收（退路：改 0.05°/s=50，待实机验证）");
+                LOG.println("[I!] WZSTATIC 写 0 被拒收（退路：改 0.05°/s=50，待实机验证）");
         } else {
-            Serial.println("[I!] WZSTATIC readback FAILED x3（读命令持续无应答，检查协议兼容性）");
+            LOG.println("[I!] WZSTATIC readback FAILED x3（读命令持续无应答，检查协议兼容性）");
         }
         if (iwt603_read_reg(IWT_REG_VERSION, rb, 300))
-            Serial.printf("[I] IWT603 version reg = 0x%04X\n", rb[0]);
+            LOG.printf("[I] IWT603 version reg = 0x%04X\n", rb[0]);
     }
     return true;
 }
@@ -86,10 +87,10 @@ static bool iwt_calibrate_gyro(float vert_bias_dps)
     int32_t off = (int32_t)lroundf(-vert_bias_dps * 10000.0f);
     off = constrain(off, -32768, 32767);
     if (!iwt603_write_reg(IWT_REG_GZOFFSET, (uint16_t)(int16_t)off)) {
-        Serial.println("[I!] IWT603 GZOFFSET write FAILED");
+        LOG.println("[I!] IWT603 GZOFFSET write FAILED");
         return false;
     }
-    Serial.printf("[I] IWT603 GZOFFSET <- %ld (vert bias %.4f deg/s)\n",
+    LOG.printf("[I] IWT603 GZOFFSET <- %ld (vert bias %.4f deg/s)\n",
                   (long)off, vert_bias_dps);
     return true;
 }

@@ -4,6 +4,7 @@
 #include "zdt_motor.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 // 轮数属结构常量，机械/运动学参数在 chassis_config.h（可 -D 覆盖）。
@@ -65,7 +66,7 @@ static bool stop_wheel_retry(int idx) {
         if (zdt_stop(motor_addrs[idx], false)) return true;
         if (attempt < ZDT_STOP_RETRY) delay(1);
     }
-    Serial.printf("[M] A%u stop FAIL x%d（残留风险！）\n",
+    LOG.printf("[M] A%u stop FAIL x%d（残留风险！）\n",
                   (unsigned)motor_addrs[idx], ZDT_STOP_RETRY);
     return false;
 }
@@ -140,7 +141,7 @@ static void check_idle_residual(uint32_t now) {
     }
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         if (residual_streak[i] < ZDT_RESIDUAL_CYCLES) continue;
-        Serial.printf("[M] A%u 空闲仍有速度(delta=%ld) → 补停 (第%lu次)\n",
+        LOG.printf("[M] A%u 空闲仍有速度(delta=%ld) → 补停 (第%lu次)\n",
                       (unsigned)motor_addrs[i], (long)odom_wheel_delta[i],
                       (unsigned long)(residual_rescues + 1));
         stop_wheel_retry(i);
@@ -268,7 +269,7 @@ bool mecanum_tick(void) {
         imu_fresh = true;
     } else if (now - imu_last_frame_ms > IMU_DATA_STALE_MS) {
         if (imu_fresh) {
-            Serial.printf("[M] IMU data stale\n");
+            LOG.printf("[M] IMU data stale\n");
             imu_fresh = false;
         }
     }
@@ -337,7 +338,7 @@ bool mecanum_tick(void) {
                 static uint32_t deg_last_ms = 0;
                 if (now - deg_last_ms >= 1000) {
                     deg_last_ms = now;
-                    Serial.printf("[O] odom degraded: miss=0x%X d=[%d,%d,%d,%d]\n",
+                    LOG.printf("[O] odom degraded: miss=0x%X d=[%d,%d,%d,%d]\n",
                                   (unsigned)missing_mask,
                                   (int)odom_wheel_delta[0], (int)odom_wheel_delta[1],
                                   (int)odom_wheel_delta[2], (int)odom_wheel_delta[3]);
@@ -367,7 +368,7 @@ bool mecanum_init(void) {
     // 唯一能兜住"电机自己在转"的机制；回读结果经 [Z] HEARTBEAT 打印核对。
     for (int i = 0; i < MECANUM_WHEEL_COUNT; i++) {
         if (!zdt_set_heartbeat_timeout(motor_addrs[i], ZDT_HEARTBEAT_MS, true)) {
-            Serial.printf("[M] A%u 心跳保护写入失败\n", (unsigned)motor_addrs[i]);
+            LOG.printf("[M] A%u 心跳保护写入失败\n", (unsigned)motor_addrs[i]);
             ok = false;
         }
     }
@@ -400,12 +401,12 @@ float mecanum_enc_rot_arc_mm(void) { return enc_rot_arc_mm; }
 void mecanum_log_safety_stats(void) {
     static uint32_t last_fail = 0, last_rescue = 0;
     if (stop_fail_cnt != last_fail || residual_rescues != last_rescue) {
-        Serial.printf("[M] stop-fail=%lu residual-rescue=%lu\n",
+        LOG.printf("[M] stop-fail=%lu residual-rescue=%lu\n",
                       (unsigned long)stop_fail_cnt, (unsigned long)residual_rescues);
         last_fail = stop_fail_cnt;
         last_rescue = residual_rescues;
     }
-    Serial.printf("[M] odom0x36: A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu\n",
+    LOG.printf("[M] odom0x36: A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu  A%lu %lu/%lu\n",
                   (unsigned long)motor_addrs[0],
                   (unsigned long)odom_wheel_replies[0], (unsigned long)odom_wheel_replies[0] + odom_wheel_misses[0],
                   (unsigned long)motor_addrs[1],

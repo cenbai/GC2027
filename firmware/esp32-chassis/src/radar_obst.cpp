@@ -9,7 +9,7 @@
 // 上唯一 >1ms 的稳态尖峰，搬到 core0 后台任务；core1 主循环只读结果快照、发帧。
 // 跨核数据只有两份不可变快照（seqlock）：map 位姿（core1→core0）与聚类结果
 // （core0→core1）。共享可变数据只有两个单写标志（s_task_ok、s_acc_clear_gen），
-// 没有跨核 USB 写（USB 单写者 = loop）。
+// USB 发送统一经 usb_tx 队列（core0 usbtx 单写者，见 link/usb_tx.h）。
 // 原始点云导出（RAWDUMP）要逐点打印，打开时自动退回 loop 内联（见下方开关）。
 //
 // 处理链（每次 RADAR_OBST_PERIOD_MS）：
@@ -50,6 +50,7 @@
 #include "radar_obst.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -592,7 +593,7 @@ void radar_obst_init(void) {
                                 RADAR_TASK_PRIO, nullptr, RADAR_TASK_CORE) == pdPASS) {
         s_task_ok = true;                  // 先建任务再置位：置位后 clear 请求才走跨核通道
     } else {
-        Serial.println("[RO] !! radar core0 task create FAIL：回退 loop 内联聚类");
+        LOG.println("[RO] !! radar core0 task create FAIL：回退 loop 内联聚类");
     }
 #endif
 }
@@ -645,7 +646,7 @@ static void radar_batch_health(void) {
         static uint32_t warn_ms = 0;
         if (now_h - warn_ms >= 2000) {
             warn_ms = now_h;
-            Serial.printf("[RO] !! 雷达批次陈旧 %lums（点云在来但聚类/任务停摆？）\n",
+            LOG.printf("[RO] !! 雷达批次陈旧 %lums（点云在来但聚类/任务停摆？）\n",
                           (unsigned long)(now_h - s_last_emit_ms));
         }
     }
@@ -653,7 +654,7 @@ static void radar_batch_health(void) {
 
 // core1 主循环入口。两种执行模式：
 //  · RADAR_TASK_EN=1 且任务创建成功：聚类已在 core0 完成——这里只读结果快照，
-//    拷贝到 core1 侧 s_emit 并发 0x2C/0x2D（USB 单写者 = loop），无 200ms 门。
+//    拷贝到 core1 侧 s_emit 并发 0x2C/0x2D（输出入 usb_tx 队列，无 200ms 门）。
 //  · 否则（RAWDUMP 排障 / 任务创建失败）：旧单核行为，在 loop 内联聚类+打印。
 void radar_obst_tick(void) {
     uint16_t pts = 0, rej = 0;
@@ -699,7 +700,7 @@ void radar_obst_tick(void) {
         {
             int32_t carx = 0, cary = 0; int16_t car_yaw = 0;
             map_get(&carx, &cary, &car_yaw);
-            Serial.printf("[ROD] seq=%lu n=%u car(%ld,%ld) yaw=%d radar(%ld,%ld) b0=%d pts=%u\n",
+            LOG.printf("[ROD] seq=%lu n=%u car(%ld,%ld) yaw=%d radar(%ld,%ld) b0=%d pts=%u\n",
                           (unsigned long)s_scan.seq, (unsigned)s_scan.n,
                           (long)carx, (long)cary, (int)car_yaw,
                           (long)pose.ox, (long)pose.oy, (int)RADAR_ZERO_CW_CDEG,
@@ -709,11 +710,11 @@ void radar_obst_tick(void) {
                 const int32_t raw_c = (int32_t)s_scan.pts[i].ang_cdeg;
                 int32_t fx = 0, fy = 0;
                 const bool ok = point_passes(&pose, raw_c, d, &fx, &fy);  // 与主链同一份判据
-                Serial.printf("[ROP] %u %ld %ld %ld %ld %s\n",
+                LOG.printf("[ROP] %u %ld %ld %ld %ld %s\n",
                               (unsigned)i, (long)raw_c, (long)d, (long)fx, (long)fy,
                               ok ? "kept" : "rej");
             }
-            Serial.println("[RODEND]");
+            LOG.println("[RODEND]");
         }
 #endif
 
@@ -738,26 +739,26 @@ void radar_obst_tick(void) {
     s_last_emit_ms = millis();                           // 批次健康判据（只有新批才走到这里）
 
 #if RADAR_MAP_DIAG_EN
-    Serial.printf("[RO] pts=%u rej=%u kept=%u cls=%u rep=%u",
+    LOG.printf("[RO] pts=%u rej=%u kept=%u cls=%u rep=%u",
                   s_pts_emit, s_rej_emit, (unsigned)(s_pts_emit - s_rej_emit),
                   s_ncls_emit, s_nemit);
 #if RADAR_OBST_ACC_EN
-    Serial.printf(" acc=%lu圈/%umm格", (unsigned long)s_acc_frames_emit, (unsigned)RADAR_OBST_GRID_MM);
+    LOG.printf(" acc=%lu圈/%umm格", (unsigned long)s_acc_frames_emit, (unsigned)RADAR_OBST_GRID_MM);
 #endif
     for (uint8_t i = 0; i < s_nemit; i++) {
-        Serial.printf(" | #%u (%ld,%ld) %ldx%ldmm n=%u d=%umm h=%u",
+        LOG.printf(" | #%u (%ld,%ld) %ldx%ldmm n=%u d=%umm h=%u",
                       (unsigned)i, (long)s_emit[i].cx, (long)s_emit[i].cy,
                       (long)(s_emit[i].maxx - s_emit[i].minx),
                       (long)(s_emit[i].maxy - s_emit[i].miny),
                       (unsigned)s_emit[i].n, (unsigned)s_emit[i].dmin,
                       (unsigned)s_emit[i].hits);
         // 原始角/距离跨度 + 沿弧长度：判"真障碍（紧致）vs 掠射面/环（长弧）"的事实依据
-        Serial.printf(" rawU=%ld..%ld rng=%u..%u path=%u",
+        LOG.printf(" rawU=%ld..%ld rng=%u..%u path=%u",
                       (long)s_emit[i].raw_lo, (long)s_emit[i].raw_hi,
                       (unsigned)s_emit[i].d_lo, (unsigned)s_emit[i].d_hi,
                       (unsigned)s_emit[i].path_mm);
     }
-    Serial.println();
+    LOG.println();
 #endif
 }
 

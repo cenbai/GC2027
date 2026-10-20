@@ -5,6 +5,7 @@
 #include "manip/arm/getring/scan/scan.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <string.h>
 
@@ -53,7 +54,7 @@ static void finish(arm_scan_reason_t reason, uint32_t now) {
     sc.state = (reason == ARM_SCAN_R_OK) ? SCAN_DONE : SCAN_FAIL;
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     publish(now);
-    Serial.printf("[AS] %s reason=%u psi=%.1f z=%ld d=%ld t=%lums\n",
+    LOG.printf("[AS] %s reason=%u psi=%.1f z=%ld d=%ld t=%lums\n",
                   reason == ARM_SCAN_R_OK ? "DONE" : "STOP", reason, (double)sc.psi,
                   (long)ctrl_axis_counts(ARM_AXIS_LIFT),
                   (long)ctrl_axis_counts(ARM_AXIS_EXTEND),
@@ -90,7 +91,7 @@ bool arm_scan_start(const scan_config_t *cfg) {
     sc.state = SCAN_POSITION;
     sc.reason = 0;
     publish(sc.t0);
-    Serial.printf("[AS] 入口姿态 → ψ=%.1f z=%.1f d=%.1f\n",
+    LOG.printf("[AS] 入口姿态 → ψ=%.1f z=%.1f d=%.1f\n",
                   (double)psi, (double)cfg->lower_mm, (double)cfg->retract_mm);
     return true;
 }
@@ -154,7 +155,7 @@ static void move_box_to_center(const arm_cam_item_t &box) {
     if (tgt_d_mm < d_lo) tgt_d_mm = d_lo;
     if (tgt_d_mm > d_hi) tgt_d_mm = d_hi;
 
-    Serial.printf("[AS] 粗定位 框%ux%u cu=%.1f cv=%.1f → Δψ=%.2f° Δd=%.2fmm (ψ→%.1f d→%.1f)\n",
+    LOG.printf("[AS] 粗定位 框%ux%u cu=%.1f cv=%.1f → Δψ=%.2f° Δd=%.2fmm (ψ→%.1f d→%.1f)\n",
                   (unsigned)box.w_px, (unsigned)box.h_px, (double)box.cu_px,
                   (double)box.cv_px, (double)dpsi, (double)dd_mm,
                   (double)tgt_psi, (double)tgt_d_mm);

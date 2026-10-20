@@ -10,6 +10,7 @@
 #include "manip/arm/ctrl/device_internal.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include <string.h>
 
@@ -26,7 +27,7 @@ static bool s_limit_bypass = false;
 
 bool device_set_soft_limit_bypass(bool on) {
     s_limit_bypass = on;
-    Serial.printf("[A!] 软限位旁路(台架实测)=%s（RAM 开关，复位恢复默认；"
+    LOG.printf("[A!] 软限位旁路(台架实测)=%s（RAM 开关，复位恢复默认；"
                   "行程/转臂上限/时序护栏/几何地图 %s）\n",
                   on ? "ON" : "OFF", on ? "全部旁路" : "全部恢复");
     return true;
@@ -179,7 +180,7 @@ bool device_init(void) {
     // 长时间无命令，轮式 500ms 心跳会误急停）。写完回读核对（[Z] HEARTBEAT 打印）。
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         if (!zdt_set_heartbeat_timeout(s_ax[i].addr, ARM_HEARTBEAT_MS, true)) {
-            Serial.printf("[A] %s A%u 心跳保护写入失败\n",
+            LOG.printf("[A] %s A%u 心跳保护写入失败\n",
                           s_ax[i].name, (unsigned)s_ax[i].addr);
             ok = false;
         }
@@ -214,7 +215,7 @@ void device_tick(void) {
         // 不能用 TX 成败——总线在、电机不在时 TX 照样成功。
         if (st->present && now - st->last_resp_ms > ARM_OFFLINE_MS) {
             st->present = false;
-            Serial.printf("[A!] %s A%u 离线（>%ums 无应答）\n",
+            LOG.printf("[A!] %s A%u 离线（>%ums 无应答）\n",
                           st->name, (unsigned)st->addr, (unsigned)ARM_OFFLINE_MS);
         }
     }
@@ -301,18 +302,18 @@ bool device_retract_to_mm(float mm) {
 // 只能是完整校准的回 0 信号）。软件上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG。
 bool device_rotate_to_deg(float deg) {
     if (s_released) {
-        Serial.println("[A!] 转臂命令被拒：维护态失能中（先恢复 + 校准）");
+        LOG.println("[A!] 转臂命令被拒：维护态失能中（先恢复 + 校准）");
         return false;
     }
     if (!s_calibrated) {
-        Serial.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是校准的回 0");
+        LOG.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是校准的回 0");
         return false;
     }
     // 写成 !(deg <= cap) 而非 deg > cap：顺带把 NaN 一起挡掉（NaN 比较全为假，
     // 会一路穿过 servo_set_deg 的 min/max 检查后被 lroundf 送给 LEDC）。
     // 拒绝而非钳位：钳位会让视觉状态机把 want 记成命令角，与实际位姿分叉。
     if (!(deg <= ARM_ROT_SOFT_MAX_DEG)) {
-        Serial.printf("[A!] 转臂命令 %.2f° 超软件上限 %.1f°，拒绝"
+        LOG.printf("[A!] 转臂命令 %.2f° 超软件上限 %.1f°，拒绝"
                       "（上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG）\n",
                       (double)deg, (double)ARM_ROT_SOFT_MAX_DEG);
         return false;
@@ -374,14 +375,14 @@ bool device_set_released(bool released) {
         const bool can_ok = zdt_send_command(0, 0xF3, off, sizeof(off));
         const bool sv_ok = servo_release(true);
         s_released = can_ok && sv_ok;
-        Serial.printf("[A] 维护态失能：ZDT 广播松轴=%s，舵机松轴=%s（人工可自由摆位）\n",
+        LOG.printf("[A] 维护态失能：ZDT 广播松轴=%s，舵机松轴=%s（人工可自由摆位）\n",
                       can_ok ? "ok" : "FAIL", sv_ok ? "ok" : "FAIL");
         return s_released;
     }
     s_released = false;
     const bool wheels = mecanum_enable();   // 广播失能连带关了四轮，这里补回
     servo_release(false);
-    Serial.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需完整校准才可信\n",
+    LOG.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需完整校准才可信\n",
                   wheels ? "ok" : "FAIL");
     return wheels;
 }

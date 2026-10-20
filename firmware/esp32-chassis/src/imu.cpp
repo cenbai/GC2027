@@ -20,6 +20,7 @@
 //    保持 mecanum "frame_cnt>50≈2s" 的契约不变。
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 #include <math.h>
 #include "imu.h"
@@ -96,13 +97,13 @@ static void vib_sample(float rate, uint32_t now) {
     if (now >= s_vib_end) {
         s_vib_end = 0;
         double gsq = 0; uint32_t gn = 0; uint8_t used = 0;
-        Serial.print("[IV] 振动 rms(dps,250ms桶):");
+        LOG.print("[IV] 振动 rms(dps,250ms桶):");
         for (int i = 0; i < IMU_VIB_BUCKETS; i++) {
             if (s_vib_n[i] == 0) break;
-            Serial.printf(" %.2f", (double)sqrtf(s_vib_sq[i] / (float)s_vib_n[i]));
+            LOG.printf(" %.2f", (double)sqrtf(s_vib_sq[i] / (float)s_vib_n[i]));
             gsq += s_vib_sq[i]; gn += s_vib_n[i]; used++;
         }
-        Serial.printf("\n[IV] 全程 rms=%.2f dps  峰值=%.2f dps  桶数=%u  样本=%lu\n",
+        LOG.printf("\n[IV] 全程 rms=%.2f dps  峰值=%.2f dps  桶数=%u  样本=%lu\n",
                       gn ? (double)sqrtf((float)(gsq / gn)) : 0.0,
                       (double)s_vib_pk, (unsigned)used, (unsigned long)gn);
         return;
@@ -151,13 +152,13 @@ static void mount_settle(void)
         if (fabsf(az) >= IMU_MOUNT_G) {
             mount_upside_down = (az < 0.0f);
             mount_done = true;
-            Serial.printf("[I] IMU mount: %s (mean acc.z=%+.3fg, n=%u) -> gyroZ sign %s\n",
+            LOG.printf("[I] IMU mount: %s (mean acc.z=%+.3fg, n=%u) -> gyroZ sign %s\n",
                           mount_upside_down ? "UPSIDE-DOWN" : "NORMAL",
                           az, (unsigned)mount_n,
                           mount_upside_down ? "INVERTED" : "kept");
             return;
         }
-        Serial.printf("[I] IMU mount undecided (mean acc.z=%+.3fg, n=%u), retrying\n",
+        LOG.printf("[I] IMU mount undecided (mean acc.z=%+.3fg, n=%u), retrying\n",
                       az, (unsigned)mount_n);
     }
     mount_acc_z_sum = 0.0; mount_n = 0; mount_t0_ms = millis();
@@ -171,12 +172,12 @@ static void bias_finish(void)
         span <= IMU_BIAS_STILL_SPAN_DPS && bias_jump <= IMU_BIAS_STILL_JUMP_DPS) {
         gyr_bias = (float)(bias_sum / (double)bias_n);
         gyr_bias_done = true;
-        Serial.printf("[I] gyro bias = %.4f deg/s (%u samples, %.1fs, span=%.3f jump=%.3f)\n",
+        LOG.printf("[I] gyro bias = %.4f deg/s (%u samples, %.1fs, span=%.3f jump=%.3f)\n",
                       gyr_bias, (unsigned)bias_n,
                       (millis() - bias_t0_ms) * 0.001f, span, bias_jump);
     } else if (bias_n >= IMU_BIAS_MIN_N) {
         bias_retry++;
-        Serial.printf("[I] gyro bias re-sample #%u: board was NOT still "
+        LOG.printf("[I] gyro bias re-sample #%u: board was NOT still "
                       "(span=%.3f jump=%.3f) -> discarded\n",
                       (unsigned)bias_retry, span, bias_jump);
         bias_sum = 0.0; bias_n = 0;
@@ -296,7 +297,7 @@ void imu_update(void)
             const float span = drift_max - drift_min;
             if (rms <= 0.15f && span <= 0.8f)
                 gyr_bias += 0.05f * mean;
-            Serial.printf("[I] resid10s: mean=%+0.4f rms=%0.4f min=%+0.3f max=%+0.3f dps"
+            LOG.printf("[I] resid10s: mean=%+0.4f rms=%0.4f min=%+0.3f max=%+0.3f dps"
                           " n=%lu | pitch=%+0.2f roll=%+0.2f deg | bias=%+0.4f\n",
                           mean, rms, drift_min, drift_max,
                           (unsigned long)drift_n,
@@ -320,7 +321,7 @@ void imu_update(void)
         static uint32_t dbg_ms = 0;
         if (dbg_ms == 0 || (now - dbg_ms) >= 1000) {
             dbg_ms = now;
-            Serial.printf("[IDBG] gyrZ=%8.3f dps  yaw=%9.3f deg  eulerZ=%8.3f  frame=%lu bad=%lu\n",
+            LOG.printf("[IDBG] gyrZ=%8.3f dps  yaw=%9.3f deg  eulerZ=%8.3f  frame=%lu bad=%lu\n",
                           imu.gyr[2], yaw_gyro_rad * IMU_RAD2DEG, imu.euler[2],
                           (unsigned long)imu.frame_cnt, (unsigned long)imu.bad_cnt);
         }
@@ -335,7 +336,7 @@ void imu_update(void)
             idbg_ms = now;
             if (gyro_drop_cnt != p_drop || imu.bad_cnt != p_bad) {
                 p_drop = gyro_drop_cnt; p_bad = imu.bad_cnt;
-                Serial.printf("[ID] gyro dt: max=%ums drop=%u(%ums) rx_bad=%u yaw=%.2f\n",
+                LOG.printf("[ID] gyro dt: max=%ums drop=%u(%ums) rx_bad=%u yaw=%.2f\n",
                               (unsigned)gyro_dt_max_ms, (unsigned)gyro_drop_cnt,
                               (unsigned)gyro_drop_ms, (unsigned)imu.bad_cnt,
                               yaw_gyro_rad * IMU_RAD2DEG);
@@ -355,11 +356,11 @@ bool imu_calibrate_gyro(void)
     const imu_backend_t *bk = imu_backend_get();
     if (!bk || !backend_ok) return false;
     if (!gyr_bias_done) {
-        Serial.println("[I] gyro calib rejected: bias window not done (car not still?)");
+        LOG.println("[I] gyro calib rejected: bias window not done (car not still?)");
         return false;
     }
     if (!bk->calibrate_gyro(gyr_bias)) return false;
-    Serial.println("[I] software bias re-sampling after module calib");
+    LOG.println("[I] software bias re-sampling after module calib");
     bias_restart();
     return true;
 }
@@ -377,7 +378,7 @@ bool imu_init(void)
 
     if (!bk || !bk->init()) { backend_ok = false; return false; }
     backend_ok = true;
-    Serial.printf("[I] IMU strategy init ok (backend=%s, bias window %dms, "
+    LOG.printf("[I] IMU strategy init ok (backend=%s, bias window %dms, "
                   "sign=%+d, coarse=%.4f)\n",
                   bk->name, IMU_BIAS_MS, (int)IMU_VERT_SIGN, GYRO_COARSE_SCALE);
     return true;

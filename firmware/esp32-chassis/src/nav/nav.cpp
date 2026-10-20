@@ -5,6 +5,7 @@
 #include "chassis_config.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 // ── 导航状态机（速度闭环内核）──────────────────────────────
@@ -185,7 +186,7 @@ static void map_turn_scale_selfcheck(float gyro_delta_deg, float enc_arc_mm) {
     *p_head += gyro_delta_deg;
     (*p_n)++;
     const float r_cum = sck_r_of(*p_arc, *p_head);
-    Serial.printf("[R] %s 本转 R=%.1fmm | 累计 n=%u R=%.1fmm (Σ陀螺=%+.1f° Σ弧长=%+.1fmm) -> 建议标度 x%.4f\n",
+    LOG.printf("[R] %s 本转 R=%.1fmm | 累计 n=%u R=%.1fmm (Σ陀螺=%+.1f° Σ弧长=%+.1fmm) -> 建议标度 x%.4f\n",
                   dir, r_true, (unsigned)*p_n, r_cum, (float)*p_head, (float)*p_arc,
                   r_cum / (float)MECANUM_TURN_RADIUS_MM);
 
@@ -196,7 +197,7 @@ static void map_turn_scale_selfcheck(float gyro_delta_deg, float enc_arc_mm) {
     const uint32_t now = millis();
     if (now - last_warn_ms < 1000) return;
     last_warn_ms = now;
-    Serial.printf("[M!] 航向标度自检异常：编码器反解 R=%.0fmm（应≈%.0f）→ 陀螺量程/标度可疑\n",
+    LOG.printf("[M!] 航向标度自检异常：编码器反解 R=%.0fmm（应≈%.0f）→ 陀螺量程/标度可疑\n",
                   r_true, (float)MECANUM_TURN_RADIUS_MM);
 }
 
@@ -220,7 +221,7 @@ void nav_tick(void) {
             }
             if (now - oob_last_ms >= 500) {
                 oob_last_ms = now;
-                Serial.printf("[N!] odom 越界 pos=(%ld,%ld) 超出 [%d,%d] ⇒ 停车 reason=2\n",
+                LOG.printf("[N!] odom 越界 pos=(%ld,%ld) 超出 [%d,%d] ⇒ 停车 reason=2\n",
                               (long)bx, (long)by,
                               (int)NAV_FIELD_MIN_MM, (int)NAV_FIELD_MAX_MM);
             }
@@ -265,7 +266,7 @@ void nav_tick(void) {
 #if MAP_DIAG
                     const float d_rad = fabsf(d_head) * (float)M_PI / 180.0f;
                     if (d_rad > 0.02f) {
-                        Serial.printf("[IR] turn: 陀螺Δ=%+.2f°  编码器弧长=%+.1fmm  -> R_true=%.1fmm\n",
+                        LOG.printf("[IR] turn: 陀螺Δ=%+.2f°  编码器弧长=%+.1fmm  -> R_true=%.1fmm\n",
                                       d_head, d_arc, fabsf(d_arc) / d_rad);
                     }
 #endif
@@ -296,7 +297,7 @@ void nav_tick(void) {
                 }
                 const bool yaw_bad = fabsf(yaw_err) > (float)NAV_YAW_HOLD_CDEG / 100.0f;
                 const bool pos_bad = (!nav_settle_turn) && (pos_err > (float)NAV_POS_DEAD_MM);
-                Serial.printf("[N] settle 复核未过（%s）：yaw_err=%+.2f° pos_err=%.1fmm fail=%s 回环重修\n",
+                LOG.printf("[N] settle 复核未过（%s）：yaw_err=%+.2f° pos_err=%.1fmm fail=%s 回环重修\n",
                               nav_settle_turn ? "转向" : "平移", yaw_err, pos_err,
                               pos_bad ? (yaw_bad ? "both" : "pos") : (yaw_bad ? "yaw" : "?"));
 
@@ -390,7 +391,7 @@ void nav_tick(void) {
             tn++; tw += omega;
             if (!th0_ok) { th0 = heading; th0_ok = true; tn_ms = now; }
             if (now - tn_ms >= 1000) {
-                Serial.printf("[TN] ctrl=%u/s err=%+.2f° cmdavg=%+.2f°/s meas=%+.2f°/s\n",
+                LOG.printf("[TN] ctrl=%u/s err=%+.2f° cmdavg=%+.2f°/s meas=%+.2f°/s\n",
                               (unsigned)tn, yaw_err, (float)(tw / tn),
                               norm180_deg(heading - th0));
                 tn_ms = now; tn = 0; tw = 0.0; th0 = heading;
@@ -518,7 +519,7 @@ void nav_tick(void) {
         static uint32_t mv_last_ms = 0;
         if (now - nav_armed_ms < 2000 && now - mv_last_ms >= 100) {
             mv_last_ms = now;
-            Serial.printf("[MV] +%lums ye=%+.2f om=%+.1f (%ld,%ld) v=(%.0f,%.0f)\n",
+            LOG.printf("[MV] +%lums ye=%+.2f om=%+.1f (%ld,%ld) v=(%.0f,%.0f)\n",
                           (unsigned long)(now - nav_armed_ms), yaw_err, omega,
                           (long)mx, (long)my, vx, vy);
         }
@@ -542,7 +543,7 @@ void nav_tick(void) {
         static uint32_t nv_last_ms = 0;
         const uint32_t nv_gap = now - nv_last_ms;
         nv_last_ms = now;
-        Serial.printf("[NV] t=%lu gap=%lu d=%.1f v=%.1f vx=%.1f vy=%.1f om=%+.2f ye=%+.2f p=(%ld,%ld)\n",
+        LOG.printf("[NV] t=%lu gap=%lu d=%.1f v=%.1f vx=%.1f vy=%.1f om=%+.2f ye=%+.2f p=(%ld,%ld)\n",
                       (unsigned long)now, (unsigned long)nv_gap, dist,
                       sqrtf(vx * vx + vy * vy), vx, vy, omega, yaw_err, (long)mx, (long)my);
     }

@@ -8,6 +8,7 @@
 #include "manip/arm/arm.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 
 #include "chassis_config.h"
@@ -52,14 +53,14 @@ void arm_tick(void) {
         s_auto_cal_tried = true;
         if (!ctrl_is_calibrated()) {
             if (!ctrl_is_present()) {
-                Serial.println("[A!] 上电自动校准跳过：有轴离线（可手动重试）");
+                LOG.println("[A!] 上电自动校准跳过：有轴离线（可手动重试）");
             } else if (ctrl_is_busy()) {
-                Serial.println("[A!] 上电自动校准跳过：有轴在运动（可手动重试）");
+                LOG.println("[A!] 上电自动校准跳过：有轴在运动（可手动重试）");
             } else {
-                Serial.println("[A] 上电自动完整校准开始（同步阻塞，最长 ~90s）");
+                LOG.println("[A] 上电自动完整校准开始（同步阻塞，最长 ~90s）");
                 arm_calib_result_t ar = {};
                 const bool executed = ctrl_calibrate(&ar);
-                Serial.printf("[A] 上电自动完整校准结束：zeroed=0x%02X elapsed=%lums\n",
+                LOG.printf("[A] 上电自动完整校准结束：zeroed=0x%02X elapsed=%lums\n",
                               (unsigned)ar.zeroed, (unsigned long)ar.elapsed_ms);
                 if (s_calib_cb) s_calib_cb(executed, &ar);
             }

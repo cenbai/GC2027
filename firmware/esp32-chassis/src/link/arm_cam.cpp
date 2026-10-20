@@ -8,6 +8,7 @@
 #include "arm_cam.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 
 #include "arm_link.h"
@@ -155,7 +156,7 @@ void arm_cam_tick(void) {
     if (!active) return;   // 无新数据不刷屏（"从未收到"由 5s 健康行负责）
     const uint32_t age = (s_st.last_vision_ms == 0)
                              ? 0xFFFFFFFFu : (now - s_st.last_vision_ms);
-    Serial.printf("[AC] fr=%lu crc=%lu txt=%lu unk=%lu | vis=%lu it=%lu age=%lums"
+    LOG.printf("[AC] fr=%lu crc=%lu txt=%lu unk=%lu | vis=%lu it=%lu age=%lums"
                   " | hello=%lu vsync=%lu ev=%lu err=%lu log=%lu\n",
                   (unsigned long)ls->rx_frames, (unsigned long)ls->rx_crc_err,
                   (unsigned long)s_st.not_structured, (unsigned long)s_st.unknown_type,
@@ -166,7 +167,7 @@ void arm_cam_tick(void) {
                   (unsigned long)s_st.log);
     if (s_st.n_items > 0) {
         const arm_cam_item_t *it = &s_st.items[0];
-        Serial.printf("[AC] item0 cu=%.3f cv=%.3f w=%u h=%u score=%u no=%u fl=0x%02X\n",
+        LOG.printf("[AC] item0 cu=%.3f cv=%.3f w=%u h=%u score=%u no=%u fl=0x%02X\n",
                       (double)it->cu_px, (double)it->cv_px, it->w_px, it->h_px,
                       it->score_pct, it->ring_no, it->flags);
     }

@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <string.h>
 
 static bool g_can_ok = false;
@@ -48,16 +49,16 @@ static void can_alert_task(void *pv) {
             g_tx_no_ack_cnt++;
         }
         if (alerts & TWAI_ALERT_ERR_PASS) {
-            Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+            LOG.printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
         }
         if (alerts & TWAI_ALERT_BUS_OFF) {
             twai_status_info_t info;
             if (twai_get_status_info(&info) == ESP_OK) {
-                Serial.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
+                LOG.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
                        (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
                        (unsigned long)g_tx_no_ack_cnt);
             } else {
-                Serial.printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+                LOG.printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
             }
         }
     }
@@ -122,15 +123,15 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     } else {
         if (++s_tx_fail_streak >= CAN_TX_DOWN_STREAK) s_bus_down = true;
         // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
-        // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
+        // 打印经 LOG（USB 发送队列，非阻塞），不在 CAN 发送路径上直接写 USB。
         twai_status_info_t info;
         if (twai_get_status_info(&info) == ESP_OK) {
-            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
+            LOG.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
                    (unsigned long)can_id, (int)err, (int)info.state,
                    (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
                    s_bus_down ? " (bus-down fastpath)" : "");
         } else {
-            Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
+            LOG.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
                    (unsigned long)can_id, (int)err);
         }
     }

@@ -2,6 +2,7 @@
 // 从旧 arm_visual.cpp 按职责切出并迁入 align（判据与常量未变）。
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 #include "manip/arm/getring/align/align_internal.h"
@@ -31,7 +32,7 @@ bool fine_drive_extend(float mv){
                                                           : s.fine_d_pulse_start - dnow;
         if (moved <= 40) {
             if (++s.fine_d_no_prog >= 3U) {
-                Serial.printf("[AV!] 伸缩脉冲连续无进展（d=%ld 不动）⇒ MOVE_FAIL\n", (long)dnow);
+                LOG.printf("[AV!] 伸缩脉冲连续无进展（d=%ld 不动）⇒ MOVE_FAIL\n", (long)dnow);
                 finish(ALIGN_R_MOVE_FAIL);
                 return false;
             }
@@ -67,7 +68,7 @@ bool fine_drive_extend(float mv){
     ++s.fine_d_n;
     s.fine_drive_ms=millis();s.fine_drive_dur_ms=(uint32_t)ms;
     // 每次低位伸缩决策打一行：脉冲参数与产生它的残差必须能对上，否则调参无依据。
-    Serial.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld%s\n",(double)mv,
+    LOG.printf("[AV] EXT脉冲 v=%.2fpx kd=%.3fpx/mm %.1fmm/s %lums %s 起点d=%ld%s\n",(double)mv,
                   (double)k_d_px_per_mm(),(double)sp,(unsigned long)ms,mv>0?"缩回":"伸出",
                   (long)ctrl_axis_counts(ARM_AXIS_EXTEND), rev?" 含空程补偿":"");
     return true;
@@ -169,7 +170,7 @@ void do_fine(uint32_t now) {
     // ⚠ 抖动过大的窗不能用来决策：实测 t173 有一窗 su=1.56（目标还在动），
     //    按它算出来的 mu=-3.27 是瞬态，直接把单向扫描带进"越零"死循环。
     if(su>ARM_VIS_FINE_SIGMA_MAX_PX*1.5f || sv>ARM_VIS_FINE_SIGMA_MAX_PX*1.5f){
-        Serial.printf("[AV] 精修窗抖动过大 mu=%.2f mv=%.2f su=%.2f sv=%.2f 丢弃重采\n",
+        LOG.printf("[AV] 精修窗抖动过大 mu=%.2f mv=%.2f su=%.2f sv=%.2f 丢弃重采\n",
                       (double)mu,(double)mv,(double)su,(double)sv);
         s.fine_n=0;s.fine_since=0;return;
     }
@@ -211,7 +212,7 @@ void do_fine(uint32_t now) {
             }
             (void)along;
             if (fabsf(nb - s.fine_b_est) > 0.03f)
-                Serial.printf("[AV] 回差在线 b=%.2f→%.2f (mu %.2f→%.2f 步%.2f°%s)\n",
+                LOG.printf("[AV] 回差在线 b=%.2f→%.2f (mu %.2f→%.2f 步%.2f°%s)\n",
                               (double)s.fine_b_est,(double)nb,(double)s.fine_step_mu,(double)mu,(double)dpsi,
                               fabsf(du) > 0.15f ? "" : " 下界");
             s.fine_b_est = nb;
@@ -249,7 +250,7 @@ void do_fine(uint32_t now) {
     // dt = 上一窗到本窗的间隔。省时间的第一步是知道每个 0.4~0.5s 花在哪，而不是继续猜参数。
     const uint32_t wdt = s.fine_prev_t ? (now - s.fine_prev_t) : 0;
     s.fine_prev_t = now;
-    Serial.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums dt=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
+    LOG.printf("[AV] 精修窗 mu=%.2f mv=%.2f su=%.2f sv=%.2f age=%ums dt=%ums %s d=%ld z=%ld\n",(double)mu,(double)mv,
                   (double)su,(double)sv,(unsigned)s_frame_age,(unsigned)wdt,s.fine_margin_ok?"->SETTLE":"->动作",
                   (long)ctrl_axis_counts(ARM_AXIS_EXTEND),(long)ctrl_axis_counts(ARM_AXIS_LIFT));
     // ① 已进半格带：停稳交SETTLE判定（每帧±2px、单环、宽高比、贴边仍全部成立）。
@@ -290,10 +291,10 @@ void do_fine(uint32_t now) {
             s.fine_step_stale = true;
             s.fine_horiz_u0 = fabsf(mu);
             s.fine_horiz_pending = true;
-            Serial.printf("[AV] 精修比例步 mu=%.2f g=%.2f 步=%.2f°(≈%.1fpx)\n",
+            LOG.printf("[AV] 精修比例步 mu=%.2f g=%.2f 步=%.2f°(≈%.1fpx)\n",
                           (double)mu, (double)g, (double)dpsi, (double)(mag * g));
             if (!begin_approach(ctrl_rotate_quantized_deg(s.psi_deg + dpsi))) {
-                Serial.printf("[AV!] 精修转臂步被拒 步=%.2f° ψ=%.2f ⇒ MOVE_FAIL\n",
+                LOG.printf("[AV!] 精修转臂步被拒 步=%.2f° ψ=%.2f ⇒ MOVE_FAIL\n",
                               (double)dpsi, (double)s.psi_deg);
                 finish(ALIGN_R_MOVE_FAIL);
             }
@@ -324,7 +325,7 @@ void do_fine(uint32_t now) {
                 s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=reverse; s.fine_step_pending=true;
                 s.fine_step_b=reverse?s.fine_b_est:0.0f;
                 s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
-                Serial.printf("[AV] 精修扫描起 mu=%.2f g=%.2f b=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)g,
+                LOG.printf("[AV] 精修扫描起 mu=%.2f g=%.2f b=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)g,
                               (double)s.fine_b_est,(double)dpsi,(double)(mag*g),reverse?" 含回差补偿":"");
                 begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+dpsi));
                 return;
@@ -334,7 +335,7 @@ void do_fine(uint32_t now) {
                 //    又判"越零"→ 死循环（实测 t173 就是这样耗到失败的）。
                 // 已经在验收带内才交 SETTLE；否则反向回来半步（换向要补回差），继续收敛。
                 if (fabsf(mu)<=ARM_VIS_FINE_ACCEPT_PX+0.6f && centered()){
-                    Serial.printf("[AV] 精修扫描越零 mu=%.2f（上一步 %.2f）交SETTLE\n",(double)mu,(double)s.fine_mu_prev);
+                    LOG.printf("[AV] 精修扫描越零 mu=%.2f（上一步 %.2f）交SETTLE\n",(double)mu,(double)s.fine_mu_prev);
                     s.fine_margin_ok=true; stop_velocity(); enter(ALIGN_SETTLE); return;
                 }
                 s.fine_scan_dir=-s.fine_scan_dir;
@@ -345,7 +346,7 @@ void do_fine(uint32_t now) {
                 s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=true; s.fine_step_pending=true;
                 s.fine_step_b=s.fine_b_est;
                 s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
-                Serial.printf("[AV] 精修扫描折返 mu=%.2f b=%.2f 步=%.2f°\n",(double)mu,(double)s.fine_b_est,(double)(s.fine_scan_dir*mag));
+                LOG.printf("[AV] 精修扫描折返 mu=%.2f b=%.2f 步=%.2f°\n",(double)mu,(double)s.fine_b_est,(double)(s.fine_scan_dir*mag));
                 begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+s.fine_scan_dir*mag));
                 return;
             }
@@ -383,7 +384,7 @@ void do_fine(uint32_t now) {
             s.fine_step_mu=mu; s.fine_step_psi0=s.psi_deg; s.fine_step_rev=(add>0.0f); s.fine_step_pending=true;
             s.fine_step_b=add;
             s.fine_horiz_u0=fabsf(mu); s.fine_horiz_pending=true; s.fine_step_stale=false;
-            Serial.printf("[AV] 精修扫描续 mu=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)dpsi,(double)(fabsf(dpsi)*g),add>0.0f?" 补回差":"");
+            LOG.printf("[AV] 精修扫描续 mu=%.2f 步=%.2f°(≈%.1fpx)%s\n",(double)mu,(double)dpsi,(double)(fabsf(dpsi)*g),add>0.0f?" 补回差":"");
             begin_approach(ctrl_rotate_quantized_deg(s.psi_deg+dpsi));
             return;
         }

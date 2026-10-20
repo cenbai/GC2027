@@ -4,6 +4,7 @@
 // 命令帧间必须 ≥50ms 间隔（IWT_CMD_GAP_MS，勿回退）。
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include "imu_iwt603.h"
 
 #define IWT_FRAME_LEN 11  // 0x55 TYPE + 8 data + SUM
@@ -95,12 +96,12 @@ bool iwt603_begin(void)
         if (!wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) continue;
 
         if (baud == IWT603_BAUD) {
-            Serial.printf("[I] IWT603 online @%d\n", (int)baud);
+            LOG.printf("[I] IWT603 online @%d\n", (int)baud);
             return true;
         }
         // 非目标波特率：按官方流程升级——解锁 → 写 BAUD → 【切到目标波特率】
         // → 再解锁 → 保存。保存必须在新的波特率下发（旧波特率下保存不落盘）。
-        Serial.printf("[I] IWT603 online @%d, upgrading to %d...\n", (int)baud, IWT603_BAUD);
+        LOG.printf("[I] IWT603 online @%d, upgrading to %d...\n", (int)baud, IWT603_BAUD);
         cmd_unlock(); delay(200);
         cmd_write(IWT_REG_BAUD, IWT_BAUD_VAL_115200);
         delay(200);
@@ -110,13 +111,13 @@ bool iwt603_begin(void)
         cmd_unlock(); delay(200);
         cmd_save();
         if (wait_first_frame(IWT603_ONLINE_TIMEOUT_MS)) {
-            Serial.printf("[I] IWT603 upgraded to %d\n", IWT603_BAUD);
+            LOG.printf("[I] IWT603 upgraded to %d\n", IWT603_BAUD);
             return true;
         }
-        Serial.println("[I!] IWT603 no frame after baud switch -> check manual baud table");
+        LOG.println("[I!] IWT603 no frame after baud switch -> check manual baud table");
         return false;
     }
-    Serial.printf("[I!] IWT603 no response @115200/921600/9600 (RX=%d TX=%d) -> check wiring/power\n",
+    LOG.printf("[I!] IWT603 no response @115200/921600/9600 (RX=%d TX=%d) -> check wiring/power\n",
                   IWT603_RX_PIN, IWT603_TX_PIN);
     return false;
 }

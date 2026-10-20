@@ -6,6 +6,7 @@
 #include "chassis_config.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 
 // 启动默认标定延时：IMU 航向基准在 frame_cnt>50（≈2s）锁存，
@@ -287,7 +288,7 @@ void map_tick(void) {
     // 默认发车朝向，无需上位机先发 CALIBRATE。外部标定优先：执行后
     // calib_done=true 不再触发；若外部先标定到别处，本分支也不会覆盖。
     if (MAP_DEFAULT_CALIB_EN && !calib_done && now >= DEFAULT_CALIB_DELAY_MS) {
-        Serial.printf("[M] Auto-calibrate to default start point (%d, %d)\n",
+        LOG.printf("[M] Auto-calibrate to default start point (%d, %d)\n",
                       (int)MAP_DEFAULT_CALIB_X, (int)MAP_DEFAULT_CALIB_Y);
         map_calibrate(MAP_DEFAULT_CALIB_X, MAP_DEFAULT_CALIB_Y);
     }
@@ -311,5 +312,5 @@ void map_tick(void) {
     const bool radar_pose_ok = mast_state_known() && !mast_is_settling();
     f[14] = (uint8_t)((o.moving ? 0x01 : 0x00) | (calib_done ? 0x02 : 0x00)
                       | (radar_pose_ok ? 0x04 : 0x00));
-    Serial.write(f, sizeof f);
+    usb_tx_frame(f, sizeof f);   // 协议帧走 core0 usbtx 单写者队列（见 link/usb_tx.h）
 }

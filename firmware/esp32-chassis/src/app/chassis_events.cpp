@@ -1,6 +1,7 @@
 #include "chassis_events.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include "esp_system.h"
 
 #include "imu.h"   // imu_get_gyro_scale
@@ -73,8 +74,8 @@ void app_send_boot_report(void) {
     boot_f[5] = (uint8_t)(seq >> 24); boot_f[6] = (uint8_t)(seq >> 16);
     boot_f[7] = (uint8_t)(seq >> 8);  boot_f[8] = (uint8_t)seq;
     memset(&boot_f[9], 0, 6);
-    Serial.write(boot_f, sizeof boot_f);
-    Serial.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
+    usb_tx_frame(boot_f, sizeof boot_f);   // 协议帧走 core0 usbtx 单写者队列
+    LOG.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
                   (unsigned)reason, (unsigned long)seq);
     app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值，别让页面显示旧值
 }

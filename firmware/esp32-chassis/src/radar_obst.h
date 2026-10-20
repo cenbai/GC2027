@@ -15,7 +15,7 @@ extern "C" {
 //
 // 双核分工（RADAR_TASK_EN=1 默认）：聚类在 core0 后台任务里跑（点云消费游标
 // x3_lidar_take_scan 单消费者随之在 core0）；core1 的 radar_obst_tick() 只读
-// 结果快照并按 0x2C/0x2D 发帧（USB 只有 core1 写者，避免跨核半帧）。任务创建
+// 结果快照并按 0x2C/0x2D 发帧（USB 发送走 usb_tx 队列单写者，避免跨核插帧）。任务创建
 // 在 setup 里调 radar_obst_init()（x3_lidar_init 之后）；创建失败自动回退为
 // 单核内联计算（行为与旧实现一致）。
 void radar_obst_init(void);          // setup：创建 core0 聚类任务（RADAR_TASK_EN=0/RAWDUMP 时为空）
