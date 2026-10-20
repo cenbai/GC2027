@@ -24,11 +24,22 @@ static bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out)
     if (!zdt_read_system_state(st->addr)) return false;
     const uint32_t t0 = millis();
     while (!st->telem_valid && (millis() - t0) < 60) {
+        zdt_pump_rx();   // 阻塞等 0x43 应答：必须自己泵事件环（见 can.h 的 drain 契约）
         delay(1);
     }
     if (rpm_out) *rpm_out = st->telem_rpm;
     if (ma_out)  *ma_out  = st->telem_ma;
     return st->telem_valid;
+}
+
+// 阻塞 ms 但持续泵 CAN RX 事件环：等 0x36 位置回读期间若不泵，st->pos 会冻结，
+// 行程上限（|pos-pos_start|）和电流判据一起失效。分片 1ms，等待上限这些值都很小。
+static void wait_pump_rx(uint16_t ms) {
+    const uint32_t t0 = millis();
+    while ((millis() - t0) < ms) {
+        zdt_pump_rx();
+        delay(1);
+    }
 }
 
 // 置零：0x0A 0x6D = "把当前位置角度清零"，**不产生任何运动**（手册 5.2.3）。
@@ -100,7 +111,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
     // 可能停在几拍之前。用旧值当 pos_start 会让 max_travel_counts 的行程计算整体偏移
     // （实测 EXT 曾在只走了 282 counts 时就报超程，根因就是读到了旧缓存）。
     zdt_read_position(st->addr);
-    delay(poll_ms);
+    wait_pump_rx(poll_ms);   // 等 0x36 应答（期间持续派发，否则读的是旧缓存）
     int32_t last_pos = st->pos;
     const int32_t pos_start = st->pos;
     uint8_t stall_cnt = 0;
@@ -109,6 +120,9 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
     uint8_t abort_reason = 0;
     int32_t last_ma = 0;
     uint32_t elapsed = 0;
+    // TODO: 校准仍是同步阻塞 loop，超时路径下 0x02 STOP 无法解析；s_soft_home_abort
+    // 目前只有读/置 false，没有置 true 的写入点（中止入口未接线，属死代码）。
+    // 正常命中窗口 ~1s，风险可接受；改状态机或阻塞循环内解析 STOP 时一并处理。
     for (;;) {
         elapsed = millis() - t0;
         if (elapsed >= timeout_ms) break;                    // 超时
@@ -116,7 +130,7 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
         if (!st->present)      { abort_reason = 2; break; }  // 离线
 
         zdt_read_position(st->addr);
-        delay(poll_ms);
+        wait_pump_rx(poll_ms);   // 同上：等应答期间必须泵事件环，pos 才是新值
         const int32_t pos = st->pos;
         int32_t d = pos - last_pos;
         if (d < 0) d = -d;
@@ -236,6 +250,7 @@ bool device_calibrate(arm_calib_result_t *out) {
     if (rot_cmd) {
         const uint32_t t_rot = millis();
         while (servo_busy(SERVO_ARM_ROTATE) && (millis() - t_rot) < ARM_CAL_ROT_WAIT_MS) {
+            zdt_pump_rx();          // 长等待也顺带派发 CAN 事件（堵转/过流状态不丢）
             delay(10);
         }
         rot_wait_ms = millis() - t_rot;

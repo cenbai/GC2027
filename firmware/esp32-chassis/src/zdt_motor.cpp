@@ -22,6 +22,8 @@ static zdt_event_cb_t g_event_callback = NULL;
 static zdt_rx_context_t g_rx[ZDT_RX_CONTEXTS];
 
 static uint16_t read_u16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
+void zdt_pump_rx(void) { can_rx_drain(); }
+
 static uint32_t read_u32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | p[3];

@@ -2,9 +2,9 @@
 #define USB_TX_H
 
 // ── USB CDC 发送队列 + core0 单写者任务（双核主线第二块下放）────────────
-// 为什么要有它：USB CDC 写是固件里唯一"主机不读就会被拖住"的出口。此前 loop、
-// CAN RX 任务（prio10）以及将来的 core0 任务都直接 Serial.write/printf：
-//   · 多写者（loop / CAN RX 任务 / 各类 tick）会把二进制帧拆开：同一帧的字节
+// 为什么要有它：USB CDC 写是固件里唯一"主机不读就会被拖住"的出口。此前 loop
+// 内的 printf、CAN 事件处理里的打印以及将来的 core0 任务都直接 Serial.write/printf：
+//   · 多写者（loop / CAN 事件处理 / 各类 tick）会把二进制帧拆开：同一帧的字节
 //     之间挤进文本或另一帧，桥会解码错位；
 //   · 写者在 HWCDC 里被 tx_timeout(10ms)/次拖住时，调用它的实时任务跟着停更。
 // 现在：所有输出（二进制协议帧 + 文本日志）只做**非阻塞入队**，由 core0 的

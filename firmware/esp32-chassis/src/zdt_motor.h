@@ -260,6 +260,11 @@ bool zdt_broadcast_read_id(void);
 bool zdt_read_system_state(zdt_addr_t addr);
 bool zdt_read_configuration(zdt_addr_t addr);
 
+// 泵一次 CAN RX 事件环（can_rx_drain）：给"发请求后阻塞等应答"的代码用。
+// 任何在自己的等待循环里 delay 等 ZDT 应答的地方都必须周期调用它，否则应答
+// 只停在环里、永远等不到（见 can.h 的 drain 调用契约）。
+void zdt_pump_rx(void);
+
 // 5.6、5.7、5.8 类型化参数写入。
 bool zdt_set_address(zdt_addr_t addr, zdt_addr_t new_addr, bool save);
 bool zdt_set_microsteps(zdt_addr_t addr, uint16_t microsteps, bool save);

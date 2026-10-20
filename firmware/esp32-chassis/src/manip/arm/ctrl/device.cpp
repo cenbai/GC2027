@@ -5,7 +5,8 @@
 //   旧 arm_rot_set_deg            → device_rotate_to_deg
 // 单位换算（mm ↔ 编码器计数）只在本文件族出现。
 //
-// 事件流：CAN RX → zdt_handle_can_rx → app_zdt_event → device_handle_zdt_event。
+// 事件流：CAN RX 任务只入环 → loop 派发（can_rx_drain）→ zdt_handle_can_rx →
+//         app_zdt_event → device_handle_zdt_event。
 
 #include "manip/arm/ctrl/device_internal.h"
 
@@ -281,7 +282,7 @@ void device_handle_zdt_event(const zdt_event_t *event) {
     case ZDT_EVENT_MOTOR_STATUS: {
         const uint8_t f = event->value.flags;
         if (st->moving && (f & 0x08 || f & 0x80)) {  // 堵转保护 / 过流过温
-            s_motor_fault[index].store(true);        // 主循环停轴，RX 回调不阻塞发送/打印
+            s_motor_fault[index].store(true);        // 主循环停轴；事件在 loop 派发，LOG 入队不阻塞
         }
         break;
     }

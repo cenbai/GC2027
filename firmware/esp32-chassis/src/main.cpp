@@ -574,6 +574,8 @@ void setup() {
     // CAN 初始化
     if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {
         LOG.println("[C] CAN OK @500K");
+        // RX 任务只把帧放进事件环（can.h），状态更新/日志/回发由 loop 的
+        // can_rx_drain() 按到达顺序执行（单写者）。
         can_set_rx_callback(on_can_rx);
         can_start_rx_task();
     } else {
@@ -636,6 +638,10 @@ void setup() {
     LOG.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）
+
+    // 启动期 CAN 回读（使能自检/心跳/位置）在首拍 loop 之前先派发一次：这些应答
+    // 只在 loop 里派发（见 can.h 的 drain 契约），不先排空会积压到首拍。
+    can_rx_drain();
 }
 
 // ── Loop ───────────────────────────────────────────────────
@@ -680,6 +686,10 @@ void loop() {
             }
         }
     }
+
+    // CAN 反馈：RX 任务只入环，这里按到达顺序派发（odom/臂跟踪/回发只有 loop 一个写者）。
+    // 放在各 tick 之前，保证本轮 mecanum_tick 用到的编码器反馈尽量新。
+    can_rx_drain();
 
     // 周期电机健康巡检：每 5s 重读四台 3A 状态标志，经 [Z] 回调打印。
     // 让使能/堵转/过流状态在串口随时可见，便于现场诊断。
