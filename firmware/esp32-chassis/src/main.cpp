@@ -34,7 +34,8 @@
 //
 // 任务模型（docs/底盘固件架构与编码规范.md §四）：
 //   · loop()＝命令任务（Arduino 主任务，优先级 1）：出队 → ACK → 执行一条命令。
-//     一次一条、串行执行本身就是互斥，不需要任何锁。
+//     一次一条、串行执行本身就是互斥，不需要任何锁。单条动作可阻塞数秒
+//     （平移/转向/站点精定位/整条腿连续路径），期间控制拍照常运行。
 //   · USB RX 任务（4）：只读 Serial → 成帧 → 压入 16 深环形队列；
 //     0x02 STOP / 0x16 op=2 额外置 STOP 标志——这是打断阻塞动作的唯一出口
 //     （用户显式命令，不是安全网）。只有本任务读 Serial 输入。
@@ -42,6 +43,12 @@
 //   · 2ms 控制 / 10ms 四轮刷新 / 20ms 里程计在各自模块的内部任务里，
 //     命令任务阻塞数秒期间照常运行。
 //
+// 命令分发（handle_command 的 switch(d[1])）：0x01/0x04 车体系相对动作、0x02 STOP、
+// 0x03 ENABLE、0x06 重播种、0x07/0x08 场地系点到点/转向、0x0C PATH_LEG 连续路径
+// 一条腿（先 ACK 后执行；被 0x02 STOP 中止不发 ARRIVED）、0x11/0x12/0x13/0x16
+// 设备与标定；其余 0x20+ 机械臂/舵机命令交给 arm_cmd_handle（其内部回 ACK）。
+// 0x0C 载荷：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系 mm，len=5+4n，
+// 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S（Chassis_Path 契约）。
 // 命令/上报字节布局权威：firmware/maixcam-chassis/app/protocol.py
 // （桥按 15 字节定长切上报帧；ACK = 0xAA 0x02 0x01 status）。
 
@@ -184,6 +191,34 @@ static void handle_command(const cmd_item_t *cmd) {
         const int32_t target_c = link_read_i32(&d[2]);
         link_ack(1);
         if (Chassis_TurnTo((float)target_c / 100.0f)) send_arrived(1);
+        break;
+    }
+
+    case 0x0C: { // PATH_LEG 连续路径（一条腿）：[n][speed_u16][(x_i16, y_i16)]×n
+        // 点位为场地系 mm（起点 = 当前 Map 位姿，由 Chassis_RunPath 取）。
+        // len=5+4n 且 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 用默认腿速（Chassis_Path 契约）。
+        // ACK 先于阻塞动作：桥 CMD_TIMEOUT=1.5s，而一条腿可达数秒。
+        // 正常走完 → ARRIVED(reason 0)；被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP 收尾）；
+        // 无法执行（几何退化/IMU 停更）→ ARRIVED(reason 2)，桥按故障如实中止本序列。
+        if (len < 5) { link_ack(0); break; }   // 至少 [n][speed]
+        const uint8_t n = d[2];
+        if (n < 1 || n > CHASSIS_PATH_MAX_WP || (int)len != 5 + 4 * (int)n) {
+            link_ack(0);
+            break;
+        }
+        const uint16_t speed = link_read_u16(&d[3]);
+        chassis_wp_t wps[CHASSIS_PATH_MAX_WP];
+        const uint8_t *p = &d[5];
+        for (uint8_t i = 0; i < n; i++) {
+            wps[i].x_mm = (float)link_read_i16(p); p += 2;
+            wps[i].y_mm = (float)link_read_i16(p); p += 2;
+        }
+        link_ack(1);
+        // 0=走完→ARRIVED(0)；1=STOP→不回（桥按 STOP epoch 收尾）；
+        // 2=无法执行（几何退化/IMU 停更）→ARRIVED(2)，桥按本腿失败如实中止。
+        const int path_ret = Chassis_RunPath(wps, n, speed);
+        if (path_ret == 0) send_arrived(0);
+        else if (path_ret == 2) send_arrived(2);
         break;
     }
 
@@ -353,8 +388,8 @@ void setup() {
     xTaskCreate(radar_task, "radar", 4096, NULL, 2, NULL);
 
     // 固件身份行：烧录后先核对这一行，再谈任何实机结论。
-    Serial.println("[M] FW build 2026-10-20 chassis_plus rewrite=linear-actions "
-                   "map=field-pose cmdq=16");
+    Serial.println("[M] FW build 2026-10-21 chassis_plus rewrite=linear-actions "
+                   "map=field-pose cmdq=16 path=0x0C");
     Serial.println("Ready.");
 
     app_send_boot_report();   // 0x0A + 0x0B 真值回读

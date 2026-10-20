@@ -20,7 +20,9 @@ extern "C" {
 //   · 发：link_tx_usb() 组完整帧后单次 Serial.write，保证跨任务整帧原子
 //     （状态帧任务 0x05/0x0B 与命令任务 ACK/0x09/0x3B 并发发送时不交错）。
 
-#define LINK_MAX_PAYLOAD 32
+// 64：容纳单帧连续路径命令（0x0C PATH_LEG：n≤14 点位 = 5+4n ≤ 61 字节）。
+// 上限变大只加解析缓冲，ACK/上报帧格式不变。
+#define LINK_MAX_PAYLOAD 64
 
 // 解析器实例（main 里静态分配，只由 USB RX 任务使用）。
 typedef struct {

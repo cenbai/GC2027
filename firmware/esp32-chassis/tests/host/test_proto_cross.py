@@ -32,12 +32,19 @@ def get_frames(binary):
     out = subprocess.run([binary], capture_output=True, text=True, check=True).stdout
     frames = []
     order = []
+    consts = {}
     for line in out.splitlines():
-        if line.startswith("# "):
+        if line.startswith("# link_max_payload "):
+            consts["link_max_payload"] = int(line.split()[-1])
+        elif line.startswith("# path_max_wp "):
+            consts["path_max_wp"] = int(line.split()[-1])
+        elif line.startswith("# path_corner_r_mm "):
+            consts["path_corner_r_mm"] = float(line.split()[-1])
+        elif line.startswith("# "):
             order.append(line[2:].strip())
         elif line.startswith("FRAME "):
             frames.append(bytes.fromhex(line[6:].strip()))
-    return frames, order
+    return frames, order, consts
 
 
 def expect_cmd(frame, cmd, name):
@@ -50,7 +57,28 @@ def expect_cmd(frame, cmd, name):
 
 def main():
     binary = sys.argv[1]
-    frames, order = get_frames(binary)
+    frames, order, fw_consts = get_frames(binary)
+
+    # ── 固件协议常量 ↔ 桥常量交叉核对（0x0C PATH_LEG 单帧上限/载荷上限）──
+    check(fw_consts.get("link_max_payload") is not None, "frame_dump 未导出 LINK_MAX_PAYLOAD")
+    check(fw_consts.get("path_max_wp") is not None, "frame_dump 未导出 CHASSIS_PATH_MAX_WP")
+    if fw_consts.get("path_max_wp") is not None:
+        check(protocol.MAX_PATH_LEG_POINTS == fw_consts["path_max_wp"],
+              "桥 MAX_PATH_LEG_POINTS=%d != 固件 CHASSIS_PATH_MAX_WP=%d"
+              % (protocol.MAX_PATH_LEG_POINTS, fw_consts["path_max_wp"]))
+    if fw_consts.get("link_max_payload") is not None:
+        need = 5 + 4 * protocol.MAX_PATH_LEG_POINTS
+        check(need <= fw_consts["link_max_payload"],
+              "0x0C 满载帧长 %d > 固件 LINK_MAX_PAYLOAD=%d" % (need, fw_consts["link_max_payload"]))
+    # 圆弧半径：固件 PATH_CORNER_R_MM 与桥 params.CORNER_R_MM 必须同值（跨端物理常量）
+    if fw_consts.get("path_corner_r_mm") is not None:
+        try:
+            import params as _bp
+            check(abs(_bp.CORNER_R_MM - fw_consts["path_corner_r_mm"]) < 1e-6,
+                  "桥 CORNER_R_MM=%r != 固件 PATH_CORNER_R_MM=%r"
+                  % (_bp.CORNER_R_MM, fw_consts["path_corner_r_mm"]))
+        except ImportError:
+            print("WARN 无法导入桥 params.py，跳过 CORNER_R_MM 跨端核对")
     # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B)
     check(len(frames) == 6, "预期 6 帧，实得 %d" % len(frames))
     if len(frames) != 6:
@@ -150,6 +178,9 @@ def main():
         ("0x37 RELEASE", protocol.pack_arm_release(1),            3, 0x37),
         ("0x38 SCAN0",   protocol.pack_arm_scan(0, 9000, 23000, 50, 1), 11, 0x38),
         ("0x3A CHAIN",   protocol.pack_chain_map([2, 1, 3]),      5, 0x3A),
+        ("0x0C PATH(1pt)", protocol.pack_path_leg([(100, 200)], 600), 9, 0x0C),
+        ("0x0C PATH(3pt)", protocol.pack_path_leg([(100, 200), (300, 400), (500, 600)], 1000), 17, 0x0C),
+        ("0x0C PATH(14pt)", protocol.pack_path_leg([(100 + i * 10, 200) for i in range(14)], 0), 61, 0x0C),
     ]
     for name, payload, want_len, want_cmd in pack_cases:
         check(len(payload) == want_len,
@@ -160,6 +191,27 @@ def main():
         check(len(wrapped) == want_len + 2 and wrapped[0] == protocol.HEAD
               and wrapped[1] == want_len,
               "%s: wrap() 帧头/长度不对：%s" % (name, wrapped[:2].hex()))
+
+    # ── 0x0C PATH_LEG 逐字节布局（与 main.cpp case 0x0C 的解析偏移对齐）──
+    # 固件解析：d[2]=n；d[3..4]=speed_u16；点 i 在 d[5+4i]=x_i16、d[6+4i]=y_i16；len=5+4n。
+    pts = [(1234, -567), (-32768, 32767), (0, 0)]
+    leg = protocol.pack_path_leg(pts, 1000)
+    check(len(leg) == 5 + 4 * len(pts), "0x0C 帧长 %d != 5+4n" % len(leg))
+    check(leg[0] == protocol.STREAM and leg[1] == protocol.CMD_PATH_LEG,
+          "0x0C 帧体头=%s" % leg[:2].hex())
+    check(leg[2] == len(pts), "0x0C n=%d" % leg[2])
+    check(struct.unpack(">H", leg[3:5])[0] == 1000, "0x0C speed 字段=%r" % leg[3:5])
+    for i, (x, y) in enumerate(pts):
+        gx, gy = struct.unpack(">hh", leg[5 + 4 * i:9 + 4 * i])
+        check((gx, gy) == (x, y), "0x0C 点位 %d 解析=(%d,%d) 期望 (%d,%d)" % (i, gx, gy, x, y))
+    # 结构性拒绝：0 点 / 15 点 / i16 越界都必须报错（不得静默截断）
+    for bad_args, why in ((([], 100), "0 点"), (([(i, 0) for i in range(15)], 100), "15 点"),
+                          (([(40000, 0)], 100), "坐标越界")):
+        try:
+            protocol.pack_path_leg(*bad_args)
+            check(False, "pack_path_leg 未拒绝 %s" % why)
+        except ValueError:
+            pass
 
     # 0x01 MOVE（车体系相对）/0x04 TURN（相对角）固件侧有分发，但桥侧无 packer：
     # 只有 /move、/turn 走 MOVE_TO/TURN_TO（绝对坐标）。属兼容性缺口，这里只告警。

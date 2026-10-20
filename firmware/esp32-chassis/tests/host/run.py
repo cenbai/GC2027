@@ -33,10 +33,18 @@ CXXFLAGS = [
     "-I", os.path.join(SRC, "app"),
 ]
 
+# 连续路径执行（task-6）：Chassis.cpp 引用 Chassis_Path_Build/At/Duration 后必须同链接；
+# 文件尚未落地时先不追加，保证骨架期一条命令仍可跑。
+_chassis_test_sources = ["test_chassis.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]
+_path_src = os.path.join(SRC, "chassis", "Chassis_Path.cpp")
+if os.path.exists(_path_src):
+    _chassis_test_sources.append(_path_src)
+
 TARGETS = [
     # (输出名, 源文件列表)
     ("test_pid_wrap", ["test_pid_wrap.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
-    ("test_chassis", ["test_chassis.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
+    ("test_chassis", _chassis_test_sources),
+    ("test_path", ["test_path.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("frame_dump", ["frame_dump.cpp",
                     os.path.join(SRC, "app", "chassis_events.cpp"),

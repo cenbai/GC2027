@@ -30,6 +30,7 @@ static const float CH_DEG2RAD  = CH_PI / 180.0f;
 static volatile float s_vx_field_mm_s    = 0.0f;   // 世界系速度 x（mm/s）
 static volatile float s_vy_field_mm_s    = 0.0f;   // 世界系速度 y（mm/s）
 static volatile float s_heading_hold_deg = 0.0f;   // 航向保持目标（场地视觉角 deg）
+static volatile float s_heading_rate_dps = 0.0f;   // 参考航向速率前馈（deg/s，视觉角增大为正）
 static volatile bool  s_stop_req         = false;  // 用户 STOP 请求（USB RX 任务置位）
 static volatile bool  s_moving           = false;  // 控制任务每拍更新：是否在下发运动
 static chassis_pid_t  s_yaw_pid;
@@ -52,7 +53,10 @@ static void chassis_ctrl_task(void *arg) {
         // 航向误差 = 目标 − 实测。ω_ccw 逆时针为正而 d(heading)/dt = −ω，
         // 故 ω = −PID(err)：航向偏小（err>0）→ ω<0 = 顺时针 = 视觉角增大 → 收回目标。
         const float err = Chassis_Wrap180(s_heading_hold_deg - heading);
-        const float omega_ccw_dps = -Chassis_PID_Update(&s_yaw_pid, err);
+        // 航向速率前馈：参考航向以 rate 增大（视觉角增大）要求 ω_ccw = −rate；
+        // 与 PID 同号相加再取负，圆弧/起步转向时前馈承担主要角速度、PID 只修残差，
+        // 纯时间计划因此不会在拐角处落后于参考航向。
+        const float omega_ccw_dps = -(Chassis_PID_Update(&s_yaw_pid, err) + s_heading_rate_dps);
 
         if (s_stop_req) {
             s_moving = false;
@@ -87,12 +91,25 @@ bool Chassis_Init(void) {
 // ── 控制量接口 ────────────────────────────────────────────────────
 void Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s, float heading_hold_deg) {
     s_heading_hold_deg = Chassis_Wrap180(heading_hold_deg);
+    s_heading_rate_dps = 0.0f;              // 非路径动作：无航向速率前馈
+    s_vx_field_mm_s = vx_field_mm_s;
+    s_vy_field_mm_s = vy_field_mm_s;
+}
+
+// 路径专用设置点：世界系速度 + 参考航向 + 参考航向速率前馈（deg/s）。
+// 写序固定为"先航向/速率、后速度"：控制任务若恰好读在写序中间，只会拿到
+// "旧速度 + 新航向/新速率"（一拍 2ms 的小过渡），不会是"新速度 + 旧航向"的方向错配。
+void Chassis_SetPathSetpoint(float vx_field_mm_s, float vy_field_mm_s,
+                             float heading_deg, float heading_rate_dps) {
+    s_heading_hold_deg = Chassis_Wrap180(heading_deg);
+    s_heading_rate_dps = heading_rate_dps;
     s_vx_field_mm_s = vx_field_mm_s;
     s_vy_field_mm_s = vy_field_mm_s;
 }
 
 void Chassis_SetHeading(float heading_hold_deg) {
     s_heading_hold_deg = Chassis_Wrap180(heading_hold_deg);
+    s_heading_rate_dps = 0.0f;
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
 }
@@ -102,6 +119,7 @@ void Chassis_Stop(void) {
     // （否则清掉 STOP 请求后，控制任务会把车转回旧航向）。下一刷新拍四轮收 0 RPM。
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
+    s_heading_rate_dps = 0.0f;
     s_heading_hold_deg = Map_HeadingDeg();
     Chassis_PID_Reset(&s_yaw_pid);
 }
@@ -237,6 +255,59 @@ bool Chassis_TurnTo(float heading_deg) {
 // 阻塞：相对转 delta_deg（正=航向角增大 = 物理顺时针/右转）。
 bool Chassis_TurnBy(float delta_deg) {
     return Chassis_TurnTo(Chassis_Wrap180(Map_HeadingDeg() + delta_deg));
+}
+
+// ══ 连续路径执行（0x0C PATH_LEG）：一条腿 ═════════════════════════════
+// 阻塞：点位序列（场地系 mm，不含起点）→ Chassis_Path 编译成时间参数化计划
+// （直线 + 拐角相切圆弧 + 可选起步原地转向）→ 按 micros 墙钟逐拍查表下发：
+//   每拍 Chassis_Path_At(t) → Chassis_SetPathSetpoint(世界系速度, 参考航向, 航向速率前馈)。
+// 腿内不停车、无到位判定；计划退化/几何失败（点位重合、放不下圆弧等）时不动作，返回 2。
+// 终点：先零速停平移，再保末段航向 MOVE_SETTLE_MS（让车头收稳），最后清航向目标。
+// 返回 0=走完；1=被用户 STOP 中止；2=无法执行（几何退化 / IMU 样本停更）。
+// 控制任务全程照常运行；任何返回路径都保证电机已停。
+int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s) {
+    if (wps == NULL || n == 0) return 2;
+
+    float sx_mm = 0.0f, sy_mm = 0.0f, sh_deg = 0.0f;
+    Map_Pose(&sx_mm, &sy_mm, &sh_deg);   // 腿起点 = 当前场地系位姿（仅作计划输入）
+
+    chassis_path_t plan;                 // 命令任务栈上，一次性计划；不落全局状态
+    if (!Chassis_Path_Build(&plan, wps, n, (float)speed_mm_s, sx_mm, sy_mm, sh_deg)) {
+        return 2;                        // 退化输入/无法成弧：如实报"无法执行"，不当成功
+    }
+    const float total_s = Chassis_Path_Duration(&plan);
+
+    // 墙钟推进（与 MoveOnce 同理：micros 而不是数拍，vTaskDelay 抖动不影响时间剖面）。
+    const uint32_t t0_us = micros();
+    chassis_path_out_t out;
+    for (;;) {
+        if (action_tick()) { Chassis_Stop(); return 1; }       // 2ms 一拍，兼查 STOP
+        // IMU 停更 = 传感器故障：Map 航向冻结后继续按前馈走会方向错乱，
+        // 与 TurnTo 同一判据（真实故障才中止，不是"等太久/没进展"）。
+        if ((uint32_t)(millis() - Imu_LastSampleMs()) > (uint32_t)IMU_STALE_ABORT_MS) {
+            Chassis_Stop();
+            return 2;
+        }
+        const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
+        if (t_s >= total_s) break;
+        Chassis_Path_At(&plan, t_s, &out);
+        Chassis_SetPathSetpoint(out.vx_field_mm_s, out.vy_field_mm_s,
+                                out.heading_deg, out.heading_rate_dps);
+    }
+
+    Chassis_Stop();                          // 腿末：先停平移
+    Chassis_Path_At(&plan, total_s, &out);   // 末相位终点航向 = 计划终点航向
+    Chassis_SetHeading(out.heading_deg);     // 再保末段航向收稳
+    const uint32_t t_settle_us = micros();
+    while ((uint32_t)(micros() - t_settle_us) < (uint32_t)MOVE_SETTLE_MS * 1000u) {
+        if (action_tick()) { Chassis_Stop(); return 1; }
+        if ((uint32_t)(millis() - Imu_LastSampleMs()) > (uint32_t)IMU_STALE_ABORT_MS) {
+            Chassis_Stop();
+            return 2;
+        }
+    }
+    Chassis_Stop();
+    return 0;
 }
 
 // ══ 站点视觉精定位（0x16）════════════════════════════════════════════

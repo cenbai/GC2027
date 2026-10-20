@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "Chassis_Path.h"   // chassis_wp_t（连续路径执行）
+
 // ══ 底盘运动原语 + 2ms 控制任务（对应参考队 zpclyn CarBody/Chassis.c）══
 // 结构：世界系速度 →（实测航向旋到车体）→ 麦轮逆解；航向 PID 输出的 ω 叠加进四轮。
 // 所有阻塞动作 = 一次调用、内部 2ms 一拍推进；期间控制任务照常运行。
@@ -27,6 +29,10 @@ bool Chassis_Init(void);
 // 世界系速度（mm/s）+ 航向保持角（deg）。控制任务把速度按实测航向旋到车体，
 // 叠加航向 PID 的 ω 后交 Mecanum_Drive。
 void  Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s, float heading_hold_deg);
+// 路径执行专用设置点：多一个航向速率前馈（deg/s）。
+// 控制任务输出 ω_ccw = −(PID(航向误差) + 航向速率)：圆弧/转向段用前馈消掉跟踪滞后。
+void  Chassis_SetPathSetpoint(float vx_field_mm_s, float vy_field_mm_s,
+                              float heading_deg, float heading_rate_dps);
 // 只保航向（速度 0）。
 void  Chassis_SetHeading(float heading_hold_deg);
 // 速度目标清零（下一刷新拍四轮收 0 RPM）。
@@ -54,6 +60,15 @@ bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s);
 bool Chassis_TurnTo(float heading_deg);
 // 相对转 delta_deg（正=航向角增大，即物理顺时针/右转）。
 bool Chassis_TurnBy(float delta_deg);
+// 连续路径执行（0x0C PATH_LEG）：一条腿的点位序列（场地系），内部用 Chassis_Path
+// 编译成时间参数化计划并逐拍执行；腿内不停车、航向走切线（含拐角圆弧）。
+// 起始位姿取 Map_Pose 当前值。电机已停后返回：
+//   0 = 正常走完（main 回 ARRIVED(0)）；
+//   1 = 被用户 0x02 STOP 中止（main 不回 ARRIVED，桥按 STOP epoch 收尾）；
+//   2 = 无法执行：几何退化/无法成弧，或 IMU 样本停更 > IMU_STALE_ABORT_MS
+//       （main 回 ARRIVED(2)，桥按"本腿失败"如实中止序列——这是错误上报，不是安全门）。
+int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s);
+
 // 站点视觉精定位（0x16）：测环心像素 → J 反解车体系位移 → 走一步 → 再测，
 // 进 ALIGN_TOL_MM 收手；整段动作只有 ALIGN_TIMEOUT_MS 超时（参考队 TimeOut 同义）。
 // 结果写 out（可为 NULL）。返回 true=code 0（进带）；false=code 1（未完成，残余如实写在 out）。

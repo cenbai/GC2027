@@ -43,7 +43,6 @@
 #define MOVE_RAMP_MS        200      // 加/减速时长（正弦剖面）
 #define MOVE_SETTLE_MS      100      // 动作末端归位（参考 GuiWei 50 拍×2ms）
 #define MOVE_DEFAULT_MM_S   300      // 协议速度缺省
-#define MOVE_MAX_MM_S       1200     // 命令速度上限（物理换算后另按 WHEEL_MAX_RPM 限幅）
 #define MOVE_MIN_MM_S       20
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
@@ -63,6 +62,20 @@
 #define ALIGN_TOL_MM        8.0f     // 收手量（验收 1cm，留 2mm 余量）
 #define ALIGN_SPEED_MM_S    80       // 修正移动限速
 #define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）
+
+// ── 连续路径（0x0C PATH_LEG；参考队时间参数化 + 圆角）──────
+// 腿 = 规划器给的一条 legs；腿内不停车，只在站点停。拐角用相切圆弧直接拐。
+// ⚠ PATH_CORNER_R_MM 是固件执行器与桥 planner 走廊复核的共同常量（同一数值）。
+#define PATH_CORNER_R_MM        80.0f   // 拐角圆弧半径（R≤直段一半；桥复核按同值内切）
+#define PATH_LAT_ACC_MM_S2      800.0f  // 拐角横向加速度上限：v_corner ≤ sqrt(a_lat·R)
+#define PATH_W_MAX_DPS          120.0f  // 拐角航向角速度上限：v_corner ≤ ω·R
+#define PATH_ACC_MM_S2          800.0f  // 直线段加速度
+#define PATH_DEC_MM_S2          800.0f  // 直线段减速度
+#define PATH_TURN_DPS           90.0f   // 起步原地转向角速度（腿起点若航向不对，先原地转）
+#define PATH_TURN_SETTLE_MS     300     // 起步转向后的原地保持时间（纯前馈计划窗）
+#define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不起步转向（直接沿线走）
+#define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认腿速
+#define PATH_COLLINEAR_DEG      0.5f    // 转角小于该值视为共线：不插圆弧、航向不转折
 
 // ── 航向/IMU ──────────────────────────────────────────────
 #define IMU_GYRO_SCALE      1.0f     // 陀螺标度初值（0x12 运行时改，0x0B 回读真值）

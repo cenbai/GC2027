@@ -368,6 +368,138 @@ static void test_align_no_vision(void) {
     CHECK_NEAR((double)host_us / 1000.0, (double)ALIGN_FRAME_TIMEOUT_MS, 4.0);
 }
 
+
+// ══ 8) Chassis_SetPathSetpoint：ω = −(PID + 航向速率前馈) 符号/量纲 ═══════
+static void test_path_setpoint_feedforward(void) {
+    reset_all();
+    g_map_h_deg = 0.0f;
+    Chassis_Init();
+
+    // 前馈 rate=+50°/s（视觉角增大），航向误差 10° ⇒ 首拍 ω = -(Kp·10+Kd·10 + 50) = -120
+    g_drive.clear();
+    Chassis_SetPathSetpoint(0.0f, 0.0f, 10.0f, 50.0f);
+    CHECK(run_task(chassis_ctrl_task, 1));
+    CHECK(g_drive.size() == 1);
+    CHECK_NEAR(g_drive.back().omega, -120.0f, 1e-3);
+    // 第二拍 Kd 项归零：-(40+50) = -90
+    g_drive.clear();
+    CHECK(run_task(chassis_ctrl_task, 1));
+    CHECK_NEAR(g_drive.back().omega, -90.0f, 1e-3);
+    // 普通 Chassis_SetSpeed 必须清前馈：-(40+0) = -40
+    g_drive.clear();
+    Chassis_SetSpeed(0.0f, 0.0f, 10.0f);
+    CHECK(run_task(chassis_ctrl_task, 1));
+    CHECK_NEAR(g_drive.back().omega, -40.0f, 1e-3);
+    Chassis_Stop();
+}
+
+// ══ 9) Chassis_RunPath：时间推进、距离积分、航向速率采样、STOP/退化 ═══════
+static int run_path_call(const chassis_wp_t *wps, uint8_t n, uint16_t speed) {
+    host_vtask_calls = 0;
+    host_vtask_limit = 20000;
+    host_on_tick = sample_hook;
+    const int ret = Chassis_RunPath(wps, n, speed);
+    host_on_tick = nullptr;
+    return ret;
+}
+
+static double sampled_distance(void) {
+    double d = 0.0;
+    for (size_t i = 0; i < g_samp_vx.size(); ++i)
+        d += std::hypot((double)g_samp_vx[i], (double)g_samp_vy[i]) * 0.002;
+    return d;
+}
+
+static void test_run_path_straight(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    const chassis_wp_t wps[1] = {{200.0f, 0.0f}};
+    const int ret = run_path_call(wps, 1, 300);
+    CHECK(ret == 0);
+    CHECK_NEAR((double)host_us / 1000.0, 1041.67 + MOVE_SETTLE_MS, 8.0);   // 计划 + 腿末 settle
+    CHECK_NEAR(sampled_distance(), 200.0, 2.0);                             // 时间剖面积分=几何长度
+    CHECK(g_samp_vx.size() > 500);
+    CHECK_NEAR(s_vx_field_mm_s, 0.0, 1e-6);   // 腿末清零
+    CHECK_NEAR(s_vy_field_mm_s, 0.0, 1e-6);
+    CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);
+    CHECK_NEAR(s_heading_hold_deg, 0.0, 0.5);
+}
+
+static void test_run_path_l_shape(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    const chassis_wp_t wps[2] = {{100.0f, 0.0f}, {100.0f, 100.0f}};
+    std::vector<float> rates;
+    const int ret = run_path_call(wps, 2, 300);
+    // 采样钩子只采速度；为了拿 rate 再跑一次（静态全局副本）
+    (void)rates;
+    CHECK(ret == 0);
+    CHECK_NEAR(sampled_distance(), 178.54, 2.0);          // 50 + 78.54 + 50
+    // 腿末 settle 段航向目标 = 末段切线 90°（由 test_run_path_heading_rate_sample 精确断言）；
+    // RunPath 返回前最后一次 Chassis_Stop 会把保持目标锁到实测航向（同 MoveOnce 收尾语义）
+    CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);            // 前馈已清
+}
+
+static void test_run_path_heading_rate_sample(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    const chassis_wp_t wps[2] = {{100.0f, 0.0f}, {100.0f, 100.0f}};
+    // 用专用钩子记录 heading_rate 前馈（视觉角增大为正 ⇒ 圆弧段应为 +120°/s）
+    static std::vector<float> s_rates;
+    static std::vector<float> s_heads;
+    s_rates.clear(); s_heads.clear();
+    host_on_tick = []() {
+        s_rates.push_back((float)s_heading_rate_dps);
+        s_heads.push_back((float)s_heading_hold_deg);
+    };
+    host_vtask_calls = 0; host_vtask_limit = 20000;
+    const int ret = Chassis_RunPath(wps, 2, 300);
+    host_on_tick = nullptr;
+    CHECK(ret == 0);
+    float max_rate = 0.0f;
+    for (float r : s_rates) max_rate = std::fmax(max_rate, r);
+    CHECK_NEAR(max_rate, 120.0, 1.0);                    // vc/r = 104.72/50 rad/s = 120°/s
+    float min_head = 1e9f, max_head = -1e9f;
+    for (float h : s_heads) { min_head = std::fmin(min_head, h); max_head = std::fmax(max_head, h); }
+    CHECK_NEAR(min_head, 0.0, 1.0);
+    CHECK_NEAR(max_head, 90.0, 1.0);                     // 航向目标 0°→90° 单调
+}
+
+static void test_run_path_stop(void) {
+    reset_all();
+    const chassis_wp_t wps[1] = {{500.0f, 0.0f}};
+    Chassis_RequestStop();
+    const int ret = run_path_call(wps, 1, 300);
+    Chassis_ClearStopRequest();
+    CHECK(ret == 1);   // STOP：不发 ARRIVED（桥按 STOP epoch 收尾）
+    CHECK(host_us <= 2000u);
+    CHECK_NEAR(s_vx_field_mm_s, 0.0, 1e-6);
+}
+
+static void test_run_path_degenerate_reports_failure(void) {
+    // Build 失败（点位重合/180° 折返/无法成弧）返回 2：main 回 ARRIVED(2)，
+    // 桥按"本腿无法执行"如实中止，不再把没动当成功。
+    reset_all();
+    const chassis_wp_t wps[2] = {{50.0f, 0.0f}, {50.0f, 0.0f}};
+    const int ret = run_path_call(wps, 2, 300);
+    CHECK(ret == 2);
+    CHECK(host_us == 0u);
+    CHECK(g_drive.empty());
+}
+
+static void test_run_path_imu_stale(void) {
+    // IMU 样本停更 = 传感器故障：RunPath 与 TurnTo 同一判据，停下并返回 2（不发 ARRIVED(0)）。
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    g_imu_stale = true;
+    const chassis_wp_t wps[1] = {{500.0f, 0.0f}};
+    const int ret = run_path_call(wps, 1, 300);
+    CHECK(ret == 2);
+    CHECK_NEAR((double)host_us / 1000.0, (double)IMU_STALE_ABORT_MS, 8.0);
+    CHECK_NEAR(s_vx_field_mm_s, 0.0, 1e-6);
+    CHECK(Serial.log.find("IMU 样本停更") != std::string::npos);
+}
+
 int main(void) {
     std::printf("== test_chassis ==\n");
     test_move_profile_long();
@@ -380,6 +512,13 @@ int main(void) {
     test_align_j_inverse();
     test_align_converged();
     test_align_no_vision();
+    test_path_setpoint_feedforward();
+    test_run_path_straight();
+    test_run_path_l_shape();
+    test_run_path_heading_rate_sample();
+    test_run_path_stop();
+    test_run_path_degenerate_reports_failure();
+    test_run_path_imu_stale();
     if (g_fail == 0) { std::printf("PASS test_chassis\n"); return 0; }
     std::printf("FAIL test_chassis: %d assertion(s)\n", g_fail);
     return 1;
