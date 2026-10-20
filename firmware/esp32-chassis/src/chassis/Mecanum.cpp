@@ -38,8 +38,13 @@ static void mecanum_wheel_speeds(float vx_f, float vy_l, float omega_ccw, float 
 }
 
 void Mecanum_Drive(float vx_f_mm_s, float vy_l_mm_s, float omega_ccw_dps) {
+    // 命令预补偿：实测位移/命令位移 = MOVE_GAIN_F/L（卷尺 A/B 定标，见 Chassis_Config.h）。
+    // 平移是"按距离开环执行"（无位置环），不除回去会系统性少走 2~4%/段；换轮/重标后
+    // 同批更新两个常数（命令与里程计共用一套标度）。
+    const float vx_cmd = vx_f_mm_s / MOVE_GAIN_F;
+    const float vy_cmd = vy_l_mm_s / MOVE_GAIN_L;
     float wheel_mm_s[WHEEL_COUNT];
-    mecanum_wheel_speeds(vx_f_mm_s, vy_l_mm_s, omega_ccw_dps, wheel_mm_s);
+    mecanum_wheel_speeds(vx_cmd, vy_cmd, omega_ccw_dps, wheel_mm_s);
 
     // 轮线速度 → 带安装极性的四轮目标 RPM（ZDT 速度模式单位：转/分）。
     float rpm[WHEEL_COUNT];

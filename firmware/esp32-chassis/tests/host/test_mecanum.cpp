@@ -1,8 +1,8 @@
 // 主机回归 3/4：Mecanum 逆解 + 里程计（真实 src/chassis/Mecanum.cpp）
 // 编译方式：直接 #include 真实 .cpp；StepMotor 用替身记录四轮目标、脚本化喂 0x36 计数。
 // 覆盖：
-//   1) 逆解方向/符号表锁定（已实机定案，换实现时方向不能漂）
-//   2) 逆解 → 编码器计数 → 里程计 往返：车体系速度积分 = 里程计位移（含 MOVE_GAIN 标度）
+//   1) 逆解方向/符号表锁定（已实机定案，换实现时方向不能漂；幅度含 MOVE_GAIN 命令预补偿）
+//   2) 逆解 → 编码器计数 → 里程计 往返：命令预补偿 MOVE_GAIN 后，速度×时间 = 里程计位移
 //   3) 纯自转在里程计上不产生平移；超轮速上限等比限幅
 #include <cstdio>
 #include <cmath>
@@ -75,18 +75,20 @@ static void test_inverse_sign_table(void) {
     reset_all();
     float body[4];
 
-    // 纯前进 vx=+100：车体系四轮位移同向等大（out = -vx）
+    // 纯前进 vx=+100：车体系四轮位移同向等大（out = -vx/MOVE_GAIN_F，命令预补偿）
+    const double cf = 100.0 / MOVE_GAIN_F;
+    const double cl = 100.0 / MOVE_GAIN_L;
     Mecanum_Drive(100.0f, 0.0f, 0.0f);
     targets_to_body_wheel_mm_s(body);
-    for (int i = 0; i < 4; ++i) CHECK_NEAR(body[i], -100.0f, 1e-4);
+    for (int i = 0; i < 4; ++i) CHECK_NEAR(body[i], -cf, 1e-3);
 
-    // 纯左移 vy_l=+100：out = {-vy, +vy, +vy, -vy}
+    // 纯左移 vy_l=+100：out = {-vy, +vy, +vy, -vy}（幅度含 MOVE_GAIN_L 预补偿）
     Mecanum_Drive(0.0f, 100.0f, 0.0f);
     targets_to_body_wheel_mm_s(body);
-    CHECK_NEAR(body[0], -100.0f, 1e-4);
-    CHECK_NEAR(body[1], +100.0f, 1e-4);
-    CHECK_NEAR(body[2], +100.0f, 1e-4);
-    CHECK_NEAR(body[3], -100.0f, 1e-4);
+    CHECK_NEAR(body[0], -cl, 1e-3);
+    CHECK_NEAR(body[1], +cl, 1e-3);
+    CHECK_NEAR(body[2], +cl, 1e-3);
+    CHECK_NEAR(body[3], -cl, 1e-3);
 
     // 纯逆时针自转 ω=+60°/s：rot = ω(rad/s)*TURN_RADIUS，out = {-r, +r, -r, +r}
     const double rot = 60.0 / 360.0 * 2.0 * M_PI * TURN_RADIUS_MM;
@@ -120,8 +122,9 @@ static void test_inverse_odom_roundtrip(void) {
     CHECK(run_odom_task(3));
     float dx = 0.0f, dy = 0.0f;
     CHECK(Mecanum_TakeDelta(&dx, &dy));
-    const double exp_dx = (double)vx * dt_s * MOVE_GAIN_F;
-    const double exp_dy = (double)vy * dt_s * MOVE_GAIN_L;
+    // 命令侧除以 MOVE_GAIN（预补偿），里程计侧乘 MOVE_GAIN（标度）⇒ 往返回到命令速度。
+    const double exp_dx = (double)vx * dt_s;
+    const double exp_dy = (double)vy * dt_s;
     CHECK_NEAR(dx, exp_dx, 1e-2);
     CHECK_NEAR(dy, exp_dy, 1e-2);
     std::printf("  roundtrip: dx=%.4f (expect %.4f) dy=%.4f (expect %.4f) mm\n",
@@ -154,10 +157,12 @@ static void test_rpm_clamp(void) {
     for (int i = 0; i < 4; ++i) max_abs = std::fmax(max_abs, std::fabs(g_targets[i]));
     CHECK_NEAR(max_abs, WHEEL_MAX_RPM, 0.5);           // 超上限被夹到物理上限
 
-    // 等比缩放保留合成运动方向：body 轮速比例仍是 (-vx-vy):(-vx+vy) = 30000:10000 = 3:1
+    // 等比缩放保留合成运动方向：body 轮速比例 = (-vx-vy):(-vx+vy)，vx/vy 各含命令预补偿
     float body[4];
     targets_to_body_wheel_mm_s(body);
-    CHECK_NEAR(std::fabs(body[0]) / std::fabs(body[1]), 3.0, 1e-3);
+    const double vx_cmd = 20000.0 / MOVE_GAIN_F, vy_cmd = 10000.0 / MOVE_GAIN_L;
+    CHECK_NEAR(std::fabs(body[0]) / std::fabs(body[1]),
+               (vx_cmd + vy_cmd) / (vx_cmd - vy_cmd), 1e-3);
     CHECK(body[0] < 0.0f && body[1] < 0.0f);           // 符号表不因限幅翻转
 }
 
