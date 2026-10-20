@@ -46,6 +46,9 @@ void link_ack(uint8_t status);
 int32_t  link_read_i32(const uint8_t *p);
 uint16_t link_read_u16(const uint8_t *p);
 int16_t  link_read_i16(const uint8_t *p);
+// 大端 IEEE754 f32：浮点调参命令（如 0x15 KF_PARAM）用，桥侧 struct.pack('>f')。
+// 放在 link 层是为了让"协议字节序"只有一个维护点，命令层不再各写一份移位。
+float    link_read_f32(const uint8_t *p);
 
 #ifdef __cplusplus
 }

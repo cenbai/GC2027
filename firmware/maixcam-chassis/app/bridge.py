@@ -72,6 +72,7 @@ class Bridge:
         self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
         self.arm_scan = None     # 连续扫描状态（固件 0x39；0x38 启动/读状态即得）
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
+        self.station_align = None  # 站点精定位闭环结果（固件 0x3B；0x16 启动后即得）
         # 定位计时（POST /locate_start）。只记"谁在什么时候触发了生产定位入口"
         # 与桥收到的 [T] 固件日志（time.monotonic 基准），用于算 T_loc；
         # 桥不参与任何控制/判据，也不因此发第二条命令。
@@ -317,6 +318,10 @@ class Bridge:
                 self.arm_vis = dict(r); self.arm_vis["at"] = now
             elif r["kind"] == "arm_scan":
                 self.arm_scan = dict(r); self.arm_scan["at"] = now
+            elif r["kind"] == "station_align":
+                # 站点精定位闭环结果（0x3B）：code=0 才算进了精度带；
+                # 其它 code 是如实上报的失败/边界，调用方按 note 判，不要当成功。
+                self.station_align = dict(r); self.station_align["at"] = now
             elif r["kind"] == "batch_progress":
                 # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
                 if self._batch_pending:
@@ -393,6 +398,7 @@ class Bridge:
                 self.arm_vis = None                 # 复位后状态机回 IDLE
                 self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
+                self.station_align = None           # 复位后精定位状态机回 IDLE
                 self.locate = None                  # 复位后定位计时会话作废
                 self.locate_log = []
                 self.batch_progress = []
@@ -626,6 +632,8 @@ class Bridge:
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
         snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
+        snap["station_align"] = dict(self.station_align) if self.station_align else None
+        #   站点精定位闭环结果（/align_station；0x16 启动后由 0x3B 事件写入）
         # 定位计时口径（POST /locate_start 触发；[T] 行由固件 getring 打印）：
         #   locate.t0/mono0   = 桥触发那一刻（host 时基，命令写出前）
         #   locate_log[]      = [T] 行 + 桥本地到达的单调时刻（算 T_loc 用）

@@ -46,6 +46,17 @@ void app_send_action_result(uint8_t action, uint8_t result) {
     link_tx_usb(f, sizeof f);
 }
 
+// 站点精定位闭环结果帧：0xAA 0x0D 0xFE 0x3B [code][iters][du_c][dv_c][5×rsv]
+// code 语义在 nav/station_align.h；du/dv 以 0.01px 定长上报（桥侧 /100 显示）。
+// 13 字节 payload：与 0x05/0x09 同长，桥侧 split_reports_ex 的定长切帧不用改。
+void app_send_station_align_report(uint8_t code, uint8_t iters, int16_t du_c, int16_t dv_c) {
+    uint8_t f[13] = {0xFE, 0x3B, code, iters,
+                     (uint8_t)(du_c >> 8), (uint8_t)du_c,
+                     (uint8_t)(dv_c >> 8), (uint8_t)dv_c,
+                     0, 0, 0, 0, 0};
+    link_tx_usb(f, sizeof f);
+}
+
 void app_send_batch_progress(uint8_t slot, uint8_t ring) {
     uint8_t f[13] = {0xFE, 0x32, slot, ring, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     link_tx_usb(f, sizeof f);

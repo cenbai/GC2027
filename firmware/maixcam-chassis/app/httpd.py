@@ -39,6 +39,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import params, protocol, sequence
+from . import routine as routine_mod
 
 # 固件 manip_action_t（见 firmware/esp32-chassis/src/manip/arm/task/task.h）：
 #   6 = 车载取料 PICK_ONBOARD —— 一次扫描后**只消费第 1 个**已验证位姿，接着闭爪搬运放料。
@@ -50,6 +51,8 @@ MANIP_ACTION_LOCATE_RINGS = 8
 
 
 def make_server(bridge, panel, flash=None):
+    # 场景序列执行器（KF 收敛用）：桥本机跑预定义序列，只触发一次、本地推进。
+    routine = routine_mod.Routine()
     class Handler(BaseHTTPRequestHandler):
         server_version = "ChassisBridge/2.0"
 
@@ -155,6 +158,9 @@ def make_server(bridge, panel, flash=None):
                 # 与 POST /plan/eval 同源同算法（§4.4.1/§4.4.2）；本端点**绝不发命令**。
                 self._reply_plan(bridge, simulated=False)
                 return
+            elif self.path.startswith("/routine"):
+                # 场景序列状态（只读）：running/step/total/done/error/observations。
+                self._json({"ok": True, "routine": routine.snapshot()})
             elif self.path.startswith("/rawlog"):
                 # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里
                 snap = bridge.snapshot()
@@ -255,6 +261,18 @@ def make_server(bridge, panel, flash=None):
             if self.path.startswith("/plan/eval"):
                 # POST /plan/eval（模拟运行）：真数据、**零动作**（内部不发任何串口命令）
                 self._reply_plan(bridge, simulated=True)
+                return
+
+            if self.path.startswith("/routine"):
+                # POST /routine {"name":"seq1"}：启动一条桥本机序列（一次触发、本地执行）。
+                # 状态用 GET /routine 查；观测为 ESP32 侧 [KF]/[AC] 文本，不是 /status 位置。
+                try:
+                    name = str(body.get("name", "seq1"))
+                    st = routine.start(bridge, name)
+                except routine_mod.RoutineError as exc:
+                    self._json({"ok": False, "error": str(exc)}, 409)
+                    return
+                self._json({"ok": True, "routine": st})
                 return
 
             if self.path.startswith("/run_path"):
@@ -741,6 +759,49 @@ def make_server(bridge, panel, flash=None):
                                 "arm_pos": ap,
                                 "axis_matched": bool(ap and ap.get("axis") == axis),
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
+                return
+
+            if self.path.startswith("/kf_param"):
+                # 0x15 KF_PARAM：卡尔曼滤波器运行时调参（免烧录）。
+                # filter=1 = station_align（固件 est/ 注册表），param 语义见固件；
+                # 参数立即生效、不持久化（复位回默认值），便于现场整定。
+                try:
+                    f = int(body["filter"])
+                    p = int(body["param"])
+                    v = float(body["value"])
+                    payload = protocol.pack_kf_param(f, p, v)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"filter":1,"param":0,"value":0.0}：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "KF_PARAM(f=%d,p=%d,v=%g)" % (f, p, v), payload)
+                self._reply_cmd("kf_param", written, acked, status,
+                                {"filter": f, "param": p, "value": v},
+                                "ESP32 拒绝 KF 参数（旧固件不支持 0x15？）")
+                return
+
+            if self.path.startswith("/align_station"):
+                # 0x16 STATION_ALIGN：站点精定位闭环（到站后按环心像素微调底盘，验收 1cm）。
+                # 非阻塞：op=0 只把固件状态机拉起来；结果看 0x3B（snapshot["station_align"]）。
+                # 参数立即生效、不持久化（复位回固件 config/align.h 默认值），便于现场整定。
+                try:
+                    op = int(body.get("op", 0))
+                    if op == 1:
+                        p = int(body["param"])
+                        v = float(body["value"])
+                        payload = protocol.pack_station_align(1, p, v)
+                    else:
+                        payload = protocol.pack_station_align(op)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"op":0|2} 或 {"op":1,"param":0,"value":0.0}：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "STATION_ALIGN(op=%d)" % op, payload)
+                self._reply_cmd("align_station", written, acked, status,
+                                {"op": op},
+                                "ESP32 拒绝（旧固件不支持 0x16？）")
                 return
 
             if self.path.startswith("/arm_cam"):

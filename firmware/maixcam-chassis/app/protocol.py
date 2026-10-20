@@ -46,6 +46,8 @@ CMD_PATH_BEGIN = 0x0C    # 点位序列：开始收点 [ver][n][flags]
 CMD_PATH_POINT = 0x0D    # [ver][idx][x_i16][y_i16][flags][speed_u16]
 CMD_PATH_COMMIT = 0x0E   # [ver] 编译并起步（ESP 生成执行序列）
 CMD_PATH_ABORT = 0x0F    # [ver] 停车并清运行态
+CMD_KF_PARAM = 0x15      # 卡尔曼滤波器运行时调参：[filter_id][param_id][f32 大端]（免烧录）
+CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
@@ -67,8 +69,22 @@ RPT_ACTION_RESULT = 0x29  # 上行：0xFE 0x29 [action][result]（原子动作�
 RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
 RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
+RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du_0p01px_i16][dv_0p01px_i16]
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
+
+# 0x3B 站点精定位闭环结果码（与固件 nav/station_align.h 的 SA_CODE_* 同批维护）
+STATION_ALIGN_CODE = {
+    0: "已进精度带（剩余修正 ≤ tol）",
+    1: "无进展（执行器/量测不响应）",
+    2: "无视觉（上行无帧/帧数不足）",
+    3: "nav 未到目标/提交失败",
+    4: "中止",
+    5: "J 奇异/退化",
+    6: "入站误差或累计修正超上限（不在这站/环认错）",
+    7: "滤波器数值不健康",
+    8: "迭代上限",
+}
 
 
 def wrap(payload):
@@ -335,6 +351,44 @@ def pack_arm_move_mm(dir_id, mm):
     return struct.pack(">BBBH", STREAM, CMD_ARM_MOVE_MM, dir_id, mm)
 
 
+def pack_kf_param(filter_id, param_id, value):
+    """0x15 KF_PARAM [filter_id][param_id][f32]：滤波器运行时调参（免烧录）。
+
+    帧布局与固件 len 口径对齐：FE 15 filter param f32(4B) ⇒ len=8。
+    filter_id/param_id 由固件 est/ 注册表定义（1=station_align）。
+    """
+    filter_id = int(filter_id)
+    param_id = int(param_id)
+    if not 0 <= filter_id <= 255:
+        raise ValueError("filter_id 需 0..255")
+    if not 0 <= param_id <= 255:
+        raise ValueError("param_id 需 0..255")
+    return struct.pack(">BBBBf", STREAM, CMD_KF_PARAM, filter_id, param_id, float(value))
+
+
+def pack_station_align(op, param_id=None, value=None):
+    """0x16 STATION_ALIGN：站点精定位闭环（视觉环心 → 底盘位移）。
+
+    帧布局与固件 len 口径对齐：
+      op=0/2：FE 16 op ⇒ len=3
+      op=1  ：FE 16 01 param f32(4B) ⇒ len=8（参数只存 RAM，复位回固件默认）
+    参数 id / 结果码语义见固件 nav/station_align.h 与 config/align.h：
+      0..3=J0..J3（车体系 px/mm） 4=tol_mm 5=speed_mm_s 6=max_corr_mm
+      7=min_updates 8=max_iter 9=恢复默认
+    """
+    op = int(op)
+    if op not in (0, 1, 2):
+        raise ValueError("op 需 0(启动)/1(调参)/2(中止)")
+    if op == 1:
+        if param_id is None or value is None:
+            raise ValueError("op=1 需要 param_id 与 value")
+        param_id = int(param_id)
+        if not 0 <= param_id <= 255:
+            raise ValueError("param_id 需 0..255")
+        return struct.pack(">BBBBf", STREAM, CMD_STATION_ALIGN, op, param_id, float(value))
+    return struct.pack(">BBB", STREAM, CMD_STATION_ALIGN, op)
+
+
 def pack_manip_action(action, param=0):
     """0x20 MANIP_ACTION [action][param]：取放原子动作。
 
@@ -439,7 +493,7 @@ def split_reports_ex(buf):
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
                       RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
-                      RPT_ARM_SCAN)]
+                      RPT_ARM_SCAN, RPT_STATION_ALIGN)]
     while True:
         i = -1
         for tag in tags:
@@ -502,6 +556,13 @@ def parse_report(frame):
                 "v_err": struct.unpack(">h", frame[10:12])[0],
                 "w_px": struct.unpack(">H", frame[12:14])[0],
                 "ring_no": frame[14]}
+    if cmd == RPT_STATION_ALIGN:
+        # payload(13) = FE 3B code iters du_i16 dv_i16 rsv×5（见 app/chassis_events.cpp）
+        return {"kind": "station_align",
+                "code": frame[4], "iters": frame[5],
+                "du_px": struct.unpack(">h", frame[6:8])[0] / 100.0,
+                "dv_px": struct.unpack(">h", frame[8:10])[0] / 100.0,
+                "note": STATION_ALIGN_CODE.get(frame[4], "?")}
     if cmd == RPT_ARM_SCAN:
         # payload(11 数据) = FE 39 state reason psi steps seen hints rsv rsv rsv rsv sec
         return {"kind": "arm_scan",

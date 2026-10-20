@@ -1,6 +1,7 @@
 #include "link.h"
 
 #include <Arduino.h>
+#include <string.h>
 
 // ── 0xAA 帧解析状态机（USB CDC 单通道，逐字节喂入）──────────────────
 enum { ST_HDR, ST_LEN, ST_DAT };
@@ -55,3 +56,13 @@ int32_t link_read_i32(const uint8_t *p) {
 }
 uint16_t link_read_u16(const uint8_t *p) { return ((uint16_t)p[0] << 8) | p[1]; }
 int16_t  link_read_i16(const uint8_t *p) { return (int16_t)link_read_u16(p); }
+
+float link_read_f32(const uint8_t *p) {
+    // 先按大端拼出 IEEE754 位模式再 memcpy 成 float：不走指针强转，避免
+    // 严格别名/对齐问题（ESP32-S3 上 float 也未必按 4 字节对齐访问）。
+    const uint32_t bits = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                          ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    float v;
+    memcpy(&v, &bits, sizeof v);
+    return v;
+}

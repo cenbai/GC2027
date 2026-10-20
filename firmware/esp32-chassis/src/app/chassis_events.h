@@ -23,6 +23,11 @@ void app_send_action_result(uint8_t action, uint8_t result);
 // 0x32 三槽连续任务单件进度 [slot][ring]，仅代表放料步表走完。
 void app_send_batch_progress(uint8_t slot, uint8_t ring);
 
+// 站点精定位闭环结果帧 0x3B [code][iters][du_0p01px_i16][dv_0p01px_i16]。
+// code 语义见 nav/station_align.h（SA_CODE_*）；iters = 已执行的修正移动次数。
+// 事件非同步 ACK：0x16 op=0 的 ACK 只代表状态机起来了，结果看这一帧。
+void app_send_station_align_report(uint8_t code, uint8_t iters, int16_t du_c, int16_t dv_c);
+
 // 陀螺标度回读帧 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）。
 // 每次改完标度 / 每次 BOOT / 周期 5s 补发（开机帧常丢，见 main loop 注释）。
 void app_send_gyro_scale_report(void);

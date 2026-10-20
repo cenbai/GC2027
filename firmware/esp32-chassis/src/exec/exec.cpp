@@ -10,18 +10,21 @@
 #include "exec.h"
 
 #include "nav/nav.h"          // nav_is_busy
+#include "nav/station_align.h" // station_align_busy（站点精定位闭环互斥）
 #include "manip/arm/arm.h"    // 臂域唯一门面
 #include "mecanum.h"          // mecanum_stop
 #include "map.h"              // map_nav_disarm
 
 bool exec_nav_allowed(void) {
     // 任何臂域活动（含独立扫描、定位、对齐与停止待 ACK）均与底盘运动互斥。
-    return !arm_is_busy();
+    // 站点精定位闭环运行期它自己在驱动底盘：外部运动命令一律拒绝。
+    // （闭环内部直接调 nav_move_to，不经过本门。）
+    return !arm_is_busy() && !station_align_busy();
 }
 
 bool exec_manip_allowed(void) {
-    // 导航忙或臂域已有动作 → 拒绝另一项操纵命令。
-    return !nav_is_busy() && !arm_is_busy();
+    // 导航忙 / 臂域有动作 / 站点闭环在跑（臂必须保持观测位姿不动）→ 拒绝。
+    return !nav_is_busy() && !arm_is_busy() && !station_align_busy();
 }
 
 bool exec_estop(void) {

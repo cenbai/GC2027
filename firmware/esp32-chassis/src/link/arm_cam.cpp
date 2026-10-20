@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "arm_link.h"
+#include "est/station_kf.h"   // 站点像素误差滤波器（0x15 调参，量测来自本文件）
 
 #ifndef ARM_CAM_VERBOSE
 #define ARM_CAM_VERBOSE 1   // 1Hz 统计行；排障后可在 platformio.ini 关掉
@@ -73,6 +74,11 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
         it->flags       = p[13];
         it->cu_px       = be_i16(p + 14)*center_scale;
         it->cv_px       = be_i16(p + 16)*center_scale;
+        // 站点像素误差滤波器（est/station_kf）：每个 VALID 且非 IS_BALL 的项都是一次
+        // 环心量测。物料球不是环、无效框是噪声，喂进去只会把环心状态拖偏。
+        if ((it->flags & ARM_CAM_IF_VALID) && !(it->flags & ARM_CAM_IF_IS_BALL)) {
+            station_kf_update_px(it->cu_px, it->cv_px);
+        }
     }
     s_st.n_items = keep;
     s_st.vision_items += keep;

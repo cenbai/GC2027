@@ -20,6 +20,8 @@
 #include "manip/mast.h"          // 雷达收放（独立子系统，不属 arm）
 #include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
 #include "nav/nav_path.h"        // 路径执行器：桥发点位序列，ESP 编译执行序列
+#include "nav/station_align.h"     // 站点精定位闭环：视觉环心→底盘位移（0x16 / 结果 0x3B）
+#include "est/kf_registry.h"     // 卡尔曼滤波器注册表：0x15 调参 + 1Hz [KF] 日志
 
 // ── 通信与周期参数 ─────────────────────────────────────────
 #define UART_BAUD_RATE 115200
@@ -141,6 +143,9 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         break;
 
     case 0x02: // STOP —— 全机急停（设计 §三）：停轮 + 停臂电机 + 冻结 manip 序列
+        // 站点精定位闭环（0x16）先撤：它占着臂端相机上行窗口与 KF 状态，
+        // 不撤会把相机留在 PERIODIC（违背 A5），且 STOP 后状态机语义必须回 IDLE。
+        station_align_abort();
         link_ack(len == 2 && exec_estop() ? 1 : 0);
         break;
 
@@ -269,6 +274,32 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         // 帧 = [0xFE][0x14][ms/100] ⇒ len==3（d[1] 才是命令，见本函数开头）
         if (len == 3) { imu_vib_start((uint16_t)d[2] * 100); link_ack(1); }
         else link_ack(0);
+        break;
+
+    // 0x15 KF_PARAM [filter_id][param_id][f32 大端 4B] —— 卡尔曼滤波器运行时调参
+    //   payload = FE 15 fid pid f32(4) ⇒ len（含 FE 与 cmd）= 8。
+    //   为什么用大端 f32：与 link_read_i32/u16 的既有约定一致（桥侧 struct.pack('>f')），
+    //   字节序只在 link 层维护一份。参数只存 RAM，复位回默认（同 0x12/0x13），不写 flash。
+    //   param_id 语义归各滤波器头文件（站点像素：est/station_kf.h 的 STATION_KF_P_*）；
+    //   未注册的 filter_id / 非法 param 一律 ACK=0，避免桥侧把拼错的 id 当调参成功。
+    case 0x15:
+        if (len == 8) {
+            link_ack(kf_set_param(d[2], d[3], link_read_f32(&d[4])) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    // 0x16 STATION_ALIGN —— 站点精定位闭环：到站后按环心像素误差微调底盘（验收 1cm）
+    //   op=0 启动（非阻塞；结果看 0x3B 事件）  op=1 调参 [param_id][f32 大端]
+    //   op=2 中止（只撤闭环、不动车；整机急停仍走 0x02）
+    //   参数 id 与结果码语义见 nav/station_align.h、默认值见 config/align.h。
+    case 0x16:
+        if (len == 3) {
+            if (d[2] == 0) link_ack(station_align_start() ? 1 : 0);
+            else if (d[2] == 2) { station_align_abort(); link_ack(1); }
+            else link_ack(0);
+        } else if (len == 8 && d[2] == 1) {
+            link_ack(station_align_set_param(d[3], link_read_f32(&d[4])) ? 1 : 0);
+        } else link_ack(0);
         break;
 
     case 0x11: // IMU_GYRO_CALIB —— E56 官方陀螺仪校准（车必须完全静止）
@@ -645,7 +676,7 @@ void setup() {
     // IMU 由 mecanum 私有管理（mecanum_init 内初始化，mecanum_tick 轮询）
 
     // 固件身份：烧录后先核对这一行，再谈任何实机结论（技术债 §12.13 的教训）。
-    Serial.println("[M] FW build 2026-10-20 path=0x0C-0x0F traj arm=modules(ctrl/scan/align/task)");
+    Serial.println("[M] FW build 2026-10-20 path=0x0C-0x0F traj arm=modules(ctrl/scan/align/task) nav=station_align(0x16/0x3B)");
     Serial.println("Ready.");
 
     app_send_boot_report();  // BOOT 事件 0x0A + 陀螺标度真值回读（见 app/chassis_events）
@@ -728,6 +759,8 @@ void loop() {
     radar_obst_tick();   // 雷达障碍物：场地系聚类 + 近场剔除 + 上报（0x2C/0x2D）
     arm_cam_tick();  // 臂端相机链路：收帧/CRC/消息分派 + 1Hz 统计（内部含 arm_link_tick）
     arm_tick();      // 机械臂子系统：器件反馈、控制闭环、定位与取放任务
+    kf_tick();       // 卡尔曼滤波器：1Hz predict + [KF] 日志（量测由各数据源喂入）
+    station_align_tick();  // 站点精定位闭环（0x16）：视觉环心→KF→底盘修正（1~2 步收敛）
     x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）
 
     // 臂端相机链路健康行（bring-up 期每 5s 一条）：相机侧会看到 ESP32 ROM 上电
