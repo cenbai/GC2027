@@ -62,14 +62,19 @@ typedef struct {
 #define CHASSIS_KF_M_H (1u << 2)
 
 typedef struct {
+    chassis_kf_params_t params;             // 当前参数（Init/SetParams 拷入；唯一参数源是 Config 宏）
     float x[CHASSIS_KF_N];                  // 状态估计
     float P[CHASSIS_KF_N][CHASSIS_KF_N];    // 协方差（对称；只维护上/下三角对侧亦可，接口按全矩阵）
     uint32_t n_predict;                     // 预测次数（诊断）
-    // 最近一次量测更新的诊断量（离线一致性/NEES 用；无更新时 valid=false）
+    // 最近一次量测更新的诊断量（离线一致性/NEES 用；无更新时 valid=false）。
+    // 存储映射：按**状态分量下标** [x,y,heading] 展开，未观测分量置 0（不压缩），
+    // innovation_mask 记录本轮实际观测位。稀疏 mask 时 S 只在被观测行列非零，
+    // 因此 S 是"诊断用子矩阵"，**不是可逆的完整创新协方差 S=HPHᵀ+R** —— 不要拿它
+    // 做 νᵀ·S⁻¹·ν 一致性检验（NEES 走状态协方差 P，不受影响）。
     bool  innovation_valid;
     uint8_t innovation_mask;
-    float innovation[3];                    // z − h(x⁻)
-    float S[3][3];                          // 创新协方差 S = H·P⁻·Hᵀ + R
+    float innovation[3];                    // z − h(x⁻)（按状态分量下标；未观测=0）
+    float S[3][3];                          // S=H·P⁻·Hᵀ+R 的对应子块（未观测行列=0）
 } chassis_kf_t;
 
 // 默认参数：从 Chassis_Config.h 的 KF_* 宏生成（唯一参数源；占位值待实机标定）。
@@ -83,12 +88,15 @@ void Chassis_KF_SetParams(chassis_kf_t *kf, const chassis_kf_params_t *params);
 void Chassis_KF_Reset(chassis_kf_t *kf, float x_mm, float y_mm, float heading_deg);
 
 // 预测一拍：dx_f/dy_l = 车体系位移(mm，dy_l 左正)；rate_dps = 视觉航向变化率(deg/s，
-// 由 IMU 采集层换算：d(heading)/dt)；dt_s > 0；dt_s<=0 直接返回（不推进）。
+// 即 d(heading)/dt；与 IMU 的 ω_ccw 差一个负号，接线时由采集层换算并对拍）；
+// dt_s > 0；dt_s<=0 直接返回（不推进）。
+// 契约：调用方保证输入为有限值（NaN/Inf 是上游 bug，本模块不加运行时门去掩盖）。
 void Chassis_KF_Predict(chassis_kf_t *kf, float dx_f_mm, float dy_l_mm,
                         float rate_dps, float dt_s);
 
 // 站点视觉量测更新：场地系绝对位姿观测 + mask。返回 false = 数值退化（创新协方差
-// 不可逆）或 mask 无有效位——此时不更新、协方差与状态保持不变（调用方如实报"未更新"）。
+// 不可逆）或 mask 无有效位——此时不更新、协方差与状态保持不变，创新诊断清空
+// （调用方如实报"未更新"）。
 bool Chassis_KF_UpdateStation(chassis_kf_t *kf, float x_mm, float y_mm,
                               float heading_deg, uint8_t mask);
 
@@ -97,12 +105,14 @@ bool Chassis_KF_LastInnovation(const chassis_kf_t *kf, float z[3], float S[3][3]
 
 // NEES = (truth−est)ᵀ·P⁻¹·(truth−est)（前 3 维；heading 按 wrap180 处理）。
 // 离线一致性实验用：无偏模型下 mean(NEES) ≈ 3（3 自由度 χ² 的期望）。
-float Chassis_KF_Neess(const chassis_kf_t *kf, float x_mm, float y_mm, float heading_deg);
+float Chassis_KF_NEES(const chassis_kf_t *kf, float x_mm, float y_mm, float heading_deg);
 
 // ── 离线误差预算（阶段 0；设计期/主机工具，不进运行时）──────────────
 // 沿一条已编译的腿（Chassis_Path）以固定步长积分名义速度，同时用 Q 传播协方差；
-// 输出腿末与"全程最大"的 3σ 横向/纵向界（mm）。Q/R/P0 是占位值时，数值只用于
-// 回归与趋势验证；实机标定后才能作为腿长/限速的设计判据。
+// 输出三个数：腿末沿路径 3σ、腿末横向 3σ、全程最大横向 3σ（mm）。位置积分用先验
+// 航向（与 Predict 一阶一致，差 O(dt²)）；不计 RunPath 腿末 settle（v=0 不产生位移，
+// 只影响航向方差）。Q/R/P0 是占位值时，数值只用于回归与趋势验证；实机标定后才能作为
+// 腿长/限速的设计判据。
 typedef struct {
     float nominal_dist_mm;       // 名义路程
     float end_sigma3_along_mm;   // 腿末沿路径方向 3σ

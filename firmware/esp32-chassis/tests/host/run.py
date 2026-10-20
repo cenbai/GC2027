@@ -9,7 +9,8 @@
   1. test_pid_wrap  : src/chassis/Chassis_PID.cpp + Chassis.h 的 Wrap180
   2. test_chassis   : src/chassis/Chassis.cpp（剖面/控制拍符号/TurnTo/AlignRing J 反解）
   3. test_mecanum   : src/chassis/Mecanum.cpp（逆解/里程计往返/限幅）
-  4. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
+  4. test_kf        : src/est/Chassis_KF.cpp（KF 基础设施：预测/量测/NEES/PlanBound）
+  5. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
      真实上报帧 → firmware/maixcam-chassis/app/protocol.py 逐字段回读
 编译产物在 tests/host/.build/（临时，可删）。
 """
@@ -45,6 +46,7 @@ TARGETS = [
     ("test_pid_wrap", ["test_pid_wrap.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
     ("test_chassis", _chassis_test_sources),
     ("test_path", ["test_path.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
+    ("test_kf", ["test_kf.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("frame_dump", ["frame_dump.cpp",
                     os.path.join(SRC, "app", "chassis_events.cpp"),
