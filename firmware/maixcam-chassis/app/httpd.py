@@ -279,8 +279,23 @@ def make_server(bridge, panel, flash=None):
                                          % (plan.get("reason") if plan else "无计划"),
                                 "planned": bool(plan)}, 409)
                     return
+                # 到站重规划：每条腿完成后，用剩余任务点从当前站位姿重新规划。
+                replan = None
+                if bool(body.get("replan", True)):
+                    z = zone if zone in planner.START_KEY else 1
+                    dock_key = planner.START_KEY[z]
+
+                    def replan(completed):
+                        sk = dock_key if completed == 0 else planner.TASK_SEQUENCE[completed - 1]
+                        targets = tuple(planner.TASK_SEQUENCE[completed:]) + (dock_key,)
+                        snap = bridge.snapshot()
+                        return planner.current_plan(
+                            bridge, zone=z, start_key=sk, targets=targets,
+                            return_to=dock_key, origin=(snap["x"], snap["y"]))
+
                 try:
-                    res = sequence.run_path(bridge, zone, plan, heading_deg, speed, reset)
+                    res = sequence.run_path(bridge, zone, plan, heading_deg, speed, reset,
+                                            replan=replan)
                 except sequence.SeqError as exc:
                     self._json({"ok": False, "error": str(exc)}, 409)
                     return

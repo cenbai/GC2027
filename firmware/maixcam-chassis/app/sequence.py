@@ -106,9 +106,26 @@ def _check_context(bridge, context):
 
 
 def _wait_arrival(bridge, since, context=None):
-    """等新ARRIVED，不按累计时长丢步骤；STOP/BOOT显式取消，不盲重发。"""
+    """等新ARRIVED，不按累计时长丢步骤；STOP/BOOT显式取消，不盲重发。
+
+    串口断链 = 真实故障（不是超时）：连续断开超过 params.LINK_LOST_ABORT_S 就
+    如实中止序列，不再无限等；车可能仍在执行当前指令/路径（有限时长，会停在
+    当前腿的站点），不盲目重发。
+    """
+    closed_since = None
     while True:
         _check_context(bridge, context)
+        if hasattr(bridge, "link_open"):
+            if bridge.link_open():
+                closed_since = None
+            else:
+                now = time.time()
+                if closed_since is None:
+                    closed_since = now
+                elif now - closed_since > params.LINK_LOST_ABORT_S:
+                    raise SeqError("串口断链超过 %.1fs，无法确认到位；"
+                                   "车可能仍在执行当前指令/路径（会停在当前腿站点），"
+                                   "恢复链路后先读 /status 再决定" % params.LINK_LOST_ABORT_S)
         a = bridge.last_arrived()
         if a and a.get("at", 0.0) > since:
             return a
@@ -333,34 +350,40 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
         return res
 
 
-def run_path(bridge, zone, plan, heading_deg=None, speed=None, reset=True):
+
+def run_path(bridge, zone, plan, heading_deg=None, speed=None, reset=True, replan=None):
     """执行"（可选）重置 + 按腿下发点位序列"（POST /run_path 的内核）。
 
     与 run_sequence 的差别：不再逐 step 下发 turn/move；每条腿只发一条点位序列
     （0x0C/0x0D/0x0E），执行序列（加减速/圆角/起点转向）由 ESP32 生成。
     入口重置、失败语义、互斥锁、等 ARRIVED 的逻辑与 run_sequence 一致。
-    plan = planner.current_plan() 的输出（需要 legs）。
+
+    replan(completed_legs) -> plan|None：可选。每完成一条腿、下一条腿开始前调用，
+      用"从当前站位姿继续走剩余任务点"的新计划替换剩余腿（到站切换语义）。
+      返回 None/不可行时保留原剩余腿，不中断（避免无根据失败）。
     """
     if not isinstance(plan, dict) or not plan.get("legs"):
         raise SeqError("plan 缺少 legs（先 GET /plan 生成计划）")
     if not SEQ_LOCK.acquire(blocking=False):
         raise SeqError("已有序列在执行中（并发 /run_path 被拒），本次不下发任何命令")
     try:
-        return _run_path_locked(bridge, zone, plan, heading_deg, speed, reset)
+        return _run_path_locked(bridge, zone, plan, heading_deg, speed, reset, replan)
     finally:
         SEQ_LOCK.release()
 
 
-def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
-    legs = plan.get("legs") or []
+def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset, replan=None):
+    legs = list(plan.get("legs") or [])
     if reset:
         zone = _validate_zone(zone)     # 先校验再动
     default_speed = (params.DEFAULT_SPEED_MM_S if speed is None else int(speed))
     res = {"ok": False, "zone": zone, "reset": None, "legs": [],
            "elapsed_s": 0.0, "failed_leg": None, "error": None,
-           "plan_id": plan.get("plan_id")}
+           "plan_id": plan.get("plan_id"), "replans": []}
     t_all = time.time()
     context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
+    completed = 0
+    cur_leg = None
     try:
         info, prep_err = _prepare_context(bridge, zone, heading_deg, reset, context)
         res["reset"] = info
@@ -369,12 +392,30 @@ def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
             res["elapsed_s"] = round(time.time() - t_all, 2)
             return res
 
-        for idx, leg in enumerate(legs):
+        while legs:
+            # 到站重规划：只用"剩余任务点"重新规划，从车当前真实位姿继续。
+            if replan is not None and completed > 0:
+                try:
+                    new_plan = replan(completed)
+                except Exception as exc:
+                    new_plan = None
+                    res["replans"].append({"at_leg": completed, "error": repr(exc)})
+                if new_plan and new_plan.get("feasible") and new_plan.get("legs"):
+                    if (new_plan.get("plan_id") != res["plan_id"]):
+                        res["replans"].append({"at_leg": completed,
+                                               "plan_id": new_plan.get("plan_id"),
+                                               "legs": len(new_plan["legs"])})
+                        res["plan_id"] = new_plan.get("plan_id")
+                    legs = list(new_plan["legs"])
+            cur_leg = legs.pop(0)
             snap = bridge.snapshot()
-            pts = _leg_waypoints(leg, (snap["x"], snap["y"]), default_speed)
+            pts = _leg_waypoints(cur_leg, (snap["x"], snap["y"]), default_speed)
             if not pts:
-                res["legs"].append({"i": idx + 1, "label": leg.get("label"),
-                                    "skipped": True, "reason": "该腿没有 move（已在目标点？）"})
+                res["legs"].append({"i": completed + 1, "label": cur_leg.get("label"),
+                                    "skipped": True,
+                                    "reason": "该腿没有 move（已在目标点？）"})
+                completed += 1
+                cur_leg = None
                 continue
             wps = [{"x": p[0], "y": p[1], "stop": (i == len(pts) - 1), "speed": p[2]}
                    for i, p in enumerate(pts)]
@@ -382,13 +423,14 @@ def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
             since = time.time()
             written, acked, status = bridge.send_path(wps)
             if not written:
-                raise SeqError("串口未连接：第 %d 腿点位未发出" % (idx + 1))
+                raise SeqError("串口未连接：第 %d 腿点位未发出" % (completed + 1))
             if status == 0:
-                raise SeqError("第 %d 腿点位被 ESP32 拒绝（未标定/收点不全/忙）" % (idx + 1))
+                raise SeqError("第 %d 腿点位被 ESP32 拒绝（未标定/收点不全/忙）"
+                               % (completed + 1))
             # ACK 丢失不致命：等 ARRIVED（15B、可恢复的完成信号）
             arr = _wait_arrival(bridge, since, context)
             snap = bridge.snapshot()
-            rec = {"i": idx + 1, "label": leg.get("label"), "points": len(wps),
+            rec = {"i": completed + 1, "label": cur_leg.get("label"), "points": len(wps),
                    "last": [wps[-1]["x"], wps[-1]["y"]],
                    "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
                    "err_mm": round(_mdist(snap["x"], snap["y"],
@@ -396,7 +438,7 @@ def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
                    "dt_s": round(time.time() - t0, 2),
                    "reason": arr.get("reason"), "ack_lost": not acked}
             # 到站收尾转向：点位协议暂不带 heading 字段，先用已验证的 TURN_TO。
-            for tgt in _leg_trailing_turns(leg):
+            for tgt in _leg_trailing_turns(cur_leg):
                 t1 = time.time()
                 since2 = time.time()
                 _send(bridge, "TURN_TO(%.2f°)" % tgt,
@@ -406,11 +448,13 @@ def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
                     {"target": tgt, "reason": arr2.get("reason"),
                      "dt_s": round(time.time() - t1, 2)})
             res["legs"].append(rec)
+            completed += 1
+            cur_leg = None
             if arr.get("reason") == 2:
-                res["failed_leg"] = idx + 1
-                res["error"] = "第 %d 腿触发反馈/边界安全停车（reason=2）" % (idx + 1)
+                res["failed_leg"] = completed
+                res["error"] = "第 %d 腿触发反馈/边界安全停车（reason=2）" % completed
                 res["elapsed_s"] = round(time.time() - t_all, 2)
-                res["remaining_legs"] = legs[idx:]
+                res["remaining_legs"] = legs
                 return res
 
         res["ok"] = True
@@ -420,6 +464,6 @@ def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
         res["error"] = str(exc)
         res["elapsed_s"] = round(time.time() - t_all, 2)
         if res["failed_leg"] is None:
-            res["failed_leg"] = len(res["legs"]) + 1
-        res["remaining_legs"] = legs[max(0, res["failed_leg"] - 1):]
+            res["failed_leg"] = completed + 1
+        res["remaining_legs"] = ([cur_leg] if cur_leg is not None else []) + legs
         return res

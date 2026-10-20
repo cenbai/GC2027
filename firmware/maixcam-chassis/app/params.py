@@ -16,6 +16,8 @@ SERIAL_BAUD = 115200
 SERIAL_GLOBS = ("/dev/ttyACM*", "/dev/ttyUSB*")
 SERIAL_RETRY_S = 1.0            # 无串口/串口掉线后的重试间隔
 CMD_TIMEOUT_S = 1.5             # 命令 ACK 等待上限
+# 串口断链确认窗：连续断开超过该时长才判序列不可继续（USB 重枚举瞬间不断言）
+LINK_LOST_ABORT_S = 2.0
 # 0x28 轴回读的"轴匹配"等待上限。为什么需要：bridge._reader 先 extract_ack
 # （放行 send 的 ACK 等待）再 split_reports_ex（把 0x28 入库），两条路径不同拍 ⇒
 # /arm_pos 一拿到 ACK 就读快照，会读到**上一次请求那条轴**（实测交替查 14 次错 5 次）。

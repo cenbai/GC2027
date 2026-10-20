@@ -538,6 +538,11 @@ class Bridge:
             ver = self._path_ver
         return self.send("PATH_ABORT", protocol.pack_path_abort(ver))
 
+    def link_open(self):
+        """串口链路当前是否在线（断链检测用；不代表 ESP32 在线）。"""
+        with self._lock:
+            return bool(self.link.get("open"))
+
     def last_arrived(self):
         """最近一次 ARRIVED 事件的副本（标定序列用它判"是否出现新的到位"）。"""
         with self._lock:

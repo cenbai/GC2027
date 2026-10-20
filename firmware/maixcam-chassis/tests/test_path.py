@@ -138,6 +138,9 @@ class FakeSeqBridge:
     def last_arrived(self):
         return self._arrived
 
+    def link_open(self):
+        return True
+
 
 def _plan(legs):
     return {"plan_id": "test", "feasible": True, "legs": legs}
@@ -177,7 +180,79 @@ def test_run_path_reason2():
     res = sequence.run_path(b, 1, _plan(legs))
     check(res["ok"] is False, "整体失败")
     check(res["failed_leg"] == 1, "失败腿 = 1")
-    check(len(res["remaining_legs"]) == 2, "回传剩余腿（含失败腿）")
+    check(len(res["remaining_legs"]) == 1, "回传未开始的剩余腿")
+
+
+def test_run_path_link_lost():
+    print("== run_path：串口断链 → 确认窗后如实中止，不死等 ==")
+    class NoLinkBridge(FakeSeqBridge):
+        def link_open(self):
+            return False
+
+        def send_path(self, waypoints, timeout=None):
+            # 断链：帧写进去了但收不到 ARRIVED（真机行为）
+            self.calls.append(("send_path", [dict(w) for w in waypoints]))
+            return True, True, 1
+    old = sequence.params.LINK_LOST_ABORT_S
+    sequence.params.LINK_LOST_ABORT_S = 0.2
+    try:
+        b = NoLinkBridge()
+        res = sequence.run_path(b, 1, _plan([{"label": "A",
+                                              "steps": [{"move": [1000, 150]}]}]))
+    finally:
+        sequence.params.LINK_LOST_ABORT_S = old
+    check(res["ok"] is False, "整体失败")
+    check("串口断链" in (res["error"] or ""), "错误点明断链")
+    check(res["failed_leg"] == 1, "失败腿可定位")
+
+
+def test_planner_partial_plan():
+    print("== planner：从当前站继续的剩余任务计划 ==")
+    from app import planner
+    dock_key = planner.START_KEY[1]
+    targets = tuple(planner.TASK_SEQUENCE[1:]) + (dock_key,)
+    p = planner.plan({"x": 2050, "y": 1200, "heading_deg": 90}, [], {}, 1,
+                     {"completed_legs": 1}, start_key="4,2", targets=targets,
+                     return_to=dock_key, origin=(2050, 1200))
+    check(p["feasible"] is True, "中段计划可行")
+    check(p["steps"], "有折线")
+    check(p["inputs"]["route"][0] == "4,2", "从当前站节点出发")
+    check(p["inputs"]["route"][-1] == dock_key, "终点回启停区节点")
+    first = [s for s in p["steps"] if "move" in s][0]["move"]
+    check(tuple(first) != (2050, 1200), "不再先回启停区中心")
+
+
+def test_replan_at_station():
+    print("== run_path：到站重规划替换剩余腿 ==")
+    legs = [{"label": "A", "steps": [{"move": [1000, 150]}]},
+            {"label": "B", "steps": [{"move": [1000, 500]}]}]
+    seen = []
+
+    def replan(completed):
+        seen.append(completed)
+        return {"feasible": True, "plan_id": "new-plan",
+                "legs": [{"label": "B2", "steps": [{"move": [1200, 600]}]}]}
+
+    b = FakeSeqBridge()
+    res = sequence.run_path(b, 1, _plan(legs), replan=replan)
+    check(res["ok"] is True, "整体 ok")
+    check(seen == [1], "第一条腿完成后触发一次重规划")
+    wps = [c[1] for c in b.calls if c[0] == "send_path"]
+    check(wps[1][-1]["x"] == 1200 and wps[1][-1]["y"] == 600, "第二条腿用新计划的点位")
+    check(res["replans"] and res["replans"][0]["plan_id"] == "new-plan", "记录重规划")
+
+
+def test_replan_infeasible_keeps_queue():
+    print("== run_path：重规划不可行 → 保留原剩余腿，不中断 ==")
+    legs = [{"label": "A", "steps": [{"move": [1000, 150]}]},
+            {"label": "B", "steps": [{"move": [1000, 500]}]}]
+    b = FakeSeqBridge()
+    res = sequence.run_path(b, 1, _plan(legs),
+                            replan=lambda completed: {"feasible": False,
+                                                      "reason": "NO_PATH"})
+    check(res["ok"] is True, "整体仍完成")
+    wps = [c[1] for c in b.calls if c[0] == "send_path"]
+    check(wps[1][-1]["x"] == 1000 and wps[1][-1]["y"] == 500, "沿用原计划的点位")
 
 
 def test_run_path_bad_plan():
@@ -211,6 +286,10 @@ if __name__ == "__main__":
     test_run_path_reason2()
     test_run_path_bad_plan()
     test_run_path_reset_false()
+    test_replan_at_station()
+    test_replan_infeasible_keeps_queue()
+    test_planner_partial_plan()
+    test_run_path_link_lost()
     print("")
     if FAILS:
         print("FAIL: %d 项" % len(FAILS))

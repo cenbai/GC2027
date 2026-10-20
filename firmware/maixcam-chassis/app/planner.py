@@ -338,9 +338,11 @@ def _bfs(frm, to, blocked_nodes, cut_edges):
     return path
 
 
-def plan_route(start_key, blocked_nodes, cut_edges):
-    """§4.2：逐段串行选路（首尾都是起点，回程同样绕障）。返回节点键列表或 None。
+def plan_route(start_key, blocked_nodes, cut_edges, targets=None, return_to=None):
+    """§4.2：逐段串行选路（默认：起点→任务链→起点，回程同样绕障）。返回节点键列表或 None。
 
+    targets 可替换任务链（中段重规划用：从当前站继续走剩余任务点）；
+    return_to 可替换终点（中段重规划传回启停区节点键；默认回起点）。
     保持现状语义：上一段的终点作为下一段起点（每段可独立重规划），不是一次性最短路。
 
     ⚠ 选路算法用 BFS（deque）而不是 heapq 的 Dijkstra：
@@ -352,10 +354,12 @@ def plan_route(start_key, blocked_nodes, cut_edges):
     """
     if start_key in blocked_nodes:
         return None
-    targets = [start_key] + list(TASK_SEQUENCE) + [start_key]
+    targets = TASK_SEQUENCE if targets is None else tuple(targets)
+    end = start_key if return_to is None else return_to
+    seq = [start_key] + list(targets) + [end]
     full = [start_key]
-    for k in range(1, len(targets)):
-        leg = _bfs(full[-1], targets[k], blocked_nodes, cut_edges)
+    for k in range(1, len(seq)):
+        leg = _bfs(full[-1], seq[k], blocked_nodes, cut_edges)
         if leg is None:
             return None
         full.extend(leg[1:])
@@ -371,17 +375,19 @@ def feasibility(start_key, blocked_nodes, cut_edges):
     return all(n in seen for n in TASK_NEED)
 
 
-def _route_marks(route, start_key):
+def _route_marks(route, start_key, targets=None, return_to=None):
     """任务点标记：route 下标 → 任务点名称（与 web/index.html:934-946 同构）。
 
     plan_route 逐段追加，任务点 targets[k] 在 route 上的**到达下标** = 从上一到达点起
     首次出现的下标（BFS 的 leg 是简单路径，目标点只出现在末尾）。
     """
     marks = {}
-    targets = [start_key] + list(TASK_SEQUENCE) + [start_key]
+    targets = TASK_SEQUENCE if targets is None else tuple(targets)
+    end = start_key if return_to is None else return_to
+    seq = [start_key] + list(targets) + [end]
     cur = 0
-    for k in range(1, len(targets)):
-        t = targets[k]
+    for k in range(1, len(seq)):
+        t = seq[k]
         idx = None
         for p in range(cur, len(route)):
             if route[p] == t:
@@ -389,7 +395,7 @@ def _route_marks(route, start_key):
                 break
         if idx is None:
             break
-        if k < len(targets) - 1:            # 回启停区那一段不打任务标记（web 同口径）
+        if k < len(seq) - 1:                # 回启停区那一段不打任务标记（web 同口径）
             marks[idx] = NODE_NAME.get(t, t)
         cur = idx
     return marks
@@ -410,7 +416,7 @@ def _public_step(s):
     return {"turn": s["turn"]}
 
 
-def build_exec(route, start_key):
+def build_exec(route, start_key, targets=None, origin=None):
     """§3.9 / web buildExec（:955-999）：折线 + 共线合并 + 转向对准行进方向。
 
     返回 (steps, legs)。折线：dock → L 形入位角 → 各位点 → L 形出位角 → dock。
@@ -422,14 +428,23 @@ def build_exec(route, start_key):
     if not route or z not in DOCK:
         return [], []
     dock = DOCK[z]
-    marks = _route_marks(route, start_key)
+    marks = _route_marks(route, start_key, targets)
     inner = [node_xy(k) for k in route]
-    # 原始点：dock → L 形入位角 → 各位点（带任务标记）→ L 形出位角 → dock
-    raw = [(dock["x"], dock["y"], None), (inner[0]["x"], dock["y"], None)]
+    # 原始点：起点/入位角 → 各位点（带任务标记）→ L 形出位角 → 目的地启停区
+    # origin=None：默认从发车区中心 + L 形入位角出发（整趟计划）；
+    # origin=(x,y)：中段重规划，从车当前真实位置出发（不再假设在启停区）。
+    if origin is None:
+        raw = [(dock["x"], dock["y"], None), (inner[0]["x"], dock["y"], None)]
+    else:
+        raw = [(float(origin[0]), float(origin[1]), None)]
     for idx, p in enumerate(inner):
         raw.append((p["x"], p["y"], marks.get(idx)))
-    raw.append((inner[-1]["x"], dock["y"], None))
-    raw.append((dock["x"], dock["y"], "回启停区"))
+    # 终点是某个启停区节点时，末段 L 形入位 + 启停区中心
+    dz = 1 if route[-1] == START_KEY[1] else (2 if route[-1] == START_KEY[2] else None)
+    if dz is not None:
+        d = DOCK[dz]
+        raw.append((inner[-1]["x"], d["y"], None))
+        raw.append((d["x"], d["y"], "回启停区"))
     # 去重相邻重复点（重复点上若带标记，标记顶到前一个点上；web:966-971 同口径）
     clean = []
     for x, y, m in raw:
@@ -792,7 +807,7 @@ def _filter_obstacles(obstacles):
     return used, ignored
 
 
-def plan(car, obstacles, stat, zone, progress):
+def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, return_to=None, origin=None):
     """§1.3 / A §12 规划器入口（签名逐字照抄 A §12）。
 
     plan(car:{x,y,heading_deg}, obstacles:[{x,y,w,h,n,dist,confirmed,age_s}],
@@ -816,7 +831,12 @@ def plan(car, obstacles, stat, zone, progress):
     except (TypeError, ValueError):
         completed_legs = 0
     car_n = _norm_car(car)
-    zone_i, start_key = _resolve_zone(zone, car_n)
+    zone_i, start_auto = _resolve_zone(zone, car_n)
+    # start_key 显式给出 = 中段重规划（从当前站继续，不回发车区重新出发）
+    if start_key is None:
+        start_key = start_auto
+    targets_t = tuple(TASK_SEQUENCE if targets is None else targets)
+    need = tuple(dict.fromkeys(targets_t))
     used, ignored = _filter_obstacles(obs_in)
     sens = _sensor_state(stat)
 
@@ -837,13 +857,13 @@ def plan(car, obstacles, stat, zone, progress):
         reason = REASON_SENSOR_DEGRADED                     # §7.6-1/2/3：感知不可信
     elif start_key in blocked:
         reason = REASON_DOCK_BLOCKED                        # (1) 起点被封，车出不去
-    elif any(n in blocked for n in TASK_NEED):
+    elif any(n in blocked for n in need):
         reason = REASON_TASK_NODE_BLOCKED                   # 必达任务节点被封
-    elif dock_cut:
-        reason = REASON_DOCK_BLOCKED                        # (5) §3.8 虚拟边不通
+    elif origin is None and dock_cut:
+        reason = REASON_DOCK_BLOCKED                        # (5) §3.8 虚拟边不通（仅整趟计划）
     else:
-        route = plan_route(start_key, blocked, cut)         # (2) 任务链全程可通
-        if route is not None and not all(n in set(route) for n in TASK_NEED):
+        route = plan_route(start_key, blocked, cut, targets_t, return_to)  # (2) 任务链全程可通
+        if route is not None and not all(n in set(route) for n in need):
             reason = REASON_NO_PATH                         # (3) 防"能跑完但漏点"
         elif route is None:
             if PLANNER_REORDER_EN:                          # L2（默认关，待用户裁决 B-D2）
@@ -851,10 +871,11 @@ def plan(car, obstacles, stat, zone, progress):
             if route is None:
                 reason = REASON_NO_PATH
         if route is not None:
-            steps, legs = build_exec(route, start_key)
-            # (4) 走廊复核：**含 dock 起点**（§4.4，修 D2 的兜底闸）
+            steps, legs = build_exec(route, start_key, targets_t, origin=origin)
+            # (4) 走廊复核：**含起点**（§4.4；中段重规划用车的真实起点）
+            corridor_start = (origin if origin is not None else (dock["x"], dock["y"]))
             corridor_bad = validate_steps(steps, used, R_OBST,
-                                          start=(dock["x"], dock["y"]))
+                                          start=corridor_start)
             if corridor_bad:
                 reason = REASON_CORRIDOR_BLOCKED
                 steps, legs = [], []                        # 不允许下发"会撞"的折线
@@ -868,6 +889,9 @@ def plan(car, obstacles, stat, zone, progress):
     inputs = {
         "zone": zone_i,
         "start_key": start_key,
+        "targets": list(targets_t),
+        "return_to": return_to,
+        "origin": list(origin) if origin is not None else None,
         "car": ({"x": car_n["x"], "y": car_n["y"], "heading_deg": car_n["heading_deg"]}
                 if car_n else None),
         "obstacles_used": [{"x": _ox(o), "y": _oy(o), "r_expand": R_OBST, "source": "radar"}
@@ -953,7 +977,8 @@ def _radar_complete(radar):
 
 
 def current_plan(bridge=None, *, car=None, stat=None, zone=None, completed_legs=0,
-                 obstacles=None):
+                 obstacles=None, start_key=None, targets=None, return_to=None,
+                 origin=None):
     """状态化规划入口（/plan、/plan/eval、/run 的 plan_id 守卫都用它）。
 
     - bridge 非空：读 bridge.snapshot()（唯一真相源，A §4.2），并维护"只增不减"规划集。
@@ -988,7 +1013,9 @@ def current_plan(bridge=None, *, car=None, stat=None, zone=None, completed_legs=
     if stat is None:
         stat = {}
     return plan(car, obstacles, stat, zone,
-                {"completed_legs": int(completed_legs or 0)})
+                {"completed_legs": int(completed_legs or 0)},
+                start_key=start_key, targets=targets, return_to=return_to,
+                origin=origin)
 
 
 def static_plan(car, obstacles=None, zone=None, completed_legs=0):
