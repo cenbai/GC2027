@@ -48,7 +48,6 @@
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
 #define ALIGN_FRAME_TIMEOUT_MS 2500  // 精定位测量窗内无新视觉帧（相机/链路故障）
-#define ALIGN_TIMEOUT_MS    15000    // 精定位整段动作超时（参考队 servo TimeOut 同义；不收敛时如实中止）
 
 // ── 站点精定位（0x16；参考 zpclyn Chassis_SeHuanOrientate 的"测→动→再测"）──
 // J = 车体系 px/mm：Δe(px) = J·(Δf, Δr)ᵀ，f=车头前，r=车体右。
@@ -76,6 +75,19 @@
 #define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不起步转向（直接沿线走）
 #define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认腿速
 #define PATH_COLLINEAR_DEG      0.5f    // 转角小于该值视为共线：不插圆弧、航向不转折
+
+// ── 位姿误差估计（EKF；**占位初值，待实机实测标定**）───────────
+// 只做基础设施：未接入控制、未整定。标定方法与"如何从实测反推这些值"
+// 见 docs/底盘固件架构与编码规范.md §十三；标定前这些数不得当作设计判据。
+#define KF_Q_ODOM_MM2_PER_MM   0.0004f  // 轮式位移噪声密度（≈2% 打滑/比例 1σ 的方差/mm）
+#define KF_Q_HEADING_DEG2_PER_S 0.01f   // 航向随机游走密度（deg²/s）
+#define KF_Q_SCALE             0.01f    // 航向标度误差 1σ（1%）
+#define KF_Q_BIAS_DPS2_PER_S   1.0e-4f  // 陀螺零偏随机游走（deg²/s²·s）
+#define KF_R_STATION_XY_MM2    25.0f    // 站点视觉位置观测方差（5mm 1σ 占位）
+#define KF_R_STATION_HEAD_DEG2 0.25f    // 站点视觉航向观测方差（0.5° 1σ 占位）
+#define KF_P0_XY_MM2           100.0f   // 重锚后位置方差（10mm 1σ 占位）
+#define KF_P0_HEADING_DEG2     1.0f     // 重锚后航向方差（1° 1σ 占位）
+#define KF_P0_BIAS_DPS2        0.01f    // 重锚后零偏方差
 
 // ── 航向/IMU ──────────────────────────────────────────────
 #define IMU_GYRO_SCALE      1.0f     // 陀螺标度初值（0x12 运行时改，0x0B 回读真值）

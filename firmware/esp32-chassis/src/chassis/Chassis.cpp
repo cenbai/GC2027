@@ -313,8 +313,9 @@ int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s) {
 // ══ 站点视觉精定位（0x16）════════════════════════════════════════════
 // 参考队 Chassis_SeHuanOrientate 的形态："测一段 → 解一步 → 走一步 → 再测"。
 // 精度来自就地像素伺服，不建全局坐标、不重播种地图。
-// 返回 false 的口径只有两个：视觉没有数据/动作超时（ALIGN_FRAME_TIMEOUT_MS / ALIGN_TIMEOUT_MS）
-// 或被 STOP 中止。
+// 返回 false 的口径只有两个：视觉没有可用环的持续时长 > ALIGN_FRAME_TIMEOUT_MS
+//（= 无新测量，真实数据故障）或被 STOP 中止。不设"整段累计时长"门：只要每轮都有
+// 新测量就继续修正——不收敛不是放弃的理由（使用规范：由操作员 0x02 终止）。
 
 // 测量一段：取 ALIGN_FRAME_MIN 个新帧里"面积最大的环"的环心，返回 u/v 均值（px）。
 // 为什么要均值：单帧框心随曝光/边缘抖动有 ±1~2px 噪声，经 J 反解直接变成 ±1mm
@@ -362,15 +363,15 @@ static bool align_measure_px(float *u_mean_px, float *v_mean_px) {
 }
 
 // 阻塞：站点视觉精定位。参考队 Chassis_SeHuanOrientate 形态：测一段 → 解一步 → 走一步 → 再测，
-// 进带即收手。整段动作只有 ALIGN_TIMEOUT_MS 一个超时（参考队 TimeOut 同义），
-// 没有迭代上限/无进展判据/结果码分级：code 只有 0=进带、1=未完成（无视觉/超时/被 STOP）。
+// 进带即收手。唯一中止 = 视觉无新测量（ALIGN_FRAME_TIMEOUT_MS）或被 0x02 STOP；
+// 没有整段累计时长门/迭代上限/无进展判据：code 只有 0=进带、1=未完成（无测量/被 STOP）。
+// 不收敛时一直修正到操作员决定停止——"看不到/改不动/太久"都不是固件放弃的理由。
 bool Chassis_AlignRing(chassis_align_result_t *out) {
     float du_px = 0.0f, dv_px = 0.0f;      // 收尾残余像素误差
     float df0_mm = 0.0f, dr0_mm = 0.0f;    // 首次修正量 = 这一程走偏量（车体系）
     bool  first = true;
     uint8_t iters = 0;                     // 已执行的修正移动次数
     uint8_t code = 1;                      // 1 = 未完成（默认）
-    const uint32_t t0_ms = millis();
 
     arm_cam_set_capture_mode(ARM_CAP_PERIODIC);   // 只在精定位窗口内让相机周期上行
 
@@ -414,8 +415,6 @@ bool Chassis_AlignRing(chassis_align_result_t *out) {
             break;
         }
         ++iters;
-        // 参考队 TimeOut：整段动作超时如实中止（不收敛/改不动都落到这一条，不另设判据）。
-        if ((uint32_t)(millis() - t0_ms) > (uint32_t)ALIGN_TIMEOUT_MS) { code = 1; break; }
     }
 
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // 动作窗口结束，相机回待机

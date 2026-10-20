@@ -70,7 +70,8 @@ bool Chassis_TurnBy(float delta_deg);
 int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s);
 
 // 站点视觉精定位（0x16）：测环心像素 → J 反解车体系位移 → 走一步 → 再测，
-// 进 ALIGN_TOL_MM 收手；整段动作只有 ALIGN_TIMEOUT_MS 超时（参考队 TimeOut 同义）。
+// 进 ALIGN_TOL_MM 收手；唯一中止 = 视觉无新测量（ALIGN_FRAME_TIMEOUT_MS）或被 0x02 STOP
+//（不设整段累计时长门/迭代上限：不收敛不是固件放弃的理由）。
 // 结果写 out（可为 NULL）。返回 true=code 0（进带）；false=code 1（未完成，残余如实写在 out）。
 bool Chassis_AlignRing(chassis_align_result_t *out);
 

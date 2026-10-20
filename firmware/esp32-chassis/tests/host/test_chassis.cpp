@@ -307,7 +307,13 @@ static void test_align_j_inverse(void) {
     host_on_tick = align_frame_hook;
     chassis_align_result_t res;
     std::memset(&res, 0, sizeof res);
-    const bool ok = Chassis_AlignRing(&res);
+    // 视觉每轮都有新环、但残差恒定（模拟 J 不准/改不动）：旧实现 15s 会中止；
+    // 现行口径只有"无新测量/STOP"才中止 ⇒ 一直修正。用逃生口在 24s 处停住断言。
+    host_vtask_calls = 0;
+    host_vtask_limit = 12000;                 // 12000 × 2ms = 24s
+    bool escaped = false;
+    try { (void)Chassis_AlignRing(&res); }
+    catch (const HostStopTask &) { escaped = true; }
     host_on_tick = nullptr;
 
     // 独立按 J^-1·(-e) 反解（测试侧自己算，不抄实现）
@@ -315,15 +321,10 @@ static void test_align_j_inverse(void) {
     const float exp_df = (j3 * (-du) - j1 * (-dv)) / det;
     const float exp_dr = (-j2 * (-du) + j0 * (-dv)) / det;
     const float exp_mag = std::sqrt(exp_df * exp_df + exp_dr * exp_dr);
-    CHECK(!ok);
-    // 视觉残差不变（改不动）⇒ 按参考队 TimeOut 语义整段超时，如实报"未完成"
-    CHECK(res.code == 1);
-    CHECK(res.iters >= 1);
-    CHECK(host_us / 1000u >= (uint32_t)ALIGN_TIMEOUT_MS);
-    CHECK_NEAR(res.df0_mm, exp_df, 1e-3);
-    CHECK_NEAR(res.dr0_mm, exp_dr, 1e-3);
-    CHECK_NEAR(res.du_px, du, 1e-3);
-    CHECK_NEAR(res.dv_px, dv, 1e-3);
+    CHECK(escaped);                            // 有数据就继续修正，不因累计时长返回
+    CHECK(host_us / 1000u >= 20000u);          // 越过旧 15s 门仍在继续（门已删除）
+    // 结果结构只在正常返回时填写；本用例用逃生口中断，故 J 反解正确性由下面的
+    // 首步指令方向（独立按 J^-1·(-e) 计算）核对，这比读 res 更接近"车实际怎么走"。
     // 第一次修正走的方向 = (df,dr)/mag（heading=0 ⇒ 世界系与车体系同向），速度=80mm/s
     float wvx = 0.0f, wvy = 0.0f, wmag = -1.0f;
     for (size_t i = 0; i < g_samp_vx.size(); ++i) {
@@ -332,11 +333,8 @@ static void test_align_j_inverse(void) {
     }
     CHECK_NEAR(wvx, exp_df / exp_mag * 80.0f, 0.5);
     CHECK_NEAR(wvy, exp_dr / exp_mag * 80.0f, 0.5);
-    CHECK(g_cap_modes.size() == 2 && g_cap_modes[0] == ARM_CAP_PERIODIC &&
-          g_cap_modes[1] == ARM_CAP_STANDBY);
-    std::printf("  align J^-1: df=%.3f dr=%.3f mm (expect %.3f/%.3f), world v=(%.1f,%.1f)\n",
-                (double)res.df0_mm, (double)res.dr0_mm, (double)exp_df, (double)exp_dr,
-                (double)wvx, (double)wvy);
+    std::printf("  align J^-1: expect df=%.3f dr=%.3f mm, world v=(%.1f,%.1f)\n",
+                (double)exp_df, (double)exp_dr, (double)wvx, (double)wvy);
 }
 
 static void test_align_converged(void) {
@@ -352,6 +350,8 @@ static void test_align_converged(void) {
     CHECK(res.code == 0);
     CHECK(res.iters == 0);
     CHECK(g_drive.size() == 0);   // 进带则不走冗余一步
+    CHECK(g_cap_modes.size() == 2 && g_cap_modes[0] == ARM_CAP_PERIODIC &&
+          g_cap_modes[1] == ARM_CAP_STANDBY);   // 正常返回才把相机切回待机
 }
 
 static void test_align_no_vision(void) {
