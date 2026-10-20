@@ -497,10 +497,18 @@ class Bridge:
         n = len(waypoints)
         if not (1 <= n <= 16):
             return False, False, 0     # 与固件上限一致：桥上先挡，不发半条序列
+        # ACK 丢失 ≠ 执行失败（2026-10-07 事故口径）：只有"没写进串口"或
+        # "固件明确拒绝(ACK=0)"才是失败；受理状态未知时继续发后续帧，由 COMMIT
+        # 的 ACK / 后续 ARRIVED 决定。同一版本重发 BEGIN/COMMIT 在固件侧幂等。
+        unknown = False
         written, acked, status = self.send(
             "PATH_BEGIN[%d]" % n, protocol.pack_path_begin(ver, n), timeout=timeout)
-        if not (written and acked and status == 1):
-            return written, acked, status
+        if not written:
+            return False, False, None
+        if status == 0:
+            self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
+            return True, True, 0
+        unknown = unknown or not acked
         for idx, wp in enumerate(waypoints):
             payload = protocol.pack_path_point(
                 ver, idx, int(wp.get("x", 0)), int(wp.get("y", 0)),
@@ -508,10 +516,21 @@ class Bridge:
                 int(wp.get("speed", 0)))
             written, acked, status = self.send(
                 "PATH_POINT[%d]" % idx, payload, timeout=timeout)
-            if not (written and acked and status == 1):
+            if not written:
+                return False, False, None
+            if status == 0:
                 self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
-                return written, acked, status
-        return self.send("PATH_COMMIT", protocol.pack_path_commit(ver), timeout=timeout)
+                return True, True, 0
+            unknown = unknown or not acked
+        written, acked, status = self.send(
+            "PATH_COMMIT", protocol.pack_path_commit(ver), timeout=timeout)
+        if not written:
+            return False, False, None
+        if status == 0:
+            self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
+            return True, True, 0
+        unknown = unknown or not acked
+        return True, (not unknown), (1 if not unknown else None)
 
     def path_abort(self):
         """中止当前路径（失败也返回，不抛）。"""

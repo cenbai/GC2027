@@ -49,6 +49,8 @@ bool nav_path_begin(uint8_t ver, uint8_t n)
 {
     if (n < 1 || n > TRAJ_MAX_WP) return false;
     if (s_state == PATH_RUN) return false;     // 运行中不重收，先 ABORT
+    // 同一版本重发 BEGIN = ACK 丢失后的重试：保留已收点位，不清表。
+    if (s_state == PATH_RECV && ver == s_ver && n == s_n) return true;
     s_ver = ver;
     s_n = n;
     s_mask = 0;
@@ -71,6 +73,8 @@ bool nav_path_point(uint8_t ver, uint8_t idx, int16_t x, int16_t y,
 
 bool nav_path_commit(uint8_t ver)
 {
+    // 同一版本重发 COMMIT（ACK 丢失后的重试）：已经在跑，直接成功。
+    if (s_state == PATH_RUN && ver == s_ver) return true;
     if (s_state != PATH_RECV || ver != s_ver) return false;
     if (s_mask != (uint16_t)((1u << s_n) - 1u)) return false;   // 点位没收全
     if (nav_is_busy()) return false;                            // nav 另一条执行链在忙

@@ -3,11 +3,13 @@
 import os
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import bridge as bridge_mod  # noqa: E402
 from app import protocol  # noqa: E402
+from app import sequence  # noqa: E402
 
 FAILS = []
 
@@ -88,11 +90,127 @@ def test_empty_and_too_many():
     check(b2.calls == [], "超限没有产生任何帧")
 
 
+class FakeSeqBridge:
+    """模拟序列所需的桥接口：命令记录 + 假 ARRIVED。"""
+
+    def __init__(self, reason=0):
+        self.calls = []
+        self.logs = []
+        self._arrived = None
+        self._epoch = 0
+        self.reason = reason
+        self.status = {"x": 2250, "y": 150, "heading_deg": 180.0, "calibrated": True}
+
+    def log(self, msg):
+        self.logs.append(msg)
+
+    def sequence_epoch(self):
+        return self._epoch
+
+    def snapshot(self):
+        return dict(self.status)
+
+    def send(self, name, payload, timeout=None, expected_sequence_epoch=None):
+        p = bytes(payload)
+        self.calls.append((name, p))
+        if p[1] == protocol.CMD_CALIBRATE:
+            x, y = struct.unpack(">ii", p[2:10])
+            self.status.update(x=x, y=y, calibrated=True)
+            if len(p) >= 14:
+                self.status["heading_deg"] = struct.unpack(">i", p[10:14])[0] / 100.0
+        elif p[1] == protocol.CMD_TURN_TO:
+            time.sleep(0.01)
+            tgt = struct.unpack(">i", p[2:6])[0] / 100.0
+            self.status["heading_deg"] = tgt
+            self._arrived = {"reason": 1, "x": self.status["x"], "y": self.status["y"],
+                             "yaw_deg": tgt, "at": time.time()}
+        return True, True, 1
+
+    def send_path(self, waypoints, timeout=None):
+        self.calls.append(("send_path", [dict(w) for w in waypoints]))
+        time.sleep(0.02)
+        last = waypoints[-1]
+        self.status.update(x=last["x"], y=last["y"])
+        self._arrived = {"reason": self.reason, "x": last["x"], "y": last["y"],
+                         "yaw_deg": self.status["heading_deg"], "at": time.time()}
+        return True, True, 1
+
+    def last_arrived(self):
+        return self._arrived
+
+
+def _plan(legs):
+    return {"plan_id": "test", "feasible": True, "legs": legs}
+
+
+def test_run_path_legs():
+    print("== run_path：逐腿点位序列 + 到站收尾转向 ==")
+    legs = [
+        {"label": "二维码", "steps": [{"turn": 0}, {"move": [2050, 150]},
+                                    {"move": [2250, 350]}]},
+        {"label": "原料区", "steps": [{"move": [2250, 350]},
+                                    {"move": [1200, 350]}, {"turn": 180}]},
+    ]
+    b = FakeSeqBridge()
+    res = sequence.run_path(b, 1, _plan(legs))
+    check(res["ok"] is True, "整体 ok")
+    check(len(res["legs"]) == 2, "两条腿都执行")
+    names = [n for n, _ in b.calls]
+    check(names[0].startswith("CALIBRATE"), "入口先带航向重置")
+    check(names.count("send_path") == 2, "每条腿一条点位序列")
+    wps0 = b.calls[[i for i, (n, _) in enumerate(b.calls) if n == "send_path"][0]][1]
+    check([(w["x"], w["y"]) for w in wps0] == [(2050, 150), (2250, 350)],
+          "腿1点位 = plan 里的 move 点")
+    check(wps0[-1]["stop"] is True and wps0[0]["stop"] is False, "腿末 STOP、中间 VIA")
+    wps1 = b.calls[[i for i, (n, _) in enumerate(b.calls) if n == "send_path"][1]][1]
+    check([(w["x"], w["y"]) for w in wps1] == [(1200, 350)],
+          "腿2首点与当前位姿重合 → 丢弃")
+    check("TURN_TO(180.00°)" in names, "到站收尾转向走 TURN_TO")
+    check(res["legs"][0]["err_mm"] == 0.0, "腿末误差记录")
+
+
+def test_run_path_reason2():
+    print("== run_path：reason=2 立即中止并回传剩余腿 ==")
+    legs = [{"label": "A", "steps": [{"move": [1000, 150]}]},
+            {"label": "B", "steps": [{"move": [1000, 500]}]}]
+    b = FakeSeqBridge(reason=2)
+    res = sequence.run_path(b, 1, _plan(legs))
+    check(res["ok"] is False, "整体失败")
+    check(res["failed_leg"] == 1, "失败腿 = 1")
+    check(len(res["remaining_legs"]) == 2, "回传剩余腿（含失败腿）")
+
+
+def test_run_path_bad_plan():
+    print("== run_path：缺 legs → SeqError，不发命令 ==")
+    b = FakeSeqBridge()
+    try:
+        sequence.run_path(b, 1, {"plan_id": "x"})
+        check(False, "应抛 SeqError")
+    except sequence.SeqError:
+        check(True, "抛 SeqError")
+    check(b.calls == [], "没有下发任何命令")
+
+
+def test_run_path_reset_false():
+    print("== run_path：reset=False 不重置，只检查已标定 ==")
+    legs = [{"label": "A", "steps": [{"move": [1000, 150]}]}]
+    b = FakeSeqBridge()
+    res = sequence.run_path(b, 1, _plan(legs), reset=False)
+    check(res["ok"] is True, "整体 ok")
+    names = [n for n, _ in b.calls]
+    check(not any(n.startswith("CALIBRATE") for n in names), "没有 CALIBRATE")
+    check(names.count("send_path") == 1, "仍下发点位序列")
+
+
 if __name__ == "__main__":
     test_pack_layout()
     test_send_path_sequence()
     test_abort_on_point_reject()
     test_empty_and_too_many()
+    test_run_path_legs()
+    test_run_path_reason2()
+    test_run_path_bad_plan()
+    test_run_path_reset_false()
     print("")
     if FAILS:
         print("FAIL: %d 项" % len(FAILS))

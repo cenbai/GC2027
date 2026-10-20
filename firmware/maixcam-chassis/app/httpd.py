@@ -18,6 +18,8 @@
                                       再按序原样执行 steps 里的 turn/move，每条等到位；
                                       任一步失败即中止。zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
+  POST /run_path  {zone[,heading_deg,speed,reset]} → 上述同款入口重置后，按 planner legs
+                                      逐腿下发点位序列（0x0C-0x0E），执行序列由 ESP32 生成
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
   POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
@@ -252,6 +254,37 @@ def make_server(bridge, panel, flash=None):
             if self.path.startswith("/plan/eval"):
                 # POST /plan/eval（模拟运行）：真数据、**零动作**（内部不发任何串口命令）
                 self._reply_plan(bridge, simulated=True)
+                return
+
+            if self.path.startswith("/run_path"):
+                # POST /run_path {zone, heading_deg?, speed?, reset?} —— 按腿下发点位序列，
+                # 执行序列由 ESP32 生成（0x0C-0x0E）；到位看 GET /status.arrived。
+                try:
+                    zone = int(body.get("zone", 1))
+                    heading_deg = body.get("heading_deg")
+                    speed = body.get("speed")
+                    reset = bool(body.get("reset", True))
+                except Exception:
+                    self._json({"error": 'bad body: {"zone":1,"heading_deg":180,"speed":600,"reset":true}'}, 400)
+                    return
+                try:
+                    from . import planner
+                    plan = planner.current_plan(bridge)
+                except Exception as exc:
+                    self._json({"ok": False, "error": "规划器不可用：%s" % exc}, 503)
+                    return
+                if not plan or not plan.get("feasible"):
+                    self._json({"ok": False,
+                                "error": "当前计划不可行（%s）"
+                                         % (plan.get("reason") if plan else "无计划"),
+                                "planned": bool(plan)}, 409)
+                    return
+                try:
+                    res = sequence.run_path(bridge, zone, plan, heading_deg, speed, reset)
+                except sequence.SeqError as exc:
+                    self._json({"ok": False, "error": str(exc)}, 409)
+                    return
+                self._json(res)
                 return
 
             if self.path.startswith("/run"):

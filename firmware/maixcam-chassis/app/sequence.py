@@ -139,6 +139,93 @@ def _preflight_guard(bridge, plan_id):
         raise SeqError("当前计划不可行（%s），拒绝下发" % cur.get("reason"))
 
 
+def _validate_zone(zone):
+    """启停区号校验（1/2）；参数错在**发任何命令前**抛出。"""
+    try:
+        z = int(zone)
+    except Exception:
+        raise SeqError("zone 必须是 1 或 2（启停区），得到 %r" % (zone,))
+    if z not in params.ZONES:
+        raise SeqError("未知启停区 %r（支持 %s）" % (z, sorted(params.ZONES)))
+    return z
+
+
+def _prepare_context(bridge, zone, heading_deg, reset, context):
+    """入口重置/检查（run_sequence 与 run_path 共用）。返回 (info, error|None)。
+
+    reset=True：0x06 带航向 CALIBRATE(zone 中心) → 回读校验航向；
+    reset=False：只检查"已标定"，不动位姿。
+    """
+    if reset:
+        base = params.ZONES[int(zone)]
+        heading = (params.RUN_DEFAULT_HEADING_DEG if heading_deg is None
+                   else float(heading_deg))
+        _send(bridge, "CALIBRATE(zone%d)" % int(zone),
+              protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))),
+              context=context)
+        time.sleep(params.SEQ_RESET_WAIT_S)
+        snap = bridge.snapshot()
+        herr = _norm180(snap["heading_deg"] - heading)
+        info = {
+            "zone_x": base["x"], "zone_y": base["y"], "heading_deg": heading,
+            "readback": {"x": snap["x"], "y": snap["y"],
+                         "heading_deg": snap["heading_deg"],
+                         "calibrated": snap["calibrated"]},
+            "heading_err_deg": round(herr, 3),
+        }
+        if abs(herr) > params.SEQ_RESET_TOL_DEG:
+            return info, ("重置后航向回读 %.2f° 与期望 %.2f° 相差 %.2f°（容差 %.1f°），"
+                          "中止序列" % (snap["heading_deg"], heading, herr,
+                                      params.SEQ_RESET_TOL_DEG))
+        return info, None
+    snap = bridge.snapshot()
+    info = {"skipped": True, "readback": {
+        "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
+        "calibrated": snap["calibrated"]}}
+    if not snap.get("calibrated"):
+        return info, "reset=False 但底盘未标定：先跑一次带重置的段再续跑"
+    return info, None
+
+
+def _leg_waypoints(leg, start_xy, default_speed):
+    """把一条腿的 steps 转成点位序列 [(x, y, speed), ...]。
+
+    只取 move；turn 由 ESP 从相邻段方向自行推出（起点/站点原地转向由 traj 处理）。
+    与当前位置重合的首点丢弃（traj 要求段长 ≥1mm）。
+    """
+    pts = []
+    for st in leg.get("steps", ()):
+        if not isinstance(st, dict) or "move" not in st:
+            continue
+        mv = st["move"]
+        try:
+            x, y = int(mv[0]), int(mv[1])
+        except Exception:
+            raise SeqError("腿 %r 的 move 需为 [tx, ty]，得到 %r" % (leg.get("label"), mv))
+        spd = int(st.get("speed", default_speed))
+        if pts and (x, y) == (pts[-1][0], pts[-1][1]):
+            continue
+        pts.append((x, y, spd))
+    while pts and _mdist(start_xy[0], start_xy[1], pts[0][0], pts[0][1]) < 1.0:
+        pts.pop(0)
+    return pts
+
+
+def _leg_trailing_turns(leg):
+    """腿内最后一个 move 之后的 turn（到站/收尾转向），按序返回。"""
+    turns = []
+    seen_move = False
+    for st in leg.get("steps", ()):
+        if not isinstance(st, dict):
+            continue
+        if "move" in st:
+            seen_move = True
+            turns = []
+        elif "turn" in st and seen_move:
+            turns.append(float(st["turn"]))
+    return turns
+
+
 def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True, plan_id=None):
     """执行"（可选）重置 + 序列"。返回结果 dict（含 ok/每步记录）；参数错抛 SeqError。
 
@@ -164,18 +251,8 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
     # plan_id 守卫：**必须在重置/任何下发之前**（否则等于先动再校验）
     _preflight_guard(bridge, plan_id)
 
-    base = None
     if reset:
-        try:
-            zone = int(zone)
-        except Exception:
-            raise SeqError("zone 必须是 1 或 2（启停区），得到 %r" % (zone,))
-        if zone not in params.ZONES:
-            raise SeqError("未知启停区 %r（支持 %s）" % (zone, sorted(params.ZONES)))
-        base = params.ZONES[zone]
-
-    heading = (params.RUN_DEFAULT_HEADING_DEG if heading_deg is None
-               else float(heading_deg))
+        zone = _validate_zone(zone)     # 先校验再动：参数错在发命令前抛出
     default_speed = (params.DEFAULT_SPEED_MM_S if speed is None else int(speed))
 
     res = {"ok": False, "zone": zone, "reset": None, "steps": [],
@@ -184,34 +261,13 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
     context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
 
     try:
-        # ── 1) 入口重置：航向 + odom（这是本接口存在的理由；reset=False 时跳过）──
-        if reset:
-            _send(bridge, "CALIBRATE(zone%d)" % zone,
-                  protocol.pack_calibrate(base["x"], base["y"], int(round(heading * 100))), context=context)
-            time.sleep(params.SEQ_RESET_WAIT_S)
-            snap = bridge.snapshot()
-            herr = _norm180(snap["heading_deg"] - heading)
-            res["reset"] = {
-                "zone_x": base["x"], "zone_y": base["y"], "heading_deg": heading,
-                "readback": {"x": snap["x"], "y": snap["y"],
-                             "heading_deg": snap["heading_deg"], "calibrated": snap["calibrated"]},
-                "heading_err_deg": round(herr, 3),
-            }
-            if abs(herr) > params.SEQ_RESET_TOL_DEG:
-                res["error"] = ("重置后航向回读 %.2f° 与期望 %.2f° 相差 %.2f°（容差 %.1f°），"
-                                "中止序列" % (snap["heading_deg"], heading, herr,
-                                            params.SEQ_RESET_TOL_DEG))
-                res["elapsed_s"] = round(time.time() - t_all, 2)
-                return res
-        else:
-            snap = bridge.snapshot()
-            res["reset"] = {"skipped": True, "readback": {
-                "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
-                "calibrated": snap["calibrated"]}}
-            if not snap.get("calibrated"):
-                res["error"] = "reset=False 但底盘未标定：先跑一次带重置的段再续跑"
-                res["elapsed_s"] = round(time.time() - t_all, 2)
-                return res
+        # ── 1) 入口重置/检查（与 run_path 共用 _prepare_context）──
+        info, prep_err = _prepare_context(bridge, zone, heading_deg, reset, context)
+        res["reset"] = info
+        if prep_err:
+            res["error"] = prep_err
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
 
         # ── 2) 逐条执行（原样下发，等 ARRIVED）──
         for i, st in enumerate(steps, 1):
@@ -274,4 +330,96 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
         if res["failed_step"] is None:
             res["failed_step"] = len(res["steps"]) + 1
         res["remaining_steps"] = steps[max(0, res["failed_step"]-1):]
+        return res
+
+
+def run_path(bridge, zone, plan, heading_deg=None, speed=None, reset=True):
+    """执行"（可选）重置 + 按腿下发点位序列"（POST /run_path 的内核）。
+
+    与 run_sequence 的差别：不再逐 step 下发 turn/move；每条腿只发一条点位序列
+    （0x0C/0x0D/0x0E），执行序列（加减速/圆角/起点转向）由 ESP32 生成。
+    入口重置、失败语义、互斥锁、等 ARRIVED 的逻辑与 run_sequence 一致。
+    plan = planner.current_plan() 的输出（需要 legs）。
+    """
+    if not isinstance(plan, dict) or not plan.get("legs"):
+        raise SeqError("plan 缺少 legs（先 GET /plan 生成计划）")
+    if not SEQ_LOCK.acquire(blocking=False):
+        raise SeqError("已有序列在执行中（并发 /run_path 被拒），本次不下发任何命令")
+    try:
+        return _run_path_locked(bridge, zone, plan, heading_deg, speed, reset)
+    finally:
+        SEQ_LOCK.release()
+
+
+def _run_path_locked(bridge, zone, plan, heading_deg, speed, reset):
+    legs = plan.get("legs") or []
+    if reset:
+        zone = _validate_zone(zone)     # 先校验再动
+    default_speed = (params.DEFAULT_SPEED_MM_S if speed is None else int(speed))
+    res = {"ok": False, "zone": zone, "reset": None, "legs": [],
+           "elapsed_s": 0.0, "failed_leg": None, "error": None,
+           "plan_id": plan.get("plan_id")}
+    t_all = time.time()
+    context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
+    try:
+        info, prep_err = _prepare_context(bridge, zone, heading_deg, reset, context)
+        res["reset"] = info
+        if prep_err:
+            res["error"] = prep_err
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
+
+        for idx, leg in enumerate(legs):
+            snap = bridge.snapshot()
+            pts = _leg_waypoints(leg, (snap["x"], snap["y"]), default_speed)
+            if not pts:
+                res["legs"].append({"i": idx + 1, "label": leg.get("label"),
+                                    "skipped": True, "reason": "该腿没有 move（已在目标点？）"})
+                continue
+            wps = [{"x": p[0], "y": p[1], "stop": (i == len(pts) - 1), "speed": p[2]}
+                   for i, p in enumerate(pts)]
+            t0 = time.time()
+            since = time.time()
+            written, acked, status = bridge.send_path(wps)
+            if not written:
+                raise SeqError("串口未连接：第 %d 腿点位未发出" % (idx + 1))
+            if status == 0:
+                raise SeqError("第 %d 腿点位被 ESP32 拒绝（未标定/收点不全/忙）" % (idx + 1))
+            # ACK 丢失不致命：等 ARRIVED（15B、可恢复的完成信号）
+            arr = _wait_arrival(bridge, since, context)
+            snap = bridge.snapshot()
+            rec = {"i": idx + 1, "label": leg.get("label"), "points": len(wps),
+                   "last": [wps[-1]["x"], wps[-1]["y"]],
+                   "x": snap["x"], "y": snap["y"], "heading_deg": snap["heading_deg"],
+                   "err_mm": round(_mdist(snap["x"], snap["y"],
+                                          wps[-1]["x"], wps[-1]["y"]), 1),
+                   "dt_s": round(time.time() - t0, 2),
+                   "reason": arr.get("reason"), "ack_lost": not acked}
+            # 到站收尾转向：点位协议暂不带 heading 字段，先用已验证的 TURN_TO。
+            for tgt in _leg_trailing_turns(leg):
+                t1 = time.time()
+                since2 = time.time()
+                _send(bridge, "TURN_TO(%.2f°)" % tgt,
+                      protocol.pack_turn_to(int(round(tgt * 100.0))), context=context)
+                arr2 = _wait_arrival(bridge, since2, context)
+                rec.setdefault("turns", []).append(
+                    {"target": tgt, "reason": arr2.get("reason"),
+                     "dt_s": round(time.time() - t1, 2)})
+            res["legs"].append(rec)
+            if arr.get("reason") == 2:
+                res["failed_leg"] = idx + 1
+                res["error"] = "第 %d 腿触发反馈/边界安全停车（reason=2）" % (idx + 1)
+                res["elapsed_s"] = round(time.time() - t_all, 2)
+                res["remaining_legs"] = legs[idx:]
+                return res
+
+        res["ok"] = True
+        res["elapsed_s"] = round(time.time() - t_all, 2)
+        return res
+    except SeqError as exc:
+        res["error"] = str(exc)
+        res["elapsed_s"] = round(time.time() - t_all, 2)
+        if res["failed_leg"] is None:
+            res["failed_leg"] = len(res["legs"]) + 1
+        res["remaining_legs"] = legs[max(0, res["failed_leg"] - 1):]
         return res
