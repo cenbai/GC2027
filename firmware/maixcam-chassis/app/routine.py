@@ -1,24 +1,23 @@
 # -*- coding: utf-8 -*-
-"""场景序列模块：在底盘 MaixCAM 本机执行预定义序列（KF 收敛用）。
+"""场景序列模块：在底盘 MaixCAM 本机执行预定义序列（站点精定位闭环验证用）。
 
-为什么必须在本机执行：卡尔曼滤波需要"同一条序列反复跑、每趟取一次站点观测"。
-序列若由上位机一步步手动下发，时序不可复现、观测口径会漂，人也必须一直在场。
-本模块把序列定义与执行收进桥（机器人自己的决策层）：一次 POST 触发，桥本地
-逐步推进、本地取 ESP32 侧观测；上位机只读状态，不参与每一步。
+为什么在本机执行：序列要"同一条反复跑、每趟取一次站点观测"，由上位机一步步手动
+下发则时序不可复现、观测口径会漂、人必须一直在场。本模块把序列定义与执行收进桥
+（机器人自己的决策层）：一次 POST 触发，桥本地逐步推进、本地取 ESP32 侧观测；
+上位机只读状态，不参与每一步。
 
 序列 = 步骤表（纯数据，加新序列只加一个 tuple 列表）：
-  ("STOW",)                      出发前收臂：先升到顶再缩回（安全包络里最稳的序）
-  ("MOVE", x, y, speed)          0x07 MOVE_TO：nav_move_to 锁当前航向 ⇒ 平移不改航向
+  ("STOW",)                      出发前收臂：先升到顶再缩回（最稳的收拢顺序）
+  ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向
   ("TURN", heading_deg)          0x08 TURN_TO：原地转向
   ("ARM", psi, retract, lower)   0x26 伸缩/升降（mm）+ 0x21 转臂（度）到绝对位姿
-  ("MEASURE", window_s)          0x2F 开上行窗口，读 ESP32 侧 [KF]/[AC] 作为本趟观测
   ("ALIGN",)                     0x16 站点精定位闭环（固件测环心→修底盘，等 0x3B 结果）
   ("CALIB", x, y, heading_deg)   0x06 带航向重播种：把车此刻位姿定义为站点标称位姿
   ("WAIT", s)
 
 观测口径（唯一来源 = 协议帧，不解析文本日志）：
-  MEASURE → /status.kf["1"]（固件 0x3C，1Hz）：KF 滤波后的环心误差 (du,dv) 与 P；
-  ALIGN   → /status.station_align（固件 0x3B）：结果码、迭代数、收尾残余 du/dv、**首次修正量 df0/dr0**。
+  ALIGN → /status.station_align（固件 0x3B）：结果码、迭代数、收尾残余 du/dv、
+          **首次修正量 df0/dr0**（= 该程走偏量）。
 不读 /status 的位置/航向做对错判断：odom 只用于给底盘发相对动作，不是量测。
 """
 import threading
@@ -46,9 +45,9 @@ class RoutineError(Exception):
 #
 # 每站为什么必须「精定位 → 标定」：精定位把车拉到站点精确位姿（环心回参考像素），
 # 标定把地图坐标重新锚到该站标称位姿，清掉这一程累积的 odom 偏移 —— 误差不跨站。
-# ⚠ 前置：启动序列前地图航向必须与物理航向大致一致（精定位要用 map_get 的航向把
-#   车体系修正量旋到场地系）；复位后默认播种启停区1/朝西，与粗加工区/朝东不符，
-#   所以起步前要先 /calibrate 到 (1200,2050,0)。序列内部只在精定位成功后标定。
+# 前置：启动序列前地图航向必须与物理航向大致一致（精定位要用当前航向把车体系修正量
+#   旋到场地系）；复位后默认播种启停区1/朝西，与粗加工区/朝东不符，所以起步前要先
+#   /calibrate 到 (1200,2050,0)。序列内部只在精定位成功后标定。
 ROUND_TRIP = [
     # ── 粗加工区：观测 → 精定位 → 重播种（车头朝东 0°）──
     ("ARM", 180.0, 80.0, 100.0),   # 标准观测位姿（已在该位姿时不动）
@@ -103,11 +102,8 @@ def _wait_arrival(bridge, since, timeout_s=60.0):
 
 
 def _arm_pos(bridge, axis, tries=4):
-    """只读回读：超时/单帧 ACK=0 一律重发，不把"读一次没回"升级成序列失败。
-
-    实机依据（2026-10-20）：臂轴移动时主循环被速度闭环阻塞约 1.7s，期间 USB 命令排队，
-    ARM_POS 查询会超时（桥日志 1.5s timeout），排队帧偶尔还会被截断——固件对短帧回 ACK=0。
-    读失败不是任务失败，重发即可；连续 4 次读不到才是真故障。
+    """只读回读：单次超时/ACK=0 视为链路抖动而重发，不把"读一次没回"升级成序列失败。
+    连续 tries 次读不到才报真故障（臂在动时命令排队、应答可能超时）。
     """
     last = None
     for _ in range(tries):
@@ -216,34 +212,6 @@ def _calib(bridge, x, y, heading_deg):
     raise RoutineError("标定未生效：回读 heading=%r（目标 %.1f°）" % (hd, float(heading_deg)))
 
 
-def _measure(bridge, window_s):
-    """开臂端相机上行窗口，取机读的 KF 状态（0x3C → /status.kf）作为本趟观测。
-
-    为什么不再解析 [KF] 文本日志：文本口径一改（多字段/换格式）就静默失配；
-    0x3C 是协议帧，字段与单位都有定义，桥侧只做解码。代价是 0x3C 为 1Hz，
-    所以窗口取 ≥2s 才有 2 帧以上样本；需要更高密度就用本站精定位（0x16）。
-    窗口结束立刻把上行关回 STANDBY（A5）。
-    """
-    _send(bridge, "ARM_CAM(mode=1)", protocol.pack_arm_cam_ctl(0, 1))
-    last = None
-    try:
-        t0 = time.time()
-        while time.time() - t0 < float(window_s):
-            kf = bridge.snapshot().get("kf") or {}
-            got = kf.get("1")
-            if got:
-                last = got
-            time.sleep(0.2)
-    finally:
-        try:
-            _send(bridge, "ARM_CAM(mode=0)", protocol.pack_arm_cam_ctl(0, 0))
-        except Exception:
-            pass
-    if last is None:
-        raise RoutineError("观测窗口内没有 0x3C KF 状态帧（检查臂端相机上行与固件版本）")
-    return {"kf": last, "window_s": float(window_s)}
-
-
 class Routine:
     """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。"""
 
@@ -307,9 +275,6 @@ class Routine:
                 elif op == "ARM":
                     _, psi, retract, lower = step
                     _arm_goto(bridge, float(psi), float(retract), float(lower))
-                elif op == "MEASURE":
-                    obs.append(_measure(bridge, step[1]))
-                    self._set(observations=list(obs))
                 elif op == "ALIGN":
                     sa = _align_station(bridge)
                     obs.append({"align": sa})

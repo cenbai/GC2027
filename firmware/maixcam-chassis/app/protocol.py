@@ -2,14 +2,14 @@
 """ESP32 串口帧协议：组帧 + 切帧（与 firmware/esp32-chassis/src/main.cpp 对齐）。
 
 线格式：`0xAA [len] [payload...]`，len = payload 字节数（含 payload 首字节 0xFE）。
-长度上限由固件 UART_MAX_PAYLOAD 决定，这里只发短帧。
+长度上限由固件 LINK_MAX_PAYLOAD 决定，这里只发短帧。
 
 上报帧（15 字节定长，payload = FE <cmd> + 11B）：
   0x05 状态帧  [x_i32][y_i32][yaw_i16 0.01°][flags]  flags bit0=moving bit1=calibrated
                                                       bit2=radar_pose_ok（舵机确定位，雷达外参成立）
-  0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向 2=看门狗
+  0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向
   0x0A BOOT    [reason][seq_i32]
-  0x0B 陀螺标度[cw_i16][ccw_i16][coarse_i16]  各 ×10000（改完/BOOT 时上报真值）
+  0x0B 陀螺标度[scale_i16 ×10000]  单值（改完/BOOT 时上报真值；固定 15B 帧，其余字节 0）
   0x2C 障碍物  [idx][x_i16][y_i16][w_cm][h_cm][n][dist_u16][flags]  每条一帧，
         场地系 mm（外参/聚类都在 ESP32，见 firmware/esp32-chassis/src/radar_obst.cpp）；
         flags bit0=本批最后一帧 bit1=多圈确认
@@ -42,11 +42,6 @@ CMD_TURN = 0x04
 CMD_CALIBRATE = 0x06
 CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
-CMD_PATH_BEGIN = 0x0C    # 点位序列：开始收点 [ver][n][flags]
-CMD_PATH_POINT = 0x0D    # [ver][idx][x_i16][y_i16][flags][speed_u16]
-CMD_PATH_COMMIT = 0x0E   # [ver] 编译并起步（ESP 生成执行序列）
-CMD_PATH_ABORT = 0x0F    # [ver] 停车并清运行态
-CMD_KF_PARAM = 0x15      # 卡尔曼滤波器运行时调参：[filter_id][param_id][f32 大端]（免烧录）
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
@@ -70,16 +65,14 @@ RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应�
 RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
-RPT_KF_STATE = 0x3C       # 卡尔曼滤波器状态（1Hz）：[fid][flags][upd_u16][x0][x1][P00]，各 0.01
 
-ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
+ARRIVED_REASON = {0: "平移到位", 1: "转向到位"}
 
-# 0x3B 站点精定位结果码（与固件 nav/station_align.cpp 同批维护）
-# 只保留三种真实结局：做完了 / 看不见 / 改不动。没有"迭代上限""累计量超限"这类自造配额。
+# 0x3B 站点精定位结果码（与固件 chassis/Chassis.cpp 的 Chassis_AlignRing 同批维护）
+# 只有两种结局：进带 / 未完成（无视觉、超时、被 STOP）。没有迭代/进度/配额判据。
 STATION_ALIGN_CODE = {
     0: "已进精度带（剩余修正 ≤ tol）",
-    1: "无视觉（上行无帧 / 帧数不足 / J 退化）",
-    2: "未收敛（改不动了，残余已在帧里）",
+    1: "未完成（无视觉 / 动作超时 / 被 STOP；残余已在帧里）",
 }
 
 
@@ -92,15 +85,14 @@ def wrap(payload):
 def pack_calibrate(x, y, heading_c=None):
     """0x06 CALIBRATE：标定当前位置，不触发移动。
 
-    两种形态语义完全不同（固件 map.cpp:69 / map.cpp:88，别混）：
+    两种形态语义完全不同（固件 chassis/Map.cpp，别混）：
 
-    带 heading_c（3 参数，主用）→ map_calibrate_heading()：
-      位置锚点 + heading_origin_deg/world_heading_deg = heading_c
-      + mecanum_reset_world_yaw_reference()（世界系 +X = 当前车头）。
+    带 heading_c（3 参数，主用）→ Map_CalibrateHeading()：
+      位置锚点 + 航向基准 = "车此刻朝向 = heading"，里程计基准同步重置。
       即"把车此刻的朝向定义为 heading 对应的场地方向"——航向零点就地重定义。
 
-    不带 heading_c（2 参数）→ map_calibrate()：
-      只播位置坐标 + 重置显示基准，【不重置 world_yaw0】。
+    不带 heading_c（2 参数）→ Map_Calibrate()：
+      只锚位置 + 重置里程计基准，【不改航向基准】。
       设计理由：航向零点的默认来源是"ESP32 复位瞬间车头朝向"，2 参数形态
       把该默认基准保留给 boot 语义，因此搬车/复位后只发 2 参数会留下固定航向偏差。
 
@@ -116,32 +108,6 @@ def pack_calibrate(x, y, heading_c=None):
 def pack_move_to(tx, ty, speed):
     """0x07 MOVE_TO：移动到地图目标点。"""
     return struct.pack(">BBiiH", STREAM, CMD_MOVE_TO, int(tx), int(ty), int(speed))
-
-
-PATH_WP_STOP = 0x01     # 点位 flags bit0：到点停稳；其余为通过点
-
-
-def pack_path_begin(ver, n, flags=0):
-    """开始收点位序列（0x0C）。ver 0..255，n 1..16。"""
-    return struct.pack(">BBBBB", STREAM, CMD_PATH_BEGIN,
-                       int(ver) & 0xFF, int(n) & 0xFF, int(flags) & 0xFF)
-
-
-def pack_path_point(ver, idx, x, y, flags=0, speed=0):
-    """点位（0x0D）：场地系 mm + STOP/VIA + 该点限速（0=不限）。"""
-    return struct.pack(">BBBBhhBH", STREAM, CMD_PATH_POINT,
-                       int(ver) & 0xFF, int(idx) & 0xFF,
-                       int(x), int(y), int(flags) & 0xFF, int(speed))
-
-
-def pack_path_commit(ver):
-    """提交并起步（0x0E）：ESP 用当前位姿编译点位序列。"""
-    return struct.pack(">BBB", STREAM, CMD_PATH_COMMIT, int(ver) & 0xFF)
-
-
-def pack_path_abort(ver):
-    """中止路径（0x0F）：停车并清运行态（不发 ARRIVED）。"""
-    return struct.pack(">BBB", STREAM, CMD_PATH_ABORT, int(ver) & 0xFF)
 
 
 def pack_turn_to(heading_c):
@@ -164,17 +130,17 @@ def pack_imu_calib():
     return struct.pack(">BB", STREAM, CMD_IMU_GYRO_CALIB)
 
 
-def pack_set_gyro_scale(cw, ccw, coarse):
-    """0x12 SET_GYRO_SCALE：运行时改陀螺标度（调试台/页面微调用）。
+def pack_gyro_scale(scale):
+    """0x12 SET_GYRO_SCALE：运行时改陀螺标度（单值，调试台/页面微调用）。
 
-    只写 RAM：ESP32 复位即回到编译期宏值，因此改完必须看 0x0B 回读
-    （桥 /status 里的 gyro_scale 就是固件报回来的真值，不是本地缓存）。
-    固件侧逐项带范围校验（cw/ccw ∈ [0.5,1.5]，coarse ∈ [1.0,4.0]），超界忽略。
+    标度 = 物理转角 / 陀螺积分角，固件内部统一取一个系数（不做方向相关标度：
+    逐样本非对称标度会把振动整流成航向漂）。只写 RAM：ESP32 复位即回到编译期宏值，
+    因此改完必须看 0x0B 回读（桥 /status.gyro_scale 是固件报回来的真值，不是本地缓存）。
     """
-    def q(v):
-        return max(-32768, min(32767, int(round(float(v) * 10000))))
-    return struct.pack(">BBhhh", STREAM, CMD_SET_GYRO_SCALE,
-                       q(cw), q(ccw), q(coarse))
+    q = int(round(float(scale) * 10000))
+    if not -32768 <= q <= 32767:
+        raise ValueError("scale 超出 i16（×10000）可表示范围")
+    return struct.pack(">BBh", STREAM, CMD_SET_GYRO_SCALE, q)
 
 
 def pack_set_radar_duty(pct):
@@ -207,17 +173,6 @@ def pack_servo_us(servo_id, us):
     if not 0 <= us <= 65535:
         raise ValueError("us 超出 u16 可表示范围（0~65535）")
     return struct.pack(">BBBH", STREAM, CMD_SERVO_US, sid, us)
-
-
-def pack_imu_vib(ms):
-    """0x14 IMU_VIB [ms/100 u8]：启动 ms 毫秒的 IMU 振动分桶统计。
-
-    固件按 250ms 分桶累计垂直轴角速度 rms，窗口结束打 1 行 [IV]（不逐样本打印）。
-    """
-    n = int(ms) // 100
-    if not 1 <= n <= 255:
-        raise ValueError("ms 需在 100..25500")
-    return struct.pack(">BBB", STREAM, 0x14, n)
 
 
 def pack_arm_pos(axis):
@@ -347,28 +302,13 @@ def pack_arm_move_mm(dir_id, mm):
     return struct.pack(">BBBH", STREAM, CMD_ARM_MOVE_MM, dir_id, mm)
 
 
-def pack_kf_param(filter_id, param_id, value):
-    """0x15 KF_PARAM [filter_id][param_id][f32]：滤波器运行时调参（免烧录）。
-
-    帧布局与固件 len 口径对齐：FE 15 filter param f32(4B) ⇒ len=8。
-    filter_id/param_id 由固件 est/ 注册表定义（1=station_align）。
-    """
-    filter_id = int(filter_id)
-    param_id = int(param_id)
-    if not 0 <= filter_id <= 255:
-        raise ValueError("filter_id 需 0..255")
-    if not 0 <= param_id <= 255:
-        raise ValueError("param_id 需 0..255")
-    return struct.pack(">BBBBf", STREAM, CMD_KF_PARAM, filter_id, param_id, float(value))
-
-
 def pack_station_align(op, param_id=None, value=None):
     """0x16 STATION_ALIGN：站点精定位闭环（视觉环心 → 底盘位移）。
 
     帧布局与固件 len 口径对齐：
       op=0/2：FE 16 op ⇒ len=3
       op=1  ：FE 16 01 param f32(4B) ⇒ len=8（参数只存 RAM，复位回固件默认）
-    参数 id / 结果码语义见固件 nav/station_align.h 与 config/align.h：
+    参数 id / 结果码语义见固件 chassis/Chassis.h 与 chassis/Chassis_Config.h：
       0..3 = J0..J3（车体系 px/mm）、4 = tol_mm、5 = speed_mm_s（只有这六个）
     """
     op = int(op)
@@ -476,7 +416,7 @@ def split_reports_ex(buf):
     帧流里。以前这些字节被静默丢弃，排查"命令 ACK 了但底盘不动"时等于瞎猜；
     现在原样交回调用方，由 bridge 收集成可读文本。
 
-    只认三种已知帧头；找不到帧头时除尾部 KEEP_TAIL 字节（可能是跨读取的帧头残片）
+    只认白名单里的已知帧头；找不到帧头时除尾部 KEEP_TAIL 字节（可能是跨读取的帧头残片）
     外都算 junk。
     """
     frames = []
@@ -488,7 +428,7 @@ def split_reports_ex(buf):
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
                       RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
-                      RPT_ARM_SCAN, RPT_STATION_ALIGN, RPT_KF_STATE)]
+                      RPT_ARM_SCAN, RPT_STATION_ALIGN)]
     while True:
         i = -1
         for tag in tags:
@@ -562,15 +502,6 @@ def parse_report(frame):
                 "df0_mm": struct.unpack(">h", frame[10:12])[0] / 10.0,
                 "dr0_mm": struct.unpack(">h", frame[12:14])[0] / 10.0,
                 "note": STATION_ALIGN_CODE.get(frame[4], "?")}
-    if cmd == RPT_KF_STATE:
-        # payload(13) = FE 3C fid flags upd_u16 x0_i16 x1_i16 P00_u16 rsv
-        # x 单位 px、P 单位 px²，均按 0.01 上报（固件 est/kf_registry.cpp 的 kf_send_report）
-        return {"kind": "kf_state", "filter": frame[4],
-                "healthy": bool(frame[5] & 0x01),
-                "updates": struct.unpack(">H", frame[6:8])[0],
-                "x": [struct.unpack(">h", frame[8:10])[0] / 100.0,
-                      struct.unpack(">h", frame[10:12])[0] / 100.0],
-                "p_diag": struct.unpack(">H", frame[12:14])[0] / 100.0}
     if cmd == RPT_ARM_SCAN:
         # payload(11 数据) = FE 39 state reason psi steps seen hints rsv rsv rsv rsv sec
         return {"kind": "arm_scan",
@@ -591,9 +522,9 @@ def parse_report(frame):
         return {"kind": "boot", "reason": frame[4],
                 "seq": struct.unpack(">i", frame[5:9])[0]}
     if cmd == RPT_GYRO_SCALE:
-        cw_i, ccw_i, coarse_i = struct.unpack(">hhh", frame[4:10])
-        return {"kind": "gyro_scale", "cw": cw_i / 10000.0,
-                "ccw": ccw_i / 10000.0, "coarse": coarse_i / 10000.0}
+        # payload(13) = FE 0B [scale_i16 ×10000][9B 0]
+        return {"kind": "gyro_scale",
+                "scale": struct.unpack(">h", frame[4:6])[0] / 10000.0}
     if cmd == RPT_OBST:
         x, y = struct.unpack(">hh", frame[5:9])
         dist = struct.unpack(">H", frame[12:14])[0]

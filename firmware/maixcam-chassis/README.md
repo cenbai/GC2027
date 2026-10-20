@@ -1,6 +1,7 @@
 # maixcam-chassis — MaixCAM 底盘调试桥（标准 MaixCAM app）
 
-MaixCAM Pro ↔ ESP32 底盘的调试/遥控入口（正式链路见 `docs/06-跑图方案.md`）。
+MaixCAM Pro ↔ ESP32 底盘的调试/遥控入口（正式链路见 `docs/跑图方案.md`；底盘协议唯一权威是
+`docs/底盘固件架构与编码规范.md` §九）。
 
 ```
 浏览器(本地 index.html) → HTTP :8080 → MaixCAM app(chassis_bridge) → /dev/ttyACM* → ESP32 → CAN → ZDT 电机
@@ -17,7 +18,6 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | `app/bridge.py` | 桥核心：串口发现与重连、状态快照、维护态（烧录时让出/收回串口） |
 | `app/flash.py` | 桥内 esptool 烧录：收固件 → 让出串口 → 跑 esptool → 收回重连 |
 | `app/httpd.py` | HTTP API 线程 |
-| `tests/test_bridge_maintenance.py` | 维护态回归测试（假 serial 模块，复现锁序死锁场景，无需硬件） |
 | `app/ui.py` | 屏幕面板：退出按钮 + 调试信息布局 + 截图落盘 |
 | `app/__main__.py` | 组装与主循环（信号处理、退出清理） |
 | `web/index.html` | 浏览器调试地图（本地打开，`?host=IP:8080` 指定桥地址） |
@@ -60,10 +60,9 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
 | POST | `/stop` | 0x02 停机 + 清队列 |
 | POST | `/imu_calib` | 0x11 IMU 官方陀螺校准（IWT603 写 GZOFFSET，**车必须完全静止**）；ACK 只表示帧已下发，校准是否生效看 `/rawlog` 里的 `[I] IWT603 GZOFFSET <- ...` |
-| POST | `/gyro_scale` | `{"cw":f,"ccw":f,"coarse":f}`（键都可选，缺省沿用固件此刻的值）→ 0x12 运行时改陀螺标度，**只存 RAM**，ESP32 复位回固件宏值。真值一律看 `/status` 的 `gyro_scale`（固件 0x0B 周期回读），**不要信本地缓存** |
+| POST | `/gyro_scale` | `{"scale":f}`（单值：物理转角 / 陀螺积分角）→ 0x12 运行时改陀螺标度，**只存 RAM**，ESP32 复位回固件宏值。真值一律看 `/status.gyro_scale`（固件 0x0B 周期回读），**不要信本地缓存** |
 | GET | `/align_history` | 站点精定位历史（每趟 0x3B 一条，有界 400）：`code/iters/du_px/dv_px/df0_mm/dr0_mm`。**`df0/dr0` = 首次修正量 = 该程走偏量**（收尾 `du/dv` 已被闭环压到 tol 内，不能当走偏量看），跨轮次误差辨识与收敛判据用它取样 |
 | POST | `/align_station` | `{"op":0/1/2}`（启动 / 调参 `{"op":1,"param":id,"value":f}` / 中止）→ 0x16 站点精定位闭环；非阻塞，结果看 `/status.station_align`（0x3B）。参数只存 RAM |
-| POST | `/kf_param` | `{"filter":1,"param":0,"value":f}` → 0x15 卡尔曼滤波器运行时调参（只存 RAM，复位回固件宏）；滤波器状态看 `/status.kf`（0x3C，1Hz） |
 | GET | `/esp/state` | 桥内烧录状态：`phase`(idle/holding/running/done/failed/aborted)、进度、输出尾部、耗时 |
 | GET | `/esp/log` | 完整 esptool 输出（同时落盘 `/maixapp/tmp/esp_flash.log`） |
 | POST | `/esp/firmware` | 上传固件（raw 二进制 body，校验 ESP32 镜像魔数 + 原子落盘） |
@@ -84,13 +83,13 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 调试地图页（本地打开、`?host=IP:8080` 指桥）在实况图上叠了路径规划层（融合自
 `web/path-planning.html`，后者仍保留为纯离线规划器）：
 
-- 侧栏"路径规划 / 联合跑"面板：`发车区`切换、`随机障碍`（数量 0~4，**0 = 无障碍全程直达**）、
-  `模拟运行`（本地预演，不动实车）、`下发整条` / `下发下一段` / `停止`。
-- **执行策略 B**：**转向对准行进方向 + 直行到拐角**（共线段合并、一步位移到拐角，不在直线
-  中途停），拐角处插 `turn`；平移速度 **500mm/s（2× 桥默认 250）**。本地"模拟运行"与实车
-  按同一 turn/move 序列，预演即真车行为。
-- **整条** = 一次 `POST /run {zone, steps:[全部 move]}`（首步重置到启停区中心）；
-  **逐段** = 每次一段：第 1 段带重置、后续段 `reset:false` 续跑（否则每段都把位姿拉回中心）。
+- 侧栏"路径规划 / 运行"面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
+  `真实运行`（`POST /run`，带 plan_id 守卫）、`急停`（`POST /stop`）。
+- **执行策略**：**转向对准行进方向 + 直行到拐角**（共线段合并、一步位移到拐角，不在直线
+  中途停），拐角处插 `turn`；平移速度 **500mm/s**。本地"模拟运行"与实车按同一 turn/move
+  序列，预演即真车行为。
+- **底盘执行 = `POST /run` 逐动作**：planner 生成 steps（map_id 守卫可选），桥顺序下发、
+  每条等到位。**路径执行器已移除**：0x0C-0x0F（点位序列）与 `/run_path`、`/path` 不再存在。
 - 实车位姿实时从 `/status` 叠在蓝色规划线上；预演车是半透明蓝框。
 - **障碍是页面随机模拟的，不是真实感知**：下发前自己确认路线合理、车已摆正、周围无人。
 
@@ -98,14 +97,14 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 
 调航向标度时"改一个数烧一次固件"太慢，所以固件开了运行时通道：
 
-- 写：`POST /gyro_scale {"cw":0.9904,"ccw":0.9600,"coarse":2.62}` → 0x12，逐项范围校验
-  （cw/ccw ∈ [0.5,1.5]、coarse ∈ [1,4]，超界 HTTP 400；固件侧超界则忽略该项）。
-- 读：ESP32 **每 5s + 每次改完 + 每次 BOOT** 主动上报 0x0B，桥解析后放进
-  `/status.gyro_scale`。为什么必须回读：运行时值只存 RAM，ESP32 一复位就回
-  编译期宏值，页面若只信本地缓存就会拿错值调参（这个坑踩过）。
+- 写：`POST /gyro_scale {"scale":0.9904}` → 0x12（单值：物理转角 / 陀螺积分角；
+  不做方向相关标度——逐样本非对称标度会把振动整流成航向漂）。
+- 读：ESP32 **每次改完 + 每次 BOOT + 周期**主动上报 0x0B（固定 15B 帧
+  `FE 0B [scale_i16 ×10000]`），桥解析后放进 `/status.gyro_scale`。必须回读：
+  运行时值只存 RAM，ESP32 一复位就回编译期宏值。
 - 页面：`web/index.html` 侧栏"陀螺标度微调"面板（± 步进、应用、填入固件当前值、
   二分助手）＋"顺时针/逆时针一圈"按钮（走 `POST /run`，不裸发 `/turn`）。
-- 定稿后把值写回 `imu.cpp` 的 `GYRO_SCALE_CW/CCW`、`GYRO_COARSE_SCALE` 宏再烧一版：
+- 定稿后把值写回 `chassis/Chassis_Config.h` 的 `IMU_GYRO_SCALE` 再烧一版：
   运行时值不持久化是**故意的**，避免"哪一版在跑"说不清。
 
 ## 部署 / 使用
@@ -160,9 +159,7 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 ## 标定序列 `POST /run`（做移动/转向试验的唯一正确入口）
 
 **为什么有它**：绝对航向命令（`/turn` `/move`）的正确性完全依赖"标定基准 = 车的物理位姿"。
-实测反复出问题（首次转向 94°、绝对角整体偏 3~4°、看着"到位"却对不上），根因都是
-**没重置 / 基准陈旧**——开机锚定后，静止约 20 分钟基准可自行漂 8°。把"重置"收进接口
-本身，调用方就不需要记得做。
+开机锚定后基准会随时间漂移，把"重置"收进接口本身（入口必做），调用方不需要记得做。
 
 语义（只做这些，不做多余的事）：
 
@@ -170,7 +167,7 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 2. 回读 `/status` 校验航向 ≈ 期望（超容差就中止，**绝不带着坏基准跑**）；
 3. 逐条执行 `steps`：**原样下发**，不量化、不改向、不插值、不加动作；每条等 ESP32 的
    `ARRIVED` 再发下一条；
-4. 任一步失败或看门狗（`reason=2`）→ **立即中止**并如实回报（不继续跑剩下的）。
+4. 命令被拒 / STOP / BOOT / 维护使序列中止 → 如实回报未完成步骤（不继续跑剩下的）。
 
 请求：
 
@@ -207,18 +204,19 @@ POST /run
 
 | 形态 | 固件路径 | 位置 | 航向零点 | 用途 |
 |---|---|---|---|---|
-| `{"x","y","heading_deg"}` | `map_calibrate_heading()`（map.cpp:88） | 重播种 | **就地重定义**（`heading_origin_deg`/`world_heading_deg` 锚定 + 世界系旋转基准重置） | 主用：摆好车后一次到位 |
-| `{"x","y"}`（缺 heading） | `map_calibrate()`（map.cpp:69） | 重播种 | 只重置显示基准，**不改"当前朝向=哪个方向"** | 仅位置修正；搬车/复位后单独用会留固定航向偏差 |
+| `{"x","y","heading_deg"}` | `Map_CalibrateHeading()`（chassis/Map.cpp） | 重播种 | **就地重定义**（把当前车头方向定义为 heading） | 主用：摆好车后一次到位 |
+| `{"x","y"}`（缺 heading） | `Map_Calibrate()`（chassis/Map.cpp） | 重播种 | 只锚位置，**不改"当前朝向=哪个方向"** | 仅位置修正；搬车/复位后单独用会留固定航向偏差 |
 
 - 航向零点的**默认**来源是"ESP32 复位瞬间车头朝向"（boot 基准），带航向标定是**在任意时刻就地覆盖**它——所以赛时"车摆进启停区→按键重标定"成立。
-- 车头目标朝向与场地系的对应由 `MAP_HEADING_DEG`（底盘固件 `chassis_config.h`）定义：启停区1 上电即标定到 `(2250,150) 180°`。
+- 上电默认位姿由 `MAP_BOOT_X_MM / MAP_BOOT_Y_MM / MAP_BOOT_HEADING_DEG`（底盘固件 `chassis/Chassis_Config.h`）定义：启停区1 `(2250,150)`、车头朝西 180°。
 - **运动前自检（必须）**：`GET /status` 的 `yaw` 必须 ≈ 期望朝向；对不上就再发带 `heading_deg` 的标定，**不要**先发 `/turn` 或 `/move` 去"试"。
 - **`reset:false` 续跑**：逐段下发时只有第一段带重置，后续段 `reset:false` 从当前位姿续跑
   （每段都重置会把位姿错误地拉回启停区中心）。前置：必须先跑过一次带重置的段，否则
-  未标定的 MOVE_TO 会被固件拒绝、序列如实回报。
-- **实测翻车（2026-09-26）**：ESP32 单独复位时车头朝东，只发了两参数标定，固件仍按"boot 车头 = 180°"换算 → `TURN_TO(90/180/270/0)` 整体偏 ~90° → 车乱转（位置没跑远，航向乱了）。根因是漏 `heading_deg`，不是"标定没做"。
+  MOVE_TO 以复位后的默认位姿为基准（位置是假绿）。
+- **只发两参数会留固定航向偏差**：固件仍按"boot 车头 = 180°"换算，`TURN_TO` 整体偏。
+  搬车/复位后必须发带 `heading_deg` 的标定。
 - **锁序红线**：`_lock → _ser_lock` 合法，`_ser_lock → _lock` 会与 reader 成环死锁。
   串口关闭动作只走 `_close_ser()`（只碰 `_ser_lock`），任何"持 `_ser_lock` 再等 `_lock`"
-  的写法都会让桥卡死（`tests/test_bridge_maintenance.py` 专测这条）。
+  的写法都会让桥卡死。
 - 烧录后 ESP32 回到默认标定 `(2250,150) 180°` 且 `calibrated=true`，是"看似已标定"的
   默认值，**重新标定前不要发运动命令**；也不要拿 `POST /move` 当探活（已标定时会真开动）。

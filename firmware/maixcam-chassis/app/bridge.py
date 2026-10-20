@@ -41,7 +41,6 @@ class Bridge:
         self._ser = None
         self._maintenance = False      # 维护态：串口让给烧录，reader 停止抢读/重开
         self._sequence_epoch = 0        # STOP/BOOT/维护/退出使执行上下文失效
-        self._path_ver = 0              # 点位序列版本号（0..255 自增；执行器按版本换序列）
         self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
         self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
@@ -73,7 +72,6 @@ class Bridge:
         self.arm_scan = None     # 连续扫描状态（固件 0x39；0x38 启动/读状态即得）
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
         self.station_align = None  # 站点精定位闭环结果（固件 0x3B；0x16 启动后即得）
-        self.kf = {}               # 卡尔曼滤波器状态（固件 0x3C，1Hz）：{filter_id: {...}}
         # 站点精定位历史（0x3B 逐条追加，有界）：跨轮次误差辨识/收敛判据的样本源。
         # 存在桥里而不是只留最后一帧：重复跑 N 趟时不用外部脚本一直轮询才攒得到样本。
         # ESP32 复位不清空——这是日志不是状态，复位不该丢已有样本（坐标基准另行 /status 看）。
@@ -332,10 +330,6 @@ class Bridge:
                 self.align_history.append(dict(r, at=now))
                 if len(self.align_history) > self.ALIGN_HISTORY_MAX:
                     del self.align_history[:len(self.align_history) - self.ALIGN_HISTORY_MAX]
-            elif r["kind"] == "kf_state":
-                # 卡尔曼滤波器状态（0x3C，1Hz）：按 filter_id 存，新增滤波器自动出现在这里。
-                # 这是 KF 的机读出口；[KF] 文本日志只留给人看，桥不再解析字符串。
-                self.kf[r["filter"]] = dict(r); self.kf[r["filter"]]["at"] = now
             elif r["kind"] == "batch_progress":
                 # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
                 if self._batch_pending:
@@ -361,10 +355,8 @@ class Bridge:
                                    moving=r["moving"], calibrated=r["calibrated"],
                                    radar_pose_ok=r.get("radar_pose_ok", False))
             elif r["kind"] == "gyro_scale":
-                self.gyro_scale = {"cw": r["cw"], "ccw": r["ccw"],
-                                   "coarse": r["coarse"], "at": now}
-                self.log("陀螺标度（固件真值）cw=%.4f ccw=%.4f coarse=%.4f"
-                         % (r["cw"], r["ccw"], r["coarse"]))
+                self.gyro_scale = {"scale": r["scale"], "at": now}
+                self.log("陀螺标度（固件真值）scale=%.4f" % r["scale"])
             elif r["kind"] == "obstacle":
                 # idx==0 起新的一批；同时立刻发布（显示要即时，不依赖统计帧到达）
                 if r["idx"] == 0 or self.radar is None:
@@ -413,7 +405,6 @@ class Bridge:
                 self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
                 self.station_align = None           # 复位后精定位状态机回 IDLE
-                self.kf = {}                        # 复位后滤波器状态清零（RAM 参数回到宏默认）
                 self.locate = None                  # 复位后定位计时会话作废
                 self.locate_log = []
                 self.batch_progress = []
@@ -503,61 +494,6 @@ class Bridge:
                     self.cmds["last"] = "%s → 被拒绝" % name
                     self.log("命令 %s 被 ESP32 拒绝（ACK=0）" % name)
             return True, status is not None, status
-
-    # ── 路径：点位序列 ────────────────────────────────────
-    def send_path(self, waypoints, timeout=None):
-        """下发一条点位序列（0x0C/0x0D/0x0E）。不等到位，只等 COMMIT 的 ACK。
-
-        waypoints = [{"x": mm, "y": mm, "stop": bool, "speed": mm_s}, ...]
-        返回 (written, acked, status)，语义同 send()。
-        中途任一帧被拒/超时 → 尽力发 0x0F ABORT，避免执行器停在半条序列上。
-        """
-        with self._lock:
-            ver = self._path_ver
-            self._path_ver = (self._path_ver + 1) & 0xFF
-        n = len(waypoints)
-        if not (1 <= n <= 16):
-            return False, False, 0     # 与固件上限一致：桥上先挡，不发半条序列
-        # ACK 丢失 ≠ 执行失败（2026-10-07 事故口径）：只有"没写进串口"或
-        # "固件明确拒绝(ACK=0)"才是失败；受理状态未知时继续发后续帧，由 COMMIT
-        # 的 ACK / 后续 ARRIVED 决定。同一版本重发 BEGIN/COMMIT 在固件侧幂等。
-        unknown = False
-        written, acked, status = self.send(
-            "PATH_BEGIN[%d]" % n, protocol.pack_path_begin(ver, n), timeout=timeout)
-        if not written:
-            return False, False, None
-        if status == 0:
-            self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
-            return True, True, 0
-        unknown = unknown or not acked
-        for idx, wp in enumerate(waypoints):
-            payload = protocol.pack_path_point(
-                ver, idx, int(wp.get("x", 0)), int(wp.get("y", 0)),
-                protocol.PATH_WP_STOP if wp.get("stop") else 0,
-                int(wp.get("speed", 0)))
-            written, acked, status = self.send(
-                "PATH_POINT[%d]" % idx, payload, timeout=timeout)
-            if not written:
-                return False, False, None
-            if status == 0:
-                self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
-                return True, True, 0
-            unknown = unknown or not acked
-        written, acked, status = self.send(
-            "PATH_COMMIT", protocol.pack_path_commit(ver), timeout=timeout)
-        if not written:
-            return False, False, None
-        if status == 0:
-            self.send("PATH_ABORT", protocol.pack_path_abort(ver), timeout=timeout)
-            return True, True, 0
-        unknown = unknown or not acked
-        return True, (not unknown), (1 if not unknown else None)
-
-    def path_abort(self):
-        """中止当前路径（失败也返回，不抛）。"""
-        with self._lock:
-            ver = self._path_ver
-        return self.send("PATH_ABORT", protocol.pack_path_abort(ver))
 
     def link_open(self):
         """串口链路当前是否在线（断链检测用；不代表 ESP32 在线）。"""
@@ -649,8 +585,6 @@ class Bridge:
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
         snap["station_align"] = dict(self.station_align) if self.station_align else None
         #   站点精定位闭环结果（/align_station；0x16 启动后由 0x3B 事件写入）
-        snap["kf"] = {str(k): dict(v) for k, v in self.kf.items()}
-        #   卡尔曼滤波器状态（0x3C，1Hz）：{"1": {"x": [du,dv], "p_diag": .., "updates": ..}}
         # 定位计时口径（POST /locate_start 触发；[T] 行由固件 getring 打印）：
         #   locate.t0/mono0   = 桥触发那一刻（host 时基，命令写出前）
         #   locate_log[]      = [T] 行 + 桥本地到达的单调时刻（算 T_loc 用）

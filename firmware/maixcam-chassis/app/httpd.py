@@ -16,10 +16,8 @@
                                       GET /status 的 locate/locate_log（固件 [T] 行）
   POST /run       {zone, steps[]}   → 标定序列：入口先重置【航向+odom】(带航向 0x06)，
                                       再按序原样执行 steps 里的 turn/move，每条等到位；
-                                      任一步失败即中止。zone=1|2 必填（坐标见 params.ZONES），
+                                      任一步中止即返回未完成步骤。zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
-  POST /run_path  {zone[,heading_deg,speed,reset]} → 上述同款入口重置后，按 planner legs
-                                      逐腿下发点位序列（0x0C-0x0E），执行序列由 ESP32 生成
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
   POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
@@ -29,8 +27,9 @@
   POST /esp/abort                   → 中止本次烧录
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
-只有收到 ESP32 ACK 才回 ok:true；ACK=0（如未标定被拒）返回 403 —— 不允许
-"写串口成功就算成功"（旧桥这一条曾让上位机误判，实机跑飞）。
+只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
+底盘执行面只有 POST /run（逐动作）与 /move /turn 单动作调试接口：路径执行器
+（0x0C-0x0F、/run_path、/path）与 KF（0x15/0x3C、/kf_param）已移除。
 """
 
 import json
@@ -51,7 +50,7 @@ MANIP_ACTION_LOCATE_RINGS = 8
 
 
 def make_server(bridge, panel, flash=None):
-    # 场景序列执行器（KF 收敛用）：桥本机跑预定义序列，只触发一次、本地推进。
+    # 场景序列执行器（站点精定位闭环验证）：桥本机跑预定义序列，一次触发、本地推进。
     routine = routine_mod.Routine()
     class Handler(BaseHTTPRequestHandler):
         server_version = "ChassisBridge/2.0"
@@ -107,7 +106,7 @@ def make_server(bridge, panel, flash=None):
                 self._json(body)
             else:
                 self._json({"ok": False, "error": reject_msg,
-                            "hint": "先 POST /calibrate 建立坐标系"}, 403)
+                            "hint": "检查参数/当前状态；位姿基准用 POST /calibrate"}, 403)
 
         # ── 路由 ──────────────────────────────────────────
         def do_OPTIONS(self):
@@ -200,11 +199,16 @@ def make_server(bridge, panel, flash=None):
                                           "GET /align_history",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
-                                          "POST /run", "POST /run_path",
-                                          "POST /path", "POST /path_abort",
-                                          "POST /calibrate", "POST /move",
-                                          "POST /turn", "POST /stop",
-                                          "POST /imu_calib", "POST /servo",
+                                          "POST /run", "POST /calibrate",
+                                          "POST /move", "POST /turn", "POST /stop",
+                                          "POST /imu_calib", "POST /gyro_scale",
+                                          "POST /align_station", "POST /servo",
+                                          "POST /servo_us", "POST /arm_move_mm",
+                                          "POST /arm_calibrate", "POST /arm_scan",
+                                          "POST /arm_visual_center", "POST /arm_release",
+                                          "POST /arm_limits", "POST /arm_pos",
+                                          "POST /arm_cam", "POST /chain_map",
+                                          "POST /manip", "POST /locate_start",
                                           "POST /esp/firmware", "POST /esp/flash",
                                           "POST /esp/abort"]})
             else:
@@ -276,7 +280,7 @@ def make_server(bridge, panel, flash=None):
 
             if self.path.startswith("/routine"):
                 # POST /routine {"name":"seq1"}：启动一条桥本机序列（一次触发、本地执行）。
-                # 状态用 GET /routine 查；观测为 ESP32 侧 [KF]/[AC] 文本，不是 /status 位置。
+                # 状态用 GET /routine 查；观测来自协议帧（0x3B 站点精定位结果），不是文本日志。
                 try:
                     name = str(body.get("name", "seq1"))
                     st = routine.start(bridge, name)
@@ -284,52 +288,6 @@ def make_server(bridge, panel, flash=None):
                     self._json({"ok": False, "error": str(exc)}, 409)
                     return
                 self._json({"ok": True, "routine": st})
-                return
-
-            if self.path.startswith("/run_path"):
-                # POST /run_path {zone, heading_deg?, speed?, reset?} —— 按腿下发点位序列，
-                # 执行序列由 ESP32 生成（0x0C-0x0E）；到位看 GET /status.arrived。
-                try:
-                    zone = int(body.get("zone", 1))
-                    heading_deg = body.get("heading_deg")
-                    speed = body.get("speed")
-                    reset = bool(body.get("reset", True))
-                except Exception:
-                    self._json({"error": 'bad body: {"zone":1,"heading_deg":180,"speed":600,"reset":true}'}, 400)
-                    return
-                try:
-                    from . import planner
-                    plan = planner.current_plan(bridge)
-                except Exception as exc:
-                    self._json({"ok": False, "error": "规划器不可用：%s" % exc}, 503)
-                    return
-                if not plan or not plan.get("feasible"):
-                    self._json({"ok": False,
-                                "error": "当前计划不可行（%s）"
-                                         % (plan.get("reason") if plan else "无计划"),
-                                "planned": bool(plan)}, 409)
-                    return
-                # 到站重规划：每条腿完成后，用剩余任务点从当前站位姿重新规划。
-                replan = None
-                if bool(body.get("replan", True)):
-                    z = zone if zone in planner.START_KEY else 1
-                    dock_key = planner.START_KEY[z]
-
-                    def replan(completed):
-                        sk = dock_key if completed == 0 else planner.TASK_SEQUENCE[completed - 1]
-                        targets = tuple(planner.TASK_SEQUENCE[completed:]) + (dock_key,)
-                        snap = bridge.snapshot()
-                        return planner.current_plan(
-                            bridge, zone=z, start_key=sk, targets=targets,
-                            return_to=dock_key, origin=(snap["x"], snap["y"]))
-
-                try:
-                    res = sequence.run_path(bridge, zone, plan, heading_deg, speed, reset,
-                                            replan=replan)
-                except sequence.SeqError as exc:
-                    self._json({"ok": False, "error": str(exc)}, 409)
-                    return
-                self._json(res)
                 return
 
             if self.path.startswith("/run"):
@@ -426,32 +384,22 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/gyro_scale"):
-                # 运行时改陀螺标度（页面微调用，不用烧录）。只写 RAM，复位回宏值；
-                # 三个键都可选，缺省沿用固件此刻的真值（bridge.gyro_scale 是 0x0B 回读）。
-                cur = bridge.gyro_scale or {}
-                vals = {}
+                # 0x12 SET_GYRO_SCALE：运行时改陀螺标度（单值，页面微调用，不用烧录）。
+                # 标度 = 物理转角 / 陀螺积分角；只写 RAM，复位回固件宏值。真值看
+                # /status.gyro_scale（0x0B 回读），不信本地缓存；范围由固件判定。
                 try:
-                    for key, lo, hi in (("cw", 0.5, 1.5), ("ccw", 0.5, 1.5),
-                                        ("coarse", 1.0, 4.0)):
-                        if key in body:
-                            v = float(body[key])
-                            if not (lo <= v <= hi):
-                                raise ValueError("%s 越界（%.2f~%.2f）" % (key, lo, hi))
-                            vals[key] = v
-                        elif key in cur:
-                            vals[key] = float(cur[key])
-                        else:
-                            raise ValueError("缺 %s（固件还没回读过当前值）" % key)
+                    scale = float(body["scale"])
+                    payload = protocol.pack_gyro_scale(scale)
                 except Exception as exc:
                     self._json({"ok": False,
-                                "error": 'bad body: {"cw":0.9904,"ccw":0.9600,"coarse":2.62}：%s' % exc}, 400)
+                                "error": 'bad body: {"scale":0.9904}：%s' % exc}, 400)
                     return
-                payload = protocol.pack_set_gyro_scale(vals["cw"], vals["ccw"], vals["coarse"])
-                name = "SET_GYRO_SCALE(%.4f/%.4f/%.4f)" % (vals["cw"], vals["ccw"], vals["coarse"])
-                written, acked, status = bridge.send(name, payload)
+                written, acked, status = bridge.send(
+                    "SET_GYRO_SCALE(%.4f)" % scale, payload)
                 self._reply_cmd("gyro_scale", written, acked, status,
-                                {"requested": vals, "applied": bridge.gyro_scale},
-                                "ESP32 拒绝设置标度（旧固件不支持 0x12）")
+                                {"requested": {"scale": scale},
+                                 "applied": bridge.gyro_scale},
+                                "ESP32 拒绝设置标度（旧固件不支持 0x12？）")
                 return
 
             if self.path.startswith("/servo_us"):
@@ -696,22 +644,6 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝（旧固件不支持 0x20？）")
                 return
 
-            if self.path.startswith("/imu_vib"):
-                # 0x14 IMU_VIB：启动一段 IMU 振动分桶统计（诊断）。固件按 250ms 分桶
-                # 累计垂直轴角速度 rms，窗口结束只打 1 行 [IV] —— 用 /rawlog 读。
-                # 用途：把"臂晃得厉害"变成数字。臂绕 ψ 摆动的反作用是车体偏航。
-                try:
-                    ms = int(body["ms"])
-                    payload = protocol.pack_imu_vib(ms)
-                except Exception as exc:
-                    self._json({"ok": False,
-                                "error": 'bad body: {"ms":100..25500}：%s' % exc}, 400)
-                    return
-                written, acked, status = bridge.send("IMU_VIB(%dms)" % ms, payload)
-                self._reply_cmd("imu_vib", written, acked, status, {"ms": ms},
-                                "ESP32 拒绝（旧固件不支持 0x14？）")
-                return
-
             if self.path.startswith("/arm_release"):
                 # 0x37 ARM_RELEASE：维护态失能/恢复。用途是让人手直接搬动机构，
                 # 故意不受 nav/manip 互锁限制（与 0x02 STOP 同级的出口）。
@@ -772,30 +704,10 @@ def make_server(bridge, panel, flash=None):
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
                 return
 
-            if self.path.startswith("/kf_param"):
-                # 0x15 KF_PARAM：卡尔曼滤波器运行时调参（免烧录）。
-                # filter=1 = station_align（固件 est/ 注册表），param 语义见固件；
-                # 参数立即生效、不持久化（复位回默认值），便于现场整定。
-                try:
-                    f = int(body["filter"])
-                    p = int(body["param"])
-                    v = float(body["value"])
-                    payload = protocol.pack_kf_param(f, p, v)
-                except Exception as exc:
-                    self._json({"ok": False,
-                                "error": 'bad body: {"filter":1,"param":0,"value":0.0}：%s' % exc}, 400)
-                    return
-                written, acked, status = bridge.send(
-                    "KF_PARAM(f=%d,p=%d,v=%g)" % (f, p, v), payload)
-                self._reply_cmd("kf_param", written, acked, status,
-                                {"filter": f, "param": p, "value": v},
-                                "ESP32 拒绝 KF 参数（旧固件不支持 0x15？）")
-                return
-
             if self.path.startswith("/align_station"):
                 # 0x16 STATION_ALIGN：站点精定位闭环（到站后按环心像素微调底盘，验收 1cm）。
-                # 非阻塞：op=0 只把固件状态机拉起来；结果看 0x3B（snapshot["station_align"]）。
-                # 参数立即生效、不持久化（复位回固件 config/align.h 默认值），便于现场整定。
+                # op=0 启动后固件阻塞执行，结果看 0x3B（snapshot["station_align"]）。
+                # 参数立即生效、不持久化（复位回固件 chassis/Chassis_Config.h 默认值）。
                 try:
                     op = int(body.get("op", 0))
                     if op == 1:
@@ -879,34 +791,6 @@ def make_server(bridge, panel, flash=None):
                 self._reply_cmd("turn", written, acked, status,
                                 {"heading_deg": heading_deg},
                                 "ESP32 拒绝转向（未标定？）")
-                return
-
-            if self.path.startswith("/path_abort"):
-                # 中止当前点位序列（0x0F）：停车并清运行态；不等到位事件。
-                written, acked, status = bridge.path_abort()
-                self._json({"ok": bool(written and acked and status == 1),
-                            "written": written, "acked": acked, "status": status})
-                return
-
-            if self.path.startswith("/path"):
-                # 下发一条点位序列（0x0C/0x0D/0x0E）：场地系 mm + STOP/VIA + 限速。
-                # 执行序列由 ESP32 生成；本接口只等 COMMIT 的 ACK，到位看 /status.arrived。
-                try:
-                    wps = body["waypoints"]
-                    if not isinstance(wps, list) or not (1 <= len(wps) <= 16):
-                        raise ValueError("waypoints 需 1..16 个")
-                    norm = []
-                    for w in wps:
-                        norm.append({"x": int(w["x"]), "y": int(w["y"]),
-                                     "stop": bool(w.get("stop", False)),
-                                     "speed": int(w.get("speed", 0))})
-                except Exception:
-                    self._json({"error": 'bad body: {"waypoints":[{"x","y","stop","speed"}]}'}, 400)
-                    return
-                written, acked, status = bridge.send_path(norm)
-                self._reply_cmd("path", written, acked, status,
-                                {"n": len(norm)},
-                                "ESP32 拒绝路径（未标定/收点不全/忙）")
                 return
 
             if self.path.startswith("/imu_calib"):
