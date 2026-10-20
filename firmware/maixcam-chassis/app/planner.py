@@ -33,9 +33,10 @@ sequence.run_sequence()，不走 HTTP；前端只显示 + 播预演 + 触发。
    文档正文个别处写 500（web 面板文案 :325 与注释 :1402 未同步）。以**代码现值 1000** 为准。
    依据：Lead 复核表"ROUTE_SPEED 代码与文档不一致：属实，web:833 = 1000"。
 2) PLAN_EXPIRE_S 本模块取 B §8 / A §5.2 的 **1.0s**；app/params.py 现值 3.0（另一份桥侧
-   常量）。二者需由 Lead 统一，否则"雷达过期"门限在桥内不一致。此处**不 import params**
-   （保持 planner 纯标准库、可离线单测），以设计文档为准。
-3) 本模块不 import bridge/protocol/params，也不发起任何串口/网络动作（零动作保证）。
+   常量）。二者需由 Lead 统一，否则"雷达过期"门限在桥内不一致。以设计文档为准。
+3) 本模块只额外 import 同包 app/params.py 的 **CORNER_R_MM**（桥与固件共享的物理常量，
+   纯数值、无硬件依赖；见 §4.4b 圆弧走廊复核），其余常量仍在本文件，保证 planner
+   纯标准库、可离线导入；不 import bridge/protocol，也不发起任何串口/网络动作（零动作）。
 
 坐标/单位：场地系 x 右为正、y 下为正，原点=场地左上角；长度为 mm；航向为度
 （0 右/东、90 下/南、180 左/西、270 上/北），目标航向一律四态。
@@ -45,6 +46,8 @@ import hashlib
 import math
 import time
 from collections import deque
+
+from . import params       # 只取 CORNER_R_MM（桥/固件共享物理常量，见文件头差异 2/3）
 
 # ══════════════════ §8 参数总表（初值；集中此处，勿散落逻辑里）══════════════════
 # ── 几何 ──
@@ -87,7 +90,13 @@ STOP_ON_CORRIDOR_HIT = True     # T5 走廊被侵入 → 0x02 STOP（挂起·未
 # ── 开关 ──
 PLANNER_REORDER_EN = False      # L2 任务顺序重排（默认关，比赛强制物料顺序）
 PLANNER_DYNAMIC_EN = False      # 动态障碍假设（挂起·未实现，见上 K8）
-GRAPH_VERSION = 2               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
+GRAPH_VERSION = 3               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
+                                # 3 = 加入 0x0C 圆弧切角走廊复核（§4.4b），与 v2 相比判据更严
+
+# ── 连续路径拐角（0x0C PATH_LEG；与固件 PATH_CORNER_R_MM 同一数值）──
+# 固件用它把腿内折线拐角编译成相切圆弧；本文件用它做圆弧切角的走廊复核。
+# 唯一事实源 = app/params.py 的 CORNER_R_MM（与固件宏同批维护，不得各写一份）。
+CORNER_R_MM = float(params.CORNER_R_MM)
 
 # ── plan_id ──
 PLAN_ID_QUANT_MM = 25           # 位姿/障碍量化粒度（防每 200ms 抖动换 ID）
@@ -102,9 +111,11 @@ REASON_DOCK_BLOCKED = "DOCK_BLOCKED"
 REASON_TASK_NODE_BLOCKED = "TASK_NODE_BLOCKED"
 REASON_NO_PATH = "NO_PATH"
 REASON_CORRIDOR_BLOCKED = "CORRIDOR_BLOCKED"
+REASON_ARC_CORRIDOR_BLOCKED = "ARC_CORRIDOR_BLOCKED"   # 圆弧切角撞静态块/障碍（0x0C）
 REASON_SENSOR_DEGRADED = "SENSOR_DEGRADED"
 REASONS = (REASON_DOCK_BLOCKED, REASON_TASK_NODE_BLOCKED, REASON_NO_PATH,
-           REASON_CORRIDOR_BLOCKED, REASON_SENSOR_DEGRADED)
+           REASON_CORRIDOR_BLOCKED, REASON_ARC_CORRIDOR_BLOCKED,
+           REASON_SENSOR_DEGRADED)
 
 # ══════════════════ 场地静态几何（§3.2；与 web/index.html:778-780 逐值一致）═════════
 _RAW_ZONE = {"x": 1200 - 150, "y": 0, "w": 300, "h": 150}                 # 原料区转盘外接
@@ -541,6 +552,130 @@ def check_corridor(steps, obstacles, r=None, start=None):
     return validate_steps(steps, obstacles, r=r, start=start)
 
 
+# ══════════════════ §4.4b 圆弧走廊复核（0x0C 连续路径）══════════════
+# 固件按 PATH_CORNER_R_MM 把腿内折线拐角编译成相切圆弧（腿内不停车、航向=路径切线），
+# 所以车真正走出的几何不是 sharp 折线，而是"直线 + 圆弧"。这里用**同一个 R**
+# （planner.CORNER_R_MM ← app/params.py ← 固件宏同值）把每条腿的折线采样成圆弧折线，
+# 再做与 validate_steps 同源的 CSO 相交复核；违例 ⇒ 该计划不可行。
+# 本段只算"会不会撞"，不改变 steps/legs 的格式与内容（下发几何仍由固件生成）。
+ARC_CORNER_SAMPLES = 6      # 每段圆弧的采样点数（不含两端切点；规格 5~8 点/弧）
+ARC_COLLINEAR_EPS = 1e-3    # 共线判定（rad）：偏转角小于它按直线处理
+
+
+def _seg_unit(a, b):
+    """线段 a→b 的单位方向向量与长度（调用方保证 a≠b）。"""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    return (dx / length, dy / length), length
+
+
+def arc_polyline(points, r=None, samples=ARC_CORNER_SAMPLES):
+    """折线 → "直线 + 拐角相切圆弧"采样折线（纯几何，不改调用方输入）。
+
+    对每个内部顶点：偏转角 θ、半径 r 的相切圆弧，切点距顶点 t = r·tan(θ/2)；
+    圆弧从入射切点扫到出射切点，采样 samples 个内点。采样点集即固件腿内实际
+    走过的几何近似——复核 CSO 时用线段连接这些点。
+    - 共线顶点不产生圆弧（前后切点/端点由直线隐式相连）；
+    - 相邻直段短于切点距 t（放不下该圆弧）或 180° 折返（无相切解）时退化为尖角：
+      这类退化几何由 validate_steps（sharp 折线）覆盖，这里不重复判。
+    """
+    r = CORNER_R_MM if r is None else float(r)
+    samples = max(1, int(samples))
+    pts = [(float(p[0]), float(p[1])) for p in (points or ())]
+    clean = []
+    for p in pts:                                   # 去掉连续重复点（零长段无方向）
+        if not clean or math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-6:
+            clean.append(p)
+    if len(clean) < 3:
+        return clean
+    out = [clean[0]]
+    for k in range(1, len(clean) - 1):
+        a, b, c = clean[k - 1], clean[k], clean[k + 1]
+        u1, l1 = _seg_unit(a, b)
+        u2, l2 = _seg_unit(b, c)
+        cross = u1[0] * u2[1] - u1[1] * u2[0]
+        dot = u1[0] * u2[0] + u1[1] * u2[1]
+        theta = math.atan2(abs(cross), dot)         # 偏转角 0..π
+        if theta < ARC_COLLINEAR_EPS:
+            continue                                # 共线：不产生顶点
+        t = r * math.tan(theta / 2.0)
+        if theta > math.pi - ARC_COLLINEAR_EPS or t > 0.5 * min(l1, l2):
+            out.append(b)                           # 放不下圆弧：按尖角（直线复核覆盖）
+            continue
+        t1 = (b[0] - u1[0] * t, b[1] - u1[1] * t)   # 入射切点
+        t2 = (b[0] + u2[0] * t, b[1] + u2[1] * t)   # 出射切点
+        sgn = 1.0 if cross > 0 else -1.0
+        nx, ny = -u1[1] * sgn, u1[0] * sgn          # 指向转弯内侧的法向
+        cx, cy = t1[0] + nx * r, t1[1] + ny * r     # 圆心
+        a1 = math.atan2(t1[1] - cy, t1[0] - cx)
+        a2 = math.atan2(t2[1] - cy, t2[0] - cx)
+        sweep = math.atan2(math.sin(a2 - a1), math.cos(a2 - a1))   # 带符号扫角
+        out.append(t1)
+        for s in range(1, samples + 1):
+            ang = a1 + sweep * s / float(samples + 1)
+            out.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        out.append(t2)
+    out.append(clean[-1])
+    return out
+
+
+def _arc_csos(obstacles, r=None):
+    """圆弧复核的 CSO 列表：[(cso, kind, index), ...]。
+
+    静态场地块按矩形精确外扩车体外接矩形（cso_of_rect, r=0）——与 static_blocked
+    同口径；雷达障碍点按点 + 车体外接矩形 + R_OBST 余量（cso_of_point, r）——
+    与 validate_steps 同口径。两类都检查，reason 才说得清"撞静态块/障碍"。
+    """
+    r = R_OBST if r is None else r
+    csos = [(cso_of_rect(b, 0), "static", i) for i, b in enumerate(STATIC_BLOCKS)]
+    csos += [(cso_of_point(_ox(o), _oy(o), r), "obstacle", i)
+             for i, o in enumerate(obstacles or ())]
+    return csos
+
+
+def validate_arcs(legs, obstacles, r=None, start=None):
+    """圆弧走廊复核：每条腿折线按 CORNER_R_MM 内切后做 CSO 相交测试。
+
+    判据与 validate_steps 同源（cso_hits_segment，5mm 离散采样，open_far=False），
+    区别只在被检查的几何是固件真正会走的"直线+圆弧"而非 sharp 折线。
+    腿边界是站点（停车 + 下条腿原地转向起步），所以逐腿独立：第一条腿起点 = start
+    （启停区中心 / 车当前位姿），后续腿起点 = 上一条腿的末点位，腿间不连圆弧。
+
+    返回违例列表（空 = 通过）：
+      [{"leg": 1, "label": "二维码", "from": [x,y], "to": [x,y],
+        "static_blocks": [idx...], "obstacles": [idx...]}]
+    """
+    r = R_OBST if r is None else r      # r = 障碍 CSO 余量（与 validate_steps 同义）
+    csos = _arc_csos(obstacles, r)
+    bad = []
+    prev = (float(start[0]), float(start[1])) if start is not None else None
+    for idx, leg in enumerate(legs or (), 1):
+        pts = [tuple(float(v) for v in s["move"])
+               for s in leg.get("steps", ())
+               if isinstance(s, dict) and "move" in s]
+        if prev is not None:
+            pts = [prev] + pts
+        if len(pts) < 2:
+            if pts:
+                prev = pts[-1]
+            continue
+        ap = arc_polyline(pts, CORNER_R_MM)     # 拐角半径 = 固件 PATH_CORNER_R_MM
+        for k in range(len(ap) - 1):
+            ax, ay = ap[k]
+            bx, by = ap[k + 1]
+            static_hit, obst_hit = [], []
+            for cso, kind, i in csos:
+                if cso_hits_segment(cso, ax, ay, bx, by, open_far=False):
+                    (static_hit if kind == "static" else obst_hit).append(i)
+            if static_hit or obst_hit:
+                bad.append({"leg": idx, "label": leg.get("label"),
+                            "from": [int(round(ax)), int(round(ay))],
+                            "to": [int(round(bx)), int(round(by))],
+                            "static_blocks": static_hit, "obstacles": obst_hit})
+        prev = pts[-1]
+    return bad
+
+
 # ══════════════════ 计划集（K6：本次运行内只增不减）══════════════
 # K6 原话是"本次运行内"只增不减 —— 2026-10-06 实机 R7 暴露：**"本次运行"的边界原先没有被
 # 定义**，于是 set_obstacle_set() 随着时间无限累积，跨标定/跨半小时噪声攒出 11 条假障碍，
@@ -848,6 +983,7 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
     feasible, reason = False, None
     route = None
     corridor_bad = []
+    arc_bad = []
     degraded = bool(sens["degraded"]) or (stat is None) or bool(ignored)
 
     # ── §4.3 可行性判据（多层，缺一不可）+ §4.5 无解三级降级 ──
@@ -880,7 +1016,14 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
                 reason = REASON_CORRIDOR_BLOCKED
                 steps, legs = [], []                        # 不允许下发"会撞"的折线
             else:
-                feasible, reason = True, None
+                # (5) 圆弧切角复核（§4.4b，0x0C 连续路径）：固件腿内拐角走
+                #     R=CORNER_R_MM 的内切圆弧，sharp 折线通过 ≠ 圆弧切角通过。
+                arc_bad = validate_arcs(legs, used, R_OBST, start=corridor_start)
+                if arc_bad:
+                    reason = REASON_ARC_CORRIDOR_BLOCKED
+                    steps, legs = [], []
+                else:
+                    feasible, reason = True, None
 
     # L1.5：truncated=true 时障碍可能不完整 ⇒ 只允许保守结论（不允许"某条走廊安全"）
     if sens["truncated"]:
@@ -907,6 +1050,7 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
         "obstacles_ignored": ignored,
         # ── 以下为便于 /plan 回显与排障的附加字段（非 A §4.4.1 必需）──
         "r_obst": R_OBST,
+        "corner_r_mm": CORNER_R_MM,     # 0x0C 腿内拐角圆弧半径（与固件宏同值）
         "blocked_nodes": sorted(blocked),
         "cut_edges": sorted(cut),
         "dock_edge_cut": bool(dock_cut),
@@ -916,6 +1060,8 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
     }
     if corridor_bad:
         inputs["corridor_violations"] = corridor_bad
+    if arc_bad:
+        inputs["arc_corridor_violations"] = arc_bad
 
     plan_id = make_plan_id(zone_i, completed_legs,
                            car_n or {"x": 0, "y": 0, "heading_deg": 0},

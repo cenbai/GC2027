@@ -60,12 +60,21 @@ SEQ_RESET_WAIT_S = 0.4          # 重置后等状态帧刷新再回读校验
 SEQ_RESET_TOL_DEG = 1.0         # 重置后航向回读容差（超过即中止，不带坏基准跑）
 
 # ── 避障规划（决策在桥内 planner.py，不在前端、不在 ESP32）──────────
-# 门限常量只有一份事实源：app/planner.py（它不 import 本文件，保证可离线单测）。
-# 这里只放桥编排层自己的参数；需要 planner 的常量用 planner.<NAME> 引用，
-# 不要在这里重复定义（两套门限会让"雷达过期"判定在桥内自相矛盾）。
+# 门限常量只有一份事实源：app/planner.py（它不 import 本文件除 CORNER_R_MM 外的常量，
+# 保证可离线单测）。这里只放桥编排层自己的参数；需要 planner 的常量用 planner.<NAME>
+# 引用，不要在这里重复定义（两套门限会让"雷达过期"判定在桥内自相矛盾）。
+# 例外：CORNER_R_MM 是**桥与固件共享的物理常量**，权威定义在本文件（planner 反向引用）。
 PLAN_TICK_MS = 200              # 规划节流（与雷达批次同频）
 PLAN_BATCH_MAX_GAP_S = 1.0      # 完整批次最大间隔：超时则 complete 视为失效
 PLAN_FRESH_GUARD = True         # 真实运行前校验障碍时效（关掉仅供排障）
+
+# ── 连续路径拐角圆弧（0x0C PATH_LEG 的腿内拐角）───────────────────────
+# 与 firmware/esp32-chassis/src/chassis/Chassis_Config.h 的 PATH_CORNER_R_MM
+# **同一数值 80.0f mm**（两侧同值，不得各写一份）：
+#   固件用它把腿内折线拐角编译成"直线+相切圆弧"的时间参数化计划；
+#   桥 planner 用它把同一条折线采样成圆弧折线，再做 CSO 走廊复核（撞了判 infeasible）。
+# 改这里必须同批改固件宏（CHASSIS_PATH 的几何是两侧共识，不是各自参数）。
+CORNER_R_MM = 80.0
 
 # ── 标定契约（与 firmware/esp32-chassis/src/chassis/Map.cpp 对齐，勿当普通参数改）──
 # "重置标定"= 把小车当前朝向定义为指定场地朝向，是软件操作：

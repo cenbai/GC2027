@@ -14,9 +14,14 @@
   POST /locate_start {ring_no}      → 0x20 MANIP_ACTION(6,ring_no) 的同路径生产入口，
                                       只额外登记触发时刻（T_loc 归零点）；计时证据看
                                       GET /status 的 locate/locate_log（固件 [T] 行）
-  POST /run       {zone, steps[]}   → 标定序列：入口先重置【航向+odom】(带航向 0x06)，
-                                      再按序原样执行 steps 里的 turn/move，每条等到位；
-                                      任一步中止即返回未完成步骤。zone=1|2 必填（坐标见 params.ZONES），
+  POST /run       {zone, steps[]}   → 逐 step 标定序列：入口先重置【航向+odom】
+                                      (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
+                                      每条等到位；任一步中止即返回未完成步骤。
+                  {zone, legs[]}    → 连续路径（无 steps 时走这条）：planner 的 legs 原样传入，
+                                      逐腿发一帧 0x0C PATH_LEG（固件腿内不停车、拐角圆弧、
+                                      航向=路径切线），每条腿只等一次 ARRIVED；
+                                      腿末 trailing turn 由桥补 TURN_TO。
+                                      zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
@@ -28,8 +33,9 @@
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
-底盘执行面只有 POST /run（逐动作）与 /move /turn 单动作调试接口：路径执行器
-（0x0C-0x0F、/run_path、/path）与 KF（0x15/0x3C、/kf_param）已移除。
+底盘执行面只有 POST /run（逐 step 或连续路径 body.legs）与 /move /turn 单动作
+调试接口：旧路径执行器（0x0D-0x0F、/run_path、/path）与 KF（0x15/0x3C、/kf_param）
+已移除；0x0C 现为 PATH_LEG（连续路径的一条腿），只经 /run 的 body.legs 下发。
 """
 
 import json
@@ -291,28 +297,44 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/run"):
-                # 标定序列：入口重置 + 顺序执行（内核见 app/sequence.py）。
+                # 序列执行（内核见 app/sequence.py），两条通路：
+                #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
+                #     0x0C PATH_LEG（腿内不停车、拐角圆弧、航向=切线），每条腿只等一次
+                #     ARRIVED；腿末 trailing turn 由桥补 TURN_TO。
+                #   · 无 legs → 旧逐 step 通路（turn/move 原样逐条下发、每条等 ARRIVED），
+                #     兼容 script/*.py 与不带 legs 的裸 steps 调用。
                 # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
-                # 调用方请给足超时；中途可用 POST /stop 打断（序列会因等不到到位而中止）。
+                # 调用方请给足超时；中途可用 POST /stop 打断（序列会因上下文失效而中止）。
                 # reset=False（默认 True）：不重置、从当前已标定位姿续跑——逐段下发用
                 # （分段规划路径时每段单独下发，不能每段都把位姿拉回启停区中心）。
                 reset = bool(body.get("reset", True))
+                legs = body.get("legs")
+                continuous = isinstance(legs, (list, tuple)) and len(legs) > 0
                 try:
-                    steps = body["steps"]
                     zone = body["zone"] if reset else body.get("zone")
+                    if not continuous:
+                        steps = body["steps"]
                 except Exception:
                     self._json({"ok": False,
-                                "error": 'bad body: {"zone":1|2,"steps":[{"turn":90},'
-                                         '{"move":[tx,ty]}],"reset":true}'}, 400)
+                                "error": 'bad body: {"zone":1|2,"legs":[...],"reset":true}'
+                                         '（连续路径，legs=planner 输出的原样）或 '
+                                         '{"zone":1|2,"steps":[{"turn":90},{"move":[tx,ty]}],'
+                                         '"reset":true}（逐 step）'}, 400)
                     return
                 # plan_id（可选）：给了就用当前快照重算校验，不符则 409 且**不发任何命令**
                 # （防"拿旧计划发实车"）。不传时行为与以前完全一致（script/*.py 兼容红线）。
                 plan_id = body.get("plan_id")
                 try:
-                    result = sequence.run_sequence(
-                        bridge, zone, steps,
-                        heading_deg=body.get("heading_deg"), speed=body.get("speed"),
-                        reset=reset, plan_id=plan_id)
+                    if continuous:
+                        result = sequence.run_plan_continuous(
+                            bridge, zone, legs,
+                            heading_deg=body.get("heading_deg"), speed=body.get("speed"),
+                            reset=reset, plan_id=plan_id)
+                    else:
+                        result = sequence.run_sequence(
+                            bridge, zone, steps,
+                            heading_deg=body.get("heading_deg"), speed=body.get("speed"),
+                            reset=reset, plan_id=plan_id)
                 except sequence.SeqError as exc:
                     # 状态类失败 → 409（"当前状态不允许这次下发"）：plan_id 不符/不可行、
                     # 并发被拒、参数以外的前置条件不满足；纯格式错 → 400。

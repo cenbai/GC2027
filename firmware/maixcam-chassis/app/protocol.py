@@ -7,7 +7,7 @@
 上报帧（15 字节定长，payload = FE <cmd> + 11B）：
   0x05 状态帧  [x_i32][y_i32][yaw_i16 0.01°][flags]  flags bit0=moving bit1=calibrated
                                                       bit2=radar_pose_ok（舵机确定位，雷达外参成立）
-  0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移 1=转向
+  0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移/连续腿 1=转向 2=无法执行（几何退化/传感器无数据）
   0x0A BOOT    [reason][seq_i32]
   0x0B 陀螺标度[scale_i16 ×10000]  单值（改完/BOOT 时上报真值；固定 15B 帧，其余字节 0）
   0x2C 障碍物  [idx][x_i16][y_i16][w_cm][h_cm][n][dist_u16][flags]  每条一帧，
@@ -16,6 +16,13 @@
   0x2D 雷达统计[rx_i16][ry_i16][blind_u8 ×10mm][pts_u16][rej_u16][ncls][flags]
         每次更新一帧：雷达场地位置 + 自身回波扇区剔除距离上限 + 本圈点数/剔除数/簇数；
         保留数由 pts-rej 推导（固件里恒等）；flags bit0=已标定 bit1=本批结束
+命令帧（`0xAA [len] <payload>`，payload 首字节 0xFE）：
+  0x0C PATH_LEG 一条腿连续路径 [FE][0C][n_u8][speed_u16][(x_i16, y_i16)]×n
+                 n≤14（LINK_MAX_PAYLOAD=64 ⇒ len=5+4n≤61），点位场地系 mm、
+                 不含起点（起点=固件当前 Map 位姿）；固件腿内不停车、拐角按
+                 PATH_CORNER_R_MM 走相切圆弧、航向=路径切线；腿末停稳后回 0x09
+                 ARRIVED(reason=0)，被 0x02 STOP 中止则不发；无法执行（几何退化/IMU 停更）
+                 回 ARRIVED(reason=2)，桥按本腿失败如实中止。
 ACK（4 字节，独立于定长帧）：0xAA 0x02 0x01 [status]  status 1=执行 0=拒绝
 """
 
@@ -42,6 +49,7 @@ CMD_TURN = 0x04
 CMD_CALIBRATE = 0x06
 CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
+CMD_PATH_LEG = 0x0C      # 连续路径：一条腿的点位序列（场地系 mm；腿内不停车、腿末 ARRIVED(0)）
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
@@ -66,7 +74,7 @@ RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
 
-ARRIVED_REASON = {0: "平移到位", 1: "转向到位"}
+ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "无法执行（几何退化/传感器无数据）"}
 
 # 0x3B 站点精定位结果码（与固件 chassis/Chassis.cpp 的 Chassis_AlignRing 同批维护）
 # 只有两种结局：进带 / 未完成（无视觉、超时、被 STOP）。没有迭代/进度/配额判据。
@@ -113,6 +121,48 @@ def pack_move_to(tx, ty, speed):
 def pack_turn_to(heading_c):
     """0x08 TURN_TO：场地系绝对航向（0.01°，固件四点量化）。"""
     return struct.pack(">BBi", STREAM, CMD_TURN_TO, int(heading_c))
+
+
+# 0x0C 单帧点位数上限：固件 CHASSIS_PATH_MAX_WP=14、LINK_MAX_PAYLOAD=64（len=5+4n≤61）。
+# 超出不是"截断到 14"的场景：调用方必须报错（基础设施不支持，静默截断会偷偷改路径）。
+MAX_PATH_LEG_POINTS = 14
+
+
+def pack_path_leg(points, speed_mm_s):
+    """0x0C PATH_LEG：一条腿的点位序列（场地系 mm），固件连续执行、腿内不停车。
+
+    线格式（大端）：
+      `AA [len=5+4n] FE 0C [n_u8][speed_u16][(x_i16, y_i16)] × n`
+
+    - n = 1..MAX_PATH_LEG_POINTS；点位列**不含起点**：起点 = 固件当前 Map 位姿
+      （腿起点航向不对时固件先原地转向，见 Chassis_Path）。
+    - speed = 腿内速度上限 mm/s（u16；0 表示用固件 PATH_SPEED_DEFAULT_MM_S）。
+    - 完成事件：腿末停稳后固件回 0x09 ARRIVED(reason=0)；被 0x02 STOP 中止不发。
+    - 腿内几何（拐角相切圆弧半径 / 航向=切线）全在固件；桥侧一致性复核用
+      planner 的同一 CORNER_R_MM（见 app/params.py）。
+
+    ⚠ 这里只做**协议结构性**校验（点数/坐标 i16/speed u16）；几何可行性在 planner。
+    """
+    pts = list(points or ()) if isinstance(points, (list, tuple)) else None
+    if pts is None:
+        raise ValueError("points 需为 [(x_mm, y_mm), ...]")
+    n = len(pts)
+    if not 1 <= n <= MAX_PATH_LEG_POINTS:
+        raise ValueError("PATH_LEG 点位数需 1..%d，得到 %d（超出应报错，不得截断）"
+                         % (MAX_PATH_LEG_POINTS, n))
+    speed = int(speed_mm_s)
+    if not 0 <= speed <= 65535:
+        raise ValueError("PATH_LEG speed 超出 u16 可表示范围（0~65535 mm/s）")
+    payload = bytearray(struct.pack(">BBBH", STREAM, CMD_PATH_LEG, n, speed))
+    for p in pts:
+        try:
+            x, y = int(p[0]), int(p[1])
+        except Exception:
+            raise ValueError("PATH_LEG 点位需为 (x_mm, y_mm)，得到 %r" % (p,))
+        if not (-32768 <= x <= 32767 and -32768 <= y <= 32767):
+            raise ValueError("PATH_LEG 点位 %r 超出 i16 可表示范围（场地系 mm）" % (p,))
+        payload += struct.pack(">hh", x, y)
+    return bytes(payload)
 
 
 def pack_stop():

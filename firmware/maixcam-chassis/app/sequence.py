@@ -4,12 +4,20 @@
 为什么有它：绝对航向命令（TURN_TO/MOVE_TO）的正确性依赖"标定基准 = 车的物理位姿"；
 把"重置"收进接口本身（入口必做），调用方不需要记得做。
 
-流程（只做这些，不多做）：
-  1) 0x06 带航向 CALIBRATE(启停区中心, heading) —— 航向 + odom 一起重定义；
-  2) 回读 /status 校验航向 ≈ 期望（不通过立即中止，不带坏基准跑）；
-  3) 逐条执行 steps 里的 turn/move：原样下发，不量化/不改向/不插值/不加动作，
-     每条等 ESP32 的 ARRIVED 再发下一条；
-  4) 不按累计时长放弃；拒绝/STOP/BOOT/维护使序列中止，回传未完成步骤。
+两条执行通路（都从同一个入口重置开始）：
+  A) 逐 step —— run_sequence（无 legs 的旧通路，/run 与 script/*.py 兼容）：
+     1) 0x06 带航向 CALIBRATE(启停区中心, heading) —— 航向 + odom 一起重定义；
+     2) 回读 /status 校验航向 ≈ 期望（不通过立即中止，不带坏基准跑）；
+     3) 逐条执行 steps 里的 turn/move：原样下发，不量化/不改向/不插值/不加动作，
+        每条等 ESP32 的 ARRIVED 再发下一条；
+  B) 连续路径 —— run_plan_continuous（POST /run 带 body.legs）：
+     1) 同一入口重置/航向校验；
+     2) 逐腿（planner legs）发一帧 0x0C PATH_LEG：固件腿内不停车、拐角走相切圆弧、
+        航向=路径切线；桥每条腿只等**一次** ARRIVED；
+     3) 腿末 trailing turn（最后一个 move 之后的 turn 步骤）补发 TURN_TO；
+        腿内其它 turn 已被固件路径切线吸收，不再逐条下发。
+  两条通路都不按累计时长放弃；拒绝/STOP/BOOT/断链/真实故障使序列中止，
+  回传未完成步骤（A）或未完成腿（B）。
 
 边界（调用方负责，软件无法自查）：车的物理摆放。
 重置的语义是"把车当前朝向定义为 heading"——摆错了就是定义错了。
@@ -284,4 +292,209 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
         if res["failed_step"] is None:
             res["failed_step"] = len(res["steps"]) + 1
         res["remaining_steps"] = steps[max(0, res["failed_step"]-1):]
+        return res
+
+
+# ══════════════════ 连续路径通路（0x0C PATH_LEG；POST /run body.legs）══════════════
+def _leg_waypoints(leg, start_xy, default_speed):
+    """一条腿的 steps → 点位序列 [(x, y, speed), ...]（turn 步骤不产生位移）。
+
+    口径沿用历史实现（git e2714d9 的 _leg_waypoints）：只取 move；连续重复点丢弃；
+    与"腿起点（= 车当前位姿）"重合的首点丢弃——固件从当前 Map 位姿起步，
+    零长首段没有意义。speed 缺省 = default_speed。
+    """
+    pts = []
+    for st in leg.get("steps", ()):
+        if not isinstance(st, dict) or "move" not in st:
+            continue
+        mv = st["move"]
+        try:
+            x, y = int(mv[0]), int(mv[1])
+        except Exception:
+            raise SeqError("腿 %r 的 move 需为 [tx, ty]，得到 %r" % (leg.get("label"), mv))
+        spd = int(st.get("speed", default_speed))
+        if pts and (x, y) == (pts[-1][0], pts[-1][1]):
+            continue
+        pts.append((x, y, spd))
+    while pts and _mdist(start_xy[0], start_xy[1], pts[0][0], pts[0][1]) < 1.0:
+        pts.pop(0)
+    return pts
+
+
+def _leg_trailing_turns(leg):
+    """腿内最后一个 move 之后的 turn（站点收尾转向），按序返回（历史同口径）。"""
+    turns = []
+    seen_move = False
+    for st in leg.get("steps", ()):
+        if not isinstance(st, dict):
+            continue
+        if "move" in st:
+            seen_move = True
+            turns = []
+        elif "turn" in st and seen_move:
+            turns.append(float(st["turn"]))
+    return turns
+
+
+def _validate_plan_legs(legs):
+    """连续路径的结构校验（**拿锁/发任何命令之前**）：形状 + 单腿点位上限 + i16 坐标。
+
+    点位数超过 0x0C 单帧上限（protocol.MAX_PATH_LEG_POINTS）属"基础设施不支持"：
+    直接报错，**不得静默截断**——截断会偷偷改变车的实际路径（拐角/站点都变）。
+    """
+    for idx, leg in enumerate(legs, 1):
+        if not isinstance(leg, dict):
+            raise SeqError("第 %d 腿不是对象：%r" % (idx, leg))
+        steps = leg.get("steps")
+        if not isinstance(steps, (list, tuple)) or not steps:
+            raise SeqError("第 %d 腿缺少 steps（应传 planner 计划里的 legs 原样）" % idx)
+        n = 0
+        prev = None
+        for st in steps:
+            if not isinstance(st, dict) or ("move" not in st and "turn" not in st):
+                raise SeqError("第 %d 腿有非法 step：%r" % (idx, st))
+            if "move" not in st:
+                continue
+            mv = st["move"]
+            try:
+                x, y = int(mv[0]), int(mv[1])
+            except Exception:
+                raise SeqError("第 %d 腿 move 需为 [tx, ty]，得到 %r" % (idx, mv))
+            if not (-32768 <= x <= 32767 and -32768 <= y <= 32767):
+                raise SeqError("第 %d 腿点位 (%d,%d) 超出 i16（场地系 mm）" % (idx, x, y))
+            if (x, y) != prev:
+                n += 1
+                prev = (x, y)
+        if n > protocol.MAX_PATH_LEG_POINTS:
+            raise SeqError("第 %d 腿有 %d 个点位，超过 0x0C 单帧上限 %d"
+                           "（基础设施不支持，未下发任何命令；不得静默截断）"
+                           % (idx, n, protocol.MAX_PATH_LEG_POINTS))
+
+
+def run_plan_continuous(bridge, zone, legs, heading_deg=None, speed=None,
+                        reset=True, plan_id=None):
+    """执行"（可选）入口重置 + planner legs 逐腿连续下发"。返回结果 dict。
+
+    与 run_sequence 的差别：不逐 step 下发 turn/move；每条腿只发一帧 0x0C PATH_LEG
+    （固件腿内不停车、拐角圆弧、航向=切线），桥每条腿只等**一次** ARRIVED。
+    腿末 trailing turn（最后一个 move 之后的 turn 步骤）按"当前 /status 航向 +
+    相对角和"求绝对目标补一条 TURN_TO；腿内其它 turn 已由固件路径切线吸收。
+
+    legs = planner.current_plan()/static_plan() 返回的 plan["legs"] 原样。
+    reset/heading 语义与 run_sequence 完全一致（共用 _prepare_context）。
+    返回 dict：ok/mode="continuous"/zone/reset/legs/legs_done/legs_total/
+    elapsed_s/failed_leg/error/plan_id，失败时 remaining_legs = 未完成腿。
+    参数/前置错误抛 SeqError（HTTP 4xx，**未发任何命令**）。
+    """
+    if not isinstance(legs, (list, tuple)) or not legs:
+        raise SeqError("legs 必须是非空数组（planner 计划里的 legs 原样）")
+    _validate_plan_legs(legs)       # 参数错在拿锁/下发前抛出
+    if not SEQ_LOCK.acquire(blocking=False):
+        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+    try:
+        return _run_plan_continuous_locked(bridge, zone, legs, heading_deg,
+                                           speed, reset, plan_id)
+    finally:
+        SEQ_LOCK.release()
+
+
+def _run_plan_continuous_locked(bridge, zone, legs, heading_deg, speed, reset, plan_id):
+    # plan_id 守卫：**必须在重置/任何下发之前**（与逐 step 通路同语义）
+    _preflight_guard(bridge, plan_id)
+
+    if reset:
+        zone = _validate_zone(zone)     # 先校验再动：参数错在发命令前抛出
+    default_speed = (params.DEFAULT_SPEED_MM_S if speed is None else int(speed))
+
+    res = {"ok": False, "mode": "continuous", "zone": zone, "reset": None,
+           "legs": [], "legs_done": 0, "legs_total": len(legs),
+           "elapsed_s": 0.0, "failed_leg": None, "error": None,
+           "plan_id": plan_id, "remaining_legs": None}
+    t_all = time.time()
+    context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
+
+    try:
+        # ── 1) 入口重置/检查（与 run_sequence 共用 _prepare_context）──
+        info, prep_err = _prepare_context(bridge, zone, heading_deg, reset, context)
+        res["reset"] = info
+        if prep_err:
+            res["error"] = prep_err
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
+
+        # ── 2) 逐腿：一帧 0x0C + 一次 ARRIVED；腿末 trailing turn 补 TURN_TO ──
+        for idx, leg in enumerate(legs):
+            snap = bridge.snapshot()
+            pts = _leg_waypoints(leg, (snap["x"], snap["y"]), default_speed)
+            if not pts:
+                res["legs"].append({"i": idx + 1, "label": leg.get("label"),
+                                    "skipped": True,
+                                    "reason": "该腿没有 move（已在目标点？）"})
+                res["legs_done"] = idx + 1
+                continue
+            # 腿内限速 = 该腿所有 move step 的 speed 最小值（缺省 = default_speed）
+            spd = min(p[2] for p in pts)
+            waypoints = [(p[0], p[1]) for p in pts]
+            t0 = time.time()
+            since = time.time()
+            try:
+                payload = protocol.pack_path_leg(waypoints, spd)
+            except ValueError as exc:
+                raise SeqError("第 %d 腿 0x0C 组帧失败：%s" % (idx + 1, exc))
+            # _send 返回 None = ACK 超时（受理状态未知，不是失败）：仍按 ARRIVED 判定到位
+            accepted = _send(
+                bridge, "PATH_LEG(%d,%dpt@%d)" % (idx + 1, len(waypoints), spd),
+                payload, context=context) is not None
+            arr = _wait_arrival(bridge, since, context)
+            snap = bridge.snapshot()
+            rec = {"i": idx + 1, "label": leg.get("label"),
+                   "points": len(waypoints), "speed": spd,
+                   "last": [waypoints[-1][0], waypoints[-1][1]],
+                   "x": snap["x"], "y": snap["y"],
+                   "heading_deg": snap["heading_deg"],
+                   "err_mm": round(_mdist(snap["x"], snap["y"],
+                                          waypoints[-1][0], waypoints[-1][1]), 1),
+                   "dt_s": round(time.time() - t0, 2),
+                   "reason": arr.get("reason")}
+            if not accepted:
+                rec["ack_lost"] = True     # 受理回执丢失（链路抖动），已按实际到位判定
+            fault = None
+            if arr.get("reason") == 2:
+                fault = "第 %d 腿无法执行（reason=2：几何退化/传感器无数据）" % (idx + 1)
+            # 腿末 trailing turn：legs 里最后一个 move 之后的 turn 步骤取和，
+            # 绝对目标 = 当前 /status 航向 + 相对角和（腿内 turn 已被路径切线吸收）。
+            turns = _leg_trailing_turns(leg)
+            if turns and fault is None:
+                rel_sum = float(sum(turns))
+                # 绝对目标归一到 [0, 360)（固件场地系航向口径：0=东 90=南 180=西 270=北；
+                # -180 与 180 物理同向，但保持正数便于现场核对与日志比对）
+                tgt = (float(snap["heading_deg"]) + rel_sum) % 360.0
+                t1 = time.time()
+                since2 = time.time()
+                _send(bridge, "TURN_TO(%.2f°)" % tgt,
+                      protocol.pack_turn_to(int(round(tgt * 100.0))), context=context)
+                arr2 = _wait_arrival(bridge, since2, context)
+                rec["turns"] = [{"target": round(tgt, 2), "rel_sum": round(rel_sum, 2),
+                                 "reason": arr2.get("reason"),
+                                 "dt_s": round(time.time() - t1, 2)}]
+                if arr2.get("reason") == 2:
+                    fault = "第 %d 腿收尾转向无法执行（reason=2：几何退化/传感器无数据）" % (idx + 1)
+            res["legs"].append(rec)
+            res["legs_done"] = idx + 1
+            if fault:
+                res["failed_leg"] = idx + 1
+                res["error"] = fault
+                res["elapsed_s"] = round(time.time() - t_all, 2)
+                res["remaining_legs"] = list(legs[idx:])
+                return res
+
+        res["ok"] = True
+        res["elapsed_s"] = round(time.time() - t_all, 2)
+        return res
+    except SeqError as exc:
+        res["error"] = str(exc)
+        res["elapsed_s"] = round(time.time() - t_all, 2)
+        if res["failed_leg"] is None:
+            res["failed_leg"] = res["legs_done"] + 1
+        res["remaining_legs"] = list(legs[max(0, res["failed_leg"] - 1):])
         return res
