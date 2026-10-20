@@ -74,17 +74,12 @@ RPT_KF_STATE = 0x3C       # 卡尔曼滤波器状态（1Hz）：[fid][flags][upd
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "看门狗超时"}
 
-# 0x3B 站点精定位闭环结果码（与固件 nav/station_align.h 的 SA_CODE_* 同批维护）
+# 0x3B 站点精定位结果码（与固件 nav/station_align.cpp 同批维护）
+# 只保留三种真实结局：做完了 / 看不见 / 改不动。没有"迭代上限""累计量超限"这类自造配额。
 STATION_ALIGN_CODE = {
     0: "已进精度带（剩余修正 ≤ tol）",
-    1: "无进展（执行器/量测不响应）",
-    2: "无视觉（上行无帧/帧数不足）",
-    3: "nav 未到目标/提交失败",
-    4: "中止",
-    5: "J 奇异/退化",
-    6: "入站误差或累计修正超上限（不在这站/环认错）",
-    7: "滤波器数值不健康",
-    8: "迭代上限",
+    1: "无视觉（上行无帧 / 帧数不足 / J 退化）",
+    2: "未收敛（改不动了，残余已在帧里）",
 }
 
 
@@ -374,8 +369,7 @@ def pack_station_align(op, param_id=None, value=None):
       op=0/2：FE 16 op ⇒ len=3
       op=1  ：FE 16 01 param f32(4B) ⇒ len=8（参数只存 RAM，复位回固件默认）
     参数 id / 结果码语义见固件 nav/station_align.h 与 config/align.h：
-      0..3=J0..J3（车体系 px/mm） 4=tol_mm 5=speed_mm_s 6=max_corr_mm
-      7=min_updates 8=max_iter 9=恢复默认
+      0..3 = J0..J3（车体系 px/mm）、4 = tol_mm、5 = speed_mm_s（只有这六个）
     """
     op = int(op)
     if op not in (0, 1, 2):

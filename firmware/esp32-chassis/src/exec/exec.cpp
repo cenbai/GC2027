@@ -10,7 +10,7 @@
 #include "exec.h"
 
 #include "nav/nav.h"          // nav_is_busy
-#include "nav/station_align.h" // station_align_busy（站点精定位闭环互斥）
+#include "nav/station_align.h" // station_align_busy（精定位运行期与外部运动互斥）
 #include "manip/arm/arm.h"    // 臂域唯一门面
 #include "mecanum.h"          // mecanum_stop
 #include "map.h"              // map_nav_disarm

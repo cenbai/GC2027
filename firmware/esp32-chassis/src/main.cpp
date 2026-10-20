@@ -20,7 +20,7 @@
 #include "manip/mast.h"          // 雷达收放（独立子系统，不属 arm）
 #include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
 #include "nav/nav_path.h"        // 路径执行器：桥发点位序列，ESP 编译执行序列
-#include "nav/station_align.h"     // 站点精定位闭环：视觉环心→底盘位移（0x16 / 结果 0x3B）
+#include "nav/station_align.h"     // 站点精定位：视觉环心 → 底盘微调（0x16 / 结果 0x3B）
 #include "est/kf_registry.h"     // 卡尔曼滤波器注册表：0x15 调参 + 1Hz [KF] 日志
 
 // ── 通信与周期参数 ─────────────────────────────────────────
@@ -764,7 +764,7 @@ void loop() {
     arm_cam_tick();  // 臂端相机链路：收帧/CRC/消息分派 + 1Hz 统计（内部含 arm_link_tick）
     arm_tick();      // 机械臂子系统：器件反馈、控制闭环、定位与取放任务
     kf_tick();       // 卡尔曼滤波器：1Hz predict + [KF] 日志（量测由各数据源喂入）
-    station_align_tick();  // 站点精定位闭环（0x16）：视觉环心→KF→底盘修正（1~2 步收敛）
+    station_align_tick();  // 站点精定位（0x16）：视觉环心 → 解 J → 微调底盘 → 进带即收手
     x3_lidar_tick(); // 雷达统计快照（解析在 core0 独立任务，这里只汇总）
 
     // 臂端相机链路健康行（bring-up 期每 5s 一条）：相机侧会看到 ESP32 ROM 上电
