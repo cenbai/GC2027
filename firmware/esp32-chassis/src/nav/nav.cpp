@@ -1,4 +1,5 @@
 #include "nav.h"
+#include "nav_path.h"
 
 #include "map.h"
 #include "mecanum.h"
@@ -52,6 +53,7 @@ static float norm180_deg(float a) {
 // 零位移（已在目标点）返回 true 不动作——由调用方按需立即确认到位。
 // （"未标定拒绝"安全网在 map_move_to 包装层，本函数假设已标定。）
 bool nav_move_to(int32_t tx, int32_t ty, uint16_t speed_mm_s) {
+    if (nav_path_running()) return false;      // 路径执行期不混跑单目标命令
     if (nav_state != NAV_IDLE) {               // 忙：排队待当前命令完成后执行
         if(pending_cmd!=CMD_NONE)return false; // 满槽拒绝，不覆盖已受理命令
         pending_cmd = CMD_MOVE;
@@ -94,6 +96,7 @@ static int32_t quantize_heading_c(int32_t c) {
 // 速度闭环转向提交：锁存量化目标角，进入 NAV_TURN；由 nav_tick
 // 的航向环驱动（ω = KP×yaw误差），误差进死区后锚定基准并确认到位。
 bool nav_turn_to(int32_t target_c) {
+    if (nav_path_running()) return false;      // 路径执行期不混跑单目标命令
     if (nav_state != NAV_IDLE) {               // 忙：排队
         if(pending_cmd!=CMD_NONE)return false; // 满槽拒绝，不覆盖已受理命令
         pending_cmd = CMD_TURN;
@@ -133,9 +136,10 @@ void nav_set_arrived_cb(nav_arrived_cb_t cb) { arrived_cb = cb; }
 // 新增（additive，2026-09-29）：NAV 忙查询，供 exec 互锁
 // "nav 忙 → 拒绝一切 manip 动作"（docs/机械臂模块设计.md §6（互锁归 exec））。
 // NAV_SETTLING（到位静止确认中）也算忙：避免确认窗口内插入操纵动作。
-bool nav_is_busy(void) { return nav_state != NAV_IDLE; }
+bool nav_is_busy(void) { return nav_state != NAV_IDLE || nav_path_running(); }
 
 void nav_disarm(void) {
+    nav_path_abort();                 // 0x02 STOP：路径执行也一并中止
     nav_state = NAV_IDLE;
     pending_cmd = CMD_NONE;           // 停止时清空命令队列：残留命令不得自动执行
     nav_reason = 0;
@@ -213,6 +217,10 @@ void nav_tick(void) {
             by < (int32_t)NAV_FIELD_MIN_MM || by > (int32_t)NAV_FIELD_MAX_MM) {
             static uint32_t oob_last_ms = 0;
             mecanum_nav_speed(0, 0, 0.0f);
+            if (nav_path_running()) {
+                nav_path_abort();
+                nav_emit(2);
+            }
             if (nav_state != NAV_IDLE) {
                 nav_emit(2);
                 nav_state = NAV_IDLE;
@@ -226,6 +234,12 @@ void nav_tick(void) {
             }
             return;
         }
+    }
+
+    // 路径执行期：控制权交给路径执行器（内部按 NAV_CTRL_PERIOD_MS 节流）。
+    if (nav_path_running()) {
+        nav_path_tick(now);
+        return;
     }
 
     // 静止确认：位置/航向进死区 → 停车 → 稳定计时 → 【复核】→ 上报到位。

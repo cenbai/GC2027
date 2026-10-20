@@ -86,8 +86,9 @@ bool traj_build(traj_plan_t *p, const traj_wp_t *wps, uint8_t n,
 
 // 执行器取点：t 为计划内绝对时间（s）。done=true 表示整条计划执行完（v=0）。
 typedef struct {
-    float v_mm_s;        // 沿 heading_deg 方向的线速度
-    float heading_deg;   // 车头参考方向（场地系视觉角）
+    float v_mm_s;              // 沿 heading_deg 方向的线速度
+    float heading_deg;         // 车头参考方向（场地系视觉角）
+    float heading_rate_deg_s;  // 参考航向变化率（圆弧/原地转向非零；直线 0）
     bool  done;
 } traj_out_t;
 void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out);

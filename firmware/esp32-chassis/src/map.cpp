@@ -96,6 +96,8 @@ float map_heading_deg(const mecanum_odom_t *o) {
     return heading_origin_deg - o->yaw_rel_rad * 180.0f / (float)M_PI;
 }
 
+bool map_is_calibrated(void) { return calib_done; }
+
 void map_get(int32_t *mx, int32_t *my, int16_t *heading_c) {
     mecanum_odom_t o;
     mecanum_get_odom(&o);

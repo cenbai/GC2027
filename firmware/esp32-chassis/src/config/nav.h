@@ -204,4 +204,28 @@
 #define MAP_DEFAULT_CALIB_Y 150   // 启停区1 中心 y
 #endif
 
+// ── 路径执行器（nav_path：点位序列 → 时间参数化执行）────────────────
+// 桥只发点位；执行序列由 ESP 编译。参数保守起步，实机按打滑/电机能力再调。
+#ifndef NAV_PATH_V_MAX_MM_S
+#define NAV_PATH_V_MAX_MM_S 600
+#endif
+#ifndef NAV_PATH_ACC_MM_S2
+#define NAV_PATH_ACC_MM_S2 600
+#endif
+#ifndef NAV_PATH_DEC_MM_S2
+#define NAV_PATH_DEC_MM_S2 600
+#endif
+#ifndef NAV_PATH_A_LAT_MM_S2
+#define NAV_PATH_A_LAT_MM_S2 800
+#endif
+#ifndef NAV_PATH_W_MAX_DEG_S
+#define NAV_PATH_W_MAX_DEG_S 120.0f
+#endif
+#ifndef NAV_PATH_CORNER_R_MM
+#define NAV_PATH_CORNER_R_MM 100.0f
+#endif
+#ifndef NAV_PATH_TURN_THRESH_DEG
+#define NAV_PATH_TURN_THRESH_DEG 5.0f
+#endif
+
 #endif // CONFIG_NAV_H

@@ -293,6 +293,7 @@ void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out)
     if (out == NULL) return;
     out->v_mm_s = 0.0f;
     out->heading_deg = 0.0f;
+    out->heading_rate_deg_s = 0.0f;
     out->done = true;
     if (p == NULL || !p->built || p->n_ph == 0) return;
 
@@ -315,6 +316,7 @@ void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out)
         const float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
         out->v_mm_s = (ph->kind == TRAJ_PH_TURN) ? 0.0f : ph->v0_mm_s;
         out->heading_deg = ph->h0_deg + ph->d_head_deg * r;
+        out->heading_rate_deg_s = (dur > 0.0f) ? ph->d_head_deg / dur : 0.0f;
         return;
     }
 

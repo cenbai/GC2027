@@ -19,6 +19,7 @@
 #include "manip/arm/arm.h"      // 机械臂子系统唯一门面（scan/align/task/ctrl 全在其内）
 #include "manip/mast.h"          // 雷达收放（独立子系统，不属 arm）
 #include "exec/exec.h"           // 移动⇔操纵互锁 + 全机急停（设计 §三）
+#include "nav/nav_path.h"        // 路径执行器：桥发点位序列，ESP 编译执行序列
 
 // ── 通信与周期参数 ─────────────────────────────────────────
 #define UART_BAUD_RATE 115200
@@ -207,6 +208,35 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
             const int32_t target_c = link_read_i32(&d[2]);
             link_ack(map_turn_to(target_c) ? 1 : 0);
         } else link_ack(0);
+        break;
+
+    // ── 路径执行（桥只发点位；执行序列由 ESP 编译；见 nav/nav_path.h）──
+    case 0x0C: // PATH_BEGIN [ver][n][flags] —— 开始收点位（flags 保留）
+        if (len == 5) {
+            link_ack(nav_path_begin(d[2], d[3]) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    case 0x0D: // PATH_POINT [ver][idx][x_i16][y_i16][flags][speed_u16]
+        if (len == 11) {
+            const bool ok = nav_path_point(d[2], d[3],
+                                           link_read_i16(&d[4]), link_read_i16(&d[6]),
+                                           d[8], link_read_u16(&d[9]));
+            link_ack(ok ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    case 0x0E: // PATH_COMMIT [ver] —— 编译并起步（未标定/收点不全/忙 → ACK=0）
+        if (len == 3) {
+            if (!nav_gate("PATH_COMMIT")) break;
+            if (!map_is_calibrated()) { link_ack(0); break; }
+            link_ack(nav_path_commit(d[2]) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    case 0x0F: // PATH_ABORT [ver] —— 停车并清运行态（不发 ARRIVED）
+        if (len == 3) { nav_path_abort(); link_ack(1); }
+        else link_ack(0);
         break;
 
     case 0x12: { // SET_GYRO_SCALE [cw_i16][ccw_i16][coarse_i16]（×10000）—— 运行时微调标度

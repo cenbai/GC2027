@@ -47,6 +47,9 @@ void map_set_arrived_cb(map_arrived_cb_t cb);
 // 查询当前地图坐标与航向（heading 单位 0.01°，场地系 y 下视觉角）。
 void map_get(int32_t *mx, int32_t *my, int16_t *heading_c);
 
+// 坐标系是否已建立（标定过）。运动命令的"未标定拒绝"安全网用。
+bool map_is_calibrated(void);
+
 // 场地系车头朝向角（度，y 下系视觉角）：基准角 − yaw_rel。
 // 供 nav 控制环计算航向误差（map 层的内部换算函数，导出给 nav 模块）。
 float map_heading_deg(const mecanum_odom_t *o);
