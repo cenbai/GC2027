@@ -58,6 +58,7 @@ typedef enum {
 typedef struct {
     uint8_t kind;            // TRAJ_PH_LINE / TRAJ_PH_ARC
     float   t0_s, t1_s;      // 绝对时间
+    float   x0_mm, y0_mm;    // 相位起点（几何累加；名义位姿查询用）
     float   h0_deg, h1_deg;  // 车头参考方向（场地系视觉角：0=+x，90=+y）
     float   d_head_deg;      // wrap180(h1-h0)，供执行器插值
     float   len_mm;          // 相位长度（诊断/校验用）
@@ -92,6 +93,11 @@ typedef struct {
     bool  done;
 } traj_out_t;
 void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out);
+
+// 名义位姿：按计划时间查"此刻应该在哪、朝哪"（KF 误差计算用；不等于实测）。
+// 直线/圆弧按编译时的几何累加；原地转向位置不变。t>=total 返回末相位终点。
+void traj_pose_at(const traj_plan_t *p, float t_s, float *x_mm, float *y_mm,
+                  float *heading_deg);
 
 // 场地系速度 → 车体系速度（车体 +X=车头、+Y=车体左；heading 为实测车头场地角）。
 // vx_f/vy_f 为场地系（x 右 y 下）。输出可直接喂 mecanum_nav_speed()。

@@ -284,8 +284,94 @@ bool traj_build(traj_plan_t *p, const traj_wp_t *wps, uint8_t n,
         if (ph->kind == TRAJ_PH_LINE) p->arrive_s[li++] = t;
     }
     p->total_s = t;
+
+    // ── 5) 相位起点几何累加（名义位姿查询用；执行不依赖它）──
+    float gx = sx, gy = sy;
+    for (uint8_t k = 0; k < nph; k++) {
+        traj_phase_t *ph = &p->ph[k];
+        ph->x0_mm = gx;
+        ph->y0_mm = gy;
+        if (ph->kind == TRAJ_PH_LINE) {
+            const float hr = ph->h0_deg * TRAJ_DEG2RAD;
+            gx += ph->len_mm * cosf(hr);
+            gy += ph->len_mm * sinf(hr);
+        } else if (ph->kind == TRAJ_PH_ARC) {
+            const float dr = ph->d_head_deg * TRAJ_DEG2RAD;
+            const float hr0 = ph->h0_deg * TRAJ_DEG2RAD;
+            const float hr1 = ph->h1_deg * TRAJ_DEG2RAD;
+            const float r = (fabsf(dr) > 1e-6f) ? (ph->len_mm / dr) : 0.0f;
+            gx += r * (sinf(hr1) - sinf(hr0));
+            gy += -r * (cosf(hr1) - cosf(hr0));
+        }
+    }
+
     p->built = true;
     return true;
+}
+
+// LINE 相位内已走过的距离（按时间剖面积分）
+static float line_distance_at(const traj_phase_t *ph, float tau)
+{
+    if (tau <= 0.0f) return 0.0f;
+    const float v0 = ph->v0_mm_s;
+    const float vc = ph->v_cruise_mm_s;
+    const float v1 = ph->v1_mm_s;
+    const float tacc = ph->t_acc_s, tcr = ph->t_cr_s, tdec = ph->t_dec_s;
+    const float aacc = (tacc > 1e-6f) ? (vc - v0) / tacc : 0.0f;
+    const float adec = (tdec > 1e-6f) ? (vc - v1) / tdec : 0.0f;
+    if (tau <= tacc) return v0 * tau + 0.5f * aacc * tau * tau;
+    float s = v0 * tacc + 0.5f * aacc * tacc * tacc;
+    if (tau <= tacc + tcr) return s + vc * (tau - tacc);
+    s += vc * tcr;
+    float td = tau - tacc - tcr;
+    if (td > tdec) td = tdec;
+    return s + vc * td - 0.5f * adec * td * td;
+}
+
+void traj_pose_at(const traj_plan_t *p, float t_s, float *x_mm, float *y_mm,
+                  float *heading_deg)
+{
+    if (x_mm) *x_mm = 0.0f;
+    if (y_mm) *y_mm = 0.0f;
+    if (heading_deg) *heading_deg = 0.0f;
+    if (p == NULL || !p->built || p->n_ph == 0) return;
+
+    const traj_phase_t *ph = &p->ph[p->n_ph - 1];
+    float tt = t_s;
+    if (tt < 0.0f) tt = 0.0f;
+    if (tt > p->total_s) tt = p->total_s;
+
+    for (uint8_t k = 0; k < p->n_ph; k++) {
+        if (tt < p->ph[k].t1_s) { ph = &p->ph[k]; break; }
+    }
+    const float tau = tt - ph->t0_s;
+
+    if (ph->kind == TRAJ_PH_LINE) {
+        const float hr = ph->h0_deg * TRAJ_DEG2RAD;
+        const float s = line_distance_at(ph, tau);
+        if (x_mm) *x_mm = ph->x0_mm + s * cosf(hr);
+        if (y_mm) *y_mm = ph->y0_mm + s * sinf(hr);
+        if (heading_deg) *heading_deg = ph->h0_deg;
+        return;
+    }
+    if (ph->kind == TRAJ_PH_ARC) {
+        const float dur = ph->t1_s - ph->t0_s;
+        const float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
+        const float dr = ph->d_head_deg * TRAJ_DEG2RAD;
+        const float hr0 = ph->h0_deg * TRAJ_DEG2RAD;
+        const float hr = hr0 + dr * r;
+        const float rad = (fabsf(dr) > 1e-6f) ? (ph->len_mm / dr) : 0.0f;
+        if (x_mm) *x_mm = ph->x0_mm + rad * (sinf(hr) - sinf(hr0));
+        if (y_mm) *y_mm = ph->y0_mm - rad * (cosf(hr) - cosf(hr0));
+        if (heading_deg) *heading_deg = ph->h0_deg + ph->d_head_deg * r;
+        return;
+    }
+    // TURN：位置不变
+    const float dur = ph->t1_s - ph->t0_s;
+    const float r = (dur > 0.0f) ? clampf(tau / dur, 0.0f, 1.0f) : 1.0f;
+    if (x_mm) *x_mm = ph->x0_mm;
+    if (y_mm) *y_mm = ph->y0_mm;
+    if (heading_deg) *heading_deg = ph->h0_deg + ph->d_head_deg * r;
 }
 
 void traj_at(const traj_plan_t *p, float t_s, traj_out_t *out)
