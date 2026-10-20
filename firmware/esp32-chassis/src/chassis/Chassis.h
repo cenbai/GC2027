@@ -1,0 +1,69 @@
+#ifndef CHASSIS_CHASSIS_H
+#define CHASSIS_CHASSIS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// ══ 底盘运动原语 + 2ms 控制任务（对应参考队 zpclyn CarBody/Chassis.c）══
+// 结构：世界系速度 →（实测航向旋到车体）→ 麦轮逆解；航向 PID 输出的 ω 叠加进四轮。
+// 所有阻塞动作 = 一次调用、内部 2ms 一拍推进；期间控制任务照常运行。
+// 坐标系与单位见 docs/底盘固件架构与编码规范.md §五：
+//   场地系 x 右 y 下；航向 = 车头场地视觉角度（0=东 90=南 180=西 270=北）；
+//   ω_ccw 逆时针为正（d(heading)/dt = -ω）。
+// 依赖：Mecanum（逆解/里程计）、StepMotor（执行）、Imu（航向）、Map（位姿）、arm_cam（视觉）。
+
+// 站点精定位结果（0x3B 上报字段）。
+typedef struct {
+    uint8_t code;          // 0=进精度带 1=无视觉 2=改不动（残余如实上报）
+    uint8_t iters;         // 已执行的修正移动次数
+    float   du_px, dv_px;  // 收尾残余像素误差
+    float   df0_mm, dr0_mm;// 首次修正量（车体系：f 车头前 / r 车体右）
+} chassis_align_result_t;
+
+// 初始化并启动 2ms 控制任务。需在 StepMotor/Imu/Map 初始化之后调用。
+bool Chassis_Init(void);
+
+// ── 控制量（命令任务写、控制任务每拍读）──────────────────────
+// 世界系速度（mm/s）+ 航向保持角（deg）。控制任务把速度按实测航向旋到车体，
+// 叠加航向 PID 的 ω 后交 Mecanum_Drive。
+void  Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s, float heading_hold_deg);
+// 只保航向（速度 0）。
+void  Chassis_SetHeading(float heading_hold_deg);
+// 速度目标清零（下一刷新拍四轮收 0 RPM）。
+void  Chassis_Stop(void);
+bool  Chassis_IsMoving(void);
+// 当前场地系航向（deg，视觉角）。
+float Chassis_Heading(void);
+
+// 角度归一到 (-180, 180]。
+static inline float Chassis_Wrap180(float d) {
+    while (d > 180.0f)  d -= 360.0f;
+    while (d <= -180.0f) d += 360.0f;
+    return d;
+}
+
+// ── 阻塞动作：0=正常完成；1=被用户 STOP 中止（电机已停，无 ARRIVED）──
+// 按世界系速度 (vx, vy) 平移 dist_mm；期间保持航向。dist<=0 直接返回。
+bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm);
+// 地图系点到点移动（保持当前航向）。
+bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
+// 车体系相对平移（0x01 MOVE）：dx=车头前、dy=车体左；保持当前航向。
+bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s);
+// 转到场地系绝对航向（deg）。到位判据：误差连续 YAW_SETTLE_TICKS 拍进死区。
+bool Chassis_TurnTo(float heading_deg);
+// 相对转 delta_deg（正=航向角增大，即物理顺时针/右转）。
+bool Chassis_TurnBy(float delta_deg);
+// 站点视觉精定位（0x16）：测环心像素 → J 反解车体系位移 → 走一步 → 再测，
+// 进 ALIGN_TOL_MM 收手。结果写 out（可为 NULL）。0=进带 1=无视觉/中止。
+bool Chassis_AlignRing(chassis_align_result_t *out);
+
+// ── STOP 请求（USB RX 任务调用；阻塞动作每拍检查）──────────────
+void Chassis_RequestStop(void);
+bool Chassis_StopRequested(void);
+void Chassis_ClearStopRequest(void);
+
+// ── 0x16 精定位参数运行时修改（RAM；复位回默认）────────────────
+// id：0..3=J 四元，4=tol(mm)，5=speed(mm/s)。
+bool Chassis_AlignSetParam(uint8_t id, float value);
+
+#endif // CHASSIS_CHASSIS_H
