@@ -29,7 +29,9 @@ typedef struct {
 } imu_data_t;
 
 bool imu_init(void);
-void imu_update(void);                 // 主循环轮询：读串口+解析
+// 主循环调用：默认在 loop 内读串口+解析；IMU_PUMP_EN=1（config/imu.h）时后端
+// poll 由 core0 泵任务独占，本函数只消费样本快照（零偏/投影/积分仍在本层）。
+void imu_update(void);
 const imu_data_t *imu_get(void);
 
 // ── 纯陀螺仪 Z 轴积分航向（弧度，连续，无回绕）──────────────

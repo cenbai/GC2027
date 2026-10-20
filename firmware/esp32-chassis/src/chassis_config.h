@@ -13,6 +13,7 @@
 //   config/manip.h   操纵子系统（舵机 4 路 + 臂 ZDT 电机，docs/机械臂模块设计.md）
 //   config/lidar.h   雷达外参（雷达在车体上的安装位姿；驱动配置在 devices/x3_lidar/）
 //   config/radar_obst.h 雷达障碍物识别（场地系聚类 + 近场剔除）
+//   config/imu.h     IMU 数据泵双核开关（core0 泵任务；默认 core1 直接 poll）
 // ═══════════════════════════════════════════════════════════
 
 #include "config/mech.h"
@@ -21,5 +22,6 @@
 #include "config/manip.h"
 #include "config/lidar.h"
 #include "config/radar_obst.h"
+#include "config/imu.h"
 
 #endif // CHASSIS_CONFIG_H

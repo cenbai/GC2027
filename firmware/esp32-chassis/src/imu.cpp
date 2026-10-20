@@ -26,6 +26,13 @@
 #include "imu.h"
 #include "imu_backend.h"
 
+#include "chassis_config.h"     // IMU_PUMP_*（config/imu.h）
+
+#if IMU_PUMP_EN
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#endif
+
 #ifndef IMU_DEBUG
 #define IMU_DEBUG 0
 #endif
@@ -127,6 +134,78 @@ static uint32_t last_gyro_us = 0;            // 陀螺样本实测间隔（积�
 static uint32_t gyro_dt_max_ms = 0, gyro_drop_cnt = 0, gyro_drop_ms = 0;
 static bool   backend_ok = false;
 
+#if IMU_PUMP_EN
+static_assert(IMU_PUMP_CORE >= 0 && IMU_PUMP_CORE < 2,
+              "IMU_PUMP_CORE 只能是 0 或 1（ESP32-S3 双核；越界会 configASSERT 重启）");
+
+// ── core0 IMU 泵 + core1 快照消费（跨核单向快照，双向单写者）────────────
+// init 完成之后，core0 泵任务独占后端 poll（UART1 字节泵 + WIT 帧解析），把后端
+// 原始样本写进 seqlock 快照；core1 的 imu_update 只读快照来做零偏/安装方向/投影/
+// 积分——航向仍只有 core1 一个写者。快照字段复制出临界区，读侧有界重试、不阻塞。
+// 读/写两侧各插 __sync_synchronize()（与 map/radar 的 seqlock 同一契约）。
+typedef struct {
+    volatile uint32_t seq;    // 奇=写入中（seqlock）
+    imu_sample_t      s;      // 后端原始样本（未乘任何标度）
+    uint32_t          n;      // 样本序号（core1 据此判断"有新样本"）
+} imu_snap_t;
+
+static imu_snap_t s_snap;
+static TaskHandle_t s_pump_task = NULL;
+static volatile bool s_pump_ok = false;
+static volatile uint32_t s_pub_cnt = 0;   // 已发布样本数（诊断）
+static uint32_t s_snap_seen = 0;          // core1 已消费到的样本序号
+
+static void imu_pump_task(void *arg)
+{
+    (void)arg;
+    const imu_backend_t *bk = imu_backend_get();
+    imu_sample_t s;
+    memset(&s, 0, sizeof s);
+    for (;;) {
+        if (bk->poll(&s)) {
+            s_snap.seq++;                    // 开始写：奇
+            __sync_synchronize();
+            memcpy(&s_snap.s, &s, sizeof s);
+            s_snap.n++;
+            s_pub_cnt++;
+            __sync_synchronize();
+            s_snap.seq++;                    // 写完：偶
+        }
+        // A/B 可观测性（EN=1 才编译）：5s 一行，看泵是否在跑、栈余量、坏帧计数。
+        static uint32_t rep_ms = 0;
+        if (rep_ms == 0 || millis() - rep_ms >= 5000) {
+            rep_ms = millis();
+            LOG.printf("[IP] pump pub=%lu bad=%lu stackfree=%luB period=%dms\n",
+                          (unsigned long)s_pub_cnt, (unsigned long)s.bad_cnt,
+                          (unsigned long)uxTaskGetStackHighWaterMark(NULL),
+                          (int)IMU_PUMP_PERIOD_MS);
+        }
+        const TickType_t tick = pdMS_TO_TICKS(IMU_PUMP_PERIOD_MS);
+        vTaskDelay(tick ? tick : 1);         // 防 period=0 在 prio6 变忙让（tick=1000Hz 时 1ms=1tick）
+    }
+}
+
+// 读一次快照：true=有新样本；false=无新样本（重试耗尽按无新样本处理，不阻塞）。
+static bool imu_pump_read(imu_sample_t *out)
+{
+    for (int tries = 0; tries < 4; tries++) {
+        const uint32_t seq1 = s_snap.seq;
+        if (seq1 & 1u) continue;
+        __sync_synchronize();                // acquire：先看到偶数 seq，再读数据
+        imu_sample_t s;
+        memcpy(&s, (const void *)&s_snap.s, sizeof s);
+        const uint32_t n = s_snap.n;
+        __sync_synchronize();
+        if (s_snap.seq != seq1) continue;    // 写者插进来了，重读
+        if (n == s_snap_seen) return false;  // 没有新样本
+        s_snap_seen = n;
+        *out = s;
+        return true;
+    }
+    return false;
+}
+#endif // IMU_PUMP_EN
+
 static float gyro_scale_cw     = GYRO_SCALE_CW;
 static float gyro_scale_ccw    = GYRO_SCALE_CCW;
 static float gyro_scale_coarse = GYRO_COARSE_SCALE;
@@ -208,15 +287,29 @@ static float vert_axis_rate_dps(void)
     return IMU_VERT_SIGN * v;
 }
 
+// 取下一个新样本：IMU_PUMP_EN=1 走 core0 快照；默认直接 poll 后端（当前行为）。
+static bool imu_next_sample(imu_sample_t *s)
+{
+#if IMU_PUMP_EN
+    if (s_pump_ok) {
+        if (!imu_pump_read(s)) return false;
+        imu.bad_cnt = s->bad_cnt;    // 快照携带后端失败计数
+        return true;
+    }
+#endif
+    const imu_backend_t *bk = imu_backend_get();
+    if (!bk) return false;
+    bk->poll(s);
+    imu.bad_cnt = s->bad_cnt;        // 后端失败计数镜像（诊断用）
+    return s->acc_new || s->gyr_new || s->euler_new;
+}
+
 void imu_update(void)
 {
-    const imu_backend_t *bk = imu_backend_get();
-    if (!bk) return;
     const uint32_t now = millis();
 
     imu_sample_t s;
-    bk->poll(&s);
-    imu.bad_cnt = s.bad_cnt;   // 后端失败计数镜像（诊断用）
+    if (!imu_next_sample(&s)) return;   // 无新样本（与直接 poll 的早退语义一致）
 
     // acc → 数据缓存 + 安装方向判定
     if (s.acc_new) {
@@ -378,6 +471,21 @@ bool imu_init(void)
 
     if (!bk || !bk->init()) { backend_ok = false; return false; }
     backend_ok = true;
+
+#if IMU_PUMP_EN
+    // 泵任务在 backend init 完成之后创建：init 里的寄存器读回会自己泵串口，
+    // 提前起任务会与之抢同一份 UART 解析状态（见 devices/imu_iwt603）。
+    if (!s_pump_ok &&
+        xTaskCreatePinnedToCore(imu_pump_task, "imu_pump", IMU_PUMP_STACK, NULL,
+                                IMU_PUMP_PRIO, &s_pump_task, IMU_PUMP_CORE) == pdPASS) {
+        s_pump_ok = true;
+        LOG.printf("[I] IMU pump -> core%d prio%d period %dms（core1 只消费样本快照）\n",
+                      (int)IMU_PUMP_CORE, (int)IMU_PUMP_PRIO, (int)IMU_PUMP_PERIOD_MS);
+    } else if (!s_pump_ok) {
+        LOG.println("[I!] IMU pump 任务创建失败 -> 回退 core1 直接 poll");
+    }
+#endif
+
     LOG.printf("[I] IMU strategy init ok (backend=%s, bias window %dms, "
                   "sign=%+d, coarse=%.4f)\n",
                   bk->name, IMU_BIAS_MS, (int)IMU_VERT_SIGN, GYRO_COARSE_SCALE);
