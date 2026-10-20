@@ -61,6 +61,9 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | POST | `/stop` | 0x02 停机 + 清队列 |
 | POST | `/imu_calib` | 0x11 IMU 官方陀螺校准（IWT603 写 GZOFFSET，**车必须完全静止**）；ACK 只表示帧已下发，校准是否生效看 `/rawlog` 里的 `[I] IWT603 GZOFFSET <- ...` |
 | POST | `/gyro_scale` | `{"cw":f,"ccw":f,"coarse":f}`（键都可选，缺省沿用固件此刻的值）→ 0x12 运行时改陀螺标度，**只存 RAM**，ESP32 复位回固件宏值。真值一律看 `/status` 的 `gyro_scale`（固件 0x0B 周期回读），**不要信本地缓存** |
+| GET | `/align_history` | 站点精定位历史（每趟 0x3B 一条，有界 400）：`code/iters/du_px/dv_px/df0_mm/dr0_mm`。**`df0/dr0` = 首次修正量 = 该程走偏量**（收尾 `du/dv` 已被闭环压到 tol 内，不能当走偏量看），跨轮次误差辨识与收敛判据用它取样 |
+| POST | `/align_station` | `{"op":0/1/2}`（启动 / 调参 `{"op":1,"param":id,"value":f}` / 中止）→ 0x16 站点精定位闭环；非阻塞，结果看 `/status.station_align`（0x3B）。参数只存 RAM |
+| POST | `/kf_param` | `{"filter":1,"param":0,"value":f}` → 0x15 卡尔曼滤波器运行时调参（只存 RAM，复位回固件宏）；滤波器状态看 `/status.kf`（0x3C，1Hz） |
 | GET | `/esp/state` | 桥内烧录状态：`phase`(idle/holding/running/done/failed/aborted)、进度、输出尾部、耗时 |
 | GET | `/esp/log` | 完整 esptool 输出（同时落盘 `/maixapp/tmp/esp_flash.log`） |
 | POST | `/esp/firmware` | 上传固件（raw 二进制 body，校验 ESP32 镜像魔数 + 原子落盘） |

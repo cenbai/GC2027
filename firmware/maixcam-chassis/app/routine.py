@@ -16,12 +16,11 @@
   ("CALIB", x, y, heading_deg)   0x06 带航向重播种：把车此刻位姿定义为站点标称位姿
   ("WAIT", s)
 
-观测口径（唯一判据）：MEASURE 读 ESP32 串口文本里的
-  [KF] id=1 station_align x=[du,dv] ...   ← 卡尔曼滤波后的像素误差
-  [AC] item0 cu=.. cv=.. w=.. h=.. score=.. no=..  ← 本帧原始环心
+观测口径（唯一来源 = 协议帧，不解析文本日志）：
+  MEASURE → /status.kf["1"]（固件 0x3C，1Hz）：KF 滤波后的环心误差 (du,dv) 与 P；
+  ALIGN   → /status.station_align（固件 0x3B）：结果码、迭代数、收尾残余 du/dv、**首次修正量 df0/dr0**。
 不读 /status 的位置/航向做对错判断：odom 只用于给底盘发相对动作，不是量测。
 """
-import re
 import threading
 import time
 
@@ -75,11 +74,7 @@ ROUND_TRIP = [
 
 SEQUENCES = {"round": ROUND_TRIP}
 
-_KF_RE = re.compile(
-    r"\[KF\] id=(\d+) \S+ x=\[([-\d.]+),([-\d.]+)\] Pdiag=\[([-\d.]+),([-\d.]+)\]"
-    r" upd=(\d+) inn=\[([-\d.]+),([-\d.]+)\] ok=(\d+)")
-_AC_RE = re.compile(
-    r"\[AC\] item0 cu=([-\d.]+) cv=([-\d.]+) w=(\d+) h=(\d+) score=(\d+) no=(\d+) fl=(\S+)")
+
 
 
 def _send(bridge, name, payload):
@@ -222,35 +217,31 @@ def _calib(bridge, x, y, heading_deg):
 
 
 def _measure(bridge, window_s):
-    """开臂端相机上行窗口，取 ESP32 侧 [KF]/[AC] 作为本趟观测。窗口结束立刻关上行。"""
+    """开臂端相机上行窗口，取机读的 KF 状态（0x3C → /status.kf）作为本趟观测。
+
+    为什么不再解析 [KF] 文本日志：文本口径一改（多字段/换格式）就静默失配；
+    0x3C 是协议帧，字段与单位都有定义，桥侧只做解码。代价是 0x3C 为 1Hz，
+    所以窗口取 ≥2s 才有 2 帧以上样本；需要更高密度就用本站精定位（0x16）。
+    窗口结束立刻把上行关回 STANDBY（A5）。
+    """
     _send(bridge, "ARM_CAM(mode=1)", protocol.pack_arm_cam_ctl(0, 1))
+    last = None
     try:
-        time.sleep(float(window_s))
-        rows = list(bridge.raw_lines)
+        t0 = time.time()
+        while time.time() - t0 < float(window_s):
+            kf = bridge.snapshot().get("kf") or {}
+            got = kf.get("1")
+            if got:
+                last = got
+            time.sleep(0.2)
     finally:
         try:
             _send(bridge, "ARM_CAM(mode=0)", protocol.pack_arm_cam_ctl(0, 0))
         except Exception:
             pass
-    kf = None
-    ring = None
-    for _ts, text in rows:
-        m = _KF_RE.search(text)
-        if m:
-            kf = {"id": int(m.group(1)), "du": float(m.group(2)), "dv": float(m.group(3)),
-                  "pdu": float(m.group(4)), "pdv": float(m.group(5)),
-                  "updates": int(m.group(6)),
-                  "inn_u": float(m.group(7)), "inn_v": float(m.group(8)),
-                  "ok": int(m.group(9))}
-        m = _AC_RE.search(text)
-        if m:
-            ring = {"cu": float(m.group(1)), "cv": float(m.group(2)),
-                    "w": int(m.group(3)), "h": int(m.group(4)),
-                    "score": int(m.group(5)), "ring_no": int(m.group(6)),
-                    "flags": m.group(7)}
-    if kf is None and ring is None:
-        raise RoutineError("观测窗口内没有 [KF]/[AC] 行（检查臂端相机上行与链路）")
-    return {"kf": kf, "ring": ring, "window_s": float(window_s)}
+    if last is None:
+        raise RoutineError("观测窗口内没有 0x3C KF 状态帧（检查臂端相机上行与固件版本）")
+    return {"kf": last, "window_s": float(window_s)}
 
 
 class Routine:

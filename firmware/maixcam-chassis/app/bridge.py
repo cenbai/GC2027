@@ -74,6 +74,11 @@ class Bridge:
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
         self.station_align = None  # 站点精定位闭环结果（固件 0x3B；0x16 启动后即得）
         self.kf = {}               # 卡尔曼滤波器状态（固件 0x3C，1Hz）：{filter_id: {...}}
+        # 站点精定位历史（0x3B 逐条追加，有界）：跨轮次误差辨识/收敛判据的样本源。
+        # 存在桥里而不是只留最后一帧：重复跑 N 趟时不用外部脚本一直轮询才攒得到样本。
+        # ESP32 复位不清空——这是日志不是状态，复位不该丢已有样本（坐标基准另行 /status 看）。
+        self.align_history = []
+        self.ALIGN_HISTORY_MAX = 400
         # 定位计时（POST /locate_start）。只记"谁在什么时候触发了生产定位入口"
         # 与桥收到的 [T] 固件日志（time.monotonic 基准），用于算 T_loc；
         # 桥不参与任何控制/判据，也不因此发第二条命令。
@@ -324,6 +329,9 @@ class Bridge:
                 # 其它 code 是如实上报的失败/边界，调用方按 note 判，不要当成功。
                 # df0/dr0 = 首次修正量（车体系 mm）= 这一程走偏量，跨轮次样本就是它。
                 self.station_align = dict(r); self.station_align["at"] = now
+                self.align_history.append(dict(r, at=now))
+                if len(self.align_history) > self.ALIGN_HISTORY_MAX:
+                    del self.align_history[:len(self.align_history) - self.ALIGN_HISTORY_MAX]
             elif r["kind"] == "kf_state":
                 # 卡尔曼滤波器状态（0x3C，1Hz）：按 filter_id 存，新增滤波器自动出现在这里。
                 # 这是 KF 的机读出口；[KF] 文本日志只留给人看，桥不再解析字符串。

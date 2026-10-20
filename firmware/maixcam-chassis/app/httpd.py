@@ -161,6 +161,16 @@ def make_server(bridge, panel, flash=None):
             elif self.path.startswith("/routine"):
                 # 场景序列状态（只读）：running/step/total/done/error/observations。
                 self._json({"ok": True, "routine": routine.snapshot()})
+            elif self.path.startswith("/align_history"):
+                # 站点精定位历史（只读）：每趟 0x3B 一条，含首次修正量 df0/dr0 = 该程走偏量。
+                # 跨轮次误差辨识（腿间系统漂移/航向偏差）的样本源；有界 400 条，先进先出。
+                hist = list(bridge.align_history)
+                self._json({"ok": True, "count": len(hist),
+                            "items": [{"age_s": time.time() - h["at"],
+                                       "code": h.get("code"), "iters": h.get("iters"),
+                                       "du_px": h.get("du_px"), "dv_px": h.get("dv_px"),
+                                       "df0_mm": h.get("df0_mm"), "dr0_mm": h.get("dr0_mm"),
+                                       "note": h.get("note")} for h in hist]})
             elif self.path.startswith("/rawlog"):
                 # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里
                 snap = bridge.snapshot()
@@ -187,6 +197,7 @@ def make_server(bridge, panel, flash=None):
                 self._json({"ok": True, "app": params.APP_NAME,
                             "version": params.APP_VERSION,
                             "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
+                                          "GET /align_history",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
                                           "POST /run", "POST /run_path",
