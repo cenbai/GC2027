@@ -1,19 +1,18 @@
 // ═══════════════════════════════════════════════════════════════
-// 雷达障碍物识别：场地系聚类 + 近场剔除 + 上报（2026-10-06）
+// 雷达障碍物识别：场地系聚类 + 近场剔除 + 上报
 //
-// 为什么做在 ESP32：点云→场地系的换算只有 map.cpp 有（外参 config/lidar.h），
-// 按架构红线"地图唯一维护者 = ESP32 map.cpp，上位机绝不自己推算位置"，
-// 所以聚类也在固件侧完成，只把"已经算好的场地系障碍物"发给桥与 web。
+// 职责：消费 x3_lidar 整圈点云，把每个原始点经 Map_RadarToField() 换算到场地系，
+// 按角度跳变并簇、按点数/尺寸过滤，多圈确认后上报。场地系换算与坐标基准只归 Map；
+// 聚类在固件侧完成，桥与 web 只读"已经算好的场地系障碍物"。
 //
 // 处理链（每次 RADAR_OBST_PERIOD_MS）：
 //   取最新整圈 → 按原始角排序 → 找最大角间隙作为起点（自然处理跨 0° 环绕）
 //   → 逐点 point_passes()：剔除自身扇区回波(raw∈[265°,385°] 且 ≤450mm)/绝对近底
-//     (<250mm)/超远裁掉/只留场地内，并通过 map_radar_to_field 换算场地坐标
+//     (<250mm)/超远裁掉/只留场地内，并经 Map_RadarToField 换算场地坐标
 //   → 相邻点 2D 间距跳变断簇（距离自适应门限）→ 点数/尺寸过滤
-//     尺寸用两条判据（都要过）：① 包围盒边长 ≤ MAX_SIZE_MM
-//                                ② **沿扫描方向真实长度 path_mm ≤ MAX_PATH_MM**
-//     ② 是 2026-10-07 排假簇时补的：掠射长弧的包围盒可能卡在上限之下（实测
-//     1035×1128mm < 1200），但沿弧长度 1546mm 明显不是物体。详见技术债 §9.32。
+//     尺寸两条判据都要过：① 包围盒边长 ≤ RADAR_OBST_MAX_SIZE_MM
+//                          ② 沿扫描方向真实长度 path_mm ≤ RADAR_OBST_MAX_PATH_MM
+//     ② 拦"掠射长弧"：一段面/环的包围盒可卡在上限之下，沿弧长度却远超（不是物体）。
 //   → 多圈命中匹配（质心 <RADAR_OBST_MATCH_MM 记 hits）→ hits>=MIN_HITS 才上报
 //   → 按到车距离升序，最多 RADAR_OBST_MAX_REPORT 条
 //
@@ -29,14 +28,12 @@
 //        [10]   flags     u8   bit0=本批最后一帧 bit1=多圈确认(hits>1)
 //   0x2D 每次更新一帧统计（11B）：
 //        [0..1] rx,ry     i16  雷达场地位置 (mm)
-//        [4]    blind     u8   自身回波扇区剔除距离上限，单位 10mm（450→45）
-//                              （web 用它画"盲区圈"）
+//        [4]    blind     u8   自身回波扇区剔除距离上限，单位 10mm（450→45；web 画盲区圈）
 //        [5..6] pts       u16  本圈处理点数
 //        [7..8] rej       u16  剔除点数（近场扇区 + 超远 + 场外）
 //        [9]    ncls      u8   本圈簇数（含未达确认门槛的）
 //        [10]   flags     u8   bit0=已标定(雷达位姿有效) bit1=本批结束
 //        kept 不单独发：固件里 kept 恒等于 pts − rej，桥端推导即可。
-//        （v1 把 pts/rej 放 u8，实测 310 点时双双饱和成 255，读数骗人。）
 // ═══════════════════════════════════════════════════════════════
 
 #include "radar_obst.h"
@@ -45,12 +42,32 @@
 #include <math.h>
 #include <stdlib.h>
 
-#include "chassis_config.h"
-#include "map.h"
+#include "chassis/Map.h"
+#include "config/lidar.h"
+#include "config/radar_obst.h"
 #include "devices/x3_lidar/x3_lidar.h"
 #include "link/link.h"
 
 #if RADAR_OBST_EN
+
+// ── Map 接口适配：Map 只给物理量 float，本模块的点云/上报字段是整型 ──────
+// 取整只在本文件做；场地系换算仍唯一在 Map 内。
+static inline int32_t ro_i32(float v) { return (int32_t)lroundf(v); }
+
+static void ro_car_pos_i32(int32_t *x_mm, int32_t *y_mm) {
+    float x = 0.0f, y = 0.0f, h_deg = 0.0f;
+    Map_Pose(&x, &y, &h_deg);
+    *x_mm = ro_i32(x);
+    *y_mm = ro_i32(y);
+}
+
+static bool ro_radar_origin_i32(int32_t *x_mm, int32_t *y_mm) {
+    float x = 0.0f, y = 0.0f;
+    const bool ok = Map_RadarOrigin(&x, &y);
+    *x_mm = ro_i32(x);
+    *y_mm = ro_i32(y);
+    return ok;
+}
 
 typedef struct {
     int32_t  cx, cy;                 // 场地系质心
@@ -61,12 +78,8 @@ typedef struct {
     // 诊断用：本簇的原始角跨度与距离跨度（决定"阶梯门"参数的事实依据）
     int32_t  raw_lo, raw_hi;         // 原始角（0.01°，簇内首点的相对展开，可 >36000）
     uint16_t d_lo, d_hi;             // 距离 min/max
-    // 【实测依据 2026-10-07】簇沿扫描方向的**真实长度**（相邻点距离累加，mm）。
-    // 为什么必须用它而不是包围盒边长：掠射/背景回波会连成一条**长弧**，
-    // 弧的 bbox 对角线以下可能不到上限，但沿弧的真实长度远超上限。实测假簇
-    // raw 114.6°..147.4°（32.8°）@2.4m ⇒ 弧长 ≈2450×0.573 ≈ **1404mm**，
-    // 而 bbox 只有 1050×860mm（<1200 上限）⇒ 旧判据放过了它；
-    // 同一圈真障碍 raw 149.0°..150.8°（1.9°）@715mm ⇒ 弧长仅 ≈23mm。
+    // 簇沿扫描方向的真实长度（相邻点距离累加，mm）；与包围盒边长并行做尺寸过滤。
+    // 掠射/背景回波连成长弧时包围盒可能不超上限，而沿弧长度远超 —— 靠它拦。
     uint16_t path_mm;
 } ro_cluster_t;
 
@@ -108,15 +121,13 @@ static uint16_t dist_to_car(int32_t fx, int32_t fy, int32_t carx, int32_t cary) 
     return (d > 65535.0f) ? 65535u : (uint16_t)lroundf(d);
 }
 
-// 单点的全部剔除规则（**唯一实现**）：距离硬底/超远、自身回波扇区、场地盒。
-// 为什么抽成函数：原始点云导出（RADAR_OBST_RAWDUMP_EN）也要标出"这个点会被保留还是
-// 剔除"。若在导出里各写一份判断，两边迟早不一致，排障时就会看到"导出说 kept、
-// 主链却说 rej"这种自己骗自己的数据（本文件 2026-10-07 排假簇时就靠它对齐）。
+// 单点的全部剔除规则（唯一实现）：距离硬底/超远、自身回波扇区、场地盒。
+// 抽成函数：原始点云导出也要用同一份判据标 kept/rej，两处各写一份必然不一致。
 // 返回 true = 通过（保留）；同时回填场地坐标。
 static bool point_passes(int32_t raw_c, int32_t d, int32_t *fx, int32_t *fy) {
     if (d < RADAR_OBST_MIN_MM || d > RADAR_OBST_MAX_MM) return false;
     if (d <= RADAR_OBST_SELF_MAX_MM && in_self_sector(raw_c)) return false;
-    if (!map_radar_to_field(raw_c, d, fx, fy)) return false;      // 未标定
+    if (!Map_RadarToField(raw_c, d, fx, fy)) return false;        // 换算不可用（未标定/外参无效）
 #if RADAR_OBST_FIELD_ONLY
     {
         const int32_t lo = -RADAR_OBST_FIELD_MARGIN_MM;
@@ -127,12 +138,10 @@ static bool point_passes(int32_t raw_c, int32_t d, int32_t *fx, int32_t *fy) {
     return true;
 }
 
-// 簇收尾：点数/尺寸过滤后收进本圈结果
-// 尺寸过滤用两个口径，任一超限即丢：
-//   ① 包围盒边长（旧口径）——抓"二维上就很大"的团块；
-//   ② **沿扫描方向的真实长度** path_mm（2026-10-07 新增）——抓**长弧**。
-// ②是必须的：实测假簇是一段 raw 32.8° @2.4m 的掠射弧，bbox 1050×860mm
-// 卡在 1200 上限之下（旧口径放过），而弧长 1404mm（新口径拦下）。
+// 簇收尾：点数/尺寸过滤后收进本圈结果。
+// 尺寸两条口径任一超限即丢：
+//   ① 包围盒边长 —— 二维上就很大的团块；
+//   ② 沿扫描方向的真实长度 path_mm —— 长弧（包围盒可能不超限，弧长会超）。
 static void commit_cluster(const ro_cluster_t *c) {
     if (c->n < RADAR_OBST_MIN_PTS) return;
     if ((c->maxx - c->minx) > RADAR_OBST_MAX_SIZE_MM) return;
@@ -428,7 +437,7 @@ static void send_obst_frame(uint8_t idx, const ro_cluster_t *c, bool last) {
 
 static void send_stat_frame(uint16_t pts, uint16_t rej, uint8_t ncls) {
     int32_t ox = 0, oy = 0;
-    const bool have = map_radar_origin(&ox, &oy);
+    const bool have = ro_radar_origin_i32(&ox, &oy);
     // 自身回波扇区的距离上限上报给网页画盲区圈（圈内 + 扇区内的点不报，是已知代价）
     const uint8_t ub = (uint8_t)(RADAR_OBST_SELF_MAX_MM / 10);   // 10mm 单位
     const uint16_t ux = (uint16_t)(int16_t)ox, uy = (uint16_t)(int16_t)oy;
@@ -451,8 +460,8 @@ void radar_obst_tick(void) {
     if (s_scan.seq == s_last_seq) return;          // 同一圈不重复算/重复发
     s_last_seq = s_scan.seq;
 
-    int32_t carx = 0, cary = 0; int16_t car_yaw = 0;
-    map_get(&carx, &cary, &car_yaw);
+    int32_t carx = 0, cary = 0;
+    ro_car_pos_i32(&carx, &cary);
 
 #if RADAR_OBST_RAWDUMP_EN
     // ── 原始点云导出（排障）───────────────────────────────────
@@ -461,10 +470,12 @@ void radar_obst_tick(void) {
     //   raw_cdeg 用原始角（0.01°）；fx/fy = 场地系（未通过剔除的点也打印，便于看边界）
     {
         int32_t ox = 0, oy = 0;
-        map_radar_origin(&ox, &oy);
+        ro_radar_origin_i32(&ox, &oy);
+        float hx = 0.0f, hy = 0.0f, h_deg = 0.0f;
+        Map_Pose(&hx, &hy, &h_deg);
         Serial.printf("[ROD] seq=%lu n=%u car(%ld,%ld) yaw=%d radar(%ld,%ld) b0=%d pts=%u\n",
                       (unsigned long)s_scan.seq, (unsigned)s_scan.n,
-                      (long)carx, (long)cary, (int)car_yaw,
+                      (long)carx, (long)cary, (int)lroundf(h_deg * 100.0f),
                       (long)ox, (long)oy, (int)RADAR_ZERO_CW_CDEG, (unsigned)s_scan.n);
         for (uint16_t i = 0; i < s_scan.n; i++) {
             const int32_t d = (int32_t)s_scan.pts[i].dist_mm;
@@ -483,7 +494,7 @@ void radar_obst_tick(void) {
 #if RADAR_OBST_ACC_EN
     // 累积模式：本圈点先衰减+投栅格，再用栅格连通域聚类当"本圈结果"
     s_acc_on = true;
-    map_radar_origin(&s_radar_ox, &s_radar_oy);      // 沉积算束间距用
+    ro_radar_origin_i32(&s_radar_ox, &s_radar_oy);   // 沉积算束间距用
     acc_decay_step(carx, cary);
     obst_cluster_scan(carx, cary, &pts, &rej, &kept);   // 内部顺带 acc_deposit
     s_acc_on = false;
@@ -547,7 +558,7 @@ bool radar_obst_get(uint8_t idx, int32_t *fx, int32_t *fy,
 #else   // RADAR_OBST_EN == 0
 
 void radar_obst_tick(void) {}
-void radar_obst_accum_clear(void) {}     // map_calibrate 无条件调用，关闭时给空实现
+void radar_obst_accum_clear(void) {}     // 0x06 标定入口无条件调用，关闭时给空实现
 uint8_t radar_obst_count(void) { return 0; }
 bool radar_obst_get(uint8_t, int32_t *, int32_t *, uint16_t *, uint16_t *, uint16_t *, uint16_t *) { return false; }
 

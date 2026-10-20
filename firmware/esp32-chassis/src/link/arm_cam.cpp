@@ -2,8 +2,7 @@
 // 分层：arm_link（0xAA + len + payload + CRC）→ 本模块（13 字节头 + 消息分派）。
 // 头注与字段语义见 arm_cam.h 与 docs/机械臂模块设计.md §7.2/§7.3。
 //
-// 打印纪律：本模块的诊断打印**限流 1Hz 且仅在有活动时**——printf 风暴会把
-// MaixCAM 桥打崩（见 chassis_config.h 对 CAN_RX_VERBOSE 的同款教训）。
+// 打印纪律：诊断打印限流 1Hz 且仅在有活动时——printf 风暴会挤占 USB CDC 带宽。
 
 #include "arm_cam.h"
 
@@ -11,7 +10,6 @@
 #include <string.h>
 
 #include "arm_link.h"
-#include "est/station_kf.h"   // 站点像素误差滤波器（0x15 调参，量测来自本文件）
 
 #ifndef ARM_CAM_VERBOSE
 #define ARM_CAM_VERBOSE 1   // 1Hz 统计行；排障后可在 platformio.ini 关掉
@@ -26,11 +24,9 @@ static uint8_t s_q_read=0, s_q_count=0;
 void arm_cam_clear_queue(void){ s_q_read=0;s_q_count=0; }
 bool arm_cam_pop(arm_cam_item_t *out,uint8_t *n,uint32_t *age,uint32_t *id){
     if(s_q_count==0)return false;
-    // 只取**最新**一帧，不按 FIFO 逐帧消费。
-    //    相机 58.9FPS(≈17ms/帧) 恒快于控制拍(ARM_VIS_TICK_MS=20ms)，FIFO 会让队列长期
-    //    积满 8 帧 ⇒ 每次决策用的都是 ≈136ms 前的旧位姿。控制环里这是最贵的一项时延：
-    //    命令已下发、机械已在动，反馈却还是"动之前"的画面，直接制造振荡。
-    //    丢积压只损失"没被消费的旧帧"，不损失任何当前信息。
+    // 只取**最新**一帧，不按 FIFO 逐帧消费：相机帧率高于控制拍，FIFO 会让队列长期积满，
+    // 每次决策都拿到旧位姿（命令已下发、机械已在动，反馈还是动之前的画面 → 振荡）。
+    // 丢积压只损失未被消费的旧帧，不损失当前信息。
     if(s_q_count>1){
         s_st.stale_drop+=(uint32_t)(s_q_count-1);
         s_q_read=(uint8_t)((s_q_read+s_q_count-1)%8);
@@ -74,22 +70,6 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
         it->flags       = p[13];
         it->cu_px       = be_i16(p + 14)*center_scale;
         it->cv_px       = be_i16(p + 16)*center_scale;
-    }
-    // 站点像素误差滤波器（est/station_kf）的量测选择：**每帧只喂面积最大的那一项**。
-    // 同一帧里除了真环还会有误检小框（实测 41×41、50×36 出现在画面角上），以及环内物料球
-    // （IS_BALL，已排除）。观测位姿下真环~180×180，比误检大一个数量级；以前"每项都喂"
-    // 会把 KF 拉进假量测（实测：环偏到画面左缘时，误检与预测的残差正好落在 200px 门限内，
-    // KF 状态被拖偏 → 精定位闭环来回乱走，code=1）。面积最大法在该位姿下等价于"就是那个环"。
-    {
-        uint8_t best = 0xFF;
-        uint32_t best_area = 0;
-        for (uint8_t i = 0; i < keep; ++i) {
-            const arm_cam_item_t *it = &s_st.items[i];
-            if (!(it->flags & ARM_CAM_IF_VALID) || (it->flags & ARM_CAM_IF_IS_BALL)) continue;
-            const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
-            if (area >= best_area) { best_area = area; best = i; }
-        }
-        if (best != 0xFF) station_kf_update_px(s_st.items[best].cu_px, s_st.items[best].cv_px);
     }
     s_st.n_items = keep;
     s_st.vision_items += keep;
@@ -203,6 +183,28 @@ bool arm_cam_vision_ready(uint32_t ttl_ms) {
     if (s_st.last_vision_ms == 0) return false;      // 从未收到 ⇒ fail-safe false
     if (ttl_ms == 0) ttl_ms = ARM_CAM_FRAME_TTL_MS;
     return (uint32_t)(millis() - s_st.last_vision_ms) <= ttl_ms;
+}
+
+// 帧内"最大有效环"下标（VALID 且非 IS_BALL 中面积最大）；-1 = 无。
+static int best_ring_index(const arm_cam_item_t *items, uint8_t n) {
+    int best = -1;
+    uint32_t best_area = 0;
+    for (uint8_t i = 0; i < n; ++i) {
+        const arm_cam_item_t *it = &items[i];
+        if (!(it->flags & ARM_CAM_IF_VALID) || (it->flags & ARM_CAM_IF_IS_BALL)) continue;
+        const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
+        if (area >= best_area) { best_area = area; best = (int)i; }
+    }
+    return best;
+}
+
+bool arm_cam_best_ring(arm_cam_item_t *out, uint32_t *age_ms) {
+    if (s_st.last_vision_ms == 0) return false;
+    const int best = best_ring_index(s_st.items, s_st.n_items);
+    if (best < 0) return false;
+    if (out != NULL) *out = s_st.items[best];
+    if (age_ms != NULL) *age_ms = (uint32_t)(millis() - s_st.last_vision_ms);
+    return true;
 }
 
 bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms) {

@@ -17,7 +17,6 @@
 #include "manip/arm/task/task.h"
 #include "manip/arm/task/chain.h"      // 链式取放（环→槽映射入口）
 #include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
-#include "nav/nav.h"
 
 static bool s_inited = false;
 
@@ -85,7 +84,7 @@ bool arm_calibrate(arm_calib_result_t *out) {
     arm_calib_result_t local = {};
     arm_calib_result_t *result = out ? out : &local;
     *result = {};
-    if (arm_is_busy() || nav_is_busy()) return false;
+    if (arm_is_busy()) return false;
     const bool ok = ctrl_calibrate(result);
     if (s_calib_cb) s_calib_cb(ok, result);
     return ok;

@@ -14,7 +14,7 @@
 
 // 站点精定位结果（0x3B 上报字段）。
 typedef struct {
-    uint8_t code;          // 0=进精度带 1=无视觉 2=改不动（残余如实上报）
+    uint8_t code;          // 0=进精度带 1=未完成（无视觉/超时/被 STOP；残余如实上报）
     uint8_t iters;         // 已执行的修正移动次数
     float   du_px, dv_px;  // 收尾残余像素误差
     float   df0_mm, dr0_mm;// 首次修正量（车体系：f 车头前 / r 车体右）
@@ -42,19 +42,21 @@ static inline float Chassis_Wrap180(float d) {
     return d;
 }
 
-// ── 阻塞动作：0=正常完成；1=被用户 STOP 中止（电机已停，无 ARRIVED）──
-// 按世界系速度 (vx, vy) 平移 dist_mm；期间保持航向。dist<=0 直接返回。
+// ── 阻塞动作返回值：true=正常完成；false=被用户 STOP / 硬件无数据中止（电机已停）──
+// 按世界系速度 (vx, vy) 平移 dist_mm；期间保持航向。dist<=0 直接返回 true。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm);
 // 地图系点到点移动（保持当前航向）。
 bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
 // 车体系相对平移（0x01 MOVE）：dx=车头前、dy=车体左；保持当前航向。
 bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s);
-// 转到场地系绝对航向（deg）。到位判据：误差连续 YAW_SETTLE_TICKS 拍进死区。
+// 转到场地系绝对航向（deg）。到位判据：误差连续 YAW_SETTLE_TICKS 拍进死区；
+// 唯一中止 = IMU 样本停更 > IMU_STALE_ABORT_MS（传感器故障）。
 bool Chassis_TurnTo(float heading_deg);
 // 相对转 delta_deg（正=航向角增大，即物理顺时针/右转）。
 bool Chassis_TurnBy(float delta_deg);
 // 站点视觉精定位（0x16）：测环心像素 → J 反解车体系位移 → 走一步 → 再测，
-// 进 ALIGN_TOL_MM 收手。结果写 out（可为 NULL）。0=进带 1=无视觉/中止。
+// 进 ALIGN_TOL_MM 收手；整段动作只有 ALIGN_TIMEOUT_MS 超时（参考队 TimeOut 同义）。
+// 结果写 out（可为 NULL）。返回 true=code 0（进带）；false=code 1（未完成，残余如实写在 out）。
 bool Chassis_AlignRing(chassis_align_result_t *out);
 
 // ── STOP 请求（USB RX 任务调用；阻塞动作每拍检查）──────────────

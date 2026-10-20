@@ -23,7 +23,6 @@
 
 // ── IMU 安装/采样 ─────────────────────────────────────────
 #define IMU_VERT_SIGN       (+1.0f)  // 垂直轴投影符号（实机 8.6 教训：显式定符号，勿自动猜）
-#define IMU_MOUNT_G         0.5f     // 安装方向判定阈值（|acc.z| g）
 
 // ── 节拍 ──────────────────────────────────────────────────
 #define CTRL_PERIOD_MS      2        // 控制任务周期（参考 zpclyn 2ms 一拍）
@@ -47,9 +46,10 @@
 #define MOVE_MAX_MM_S       1200     // 命令速度上限（物理换算后另按 WHEEL_MAX_RPM 限幅）
 #define MOVE_MIN_MM_S       20
 
-// ── 超时（只用于"硬件没有数据"时如实中止，不做调参兜底）──────
-#define TURN_TIMEOUT_MS     15000    // IMU 无数据 → 航向环不可能收敛
-#define ALIGN_TIMEOUT_MS    2500     // 视觉无帧 → 精定位不可能测量
+// ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
+#define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
+#define ALIGN_FRAME_TIMEOUT_MS 2500  // 精定位测量窗内无新视觉帧（相机/链路故障）
+#define ALIGN_TIMEOUT_MS    15000    // 精定位整段动作超时（参考队 servo TimeOut 同义；不收敛时如实中止）
 
 // ── 站点精定位（0x16；参考 zpclyn Chassis_SeHuanOrientate 的"测→动→再测"）──
 // J = 车体系 px/mm：Δe(px) = J·(Δf, Δr)ᵀ，f=车头前，r=车体右。
@@ -63,12 +63,10 @@
 #define ALIGN_TOL_MM        8.0f     // 收手量（验收 1cm，留 2mm 余量）
 #define ALIGN_SPEED_MM_S    80       // 修正移动限速
 #define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）
-#define ALIGN_MAX_ITER      8        // 修正移动次数上限（不是失败判据：超了如实报残余）
 
 // ── 航向/IMU ──────────────────────────────────────────────
 #define IMU_GYRO_SCALE      1.0f     // 陀螺标度初值（0x12 运行时改，0x0B 回读真值）
-#define IMU_BIAS_MS         1500     // 开机静止零偏采样窗口
-#define IMU_BIAS_MIN_N      100      // 最少样本数
+#define IMU_BIAS_MS         1500     // 开机零偏采样窗口（上电必须静止：使用规范，非运行时判据）
 #define IMU_RATE_PERIOD_MS  2        // IMU 采样/积分任务周期
 
 // ── 地图 ──────────────────────────────────────────────────

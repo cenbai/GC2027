@@ -17,7 +17,7 @@
 
 #include "chassis_config.h"              // 全部 ARM_*/SERVO_*/TRAY_* 宏
 #include "devices/servo/servo.h"         // 四路舵机驱动
-#include "mecanum.h"                     // 维护态恢复：重新使能四轮（广播失能会一起关掉）
+#include "chassis/StepMotor.h"           // 维护态恢复：重新使能四轮（广播失能会一起关掉）
 
 // ── 台架实测：软限位全旁路（RAM 开关；复位即恢复默认=安全）────────────
 // 用途：人工把机构开到机械极限做实测。只解除"软件限位"类判据；
@@ -379,7 +379,8 @@ bool device_set_released(bool released) {
         return s_released;
     }
     s_released = false;
-    const bool wheels = mecanum_enable();   // 广播失能连带关了四轮，这里补回
+    StepMotor_Enable(true);                 // 广播失能连带关了四轮，这里补回
+    const bool wheels = StepMotor_IsEnabled();
     servo_release(false);
     Serial.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需完整校准才可信\n",
                   wheels ? "ok" : "FAIL");

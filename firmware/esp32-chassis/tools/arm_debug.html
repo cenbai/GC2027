@@ -385,20 +385,12 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
         <div class="sep"></div>
         <div class="row">
           <button id="btnGyroRead">读陀螺标度 0x0B</button>
-          <span class="hint">cw</span><input type="number" id="gyroCw" step="0.0001" placeholder="0.9904">
-          <span class="hint">ccw</span><input type="number" id="gyroCcw" step="0.0001" placeholder="0.9600">
-          <span class="hint">coarse</span><input type="number" id="gyroCoarse" step="0.0001" placeholder="2.6200">
+          <span class="hint">scale</span><input type="number" id="gyroScale" step="0.0001" placeholder="0.9904">
           <button id="btnGyroSet">下发 0x12</button>
         </div>
         <div class="hint">只存 RAM、复位回宏值；真值只认固件 0x0B 回读。标度必须一次一变量 + 物理量车头验证
-          （odom/闭环残差/编码器反解都与陀螺同源，证明不了绝对标度）。留空的字段沿用固件当前值。</div>
+          （odom/闭环残差/编码器反解都与陀螺同源，证明不了绝对标度）。留空则沿用固件当前值。</div>
         <div class="sep"></div>
-        <div class="row">
-          <label for="imuVibMs">IMU 振动分桶</label>
-          <input type="number" id="imuVibMs" value="5000" min="100" max="25500" step="100">
-          <button id="btnImuVib">下发 0x14</button>
-          <span class="hint">结果只在串口日志打一行 <code>[IV]</code>，看右侧日志</span>
-        </div>
         <div class="row">
           <label for="radarDuty">雷达 M_CTR 占空比 %</label>
           <input type="number" id="radarDuty" value="50" min="0" max="100" step="1">
@@ -489,10 +481,10 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
         <li>臂相关：<code>/arm_calibrate</code> 0x25、<code>/arm_move_mm</code> 0x26、<code>/arm_pos</code> 0x27→0x28、<code>/arm_release</code> 0x37、
           <code>/arm_scan</code> 0x38→0x39、<code>/arm_visual_center</code> 0x2E→0x31、<code>/arm_cam</code> 0x2F、<code>/servo</code> 0x21、<code>/servo_us</code> 0x2A、<code>/manip</code> 0x20、<code>/onboard_batch</code> 0x33。</li>
         <li>运动/标定：<code>/calibrate</code> 0x06、<code>/move</code> 0x07、<code>/turn</code> 0x08、<code>/stop</code> 0x02、<code>/imu_calib</code> 0x11、
-          <code>/run</code>（标定序列）、<code>/gyro_scale</code> 0x12、<code>/imu_vib</code> 0x14、<code>/radar_duty</code> 0x13。</li>
+          <code>/run</code>（标定序列）、<code>/gyro_scale</code> 0x12（单值 scale）、<code>/radar_duty</code> 0x13。</li>
         <li><code>/arm_visual_center</code> 与 <code>/arm_scan</code> 的 <b>0x31 / 0x39 是查询型上报</b>：固件只在收到 sub=2 时才回一帧
           （不主动周期上报），所以本页在对中/扫描活跃时会自动按 2s 周期询问；不活跃时不发，避免占用单核 MaixCAM。</li>
-        <li>互锁：运动要求 <code>!manip_is_busy() &amp;&amp; !arm_vis_active()</code>；操纵要求 <code>!nav_is_busy() &amp;&amp; !arm_vis_active()</code>。任一被占，另一域命令会被固件拒绝（ACK=0）。</li>
+        <li>命令串行：桥一次只发一条命令、等完成事件（0x09/0x29）再发下一条；固件命令任务串行执行，<b>不设执行域互锁</b>。禁止在臂运动期间下发底盘移动命令（并发会让臂闭环暂停、心跳停机）。</li>
         <li><b>实测纪律</b>：结论只认实测。看到 ACK=0 先查串口日志（右侧）判断是软限位、轴离线、正忙还是互锁，不要靠猜。</li>
         <li>「臂失能」「脉宽直控」「完整校准」「取放动作」会真实改变机构状态，页面会二次确认。</li>
       </ul>
@@ -1111,17 +1103,9 @@ q("btnGyroRead").addEventListener("click", function () {
   pollStatus();
 });
 q("btnGyroSet").addEventListener("click", function () {
-  var body = {};
-  if (q("gyroCw").value !== "") body.cw = parseFloat(q("gyroCw").value);
-  if (q("gyroCcw").value !== "") body.ccw = parseFloat(q("gyroCcw").value);
-  if (q("gyroCoarse").value !== "") body.coarse = parseFloat(q("gyroCoarse").value);
-  if (!Object.keys(body).length) { toast("至少填一个标度（cw/ccw/coarse）", "warn"); return; }
-  cmd("陀螺标度 0x12 " + JSON.stringify(body), "/gyro_scale", body);
-});
-q("btnImuVib").addEventListener("click", function () {
-  var ms = intOf("imuVibMs", 5000);
-  if (!(ms >= 100 && ms <= 25500)) { toast("ms 需在 100..25500", "warn"); return; }
-  cmd("IMU 振动统计 0x14 " + ms + "ms", "/imu_vib", { ms: ms });
+  if (q("gyroScale").value === "") { toast("填 scale（物理值）", "warn"); return; }
+  var body = { scale: parseFloat(q("gyroScale").value) };
+  cmd("陀螺标度 0x12 scale=" + body.scale, "/gyro_scale", body);
 });
 q("btnRadarDuty").addEventListener("click", function () {
   var pct = intOf("radarDuty", 50);
