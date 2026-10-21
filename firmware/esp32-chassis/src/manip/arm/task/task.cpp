@@ -181,6 +181,8 @@ static arm_task_step_t s_steps[MANIP_MAX_STEPS];
 static uint8_t  s_count = 0;
 static uint8_t  s_idx = 0;
 static uint8_t  s_action = 0;
+static uint8_t  s_locate_count = 0;   // 0x20 action=8 三环批量定位：已交付环数
+static arm_ring_pose_result_t s_locate_results[3];  // 已交付位姿（环3/环2/环1 顺序）
 static uint8_t  s_requested_ring_no = 0;
 static bool     s_running = false;
 static bool     s_issued = false;      // 当前步命令是否已下发
@@ -208,6 +210,17 @@ bool arm_task_init(void) {
 }
 
 bool arm_task_busy(void)   { return s_running || chain_busy(); }
+
+uint8_t arm_task_locate_ring_count(void) { return s_locate_count; }
+
+bool arm_task_locate_ring_get(uint8_t idx, arm_pose_t *pose, uint8_t *ring_no) {
+    if (idx >= s_locate_count) return false;
+    const arm_ring_pose_result_t &r = s_locate_results[idx];
+    if (!r.pose_valid || !r.verified) return false;
+    if (pose) *pose = r.pose;
+    if (ring_no) *ring_no = r.ring_no;
+    return true;
+}
 
 // 展开动作模板到 s_steps。返回步数；0 = 动作/参数非法。
 // 本函数**只构建步骤表，不产生任何副作用**（尤其不得置零，见上注）。
@@ -278,6 +291,35 @@ bool arm_task_start(uint8_t action, uint8_t param) {
                       arm_task_action_name(action));
         return false;
     }
+    // 三环批量定位（0x20 action=8）：纯定位、不取放；三环位姿写进 getring 环表，
+    // 由底盘域（0x17 航向订正）经 arm_locate_ring_get() 读取。不走静态步表/链式状态机。
+    if (action == ARM_TASK_LOCATE_RINGS) {
+        if (!ctrl_is_calibrated() || !ctrl_is_present() || ctrl_is_faulted()) {
+            Serial.println("[P!] LOCATE_RINGS 启动被拒：臂未校准/离线/故障");
+            return false;
+        }
+        getring_request_t req;
+        if (!getring_make_pick_request(0, &req)) return false;
+        // 链式模式：沿用实机验证过的环3→环2→环1 定位链（逐环交付、几何递推，
+        // 不依赖视觉环号），本动作只取走三环位姿、不做取放。
+        req.chain_mode = 1;
+        if (!getring_start(&req)) {
+            Serial.println("[P!] LOCATE_RINGS 定位启动被拒（定位链忙/构型非法）");
+            return false;
+        }
+        s_locate_count = 0;
+        memset(s_locate_results, 0, sizeof(s_locate_results));
+        s_action = action;
+        s_running = true;
+        s_count = 0;
+        s_idx = 0;
+        s_issued = false;
+        s_step_settled = false;
+        s_step_fail = ARM_TASK_RES_OK;
+        Serial.println("[P] LOCATE_RINGS 启动（三环批量定位，纯定位不取放）");
+        return true;
+    }
+
     // 链式取放由自己的状态机推进（步表在运行时按每环的位姿构建），不走静态步表。
     if (action == ARM_TASK_CHAIN_PICK) {
         if (!chain_start()) return false;
@@ -395,6 +437,45 @@ void arm_task_tick(void) {
             if (s_cb) s_cb(ARM_TASK_CHAIN_PICK, cres);
         }
     }
+    // 三环批量定位（chain_mode=1）：逐环取走定位结果 → getring_next() 推进下一环。
+    // 取满 3 个已验证位姿才算成功；环位姿留在 getring 环表里供底盘 0x17 读取。
+    if (s_running && s_action == ARM_TASK_LOCATE_RINGS) {
+        if (getring_result_available()) {
+            arm_ring_pose_result_t res;
+            if (!getring_take_result(&res) || !res.pose_valid || !res.verified) {
+                Serial.println("[P!] LOCATE_RINGS 定位结果不可用（未通过最终确认）");
+                getring_abort();
+                finish(ARM_TASK_RES_ARM_ERR);
+                return;
+            }
+            s_locate_results[s_locate_count] = res;
+            ++s_locate_count;
+            Serial.printf("[P] LOCATE_RINGS 收到 %u/3（ψ=%.2f d=%.2f z=%.2f）\n",
+                          (unsigned)s_locate_count, (double)res.pose.rotate_cmd_deg,
+                          (double)res.pose.retract_mm, (double)res.pose.lower_mm);
+            if (s_locate_count >= 3) { finish(ARM_TASK_RES_OK); return; }
+            (void)getring_next();       // 轴还在收尾时返回 false，下一拍再试
+            return;
+        }
+        getring_status_t st;
+        getring_get_status(&st);
+        if (st.state == GETRING_FAILED) {
+            Serial.printf("[P!] LOCATE_RINGS 失败 reason=%u（已收到 %u/3）\n",
+                          (unsigned)st.reason, (unsigned)s_locate_count);
+            finish(ARM_TASK_RES_ARM_ERR);
+            return;
+        }
+        if (st.state == GETRING_DONE) {
+            finish(s_locate_count >= 3 ? ARM_TASK_RES_OK : ARM_TASK_RES_ARM_ERR);
+            return;
+        }
+        if (st.state == GETRING_PAUSED && s_locate_count < 3) {
+            (void)getring_next();
+            return;
+        }
+        return;   // 定位链推进中
+    }
+
     if (!s_running || s_idx >= s_count) return;
     arm_task_step_t *st = &s_steps[s_idx];
 
@@ -502,6 +583,13 @@ void arm_task_tick(void) {
 }
 
 void arm_task_abort_freeze(void) {
+    if (s_running && s_action == ARM_TASK_LOCATE_RINGS) {
+        getring_abort();
+        s_running = false;   // 冻结：不回报 0x29
+        s_locate_count = 0;
+        Serial.println("[P] LOCATE_RINGS 被 STOP 冻结（无 0x29 回报）");
+        return;
+    }
     if (chain_busy()) {
         chain_freeze();   // 冻结：臂停轴、不再推进、不回报（0x02 STOP 语义）
         return;
@@ -521,6 +609,7 @@ const char *arm_task_action_name(uint8_t action) {
     case ARM_TASK_HOME:           return "HOME";
     case ARM_TASK_PICK_ONBOARD:   return "PICK_ONBOARD";
     case ARM_TASK_CHAIN_PICK:     return "CHAIN_PICK";
+    case ARM_TASK_LOCATE_RINGS:   return "LOCATE_RINGS";
     default:                       return "?";
     }
 }

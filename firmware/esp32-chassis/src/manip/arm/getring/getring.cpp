@@ -49,6 +49,9 @@ static float ring_radius_mm(float d_read_mm) {
     return ARM_VIS_R0_MM - (ARM_RING_D_SCALE * d_read_mm + ARM_RING_D_OFFSET_MM);
 }
 
+// 对外唯一换算（arm 门面用）：同上式，不得在模块外复制。
+float getring_ring_radius_mm(float retract_mm) { return ring_radius_mm(retract_mm); }
+
 static void ring_table_clear(void) {
     memset(s_rings, 0, sizeof(s_rings));
     s_ring_n = 0;

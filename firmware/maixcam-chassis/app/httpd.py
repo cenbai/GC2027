@@ -726,6 +726,24 @@ def make_server(bridge, panel, flash=None):
                                 "note": "arm_pos 为固件 0x28 回读；flags: bit0 在线 bit1 运动中 bit2 故障"})
                 return
 
+            if self.path.startswith("/station_heading"):
+                # 0x17 站点三环线航向订正：前置 0x20 MANIP_ACTION(8) 三环批量定位。
+                # ACK 只代表命令已受理；完成看 0x09 ARRIVED(reason=1)，失败 reason=2。
+                try:
+                    hd = float(body["heading_deg"])
+                    payload = protocol.pack_station_heading(int(round(hd * 100.0)))
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"heading_deg": 0..359.99}：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "STATION_HEADING(%.2f)" % hd, payload)
+                self._reply_cmd("station_heading", written, acked, status,
+                                {"heading_deg": hd,
+                                 "note": "完成看 ARRIVED(reason=1)；失败 reason=2（环不足/量测不合格）"},
+                                "ESP32 拒绝航向订正（旧固件/参数非法）")
+                return
+
             if self.path.startswith("/align_station"):
                 # 0x16 STATION_ALIGN：站点精定位闭环（到站后按环心像素微调底盘，验收 1cm）。
                 # op=0 启动后固件阻塞执行，结果看 0x3B（snapshot["station_align"]）。

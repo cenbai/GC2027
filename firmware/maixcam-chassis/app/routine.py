@@ -11,6 +11,8 @@
   ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向
   ("TURN", heading_deg)          0x08 TURN_TO：原地转向
   ("ARM", psi, retract, lower)   0x26 伸缩/升降（mm）+ 0x21 转臂（度）到绝对位姿
+  ("LOCATE",)                    0x20 action=8 三环批量定位（车不动、臂动；等 0x29 结果）
+  ("HEADING", target_deg)        0x17 三环线航向订正（一次）+ 物理转到目标航向（等 ARRIVED）
   ("ALIGN",)                     0x16 站点精定位闭环（固件测环心→修底盘，等 0x3B 结果）
   ("CALIB", x, y, heading_deg)   0x06 带航向重播种：把车此刻位姿定义为站点标称位姿
   ("WAIT", s)
@@ -48,30 +50,52 @@ class RoutineError(Exception):
 # 前置：启动序列前地图航向必须与物理航向大致一致（精定位要用当前航向把车体系修正量
 #   旋到场地系）；复位后默认播种启停区1/朝西，与粗加工区/朝东不符，所以起步前要先
 #   /calibrate 到 (1200,2050,0)。序列内部只在精定位成功后标定。
+# ⚠ 站点事务顺序：按用户定案"先航向后位置"——LOCATE → STOW → HEADING → ARM → ALIGN → CALIB。
+# 唯一例外：三环扫描的入口姿态是按"车已在站点"示教的；若回程 odom 残差过大（实测可达
+# ~80mm），入口帧里没有环，扫描会一直等有效框（open-loop 发现、无重试）。此时
+# _locate_or_align() 回退一次：先 0x16 把车拉回站点（车体系像素闭环，不依赖航向），
+# 再重做一次三环定位。回退只发生在"扫描确实没看到环"时，不是航向订正的迭代。
 ROUND_TRIP = [
-    # ── 粗加工区：观测 → 精定位 → 重播种（车头朝东 0°）──
-    ("ARM", 180.0, 80.0, 100.0),   # 标准观测位姿（已在该位姿时不动）
-    ("ALIGN",),                    # 0x16 精定位（验收 1cm）
-    ("CALIB", 1200, 2050, 0.0),    # 重播种：粗加工区精确位姿（车头朝东）
+    # ── 粗加工区：三环定位 → 航向订正 → 位置闭环 → 重播种（车头朝东 0°）──
+    ("LOCATE",),                   # 0x20 action=8：三环批量定位（失败时回退对齐+重试一次）
+    ("STOW",),                     # 定位结束臂在环位（工作深度）：先收臂再转车
+    ("HEADING", 0.0),              # 0x17：三环线航向订正（一次）+ 物理转到 0°
+    ("ARM", 180.0, 80.0, 100.0),   # 标准观测位姿
+    ("ALIGN",),                    # 0x16 位置闭环（航向已订正；标称位姿留给 CALIB）
+    ("CALIB", 1200, 2050, 0.0),    # 重播种：位置=标称、航向=订正后的目标
     # ── 去程：保航向朝东 → 场心 → 暂存区 ──
-    ("STOW",),                     # 收臂再走（安全包络）
     ("MOVE", 1200, 1200, 150),     # 朝东不变：车体左移北上
     ("MOVE", 350, 1200, 150),      # 朝东不变：车体后退西行
     ("TURN", 90.0),                # 顺时针 90°：东 0° → 南 90°，臂指向暂存区环
-    ("ARM", 180.0, 80.0, 100.0),   # 臂展开到环上方
-    ("ALIGN",),                    # 暂存区精定位（参数与粗加工区相同）
+    # ── 暂存区：三环定位 → 航向订正 → 位置闭环 → 重播种（车头朝南 90°）──
+    ("LOCATE",),
+    ("STOW",),
+    ("HEADING", 90.0),
+    ("ARM", 180.0, 80.0, 100.0),
+    ("ALIGN",),
     ("CALIB", 350, 1200, 90.0),    # 重播种：暂存区精确位姿（车头朝南）
     # ── 回程：同一路径反向 ──
-    ("STOW",),
     ("TURN", 0.0),                 # 逆时针 90°：南 90° → 东 0°，转回出发航向
     ("MOVE", 1200, 1200, 150),     # 朝东不变：车体前进东行
     ("MOVE", 1200, 2050, 150),     # 朝东不变：车体右移南下
+    ("LOCATE",),                   # 回程终点三环定位（必要时先回退对齐）
+    ("STOW",),
+    ("HEADING", 0.0),
     ("ARM", 180.0, 80.0, 100.0),
-    ("ALIGN",),                    # 回程终点精定位（误差不跨站）
+    ("ALIGN",),                    # 回程终点位置闭环
     ("CALIB", 1200, 2050, 0.0),    # 重播种：回粗加工区精确位姿
 ]
 
-SEQUENCES = {"round": ROUND_TRIP}
+# 只回程（调参/恢复用）：从当前站点按原路径收回粗加工区，不做站点事务。
+# 前置：地图大致可信（当前站点事务已完成过或在途）；臂会被收拢。
+RETURN = [
+    ("STOW",),
+    ("TURN", 0.0),
+    ("MOVE", 1200, 1200, 150),
+    ("MOVE", 1200, 2050, 150),
+]
+
+SEQUENCES = {"round": ROUND_TRIP, "return": RETURN}
 
 
 
@@ -212,6 +236,62 @@ def _calib(bridge, x, y, heading_deg):
     raise RoutineError("标定未生效：回读 heading=%r（目标 %.1f°）" % (hd, float(heading_deg)))
 
 
+def _locate_rings(bridge, timeout_s=240.0):
+    """0x20 action=8 三环批量定位（纯定位不取放）：等 0x29(action=8) 结果。
+
+    返回 True=三环定位完成（result=0）；False=定位失败（result!=0，如实返回）。
+    耗时与当前任务无关（KF 调优期，超时只作等待上限）。环位姿留在固件里，
+    供紧随其后的 0x17 航向订正读取。
+    """
+    base = bridge.snapshot().get("action_result") or {}
+    since = float(base.get("at", 0.0))
+    _send(bridge, "MANIP_ACTION(8,0)", protocol.pack_manip_action(8, 0))
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        ar = bridge.snapshot().get("action_result")
+        if ar and float(ar.get("at", 0.0)) > since and int(ar.get("action", -1)) == 8:
+            return int(ar.get("result", -1)) == 0
+        time.sleep(0.2)
+    raise RoutineError("三环定位等 0x29 超时 %.0fs" % timeout_s)
+
+
+def _locate_or_align(bridge):
+    """三环定位；失败时回退一次"先位置闭环、再定位"。
+
+    失败原因通常是车离站点太远（尤其回程 odom 残差），扫描入口帧里没有环。
+    回退用 0x16 车体系像素闭环把车拉回站点，再重做一次定位；不是航向订正的迭代。
+    回退后仍失败就如实抛错（不原地死循环）。
+    """
+    if _locate_rings(bridge):
+        return
+    bridge.log("三环定位失败 → 回退：先 0x16 对齐再重试一次")
+    _arm_goto(bridge, 180.0, 80.0, 100.0)
+    sa = _align_station(bridge)
+    if sa.get("code") != 0:
+        raise RoutineError("回退对齐未进精度带：code=%s" % sa.get("code"))
+    if not _locate_rings(bridge):
+        raise RoutineError("三环定位失败（回退对齐后重试仍失败）")
+
+
+def _heading(bridge, target_deg, timeout_s=60.0):
+    """0x17 站点三环航向订正：读三环线 → 订正 odom 航向 → 物理转到 target。
+
+    完成回 ARRIVED(reason=1)；失败回 reason=2（环不足/量测不合格/线退化/被 STOP）。
+    """
+    since = (bridge.last_arrived() or {}).get("at", 0.0)
+    _send(bridge, "STATION_HEADING(%.1f)" % float(target_deg),
+          protocol.pack_station_heading(int(round(float(target_deg) * 100.0))))
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        a = bridge.last_arrived()
+        if a and float(a.get("at", 0.0)) > since:
+            if int(a.get("reason", -1)) == 1:
+                return a
+            raise RoutineError("航向订正未完成：ARRIVED reason=%s" % a.get("reason"))
+        time.sleep(0.05)
+    raise RoutineError("航向订正等 ARRIVED 超时 %.0fs" % timeout_s)
+
+
 class Routine:
     """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。"""
 
@@ -275,6 +355,11 @@ class Routine:
                 elif op == "ARM":
                     _, psi, retract, lower = step
                     _arm_goto(bridge, float(psi), float(retract), float(lower))
+                elif op == "LOCATE":
+                    _locate_or_align(bridge)
+                elif op == "HEADING":
+                    _, hd = step
+                    _heading(bridge, float(hd))
                 elif op == "ALIGN":
                     sa = _align_station(bridge)
                     obs.append({"align": sa})

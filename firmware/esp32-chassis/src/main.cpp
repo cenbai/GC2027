@@ -14,6 +14,8 @@
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
 #include "chassis/StepMotor.h"
+#include "est/Station_Heading.h"   // 站点三环线航向测量（0x17）
+#include "config/manip.h"          // ARM_RING_PITCH_MM（三环环心距，唯一来源）
 
 #include "link/link.h"
 #include "link/arm_cam.h"
@@ -72,6 +74,9 @@ static volatile uint8_t s_q_tail = 0;    // 读出位置
 static volatile uint8_t s_q_count = 0;
 static volatile uint32_t s_q_drops = 0;
 static portMUX_TYPE s_q_mux = portMUX_INITIALIZER_UNLOCKED;
+
+// 站点三环航向测量状态（0x17）：参考线角在首次测量时建立；RAM，复位清零。
+static station_heading_t s_station_heading;
 
 static void cmd_push(const uint8_t *payload, uint8_t len) {
     if (payload == NULL || len == 0 || len > LINK_MAX_PAYLOAD) return;
@@ -263,6 +268,8 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);   // ACK 先于阻塞精定位；结果看 0x3B
             chassis_align_result_t res;
             Chassis_AlignRing(&res);
+            // 精定位成功才把后续带航向 0x06 当站点绝对位姿量测（KF 估计层，规范 §十三）。
+            Map_NoteStationAlign(res.code == 0);
             app_send_align_report(res.code, res.iters,
                                           (int16_t)lroundf(res.du_px * 100.0f),
                                           (int16_t)lroundf(res.dv_px * 100.0f),
@@ -274,6 +281,58 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);
             Chassis_ClearStopRequest();            // 中止请求已消费：清标志，后续命令正常执行
         } else link_ack(0);
+        break;
+    }
+
+    case 0x17: { // STATION_HEADING [target_heading_cdeg_i16] —— 站点三环线航向订正
+        // 前置：arm action=8（三环批量定位）已完成，三环已验证位姿在 getring 环表里。
+        // 流程：读三环臂系坐标 → 线角/质量校验 → 航向误差 → KF heading 更新 →
+        //       用测得的真实航向重写 odom 基准 → 物理转到站点目标航向。
+        // 只做一次（不迭代）；环不足/量测不合格/线退化就如实回 ARRIVED(2)，不订正。
+        if (len != 4) { link_ack(0); break; }
+        const float target_deg = (float)link_read_i16(&d[2]) / 100.0f;
+        link_ack(1);
+        float px[3], py[3];
+        uint8_t n = 0;
+        for (uint8_t i = 0; i < 3; ++i) {
+            float x = 0.0f, y = 0.0f;
+            if (arm_locate_ring_get(i, &x, &y, NULL)) {
+                px[n] = x;
+                py[n] = y;
+                ++n;
+            }
+        }
+        if (n < 3) {
+            Serial.printf("[ST!] 三环定位不足：%u/3（不订正）\n", (unsigned)n);
+            send_arrived(2);
+            break;
+        }
+        float psi = 0.0f, p32 = 0.0f, p21 = 0.0f, coll = 0.0f;
+        if (!Station_Heading_Line(px, py, &psi, &p32, &p21, &coll)) {
+            Serial.println("[ST!] 三环线退化（不订正）");
+            send_arrived(2);
+            break;
+        }
+        if (fabsf(p32 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
+            fabsf(p21 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
+            coll > STATION_HEADING_COLLINEAR_TOL_MM) {
+            Serial.printf("[ST!] 三环量测不合格 p32=%.1f p21=%.1f coll=%.1f（不订正）\n",
+                          (double)p32, (double)p21, (double)coll);
+            send_arrived(2);
+            break;
+        }
+        const float e_deg = Station_Heading_Error(&s_station_heading, psi);
+        const float h_true = Chassis_Wrap180(target_deg + e_deg);
+        Map_NoteStationHeading(h_true);          // KF heading 量测（先更新、后重锚）
+        // 只订正航向基准、保留位置与"站点位姿量测挂起"——位置量测留给随后的
+        // 0x06 带航向重播种（站点事务终点），否则会用 odom 位置冒充站点标称位姿。
+        Map_SetHeadingVision(h_true);
+        Serial.printf("[ST] psi=%.2f ref=%.2f(valid=%d) e=%.2f h_true=%.2f target=%.2f\n",
+                      (double)psi, (double)s_station_heading.ref_psi_deg,
+                      s_station_heading.ref_valid ? 1 : 0, (double)e_deg,
+                      (double)h_true, (double)target_deg);
+        if (Chassis_TurnTo(target_deg)) send_arrived(1);
+        else send_arrived(2);
         break;
     }
 
@@ -375,6 +434,7 @@ void setup() {
 
     // 3) 定位层：播种启停区1/朝西 + 启动 20ms 位姿积分任务
     Map_Init();
+    Station_Heading_Init(&s_station_heading);   // 三环航向参考角：首次测量建立
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）
     Chassis_Init();

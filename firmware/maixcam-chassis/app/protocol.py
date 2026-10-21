@@ -51,6 +51,7 @@ CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_PATH_LEG = 0x0C      # 连续路径：一条腿的点位序列（场地系 mm；腿内不停车、腿末 ARRIVED(0)）
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
+CMD_STATION_HEADING = 0x17 # 站点三环线航向订正：[target_heading_cdeg_i16]；一次，完成回 ARRIVED
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
@@ -372,6 +373,17 @@ def pack_station_align(op, param_id=None, value=None):
             raise ValueError("param_id 需 0..255")
         return struct.pack(">BBBBf", STREAM, CMD_STATION_ALIGN, op, param_id, float(value))
     return struct.pack(">BBB", STREAM, CMD_STATION_ALIGN, op)
+
+
+def pack_station_heading(target_heading_cdeg):
+    """0x17 STATION_HEADING：站点三环线航向订正（一次，不迭代）。
+
+    前置：0x20 MANIP_ACTION(8) 三环批量定位已完成（三环已验证位姿在固件环表里）。
+    固件流程：读三环臂系坐标 → 线角/环心距/共线残差校验 → KF heading 量测 →
+    用测得的真实航向重写 odom 航向基准 → TURN_TO(target) 物理转正。
+    完成回 0x09 ARRIVED(reason=1)；环不足/量测不合格/线退化/被 STOP 回 reason=2。
+    """
+    return struct.pack(">BBh", STREAM, CMD_STATION_HEADING, int(target_heading_cdeg))
 
 
 def pack_manip_action(action, param=0):

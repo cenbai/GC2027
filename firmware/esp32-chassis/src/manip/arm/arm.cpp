@@ -8,6 +8,7 @@
 #include "manip/arm/arm.h"
 
 #include <Arduino.h>
+#include <math.h>
 #include <string.h>
 
 #include "chassis_config.h"
@@ -117,6 +118,20 @@ bool arm_locate_busy(void) { return getring_busy(); }
 bool arm_locate_take_result(arm_ring_pose_result_t *out) {
     return getring_take_result(out);
 }
+
+bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no) {
+    // 位姿来自 action=8 实际交付的三条已验证结果（环3→环2→环1），
+    // 不读 getring 环表：链式流程会给同一环重复入表，环表顺序不是交付顺序。
+    arm_pose_t pose;
+    if (!arm_task_locate_ring_get(idx, &pose, ring_no)) return false;
+    const float rad = getring_ring_radius_mm(pose.retract_mm);
+    const float psi = pose.rotate_cmd_deg * (float)M_PI / 180.0f;
+    if (x_mm) *x_mm = rad * cosf(psi);
+    if (y_mm) *y_mm = rad * sinf(psi);
+    return true;
+}
+
+uint8_t arm_locate_ring_count(void) { return arm_task_locate_ring_count(); }
 
 // ── 抓取/放置任务（task）─────────────────────────────────────────
 bool arm_action_start(uint8_t action, uint8_t param) {

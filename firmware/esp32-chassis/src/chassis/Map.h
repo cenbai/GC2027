@@ -20,6 +20,19 @@ void  Map_Calibrate(float x_mm, float y_mm);
 // 0x06 三参数：锚位置 + 航向基准（把当前车头方向定义为 heading_deg）。
 void  Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg);
 
+// 0x16 精定位结果交给 KF：ok=true 时把"下一次带航向的 0x06"作为该站点的绝对位姿量测
+// （先更新、再重锚）；ok=false 清除挂起。不改变位姿、不参与控制。
+void  Map_NoteStationAlign(bool ok);
+
+// 0x17 站点三环航向量测：把视觉测得的绝对航向喂给 KF（mask H），不改变位姿/基准。
+// 先更新、后由 0x06 重播种（同一站点事务）；KF 只估计、不参与控制。
+void  Map_NoteStationHeading(float heading_deg);
+
+// 0x17 航向订正专用：只重写航向基准 + 重置 odom，位置保持当前 Map 值；
+// **不消费**站点位姿量测挂起（挂起留给随后的 0x06 带航向重播种 = 站点绝对位姿量测）。
+// 与 0x06 带航向的区别：后者是"站点事务终点"，会消费量测；0x17 只是航向订正中间步。
+void  Map_SetHeadingVision(float heading_deg);
+
 void  Map_Pose(float *x_mm, float *y_mm, float *heading_deg);
 float Map_HeadingDeg(void);    // 场地视觉角：0=东 90=南
 bool  Map_Calibrated(void);
