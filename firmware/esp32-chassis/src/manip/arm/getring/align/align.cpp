@@ -98,9 +98,21 @@ void align_begin_verify(void) {
     float psi_v = 0.0f, d_v = 0.0f;
     align_corrected_pose(&psi_v, &d_v);
     stop_velocity();
-    ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS));
-    ctrl_retract_to_mm(d_v);
-    ctrl_rotate_to_deg(psi_v);
+    // ⚠ 只下发**真的需要纠正**的轴。本段原来无条件重发三轴，实测每环都带一条
+    //   "0.15mm 级"的升降重发（目标与当前只差 242 counts < 死区 260），却要白付
+    //   一整条绝对运动的固定开销（零速保持 + 爬行段 + 到位判定 ≈0.34s，三环 ≈0.7s/轮）。
+    //   判据复用 device 的到位死区 ARM_SERVO_DEAD_COUNTS，不新增阈值。
+    //   语义不变：交付位姿仍由 align_corrected_pose 反算，后面的残余复核判据一条没放宽
+    //   （chain 的取放步本来也会把该轴重发到这些目标，这里只是不重复一次空动作）。
+    const int32_t z_err = ARM_LIFT_GROUND_CONTACT_COUNTS - ctrl_axis_counts(ARM_AXIS_LIFT);
+    if (z_err > ARM_SERVO_DEAD_COUNTS || z_err < -(int32_t)ARM_SERVO_DEAD_COUNTS)
+        ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS));
+    const int32_t d_now = ctrl_axis_counts(ARM_AXIS_EXTEND);
+    const int32_t d_want = (int32_t)lroundf(d_v * ARM_EXTEND_COUNTS_PER_MM);
+    if (d_want - d_now > ARM_SERVO_DEAD_COUNTS || d_now - d_want > ARM_SERVO_DEAD_COUNTS)
+        ctrl_retract_to_mm(d_v);
+    // 转臂量化步 ≈0.17°，差不到一步就没有可执行的修正量。
+    if (fabsf(ctrl_rotate_command_deg() - psi_v) > 0.2f) ctrl_rotate_to_deg(psi_v);
     s.verify_cmd_sent = true;
     s.verify_ms = millis();
     s.verify_frames = 0;

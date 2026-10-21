@@ -890,8 +890,17 @@
 // （LIFT 5.28 + EXT 5.04），折算 34 次/轮约 6.6s，纯等待、不改变任何运动结果。
 // 停稳证据由「拍数 × 每拍位移 ≤ ARM_SERVO_HOLD_TOL_C2、超容差重新数拍」保证
 // （device_axis.cpp 零速保持段），缩短拍数只缩短"多久报到位"，不放松任何安全判据。
+//
+// 2026-10-21 再单变量下调 8→4（满拍 160ms→80ms）。这一维就是"每个动作末尾的停顿"：
+// 单轮实测 33 次绝对运动、每次满拍 ⇒ 160ms×33 = 5.3s 是纯等待。收到 4 拍后等于
+// 与 ARM_SETTLE_TRANSIT 同档（该档已在 LIFT 的 [1]/[7]/[12] 三步上跑过多轮，
+// 链式几何验收通过），因此效果可预期为每轮 −80ms×绝对运动次数 ≈ −2.6s。
+// 为什么不会"提前报到位"：保持段逐拍比 |pos−hold_pos|，超过 HOLD_TOL_C2 就重新
+// 数拍（device_axis.cpp:671），所以仍在滑的轴不会被误判；缩短的只是"已经稳住之后
+// 还要再确认几拍"。最坏情况是停在 39 counts/拍（≈1.2mm/s LIFT / 3.9mm/s EXT）的
+// 极慢漂移被判稳，多走的距离 ≤ (8−4)×39 counts ≈ 0.09mm(LIFT)/0.29mm(EXT)。
 #ifndef ARM_SERVO_HOLD_TICKS
-#define ARM_SERVO_HOLD_TICKS 8       // 50Hz 闭环 ⇒ 160ms 零速保持
+#define ARM_SERVO_HOLD_TICKS 4       // 50Hz 闭环 ⇒ 80ms 零速保持
 #endif
 #ifndef ARM_SERVO_HOLD_TOL_C2
 #define ARM_SERVO_HOLD_TOL_C2 40     // 保持期间允许的位置抖动（counts）
