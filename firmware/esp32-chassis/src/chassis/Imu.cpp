@@ -45,7 +45,7 @@ static float    s_bias_dps;       // 软件零偏（垂直轴，deg/s）
 static bool     s_bias_done;
 static double   s_bias_sum;
 static uint32_t s_bias_n;
-static uint32_t s_bias_t0_ms;
+static uint32_t s_bias_t0_ms;      // 零偏窗起点 = 第一个有效样本的 millis（不以初始化耗时计）
 static volatile bool s_bias_restart_req;   // 官方校准后由命令任务置位，采样任务重采软件零偏
 static volatile uint32_t s_last_sample_ms; // 最近一次有效陀螺样本的 millis（传感器故障判据）
 
@@ -136,7 +136,7 @@ static void imu_bias_restart(void) {
     s_bias_dps = 0.0f;
     s_bias_sum = 0.0;
     s_bias_n = 0;
-    s_bias_t0_ms = millis();
+    s_bias_t0_ms = 0;    // 由首个有效样本设置（见 imu_bias_collect）
     s_last_gyro_us = 0;
 }
 
@@ -152,6 +152,9 @@ static void imu_bias_finish(void) {
 
 // 采样一帧垂直轴角速度进零偏窗；窗口到期即结算。
 static void imu_bias_collect(float vert_dps, uint32_t now_ms) {
+    // 窗口对齐到样本流：起点=第一个有效样本。旧写法在设备初始化前就起表，1500ms 窗口
+    // 可能只收到十几帧（实机日志 n=14），均值不可信。
+    if (s_bias_n == 0) s_bias_t0_ms = now_ms;
     s_bias_sum += vert_dps;
     s_bias_n++;
     if (now_ms - s_bias_t0_ms >= (uint32_t)IMU_BIAS_MS) imu_bias_finish();
@@ -207,9 +210,9 @@ bool Imu_Init(void) {
     memset(s_euler, 0, sizeof s_euler);
     s_last_gyro_us = 0;
     s_last_sample_ms = 0;
-    imu_bias_restart();
 
-    if (!imu_device_init()) return false;
+    if (!imu_device_init()) return false;   // 串口自适应/寄存器配置可能耗时数百 ms
+    imu_bias_restart();                     // 设备就绪后才开零偏窗（窗口再对齐到首个样本）
 
     s_task_started = xTaskCreatePinnedToCore(imu_task, "imu", IMU_TASK_STACK, NULL,
                                              IMU_TASK_PRIO, NULL, IMU_TASK_CORE) == pdPASS;

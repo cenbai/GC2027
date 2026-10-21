@@ -13,6 +13,18 @@
 //   场地系 x 右 y 下；航向 = 车头场地视觉角度（0=东 90=南 180=西 270=北）；
 //   ω_ccw 逆时针为正（d(heading)/dt = -ω）。
 // 依赖：Mecanum（逆解/里程计）、StepMotor（执行）、Imu（航向）、Map（位姿）、arm_cam（视觉）。
+//
+// ── 航向链路生命周期（全固件唯一规则；与 Imu.h / Map.h 同一条）──────────
+// 1) IMU yaw 零位只在 Imu_Init（开机）建立；运行时不重置、不重采零位
+//    （0x11/0x12 只改零偏/标度模型，不属于重锚）。
+// 2) 场地航向基准（Map heading origin）只在 Map_Init（开机播种）与
+//    Map_CalibrateHeading（0x06 带航向 = 整机 odom 重置）写；两参数 0x06 只锚位置。
+// 3) 本文件的航向目标只在开机播种、动作命令（SetHeading/TurnTo/TurnBy/路径计划）
+//    与 0x06 带航向（main 传命令值）写。**动作结束、停车、校准都不得用实测航向
+//    重定义目标**——参考队 Chassis_AnglePID.Need_Value 只累加命令增量，从不取实测。
+// 4) 航向环只在动作进行中存在：动作设置点置"动作驱动"、Chassis_Stop 清除；空闲四轮
+//    零速、不跑 PID（等价参考队把 PID 写在动作 while 内，动作结束即停表）。
+//    不设时间窗/新鲜度/阈值门限。
 
 // 站点精定位结果（0x3B 上报字段）。
 typedef struct {
@@ -25,20 +37,21 @@ typedef struct {
 // 初始化并启动 2ms 控制任务。需在 StepMotor/Imu/Map 初始化之后调用。
 bool Chassis_Init(void);
 
-// ── 控制量（命令任务写、控制任务每拍读）──────────────────────
-// 世界系速度（mm/s）+ 航向保持角（deg）。控制任务把速度按实测航向旋到车体，
-// 叠加航向 PID 的 ω 后交 Mecanum_Drive。
-void  Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s, float heading_hold_deg);
-// 路径执行专用设置点：多一个航向速率前馈（deg/s）。
+// ── 动作设置点（命令任务写、控制任务每拍读）──────────────────────
+// 世界系速度（mm/s）。航向目标保持当前值：动作不重取实测、不覆写目标。
+// 控制任务把速度按实测航向旋到车体，叠加航向 PID 的 ω 后交 Mecanum_Drive。
+void  Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s);
+// 路径执行专用设置点：多一个参考航向与航向速率前馈（deg/s）。
 // 控制任务输出 ω_ccw = −(PID(航向误差) + 航向速率)：圆弧/转向段用前馈消掉跟踪滞后。
 void  Chassis_SetPathSetpoint(float vx_field_mm_s, float vy_field_mm_s,
                               float heading_deg, float heading_rate_dps);
-// 只保航向（速度 0）。
+// 只保航向（速度 0）：写绝对航向目标（命令值，不取实测）。
 void  Chassis_SetHeading(float heading_hold_deg);
-// 速度目标清零（下一刷新拍四轮收 0 RPM）。
+// 动作结束边界：速度目标清零、停航向环（下一刷新拍四轮收 0 RPM）。
+// **不覆写航向目标**：停止不是重锚事件。
 void  Chassis_Stop(void);
 bool  Chassis_IsMoving(void);
-// 当前场地系航向（deg，视觉角）。
+// 当前场地系航向（deg，视觉角；= Map 估计值，不是物理真值）。
 float Chassis_Heading(void);
 
 // 角度归一到 (-180, 180]。
@@ -49,20 +62,22 @@ static inline float Chassis_Wrap180(float d) {
 }
 
 // ── 阻塞动作返回值：true=正常完成；false=被用户 STOP / 硬件无数据中止（电机已停）──
-// 按世界系速度 (vx, vy) 平移 dist_mm；期间保持航向。dist<=0 直接返回 true。
+// 按世界系速度 (vx, vy) 平移 dist_mm；期间保持当前航向目标（不重取实测）。dist<=0 直接返回 true。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm);
-// 地图系点到点移动（保持当前航向）。
+// 地图系点到点移动（保持当前航向目标）。方向/距离由 Map 当前位姿算得（位姿只作规划输入）。
 bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);
-// 车体系相对平移（0x01 MOVE）：dx=车头前、dy=车体左；保持当前航向。
+// 车体系相对平移（0x01 MOVE）：dx=车头前、dy=车体左；保持当前航向目标。
 bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s);
-// 转到场地系绝对航向（deg）。到位判据：误差连续 YAW_SETTLE_TICKS 拍进死区；
+// 转到场地系绝对航向（deg）。目标只写一次；到位判据：误差连续 YAW_SETTLE_TICKS 拍进死区；
 // 唯一中止 = IMU 样本停更 > IMU_STALE_ABORT_MS（传感器故障）。
 bool Chassis_TurnTo(float heading_deg);
-// 相对转 delta_deg（正=航向角增大，即物理顺时针/右转）。
+// 相对转 delta_deg（正=航向角增大，即物理顺时针/右转）：在"当前航向目标"上累加，
+// 不从实测航向重算（参考队 Need_Value += Delta_Angle）。
 bool Chassis_TurnBy(float delta_deg);
 // 连续路径执行（0x0C PATH_LEG）：一条腿的点位序列（场地系），内部用 Chassis_Path
 // 编译成时间参数化计划并逐拍执行；腿内不停车、航向走切线（含拐角圆弧）。
-// 起始位姿取 Map_Pose 当前值。电机已停后返回：
+// 起始位姿取 Map_Pose 当前值（位姿只作规划输入）。
+// 电机已停后返回：
 //   0 = 正常走完（main 回 ARRIVED(0)）；
 //   1 = 被用户 0x02 STOP 中止（main 不回 ARRIVED，桥按 STOP epoch 收尾）；
 //   2 = 无法执行：几何退化/无法成弧，或 IMU 样本停更 > IMU_STALE_ABORT_MS

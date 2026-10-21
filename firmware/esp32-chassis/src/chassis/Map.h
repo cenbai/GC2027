@@ -13,6 +13,9 @@
 bool  Map_Init(void);          // 播种默认位姿（启停区1/朝西）+ 启动 20ms 位姿积分任务
 
 // 0x06 两参数：只锚位置（航向基准不变）。
+// 航向基准（yaw↔场地方向映射）的写入点只允许两处：
+//   Map_Init（开机播种）与 Map_CalibrateHeading（0x06 带航向 = 整机 odom 重置）。
+// Map_Calibrate 只做位置/odom 重置，不动航向基准；其他任何路径不得改航向基准。
 void  Map_Calibrate(float x_mm, float y_mm);
 // 0x06 三参数：锚位置 + 航向基准（把当前车头方向定义为 heading_deg）。
 void  Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg);

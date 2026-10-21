@@ -9,6 +9,7 @@
 //   5) 2ms 控制拍：世界速度按实测航向旋到车体；航向环 ω 符号使视觉角收敛
 //   6) MoveTo / MoveBody：世界系方向换算（heading=90° 时车头前 = 世界 +y）
 //   7) AlignRing：J 反解 = -J^-1·e；出口只有 进带(0) / 未完成(1)
+//  10) 航向链路：动作不重取实测、停止不覆写目标、相对转累加目标、空闲不跑航向环
 #include <cstdio>
 #include <cmath>
 #include <vector>
@@ -210,7 +211,7 @@ static void test_ctrl_task_signs(void) {
 
     // 航向 0°（朝东）：世界 +x 速度应原样进车头前
     g_drive.clear();
-    Chassis_SetSpeed(100.0f, 0.0f, 0.0f);
+    Chassis_SetSpeed(100.0f, 0.0f);
     CHECK(run_task(chassis_ctrl_task, 1));
     CHECK(g_drive.size() == 1);
     CHECK_NEAR(g_drive.back().vx_f, 100.0f, 1e-3);
@@ -219,7 +220,7 @@ static void test_ctrl_task_signs(void) {
     // 航向 90°（朝南）：世界 +x（东）→ 车体左，vy_l=+100，vx_f≈0
     g_map_h_deg = 90.0f;
     g_drive.clear();
-    Chassis_SetSpeed(100.0f, 0.0f, 90.0f);
+    Chassis_SetSpeed(100.0f, 0.0f);
     CHECK(run_task(chassis_ctrl_task, 1));
     CHECK(g_drive.size() == 1);
     CHECK_NEAR(g_drive.back().vx_f, 0.0f, 1e-3);
@@ -251,7 +252,7 @@ static void test_ctrl_task_signs(void) {
 
     // STOP 标志：控制拍只发停车，不发速度
     g_drive.clear();
-    Chassis_SetSpeed(100.0f, 0.0f, 0.0f);
+    Chassis_SetSpeed(100.0f, 0.0f);
     Chassis_RequestStop();
     CHECK(run_task(chassis_ctrl_task, 1));
     CHECK(g_mecanum_stops >= 1);
@@ -385,9 +386,9 @@ static void test_path_setpoint_feedforward(void) {
     g_drive.clear();
     CHECK(run_task(chassis_ctrl_task, 1));
     CHECK_NEAR(g_drive.back().omega, -90.0f, 1e-3);
-    // 普通 Chassis_SetSpeed 必须清前馈：-(40+0) = -40
+    // 普通动作设置点必须清前馈：SetHeading(10) ⇒ -(40+0) = -40
     g_drive.clear();
-    Chassis_SetSpeed(0.0f, 0.0f, 10.0f);
+    Chassis_SetHeading(10.0f);
     CHECK(run_task(chassis_ctrl_task, 1));
     CHECK_NEAR(g_drive.back().omega, -40.0f, 1e-3);
     Chassis_Stop();
@@ -435,9 +436,9 @@ static void test_run_path_l_shape(void) {
     (void)rates;
     CHECK(ret == 0);
     CHECK_NEAR(sampled_distance(), 178.54, 2.0);          // 50 + 78.54 + 50
-    // 腿末 settle 段航向目标 = 末段切线 90°（由 test_run_path_heading_rate_sample 精确断言）；
-    // RunPath 返回前最后一次 Chassis_Stop 会把保持目标锁到实测航向（同 MoveOnce 收尾语义）
+    // 腿末目标 = 末段切线 90°；Chassis_Stop 不覆写目标（停止不是重锚事件）
     CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);            // 前馈已清
+    CHECK_NEAR(s_heading_hold_deg, 90.0, 1.0);            // 目标保持计划末段航向
 }
 
 static void test_run_path_heading_rate_sample(void) {
@@ -500,6 +501,46 @@ static void test_run_path_imu_stale(void) {
     CHECK(Serial.log.find("IMU 样本停更") != std::string::npos);
 }
 
+// ══ 10) 航向链路：动作不重取实测 / 停止不覆写目标 / 空闲不跑航向环 ═══════
+static void test_heading_lifecycle(void) {
+    reset_all();
+    g_map_h_deg = 10.0f;
+    Chassis_Init();                                 // 开机建立点：目标=播种航向
+    CHECK_NEAR(s_heading_hold_deg, 10.0f, 1e-3);
+
+    // 动作设置点写目标；动作内/动作结束都不把目标改成实测值
+    Chassis_SetHeading(30.0f);
+    CHECK_NEAR(s_heading_hold_deg, 30.0f, 1e-3);
+    Chassis_Stop();
+    g_map_h_deg = 17.0f;                            // 估计值漂到 17°：不是重锚事件
+    g_map_x = g_map_y = 0.0f;
+    host_on_tick = sample_hook;
+    CHECK(Chassis_MoveOnce(100.0f, 0.0f, 50.0f));
+    host_on_tick = nullptr;
+    CHECK_NEAR(s_heading_hold_deg, 30.0f, 1e-3);    // 全程设置点 + 收尾都没有重锁实测
+
+    // 动作结束：驱动关闭；空闲控制拍零速、不跑 PID
+    CHECK(!s_drive);
+    g_drive.clear();
+    g_mecanum_stops = 0;
+    CHECK(run_task(chassis_ctrl_task, 3));
+    host_vtask_limit = -1;                          // 撤销逃生口：后续阻塞动作正常推进
+    host_vtask_calls = 0;
+    CHECK(g_drive.empty());
+    CHECK(g_mecanum_stops == 3);
+    CHECK_NEAR(s_heading_hold_deg, 30.0f, 1e-3);
+
+    // 相对转：在目标上累加（30+15=45），不是"实测(17)+15"
+    g_turn_target = 45.0f; g_turn_step = 100.0f;
+    host_on_tick = turn_converge_hook;
+    CHECK(Chassis_TurnBy(15.0f));
+    host_on_tick = nullptr;
+    CHECK_NEAR(s_heading_hold_deg, 45.0f, 1e-3);
+    CHECK_NEAR(g_map_h_deg, 45.0f, 1e-3);
+    std::printf("  lifecycle: target=%.1f° idle_drive=%zu\n",
+                (double)s_heading_hold_deg, g_drive.size());
+}
+
 int main(void) {
     std::printf("== test_chassis ==\n");
     test_move_profile_long();
@@ -519,6 +560,7 @@ int main(void) {
     test_run_path_stop();
     test_run_path_degenerate_reports_failure();
     test_run_path_imu_stale();
+    test_heading_lifecycle();
     if (g_fail == 0) { std::printf("PASS test_chassis\n"); return 0; }
     std::printf("FAIL test_chassis: %d assertion(s)\n", g_fail);
     return 1;

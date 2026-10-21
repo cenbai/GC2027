@@ -24,15 +24,19 @@ static const float CH_PI       = 3.14159265358979323846f;
 static const float CH_DEG2RAD  = CH_PI / 180.0f;
 
 // ── 控制量：命令任务单写、控制任务每拍读 ─────────────────────────────
-// 写序固定为"先航向目标、后速度"：控制任务若恰好读在写序中间，只会得到
-// "旧速度 + 新航向"（多转一拍的 ω，2ms≈0.36°），不会出现"新速度 + 旧航向"
-// 的方向错配。
+// 路径设置点写序固定为"先航向/速率、后速度"：控制任务若恰好读在写序中间，只会得到
+// "旧速度 + 新航向"（多转一拍 ω，2ms≈0.36°），不会出现"新速度 + 旧航向"的方向错配。
 static volatile float s_vx_field_mm_s    = 0.0f;   // 世界系速度 x（mm/s）
 static volatile float s_vy_field_mm_s    = 0.0f;   // 世界系速度 y（mm/s）
-static volatile float s_heading_hold_deg = 0.0f;   // 航向保持目标（场地视觉角 deg）
+static volatile float s_heading_hold_deg = 0.0f;   // 航向目标（只由命令/开机/odom 重置写）
 static volatile float s_heading_rate_dps = 0.0f;   // 参考航向速率前馈（deg/s，视觉角增大为正）
 static volatile bool  s_stop_req         = false;  // 用户 STOP 请求（USB RX 任务置位）
 static volatile bool  s_moving           = false;  // 控制任务每拍更新：是否在下发运动
+// 动作驱动：动作设置点（SetSpeed/SetHeading/SetPathSetpoint）置位，Chassis_Stop 清零。
+// 参考队把航向环写在动作 while 循环里（动作结束即不再调用 PID、电机清零）；本固件的
+// 控制拍是常驻任务，用这个"动作边界"标志等价表达同一结构：空闲时四轮零速、不跑 PID。
+// 只由动作开始/结束翻转，不按时间判空（不设时间窗/新鲜度/阈值）。
+static volatile bool  s_drive             = false;
 static chassis_pid_t  s_yaw_pid;
 
 // ── 站点精定位运行时参数（RAM；默认来自 Chassis_Config.h，复位回默认）──
@@ -49,6 +53,20 @@ static void chassis_ctrl_task(void *arg) {
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(CTRL_PERIOD_MS));
 
+        // STOP：本拍不跑航向环、不下发速度（0x02 的 ≤2ms 停车在控制拍上生效）。
+        if (s_stop_req) {
+            s_moving = false;
+            Mecanum_Stop();
+            continue;
+        }
+        // 动作外：四轮零速、不跑航向环（参考队 PID 写在动作 while 内，动作一结束即停）。
+        // 动作驱动由动作设置点置位、Chassis_Stop 清零——动作边界状态，不是时间窗判据。
+        if (!s_drive) {
+            s_moving = false;
+            Mecanum_Stop();
+            continue;
+        }
+
         const float heading = Map_HeadingDeg();
         // 航向误差 = 目标 − 实测。ω_ccw 逆时针为正而 d(heading)/dt = −ω，
         // 故 ω = −PID(err)：航向偏小（err>0）→ ω<0 = 顺时针 = 视觉角增大 → 收回目标。
@@ -57,12 +75,6 @@ static void chassis_ctrl_task(void *arg) {
         // 与 PID 同号相加再取负，圆弧/起步转向时前馈承担主要角速度、PID 只修残差，
         // 纯时间计划因此不会在拐角处落后于参考航向。
         const float omega_ccw_dps = -(Chassis_PID_Update(&s_yaw_pid, err) + s_heading_rate_dps);
-
-        if (s_stop_req) {
-            s_moving = false;
-            Mecanum_Stop();            // 本拍不下发速度，四轮目标归零
-            continue;
-        }
 
         // 世界系速度旋到车体：车头=(cos h,sin h)、车体左=(sin h,−cos h)。
         const float h = heading * CH_DEG2RAD;
@@ -80,7 +92,9 @@ bool Chassis_Init(void) {
     Chassis_PID_Init(&s_yaw_pid, YAW_KP, YAW_KI, YAW_KD, YAW_DEADBAND_DEG, YAW_MAX_DPS);
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
-    s_heading_hold_deg = Map_HeadingDeg();   // 起步即保当前航向，第一拍不追默认角
+    s_heading_hold_deg = Chassis_Wrap180(Map_HeadingDeg());  // 开机唯一建立点（=播种航向）
+    s_heading_rate_dps = 0.0f;
+    s_drive = false;                          // 空闲：等第一条动作设置点
     s_stop_req = false;
     s_moving = false;
     const BaseType_t ok = xTaskCreatePinnedToCore(chassis_ctrl_task, "chassis",
@@ -89,11 +103,12 @@ bool Chassis_Init(void) {
 }
 
 // ── 控制量接口 ────────────────────────────────────────────────────
-void Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s, float heading_hold_deg) {
-    s_heading_hold_deg = Chassis_Wrap180(heading_hold_deg);
-    s_heading_rate_dps = 0.0f;              // 非路径动作：无航向速率前馈
+// 动作设置点：只给世界系速度；航向目标保持当前值（不重取实测）。
+void Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s) {
     s_vx_field_mm_s = vx_field_mm_s;
     s_vy_field_mm_s = vy_field_mm_s;
+    s_heading_rate_dps = 0.0f;              // 非路径动作：无航向速率前馈
+    s_drive = true;
 }
 
 // 路径专用设置点：世界系速度 + 参考航向 + 参考航向速率前馈（deg/s）。
@@ -105,23 +120,27 @@ void Chassis_SetPathSetpoint(float vx_field_mm_s, float vy_field_mm_s,
     s_heading_rate_dps = heading_rate_dps;
     s_vx_field_mm_s = vx_field_mm_s;
     s_vy_field_mm_s = vy_field_mm_s;
+    s_drive = true;
 }
 
+// 动作设置点：写绝对航向目标（命令值，不取实测），只保航向、速度 0。
 void Chassis_SetHeading(float heading_hold_deg) {
     s_heading_hold_deg = Chassis_Wrap180(heading_hold_deg);
     s_heading_rate_dps = 0.0f;
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
+    s_drive = true;
 }
 
+// 动作结束边界（参考队动作末尾 InverseMotionControl(0,0,0)）：零速 + 停航向环。
+// 不覆写航向目标——目标只由开机播种、动作命令与 0x06 带航向（整机 odom 重置）给出；
+// 停止不是重锚事件，用"停车时锁到实测"会把估计误差固化进下一动作。
 void Chassis_Stop(void) {
-    // 零速 + 把航向目标锁到"此刻实测"：STOP 之后车不再去追任何旧目标
-    // （否则清掉 STOP 请求后，控制任务会把车转回旧航向）。下一刷新拍四轮收 0 RPM。
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
     s_heading_rate_dps = 0.0f;
-    s_heading_hold_deg = Map_HeadingDeg();
-    Chassis_PID_Reset(&s_yaw_pid);
+    s_drive = false;
+    Chassis_PID_Reset(&s_yaw_pid);   // 清 Kd 差分历史：下一动作首拍不吃上一动作残差
 }
 
 bool  Chassis_IsMoving(void) { return s_moving; }
@@ -152,14 +171,15 @@ static float sine_speed_at(float t_s, float v_max, float ramp_s, float total_s) 
 }
 
 // ══ 阻塞动作 ══════════════════════════════════════════════════════════
-// 阻塞：按世界系方向 (vx,vy) 平移 dist_mm，期间保持起点实测航向。
+// 阻塞：按世界系方向 (vx,vy) 平移 dist_mm，期间保持"当前航向目标"。
+// 不重新取实测航向：目标只由命令/标定给出，动作内用估计值重定义它会把估计误差
+// 固化进下一动作（参考队 Need_Value 只累加命令增量，从不取实测）。
 // 0=正常走完；1=被用户 STOP 中止（此时电机已停）。dist<=0 直接返回 0。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
     const float v = hypotf(vx_field_mm_s, vy_field_mm_s);
     if (dist_mm <= 0.0f || v <= 0.0f) return true;   // 没有方向/距离可走
     const float ux = vx_field_mm_s / v;              // 世界系单位方向，整段不变
     const float uy = vy_field_mm_s / v;
-    const float heading_hold = Map_HeadingDeg();     // 锁存起点航向：整段保持它
 
     // ── 时间剖面（世界系方向恒定，只按距离算时间）──────────────────
     // 正弦加/减速段 v(t) = V·(0.5 − 0.5·cos(πt/T_r))，单段位移
@@ -189,13 +209,12 @@ bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
         const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
         if (t_s >= T_total) break;
         const float sp = sine_speed_at(t_s, v, T_ramp, T_total);
-        Chassis_SetSpeed(ux * sp, uy * sp, heading_hold);
+        Chassis_SetSpeed(ux * sp, uy * sp);
     }
 
-    // 收尾：先零速停平移，再以 MOVE_SETTLE_MS 保航向让车头收稳（参考 GuiWei：
-    // 归位段只保航向、不再平移），最后清掉航向目标。
-    Chassis_Stop();
-    Chassis_SetHeading(heading_hold);
+    // 收尾：先零平移、再以 MOVE_SETTLE_MS 保当前航向目标让车头收稳
+    // （参考 GuiWei：归位段只保航向、不再平移），最后停表。
+    Chassis_SetSpeed(0.0f, 0.0f);
     const uint32_t t_settle_us = micros();
     while ((uint32_t)(micros() - t_settle_us) < (uint32_t)MOVE_SETTLE_MS * 1000u) {
         if (action_tick()) { Chassis_Stop(); return false; }
@@ -204,7 +223,7 @@ bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
     return true;
 }
 
-// 阻塞：场地系点到点移动，方向由 Map_Pose 当前位姿算得，期间保持当前航向。
+// 阻塞：场地系点到点移动，方向由 Map_Pose 当前位姿算得，期间保持当前航向目标。
 // dist<1mm 视为已在目标点，直接返回 0。
 bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s) {
     float x = 0.0f, y = 0.0f, h = 0.0f;
@@ -217,7 +236,7 @@ bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s) {
     return Chassis_MoveOnce(ex / dist * sp, ey / dist * sp, dist);
 }
 
-// 阻塞：车体系相对平移（dx=车头前、dy=车体左），期间保持当前航向。
+// 阻塞：车体系相对平移（dx=车头前、dy=车体左），期间保持当前航向目标。
 bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s) {
     const float dx = (float)dx_mm, dy = (float)dy_mm;
     const float dist = hypotf(dx, dy);
@@ -235,7 +254,7 @@ bool Chassis_MoveBody(int32_t dx_mm, int32_t dy_mm, uint16_t speed_mm_s) {
 // 唯一的中止条件是 IMU 样本停止更新（传感器故障，航向环不可能收敛）；只要还有数据就不放弃。
 bool Chassis_TurnTo(float heading_deg) {
     const float target = Chassis_Wrap180(heading_deg);
-    Chassis_SetHeading(target);            // 航向环由控制任务每拍执行
+    Chassis_SetHeading(target);            // 绝对目标只写一次；航向环由控制任务每拍执行
     int settle = 0;
     for (;;) {
         if ((uint32_t)(millis() - Imu_LastSampleMs()) > (uint32_t)IMU_STALE_ABORT_MS) {
@@ -253,8 +272,9 @@ bool Chassis_TurnTo(float heading_deg) {
 }
 
 // 阻塞：相对转 delta_deg（正=航向角增大 = 物理顺时针/右转）。
+// 目标在"当前航向目标"上累加（参考 Need_Value += Delta_Angle），不从实测重算。
 bool Chassis_TurnBy(float delta_deg) {
-    return Chassis_TurnTo(Chassis_Wrap180(Map_HeadingDeg() + delta_deg));
+    return Chassis_TurnTo(Chassis_Wrap180(s_heading_hold_deg + delta_deg));
 }
 
 // ══ 连续路径执行（0x0C PATH_LEG）：一条腿 ═════════════════════════════
@@ -262,7 +282,7 @@ bool Chassis_TurnBy(float delta_deg) {
 // （直线 + 拐角相切圆弧 + 可选起步原地转向）→ 按 micros 墙钟逐拍查表下发：
 //   每拍 Chassis_Path_At(t) → Chassis_SetPathSetpoint(世界系速度, 参考航向, 航向速率前馈)。
 // 腿内不停车、无到位判定；计划退化/几何失败（点位重合、放不下圆弧等）时不动作，返回 2。
-// 终点：先零速停平移，再保末段航向 MOVE_SETTLE_MS（让车头收稳），最后清航向目标。
+// 终点：先零速停平移，再保末段航向 MOVE_SETTLE_MS（让车头收稳），最后停表（目标保留）。
 // 返回 0=走完；1=被用户 STOP 中止；2=无法执行（几何退化 / IMU 样本停更）。
 // 控制任务全程照常运行；任何返回路径都保证电机已停。
 int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s) {

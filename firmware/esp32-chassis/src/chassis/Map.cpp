@@ -101,6 +101,8 @@ void Map_Calibrate(float x_mm, float y_mm) {
 
 // 0x06 三参数：位置同上，另把"当前车头方向"定义为 heading_deg：
 //   heading = heading_origin - yaw  ⇒  heading_origin = heading_deg + 当前 yaw
+// 航向基准的唯一运行时写入点（另一个是 Map_Init 开机播种）：由 0x06 带航向触发，
+// 属于"整机 odom 重置"事件（同时重置位置与 odom）。其他路径不得覆写该基准。
 void Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg) {
     const float yaw_deg = Imu_YawRad() * DEG_PER_RAD;
     Map_Calibrate(x_mm, y_mm);

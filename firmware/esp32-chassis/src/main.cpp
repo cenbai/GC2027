@@ -47,6 +47,9 @@
 // 0x03 ENABLE、0x06 重播种、0x07/0x08 场地系点到点/转向、0x0C PATH_LEG 连续路径
 // 一条腿（先 ACK 后执行；被 0x02 STOP 中止不发 ARRIVED）、0x11/0x12/0x13/0x16
 // 设备与标定；其余 0x20+ 机械臂/舵机命令交给 arm_cmd_handle（其内部回 ACK）。
+// 航向链路（唯一规则，见 Chassis.h/Imu.h/Map.h）：IMU yaw 只在开机归零；Map 航向基准
+// 只在开机与 0x06 带航向（整机 odom 重置）写；航向目标由命令给出（0x04/0x08/0x0C 计划/
+// 0x06 带航向传命令值）；动作、停车、0x11/0x12 都不重取实测、不重锚。
 // 0x0C 载荷：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系 mm，len=5+4n，
 // 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S（Chassis_Path 契约）。
 // 命令/上报字节布局权威：firmware/maixcam-chassis/app/protocol.py
@@ -155,7 +158,7 @@ static void handle_command(const cmd_item_t *cmd) {
         } else link_ack(0);
         break;
 
-    case 0x04: { // TURN [delta_deg_i32] —— 车体系相对转角（整度，与旧固件一致）
+    case 0x04: { // TURN [delta_deg_i32] —— 相对转角（整度）：在航向目标上累加，不取实测
         if (len != 6) { link_ack(0); break; }
         const int32_t delta_deg = link_read_i32(&d[2]);
         link_ack(1);
@@ -164,17 +167,20 @@ static void handle_command(const cmd_item_t *cmd) {
     }
 
     case 0x06: // CALIBRATE [x_i32][y_i32]（可选 [heading_c_i32 0.01°]）
-        // 标定会重定义 Map 位姿/航向基准；控制任务的航向保持目标仍是旧基准下的值，
-        // 若不重新锁存，航向环会"追旧目标"把静止的车转走（0x06 后必须 Stop 一次）。
+        // 两参数：只锚位置 + 里程计基准，不动航向基准、不动航向目标（停止不是重锚事件）。
+        // 三参数：整机 odom 重置——唯一允许重定义"当前车头方向"的事件；航向目标用命令值
+        // 显式建立（不是取实测），后续动作都从这个基准出发。
         if (len == 10) {
             Map_Calibrate((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]));
-            Chassis_Stop();             // 零速 + 航向目标重新锁到新基准的实测航向 + PID 复位
+            Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             link_ack(1);
         } else if (len == 14) {
+            const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
             Map_CalibrateHeading((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]),
-                                 (float)link_read_i32(&d[10]) / 100.0f);
-            Chassis_Stop();             // 同上：基准变了必须重新锁存航向目标
+                                 heading_deg);
+            Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
+            Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
             link_ack(1);
         } else link_ack(0);
@@ -227,19 +233,16 @@ static void handle_command(const cmd_item_t *cmd) {
     }
 
     case 0x11: // IMU_GYRO_CALIB —— IWT603 官方陀螺校准（车必须完全静止）
-        if (Imu_CalibrateGyro()) {
-            Chassis_Stop();   // 陀螺零偏/积分口径变化后重新锁存航向目标（静止校准是使用规范）
-            link_ack(1);
-        } else {
-            link_ack(0);
-        }
+        // 只改传感器零偏模型，不覆写航向基准/目标（它们只属于开机与 0x06 带航向事件）。
+        // 校准后若要让航向与场地重新对齐，必须走 0x06 带航向的整机 odom 重置。
+        link_ack(Imu_CalibrateGyro() ? 1 : 0);
         break;
 
     case 0x12: // SET_GYRO_SCALE [scale_i16 ×10000] —— 单值新格式（旧三参数废弃）
         if (len == 4) {
             const float scale = (float)link_read_i16(&d[2]) / 10000.0f;
+            // 标度只改传感器积分模型，不覆写航向基准/目标；重新对齐仍走 0x06 带航向重置。
             Imu_SetScale(scale);
-            Chassis_Stop();   // 航向标度变化后重新锁存目标，避免旧目标驱动车转动
             Serial.printf("[I] GYRO SCALE = %.4f（RAM，复位回宏值）\n", (double)scale);
             app_send_gyro_scale_report();   // 立刻回读真值
             link_ack(1);
