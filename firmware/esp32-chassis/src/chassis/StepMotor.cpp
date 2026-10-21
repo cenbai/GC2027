@@ -38,9 +38,10 @@ static volatile bool s_enabled = false;
 static bool s_task_started;   // 初始化幂等：重复 Init 不再建任务
 
 // ── 刷新任务的一拍：四轮各一帧（带 Sync 位）→ 四条都入队才发广播同步 ──────
-// 零目标走 zdt_stop(0xFE 0x98 Sync=1)：zdt_set_speed 的 0 RPM 仍按加速度曲线
-// （MOTOR_ACCEL=200 ≈ 2.8ms/RPM）减速，从巡航速到 0 要秒级；0xFE 是协议定义的
-// 立即停止（所有控制模式通用）且同样支持 Sync 位，与速度帧在同一广播里同时生效。
+// 零目标也走速度帧（0xF6 rpm=0，Sync=1）：速度模式闭环把轮速钉在 0，静止时轮子
+// 有保持力（可精确摆放/推动小车），且不产生任何自转。0xFE 0x98 是协议定义的
+// "立即停止"（急刹），从巡航速按曲线减速要秒级，不能当零速保持用——只在动作/STOP
+// 边界由 StepMotor_BrakeNow() 发一次。
 // 刷新任务对目标（含零目标）一视同仁：每拍下发当前目标，丢一帧最多旧速 10ms。
 static void stepmotor_refresh_once(void) {
     float rpm[4];
@@ -52,12 +53,10 @@ static void stepmotor_refresh_once(void) {
     for (int i = 0; i < 4; i++) {
         const float r = rpm[i];   // 幅度上限由唯一调用方 Mecanum 等比限幅（WHEEL_MAX_RPM）
         const uint16_t mag = (uint16_t)lroundf(fabsf(r));
-        if (mag == 0) {
-            all_sent = zdt_stop(kWheelAddr[i], true) && all_sent;
-        } else {
-            all_sent = zdt_set_speed(kWheelAddr[i], r > 0.0f ? ZDT_CW : ZDT_CCW,
-                                     mag, MOTOR_ACCEL, true) && all_sent;
-        }
+        // 零目标 = 速度 0 的保持帧（不是 0xFE 急停）：闭环把轮速钉在 0，
+        // 静止时轮子不被轻易推动/滚动——精确摆放小车需要这个保持力。
+        all_sent = zdt_set_speed(kWheelAddr[i], r > 0.0f ? ZDT_CW : ZDT_CCW,
+                                 mag, MOTOR_ACCEL, true) && all_sent;
     }
     // 任一帧没入队就本拍不广播：四轮保持上一拍速度，下一拍重发全部目标（不清任何标志）。
     if (all_sent) zdt_sync_trigger();
@@ -116,6 +115,13 @@ void StepMotor_SetTargets(const float rpm_signed[4]) {
 void StepMotor_StopNow(void) {
     static const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     StepMotor_SetTargets(zero);
+}
+
+// 停止边界的一次性急刹（0xFE 0x98，四轮 Sync + 广播）：只用于 0x02 STOP/动作中止，
+// 让"软件说停"立刻停；之后的刷新拍继续发速度 0 保持帧。常态零速不走这里。
+void StepMotor_BrakeNow(void) {
+    for (int i = 0; i < 4; i++) zdt_stop(kWheelAddr[i], true);
+    zdt_sync_trigger();
 }
 
 void StepMotor_RequestPositions(void) {

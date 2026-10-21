@@ -19,7 +19,10 @@ bool StepMotor_IsEnabled(void);
 
 void StepMotor_SetTarget(uint8_t wheel, float rpm_signed);
 void StepMotor_SetTargets(const float rpm_signed[4]);
-void StepMotor_StopNow(void);  // 四轮目标 0（下一刷新拍下发）
+// 四轮目标 0：刷新任务按速度 0 保持帧下发（速度模式闭环，轮子有保持力）。
+void StepMotor_StopNow(void);
+// 停止边界的一次性急刹（0xFE 0x98 + 广播）：0x02 STOP/动作中止用；之后仍由刷新任务保持 0 速。
+void StepMotor_BrakeNow(void);
 
 // 编码器位置：轮询 + 缓存。四轮都有新应答后 GetNewPositions 返回 true 并清标志。
 void StepMotor_RequestPositions(void);

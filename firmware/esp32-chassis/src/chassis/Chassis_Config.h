@@ -67,7 +67,10 @@
 // ⚠ PATH_CORNER_R_MM 是固件执行器与桥 planner 走廊复核的共同常量（同一数值）。
 #define PATH_CORNER_R_MM        80.0f   // 拐角圆弧半径（R≤直段一半；桥复核按同值内切）
 #define PATH_LAT_ACC_MM_S2      800.0f  // 拐角横向加速度上限：v_corner ≤ sqrt(a_lat·R)
-#define PATH_W_MAX_DPS          120.0f  // 拐角航向角速度上限：v_corner ≤ ω·R
+#define PATH_W_MAX_DPS          60.0f   // 拐角航向角速度上限：v_corner ≤ ω·R（R=80 时 v_corner≤84mm/s）
+                                        // 实机 2026-10-21：同一 150mm L 腿，ω=120→41mm/14°、107→34mm/4.3°、
+                                        // 72→17mm/0.4°、57→12mm/0.5°、43→8mm/0.2°；电机 1870mm/s² 跟不上
+                                        // 120°/s 圆弧的轮速突变（452mm/s，约 0.24s），降到 60°/s 匹配。
 #define PATH_ACC_MM_S2          800.0f  // 直线段加速度
 #define PATH_DEC_MM_S2          800.0f  // 直线段减速度
 #define PATH_TURN_DPS           90.0f   // 起步原地转向角速度（腿起点若航向不对，先原地转）

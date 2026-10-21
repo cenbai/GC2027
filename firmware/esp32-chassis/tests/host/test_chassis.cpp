@@ -35,6 +35,7 @@ void Mecanum_Drive(float vx_f_mm_s, float vy_l_mm_s, float omega_ccw_dps) {
     g_drive.push_back({vx_f_mm_s, vy_l_mm_s, omega_ccw_dps});
 }
 void Mecanum_Stop(void) { ++g_mecanum_stops; }
+void StepMotor_BrakeNow(void) {}   // 执行器层替身（主机测试不跑 CAN）
 
 // 臂端相机替身：vision 计数由 host_on_tick 钩子推进，模拟 2ms 一拍到达新帧。
 static arm_cam_stats_t g_camstats;
@@ -459,7 +460,7 @@ static void test_run_path_heading_rate_sample(void) {
     CHECK(ret == 0);
     float max_rate = 0.0f;
     for (float r : s_rates) max_rate = std::fmax(max_rate, r);
-    CHECK_NEAR(max_rate, 120.0, 1.0);                    // vc/r = 104.72/50 rad/s = 120°/s
+    CHECK_NEAR(max_rate, (double)PATH_W_MAX_DPS, 1.0);   // 圆弧段 heading_rate = vc/r = ω_max
     float min_head = 1e9f, max_head = -1e9f;
     for (float h : s_heads) { min_head = std::fmin(min_head, h); max_head = std::fmax(max_head, h); }
     CHECK_NEAR(min_head, 0.0, 1.0);

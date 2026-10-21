@@ -17,6 +17,7 @@
 #include "Imu.h"
 #include "Map.h"
 #include "Mecanum.h"
+#include "StepMotor.h"
 #include "link/arm_cam.h"
 
 // 圆周率与角度换算：只在坐标旋转/正弦剖面处用。
@@ -135,12 +136,15 @@ void Chassis_SetHeading(float heading_hold_deg) {
 // 动作结束边界（参考队动作末尾 InverseMotionControl(0,0,0)）：零速 + 停航向环。
 // 不覆写航向目标——目标只由开机播种、动作命令与 0x06 带航向（整机 odom 重置）给出；
 // 停止不是重锚事件，用"停车时锁到实测"会把估计误差固化进下一动作。
+// 这里额外发一次 0xFE 急刹（软件说停就停）；之后刷新任务用速度 0 保持帧托住轮子
+// （0xFE 本身不保持，静止时会被轻易推动——精确摆放小车需要速度 0 闭环保持）。
 void Chassis_Stop(void) {
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
     s_heading_rate_dps = 0.0f;
     s_drive = false;
     Chassis_PID_Reset(&s_yaw_pid);   // 清 Kd 差分历史：下一动作首拍不吃上一动作残差
+    StepMotor_BrakeNow();            // 软件说停就停；之后刷新任务以速度 0 帧保持轮子
 }
 
 bool  Chassis_IsMoving(void) { return s_moving; }

@@ -91,7 +91,7 @@ static void test_straight(void) {
 // ══ 2) L 形：相切圆弧 + 拐角限速 + 速度积分=几何长度 ════════════════════
 // 起点 (0,0,0°) → (100,0) → (100,100)。两段各 100mm：
 //   r = min(80, 50, 50) = 50；T = r·tan(45°) = 50；直线剩余 50 + 50；
-//   拐角限速 vc = min(300, √(800·50)=200, 120°/s·R=104.72) = 104.72 mm/s；
+//   拐角限速 vc = min(300, √(800·50)=200, PATH_W_MAX_DPS·r)（r=50）；
 //   圆弧长 = r·π/2 = 78.54；总几何长度 = 50 + 78.54 + 50 = 178.54mm。
 static void test_l_shape(void) {
     std::vector<chassis_wp_t> wps = {{100.0f, 0.0f}, {100.0f, 100.0f}};
@@ -104,8 +104,8 @@ static void test_l_shape(void) {
     for (uint8_t i = 0; i < p.n_ph; ++i) if (p.ph[i].kind == CHASSIS_PH_ARC) arc = &p.ph[i];
     CHECK(arc != NULL);
     if (arc) {
-        CHECK_NEAR(arc->v0, 104.72, 0.1);                       // 拐角限速公式
-        CHECK_NEAR(arc->heading_rate_dps, 120.0, 0.2);          // vc/r = 2.094 rad/s = 120°/s
+        CHECK_NEAR(arc->v0, (double)PATH_W_MAX_DPS * 0.0174532925f * 50.0f, 0.1);  // ω·r 限速
+        CHECK_NEAR(arc->heading_rate_dps, (double)PATH_W_MAX_DPS, 0.2);             // vc/r = ω_max
         CHECK_NEAR(arc->h0_deg, 0.0, 1e-3);
         CHECK_NEAR(arc->h1_deg, 90.0, 1e-3);
     }
@@ -205,11 +205,11 @@ static void test_short_segments(void) {
     CHECK(count_kind(p, CHASSIS_PH_ARC) == 1);
     const chassis_path_phase_t *arc = NULL;
     for (uint8_t i = 0; i < p.n_ph; ++i) if (p.ph[i].kind == CHASSIS_PH_ARC) arc = &p.ph[i];
-    // r=20 ⇒ vc = min(300, √(800·20)=126.49, 120°/s·r=41.89) = 41.89；rate=vc/r=120°/s
+    // r=20 ⇒ vc = min(300, √(800·20)=126.49, PATH_W_MAX_DPS·r)；rate=vc/r=PATH_W_MAX_DPS
     CHECK(arc != NULL);
     if (arc) {
-        CHECK_NEAR(arc->v0, 41.89, 0.1);
-        CHECK_NEAR(arc->heading_rate_dps, 120.0, 0.2);
+        CHECK_NEAR(arc->v0, (double)PATH_W_MAX_DPS * 0.0174532925f * 20.0f, 0.1);
+        CHECK_NEAR(arc->heading_rate_dps, (double)PATH_W_MAX_DPS, 0.2);
     }
     // 直线 30 + 20，弧 20·π/2 = 31.42 ⇒ 81.42
     CHECK_NEAR(table_distance(p), 81.42, 0.1);
@@ -242,7 +242,7 @@ static void test_degenerate(void) {
 // ══ 8) 真实 planner 腿（zone1 leg1，planner.static_plan 原样，speed=1000）════
 // 起点=(2250,150,180°)，点位=(2050,150),(2050,1200)。
 // 段长 200/1050；拐角 θ=-90°，r=min(80,100,525)=80，T=80；
-// vc=min(1000, √(800·80)=253.0, 120°/s·80=167.55)=167.55；
+// vc=min(1000, √(800·80)=253.0, PATH_W_MAX_DPS·80)；
 // 直线 (200-80) + (1050-80) = 120 + 970；弧 80·π/2=125.66 ⇒ 几何 1215.66mm；末航向 90°（南）。
 static void test_real_planner_leg(void) {
     std::vector<chassis_wp_t> wps = {{2050.0f, 150.0f}, {2050.0f, 1200.0f}};
@@ -252,7 +252,7 @@ static void test_real_planner_leg(void) {
     const chassis_path_phase_t *arc = NULL;
     for (uint8_t i = 0; i < p.n_ph; ++i) if (p.ph[i].kind == CHASSIS_PH_ARC) arc = &p.ph[i];
     CHECK(arc != NULL);
-    if (arc) CHECK_NEAR(arc->v0, 167.55, 0.2);
+    if (arc) CHECK_NEAR(arc->v0, (double)PATH_W_MAX_DPS * 0.0174532925f * 80.0f, 0.2);
     CHECK_NEAR(table_distance(p), 1215.66, 0.2);
     CHECK_NEAR(integrate_distance(p), 1215.66, 0.8);
     chassis_path_out_t o;
