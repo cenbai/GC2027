@@ -102,8 +102,15 @@ const arm_scan_status_t *arm_scan_status(void);
 bool arm_servo_set_deg(uint8_t id, float deg);
 // 臂相对运动（0=上升 1=降低 2=伸长 3=收回，单位 mm）
 bool arm_move_mm(uint8_t dir, uint16_t mm);
+// 位置模式到绝对 mm（0x3C）：**仅阶段 0 A/B 测量用**，不是生产入口。
+// axis 0=升降 1=伸缩；准入与几何/软限位判据与 arm_move_mm 完全相同，
+// 只有"如何逼近目标"不同（电机内部梯形规划 vs 本层每拍重算速度）。
+bool arm_move_mm_pos(uint8_t axis, float mm, uint16_t rpm);
 // 维护态失能/恢复（人工摆位；失能期间位置与零点全部不可信）
 bool arm_set_released(bool released);
+// 故障锁存清除（0x3B）。硬类需人工确认；清除后下一条动作进入恢复网
+// （只许离开硬端的方向、首条 ≤2mm、限速 15mm/s，直到正常到位一次）。
+bool arm_fault_clear(bool force);
 // 台架实测：软限位全旁路（行程/转臂上限/时序护栏/几何地图）。RAM 开关，复位恢复默认。
 bool arm_set_soft_limit_bypass(bool on);
 bool arm_soft_limit_bypassed(void);

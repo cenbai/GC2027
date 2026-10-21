@@ -141,6 +141,7 @@ bool arm_align_start(float psi_target_deg, float retract_mm) {
     memset(&req, 0, sizeof(req));
     req.rotate_cmd_deg  = psi_target_deg;
     req.retract_mm      = retract_mm;
+    req.accept_radius_mm = 0.0f;   // 调试入口不约束半径带（定位链内部才逐环给期望半径）
     req.track_id        = 0;
     return align_start(&req);
 }
@@ -191,7 +192,18 @@ bool arm_move_mm(uint8_t dir, uint16_t mm) {
     }
 }
 
+// 位置模式到绝对 mm（0x3C，阶段 0 A/B 测量）。
+// 只接受"绝对位置的 mm"，不做相对换算：相对量会让两种模式各自读一次实测位置
+// 当基准，测出来的差异会混入基准抖动，A/B 就不再是单变量。
+bool arm_move_mm_pos(uint8_t axis, float mm, uint16_t rpm) {
+    if (!isfinite(mm)) return false;
+    if (axis == 0) return ctrl_lower_to_mm_pos(mm, rpm);
+    if (axis == 1) return ctrl_retract_to_mm_pos(mm, rpm);
+    return false;
+}
+
 bool arm_set_released(bool released) { return ctrl_set_released(released); }
+bool arm_fault_clear(bool force)         { return ctrl_fault_clear(force); }
 // 台架实测：软限位全旁路（RAM 开关；复位恢复默认）。
 bool arm_set_soft_limit_bypass(bool on) { return ctrl_set_soft_limit_bypass(on); }
 bool arm_soft_limit_bypassed(void)      { return ctrl_soft_limit_bypassed(); }

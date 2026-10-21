@@ -14,10 +14,28 @@
 #include "chassis_config.h"
 #include "link/arm_cam.h"
 #include "manip/arm/ctrl/ctrl.h"
+#include "manip/arm/getring/ring_geom.h"    // 半径↔伸缩读数唯一换算点（scan/align 共用）
 
 static getring_status_t s;
 static getring_request_t req;
 static arm_ring_hint_t  s_hint;      // 本轮候选观测（骨架：扫描取到的第一条）
+// 本轮"期望平面半径带"（mm；0 = 不约束）。与 s_hint 平行：hint 是公共协议类型
+// （arm_ring_hint_t 只表达观测构型），期望半径是**定位策略**，故留在本模块内，
+// 由 start_align() 转交 align_request_t.accept_radius_mm。
+// 为什么必须逐环给：对中流程本身"无记忆"（只问画面里有没有够大的环），
+// 环2 在画面里比环3 更大 ⇒ 三次对中会各自收敛到同一个最近环（实测三环间距塌缩到 2.7/2.9mm）。
+static float            s_hint_accept_r_mm;
+// 半径验收不过（ALIGN_R_WRONG_TARGET）后的**按几何先验重新定位**。
+// 思路：期望半径是固定几何量（环3 237.4 / 环2 186.2 / 环1 预测值），
+// 由它反算出该环的标称伸缩读数 d_expected，先把伸缩开环送到那儿，
+// 再起一次对中 —— 视觉只需要在当前视野里做小范围精修，不必再从任意位置搜。
+// 这是"先到该环标称半径，再视觉对中"，用的是三环半径这个固定几何量，
+// **不是拟合曲线、不是新参数**，也不必退化成"再扫一次仍按面积抛硬币"。
+// 只做一次：retry 过还用不上就如实上报观测类失败，交由上层（不新增重试次数门）。
+static bool             s_relocate_pending;   // 有待执行的"送到标称半径"移动
+static bool             s_relocate_tried;     // 本目标是否已经重新定位过一次
+static bool             s_relocate_moving;    // 移动命令已下发、正在等轴到位
+static float            s_relocate_d_mm;      // 要送到的伸缩读数（mm）
 static bool             s_hint_valid;
 static bool             active;
 static bool             aligning;    // 当前是否已把候选交给 align
@@ -27,7 +45,7 @@ static bool             pending_valid;
 static uint32_t         t0;
 
 // 环1 预测 → 移动 → 对中（链路最后一环，做完整验收）
-static float s_pred_psi_deg, s_pred_d_mm, s_pred_z_mm;
+static float s_pred_psi_deg, s_pred_d_mm, s_pred_z_mm, s_pred_r_mm;   // r = 递推出的环1 期望半径
 static bool  s_ring1_aligning;
 static arm_ring_pose_result_t s_ring3_res, s_ring2_res;   // 验收时显式配对（视觉环号可能误读）
 
@@ -45,10 +63,8 @@ static uint8_t s_chain_step;      // 0=下一个是环3 1=环2 2=环1 3=链已�
 static getring_ring_t s_rings[GETRING_RING_SLOTS];
 static uint8_t        s_ring_n;
 
-// 伸缩读数 → 真实平面半径（含系统性比例/零点修正，见 ARM_RING_D_SCALE 注释）。
-static float ring_radius_mm(float d_read_mm) {
-    return ARM_VIS_R0_MM - (ARM_RING_D_SCALE * d_read_mm + ARM_RING_D_OFFSET_MM);
-}
+// 伸缩读数 → 真实平面半径：**实现已收敛到 ring_geom.h**（与 scan/align 共用一处）。
+// 这里不再保留本地副本，避免出现第二套口径。
 
 static void ring_table_clear(void) {
     memset(s_rings, 0, sizeof(s_rings));
@@ -273,14 +289,16 @@ static void sweep_step(void) {
             memset(&s_hint, 0, sizeof(s_hint));
             s_hint.bearing_deg = ctrl_rotate_command_deg();   // 居中后的实际命令角
             s_hint.observe_retract_mm = 0.0f;                 // <=0：保持当前半径
+            s_hint_accept_r_mm = ARM_RING2_EXPECT_R_MM;       // 这是环2 的对中：只接受环2 带
+            s_relocate_tried = false;                      // 新目标 ⇒ 重新给一次几何先验机会
             s_hint_valid = true;
             if (start_align(&s_hint)) {
                 aligning = true;
                 s_sweep.aligning_ring2 = true;
                 sweep_cam_off();
                 s.state = GETRING_ALIGNING;
-                LOG.printf("[GR] 环2 已居中 → 起对中（ψ=%.1f°）\n",
-                              (double)ctrl_rotate_command_deg());
+                LOG.printf("[GR] 环2 已居中 → 起对中（ψ=%.1f° 期望R=%.1f）\n",
+                              (double)ctrl_rotate_command_deg(), (double)ARM_RING2_EXPECT_R_MM);
             } else {
                 // 轴还在收尾：保留标记，下拍再试（不是失败）。
                 s_sweep.hit_center_pending = true;
@@ -348,6 +366,8 @@ static void sweep_step(void) {
             memset(&s_hint, 0, sizeof(s_hint));
             s_hint.bearing_deg = s_sweep.station_psi;   // 当前站角作粗方位
             s_hint.observe_retract_mm = 0.0f;           // <=0：保持当前半径
+            s_hint_accept_r_mm = ARM_RING2_EXPECT_R_MM; // 同为环2 对中（只是方位来自站角）
+            s_relocate_tried = false;
             s_hint_valid = true;
             if (start_align(&s_hint)) {
                 aligning = true;
@@ -420,7 +440,10 @@ bool getring_init(void) {
     memset(&s_hint, 0, sizeof(s_hint));
     memset(&s_sweep, 0, sizeof(s_sweep));
     s.state = GETRING_IDLE;
-    active = false; aligning = false; s_hint_valid = false;
+    s_pred_r_mm = 0.0f;
+    active = false; aligning = false; s_hint_valid = false; s_hint_accept_r_mm = 0.0f;
+    s_relocate_pending = false; s_relocate_tried = false; s_relocate_moving = false;
+    s_relocate_d_mm = 0.0f;
     s_delivered = 0; pending_valid = false;
     ring_table_clear();
     return true;
@@ -443,10 +466,30 @@ static bool axes_ready(void) {
 }
 static bool axes_idle(void) { return !ctrl_is_busy() && !ctrl_rotate_busy(); }
 
+// 当前"发现"阶段要找的是哪一环（按定位顺序；非链式为请求环号）。
+static uint8_t scan_target_ring(void) {
+    if (s_chain_mode) {
+        return (s_chain_step == 0) ? 3u : (s_chain_step == 1 ? 2u : 1u);
+    }
+    return req.requested_ring_no;
+}
+
 // 进入"发现"阶段：起窗口扫描（轴/器件前置条件不满足才失败；轴忙则下拍再试）。
 static void scan_step(void) {
     if (!axes_ready()) { fail(3); return; }
     if (!axes_idle()) return;
+    // scan 选框的期望半径**必须在下发扫描前**填好（scan 一启动就取帧）：
+    // 让它按"半径接近哪个环"择优，而不是按面积抛硬币——入口姿态下两个 ~150px
+    // 环框面积只差 0.3%，按面积择优等于随机（实测会导致径向走错方向）。
+    // 环3/环2 用固定几何量；环1 用递推半径（未递推出则为 0 = 不约束）。
+    {
+        const uint8_t ring = scan_target_ring();
+        float er = 0.0f;
+        if (ring == 3u)      er = ARM_RING3_EXPECT_R_MM;
+        else if (ring == 2u) er = ARM_RING2_EXPECT_R_MM;
+        else if (ring == 1u) er = s_pred_r_mm;   // 0 = 还没有预测半径 ⇒ 不约束
+        req.scan.expected_r_mm = er;
+    }
     if (!arm_scan_start(&req.scan)) {
         LOG.println("[GR!] 发现扫描启动被拒（窗口/构型/器件准入）");
         fail(3);
@@ -454,6 +497,45 @@ static void scan_step(void) {
     }
     s.state = GETRING_SCANNING;
     s_hint_valid = false;
+}
+
+// ── 按几何先验重新定位（ALIGN_R_WRONG_TARGET 的恢复路径）──────────────
+// 由期望半径反算该环的标称伸缩读数，开环把伸缩送过去，然后重新起一次对中。
+// 目的：把"视觉在错误半径上收敛"变成"臂先站到正确的环半径上再看"。
+// 为什么可行：三环半径是固定几何量（环3 237.4 / 环2 186.2），d_expected 是确定的
+// （环3 ≈44.09mm、环2 ≈100.66mm、环1 由递推），两端相差 ~56.6mm，按限速 ~0.5s 可达。
+// 为什么只需一次：若站到标称半径后视觉仍判环不对，说明现场摆位/物体与几何先验不符，
+// 继续重试只是空转（且会变成隐式重试门），因此交给上层如实上报观测类失败。
+static void begin_relocate(float accept_r_mm) {
+    s_relocate_pending = true;
+    s_relocate_tried = true;
+    s_relocate_d_mm = ring_d_of_radius_mm(accept_r_mm);
+    LOG.printf("[GR] 半径验收不过 ⇒ 按几何先验重新定位：期望R=%.1f ⇒ 先送伸缩到 d=%.2fmm（当前 d=%.2fmm）\n",
+                  (double)accept_r_mm, (double)s_relocate_d_mm,
+                  (double)((float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM));
+}
+// 执行"送到标称半径"。返回 true = 已送达（或本就到位），false = 还在动。
+// 走既有 ctrl 接口，软限位由 ctrl/device 自己夹取，本模块不重复限幅。
+static bool relocate_step(void) {
+    if (!s_relocate_pending) return true;
+    if (!axes_idle()) return false;
+    if (s_relocate_moving) {
+        s_relocate_moving = false;
+        s_relocate_pending = false;
+        // 到位后丢弃旧观测：站到新半径上了，旧的那条观测是在别的构型下看到的。
+        s_hint_valid = false;
+        LOG.println("[GR] 已到标称半径 ⇒ 丢弃旧观测，重新起对中");
+        return true;
+    }
+    if (!ctrl_retract_to_mm(s_relocate_d_mm)) {
+        LOG.println("[GR!] 重新定位的伸缩命令被拒（构型/器件准入）");
+        s_relocate_pending = false;
+        s_hint_valid = false;
+        fail(3);
+        return true;
+    }
+    s_relocate_moving = true;
+    return false;
 }
 
 // 把一条观测交给 align（唯一换算入口是 align，本模块不碰像素/坐标）。
@@ -467,6 +549,7 @@ static bool start_align(const arm_ring_hint_t *h) {
     // 目标角 = 该观测的臂系方位角；半径 = 观测时的伸缩位置（保半径就地起对中）。
     ar.rotate_cmd_deg = h->bearing_deg;
     ar.retract_mm = h->observe_retract_mm;
+    ar.accept_radius_mm = s_hint_accept_r_mm;   // 0 = 不约束（原行为）
     if (!align_start(&ar)) {
         LOG.println("[GR!] 精对齐启动被拒（构型/器件准入）");
         fail(3);
@@ -494,7 +577,7 @@ static void predict_ring1_from(const arm_ring_pose_result_t &r3res,
     const float z1 = r2res.pose.lower_mm;    // 三环同一平面：沿用环2 的深度
     LOG.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
                   (double)psi1, (double)d1, (double)R1, (double)z1);
-    s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1;
+    s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1; s_pred_r_mm = R1;
 }
 
 // 环1 预测 + 移动（非链式口径：搜索阶段走完一次完整链）。
@@ -564,6 +647,21 @@ static void sweep_resume_after_align(void) {
 
 static void aligning_step(void) {
     if (pending_valid) { s.state = GETRING_RESULT_READY; return; }
+
+    // 重新定位优先：先把伸缩送到该环标称读数，再**就地**重新起对中。
+    // 放在最前面，避免"还没站到位就又被视觉拉回去"。
+    // 注意：到位后不能走 scan_step() —— 那会把臂送回入口姿态（arm_scan_start 无条件
+    // 下发入口位姿），重新定位的成果就白费了。就在这里以当前构型起对中。
+    if (s_relocate_pending) {
+        if (!relocate_step()) return;      // 还在动
+        // 到位：以当前构型起对中（hint 半径位置 = 实测读数，保持；方位角 = 当前命令角）
+        memset(&s_hint, 0, sizeof(s_hint));
+        s_hint.bearing_deg = ctrl_rotate_command_deg();
+        s_hint.observe_retract_mm = 0.0f;   // <=0：保持当前半径（已由重新定位站好）
+        s_hint_valid = true;
+        aligning = false;
+        s.state = GETRING_ALIGNING;
+    }
 
     if (!aligning) {
         // 骨架：只处理"刚发现的那条观测"；没有观测 ⇒ 重新扫描（恢复路径，不是失败）。
@@ -710,6 +808,33 @@ static void aligning_step(void) {
         fail(3);
         return;
     }
+    // ── 半径验收不过（观测类，不是器件故障）──────────────────────────
+    // 轴是好的，只是最后交付的那个环半径不对（看到的是隔壁环）。
+    // **绝不可落进上面的 fail(3) 分支** —— 那会把整条链判死。
+    // 恢复路径：按几何先验把伸缩送到该环标称读数，再重新起一次对中。
+    if (as->reason == ALIGN_R_WRONG_TARGET) {
+        aligning = false;
+        if (!s_relocate_tried && s_hint_accept_r_mm > 0.0f && isfinite(s_hint_accept_r_mm)) {
+            LOG.printf("[GR] 环%d 半径验收不过 ⇒ 重新定位（观测类失败，不判死）\n",
+                          (unsigned)(s_chain_mode ? (s_chain_step == 0 ? 3 : (s_chain_step == 1 ? 2 : 1))
+                                                  : req.requested_ring_no));
+            begin_relocate(s_hint_accept_r_mm);
+            s.state = GETRING_ALIGNING;
+            return;
+        }
+        // 已按几何先验重新定位过一次仍然半径不对（先验与观测二次矛盾）。
+        // 仍**不判死**：按本模块对观测类失败的既有做法，丢弃观测重新发现。
+        // 注意重扫已不是"按面积抛硬币"——scan_step() 会按当前目标环下发
+        // expected_r_mm，按半径接近度择优。继续推进的判据始终是观测，
+        // 不是累计时间/次数，因此这里不设失败门。
+        LOG.printf("[GR] 环%d 半径验收仍不过（已重新定位过一次）⇒ 丢弃观测重新发现（观测类，不判死）\n",
+                      (unsigned)(s_chain_mode ? (s_chain_step == 0 ? 3 : (s_chain_step == 1 ? 2 : 1))
+                                              : req.requested_ring_no));
+        aligning = false;
+        s_hint_valid = false;
+        scan_step();
+        return;
+    }
     if (s_ring1_aligning) {
         s_ring1_aligning = false;
         LOG.printf("[GR] 环1 对中未成（state=%u reason=%u）⇒ 结束（保留环1 预测位姿）\n",
@@ -753,10 +878,15 @@ void getring_tick(void) {
             memset(&s_hint, 0, sizeof(s_hint));
             s_hint.bearing_deg = scan_status.psi_cmd;
             s_hint.observe_retract_mm = 0.0f;   // <=0：保持当前半径
+            s_hint_accept_r_mm = ARM_RING3_EXPECT_R_MM;   // 这是环3 的对中：只接受环3 带
+            // 段内重启扫描（WRONG_TARGET 的重发现路径）**不清** s_relocate_tried：
+            // 否则"重新定位 → 重发现 → 再重新定位"会无限交替，几何先验机会变成无限重试。
+            // 该标志只在新目标开始时清（getring_start / getring_next / 环1 预测对中）。
             s_hint_valid = true;
             s.hints_found = 1;
-            LOG.printf("[GR] 粗定位完成 → 对中环3（ψ=%.1f，保半径）\n",
-                          (double)scan_status.psi_cmd);
+            // （scan 选框的期望半径在 scan_step() 里下发 —— 必须早于 arm_scan_start。）
+            LOG.printf("[GR] 粗定位完成 → 对中环3（ψ=%.1f，保半径，期望R=%.1f）\n",
+                          (double)scan_status.psi_cmd, (double)ARM_RING3_EXPECT_R_MM);
         } else {
             return;   // 扫描尚未结束
         }
@@ -775,12 +905,17 @@ void getring_tick(void) {
         memset(&s_hint, 0, sizeof(s_hint));
         s_hint.bearing_deg = s_pred_psi_deg;
         s_hint.observe_retract_mm = 0.0f;
+        // 环1 的期望半径来自几何递推 R1（三环共线等距，已在 predict_ring1_from 算好）。
+        // 不用固定宏：环1 半径就是链式递推的结果，写死常量等于在别处复制一份口径。
+        s_hint_accept_r_mm = s_pred_r_mm;
+        s_relocate_tried = false;
         s_hint_valid = true;
         if (start_align(&s_hint)) {
             aligning = true;
             s_ring1_aligning = true;
             s.state = GETRING_ALIGNING;
-            LOG.printf("[GR] 环1 对中启动（ψ=%.1f°，保半径）\n", (double)s_pred_psi_deg);
+            LOG.printf("[GR] 环1 对中启动（ψ=%.1f°，保半径，期望R=%.1f）\n",
+                          (double)s_pred_psi_deg, (double)s_pred_r_mm);
         } else {
             LOG.println("[GR!] 环1 对中启动被拒 ⇒ 结束");
             s.state = GETRING_DONE;
@@ -806,6 +941,9 @@ bool getring_make_pick_request(uint8_t ring_no, getring_request_t *out) {
     out->scan.step_deg         = 10.0f;
     out->scan.lower_mm   = ARM_SCAN_ENTRY_LIFT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
     out->scan.retract_mm = ARM_SCAN_ENTRY_RETRACT_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
+    // 链式第一环总是环3 ⇒ 入口扫描就按环3 半径择优选框。
+    // （链后续环用扫弧/预测起对中，不走本入口扫描，故这里固定填环3 即可。）
+    out->scan.expected_r_mm = (ring_no == 3) ? ARM_RING3_EXPECT_R_MM : 0.0f;
     return true;
 }
 
@@ -829,6 +967,8 @@ bool getring_start(const getring_request_t *r) {
     s.poses_verified = 0;
     s_chain_mode = (r->chain_mode != 0);
     s_chain_step = 0;
+    s_relocate_pending = false; s_relocate_tried = false; s_relocate_moving = false;
+    s_relocate_d_mm = 0.0f;
     t0 = millis();
     s.elapsed_ms = 0;
     if (s_chain_mode) LOG.println("[GR] 链式模式：逐环交付（环3→环2→环1）");
@@ -859,6 +999,9 @@ bool getring_next(void) {
     aligning = false;
     s_hint_valid = false;
     s.reason = 0;
+    // 新目标（下一环）⇒ 重新给一次几何先验机会。
+    s_relocate_pending = false; s_relocate_tried = false; s_relocate_moving = false;
+    s_relocate_d_mm = 0.0f;
 
     if (s_chain_step == 1) {
         // 环3 已交付 ⇒ 扫弧找环2。环3 结果与弧参数在交付时已存进 s_sweep。

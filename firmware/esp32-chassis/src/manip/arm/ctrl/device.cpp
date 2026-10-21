@@ -51,7 +51,13 @@ static bool dev_check_base(const arm_state_t *s, arm_safe_error_t *e) {
     if (!s->calibrated) { if (e) *e = ARM_SAFE_NOT_CALIBRATED; return false; }
     if (s->released) { if (e) *e = ARM_SAFE_RELEASED; return false; }
     if (s->stop_pending) { if (e) *e = ARM_SAFE_STOP_PENDING; return false; }
-    if (s->lower_fault || s->retract_fault) { if (e) *e = ARM_SAFE_AXIS_FAULT; return false; }
+    // ⚠ 故障锁存**不再在这里一刀切**（2026-10-21）：本函数是所有入口的第一道闸门，
+    //   而"新命令清除故障锁存"的落点在 device_servo_begin（闸门之后）。放在这里
+    //   ⇒ 锁存自己把自己的清除路径挡住了：一次瞬态 BUS_OFF 就让该轴永久拒动，
+    //   只能靠顶硬限位重新校准或整机复位（两条都是机械损伤风险动作）。
+    //   锁存判定下移到各轴自己的目标处（device_soft_fault_ok_* / device_servo_begin），
+    //   那里才知道"目标方向/行程"，才能判"这条动作是否属于安全恢复"。
+    //   未校准/维护态/停止未确认/离线四条**原样保留**，一条都没放松。
     if (!s->lower_present || !s->retract_present) { if (e) *e = ARM_SAFE_AXIS_OFFLINE; return false; }
     return true;
 }
@@ -60,6 +66,8 @@ bool device_check_lower(float lower_mm, arm_safe_error_t *e) {
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
+    // 故障锁存：只有"本轴 + 安全方向 + 恢复网内"这一条能过（硬类一律拒）。
+    if (!device_soft_fault_ok_mm(ARM_AXIS_LIFT, lower_mm, e)) return false;
     // 上界由"软限位计数 ÷ 标定比"换算，避免公共层出现 counts；NaN 一并挡掉。
     // 范围判据属"软限位"，台架实测可旁路（device_set_soft_limit_bypass）。
     if (!isfinite(lower_mm) ||
@@ -75,6 +83,7 @@ bool device_check_retract(float retract_mm, arm_safe_error_t *e) {
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
+    if (!device_soft_fault_ok_mm(ARM_AXIS_EXTEND, retract_mm, e)) return false;
     if (!isfinite(retract_mm) ||
         (!s_limit_bypass && (retract_mm < 0.0f ||
                              retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM))) {
@@ -88,6 +97,8 @@ bool device_check_rotate(float rotate_cmd_deg, arm_safe_error_t *e) {
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
+    // 转臂没有目标行程，恢复网无从判定 ⇒ 只要有锁存就拒（先让两轴退出故障位）。
+    if (!device_soft_fault_ok_rotate(e)) return false;
     // 上端用"软件上限"而不是映射量程：量程是 deg_to_duty 的脉宽标度，改它等于改标度。
     if (!isfinite(rotate_cmd_deg) ||
         (!s_limit_bypass && (rotate_cmd_deg < ARM_ROT_MIN_DEG ||
@@ -192,6 +203,7 @@ bool device_init(void) {
         zdt_read_motor_status(s_ax[i].addr);
         zdt_read_heartbeat_timeout(s_ax[i].addr);
     }
+    delay(50);
     return ok;
 }
 
@@ -286,17 +298,38 @@ void device_handle_zdt_event(const zdt_event_t *event) {
         }
         break;
     }
+
     default:
         break;
     }
 }
 
 // ── 绝对目标（mm）────────────────────────────────────────────────
-bool device_lower_to_mm(float mm) {
-    return device_servo_begin(ARM_AXIS_LIFT, lower_counts(mm), ARM_MOVE_RPM);
+// 语义档位 → 零速保持拍数：**唯一换算点**（档位口径在 manip/arm/arm_settle.h）。
+// 未知档位一律按满拍：宁可贵 240ms，也不能把"要不要停稳证据"判轻。
+static uint8_t device_hold_ticks_for(arm_settle_t settle) {
+    return (settle == ARM_SETTLE_TRANSIT) ? ARM_SERVO_HOLD_TICKS_TRANSIT
+                                         : ARM_SERVO_HOLD_TICKS;
 }
-bool device_retract_to_mm(float mm) {
-    return device_servo_begin(ARM_AXIS_EXTEND, retract_counts(mm), ARM_MOVE_RPM);
+bool device_lower_to_mm(float mm, arm_settle_t settle) {
+    return device_servo_begin(ARM_AXIS_LIFT, lower_counts(mm), ARM_MOVE_RPM,
+                              device_hold_ticks_for(settle));
+}
+bool device_retract_to_mm(float mm, arm_settle_t settle) {
+    return device_servo_begin(ARM_AXIS_EXTEND, retract_counts(mm), ARM_MOVE_RPM,
+                              device_hold_ticks_for(settle));
+}
+
+// 位置模式入口（阶段 0 A/B 测量）。坐标系与上面两个函数完全一致：
+// 同样经 lower_counts / retract_counts（mm → 编码器计数），再在 device_axis
+// 内部折算成 0xFD 命令脉冲。公共层与对外接口始终只见 mm。
+bool device_lower_to_mm_pos(float mm, uint16_t rpm, arm_settle_t settle) {
+    return device_servo_begin_pos(ARM_AXIS_LIFT, lower_counts(mm), rpm,
+                                  device_hold_ticks_for(settle));
+}
+bool device_retract_to_mm_pos(float mm, uint16_t rpm, arm_settle_t settle) {
+    return device_servo_begin_pos(ARM_AXIS_EXTEND, retract_counts(mm), rpm,
+                                  device_hold_ticks_for(settle));
 }
 
 // 转臂舵机唯一入口：维护态与未校准一律拒绝（上电后该路舵机的第一个信号

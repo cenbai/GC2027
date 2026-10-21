@@ -121,7 +121,7 @@ bool ctrl_pose_get_status(ctrl_status_t *out) {
 // 对中先摆构型再修）需要的能力：三轴各自闭环、互不打断，已经在下发中的轴
 // 不会被"顺手重发"顶掉（器件层对进行中的闭环会拒绝新命令，重发即失败）。
 // 需要"三轴作为一次意图一起提交"用 ctrl_pose_start。
-bool ctrl_lower_to_mm(float lower_mm) {
+bool ctrl_lower_to_mm(float lower_mm, arm_settle_t settle) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
@@ -130,7 +130,7 @@ bool ctrl_lower_to_mm(float lower_mm) {
         s.state = CTRL_FAILED;
         return false;
     }
-    const bool ok = device_lower_to_mm(lower_mm);
+    const bool ok = device_lower_to_mm(lower_mm, settle);
     if (ok) {
         s.target_pose.lower_mm = lower_mm;
         s.state = CTRL_MOVING;
@@ -141,7 +141,7 @@ bool ctrl_lower_to_mm(float lower_mm) {
     return ok;
 }
 
-bool ctrl_retract_to_mm(float retract_mm) {
+bool ctrl_retract_to_mm(float retract_mm, arm_settle_t settle) {
     arm_state_t st;
     device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
@@ -150,7 +150,50 @@ bool ctrl_retract_to_mm(float retract_mm) {
         s.state = CTRL_FAILED;
         return false;
     }
-    const bool ok = device_retract_to_mm(retract_mm);
+    const bool ok = device_retract_to_mm(retract_mm, settle);
+    if (ok) {
+        s.target_pose.retract_mm = retract_mm;
+        s.state = CTRL_MOVING;
+        s.error = ARM_SAFE_OK;
+    } else {
+        s.state = CTRL_FAILED;
+    }
+    return ok;
+}
+
+// ── 位置模式（阶段 0 A/B 测量）────────────────────────────────────
+// 准入与几何判据**复用**同一批 device_check_*，不新写任何判据：
+// 若这里另立一套，A/B 对比就会混进判据差异，测不出逼近层本身的差别。
+bool ctrl_lower_to_mm_pos(float lower_mm, uint16_t rpm, arm_settle_t settle) {
+    arm_state_t st;
+    device_get_state(&st);
+    arm_safe_error_t err = ARM_SAFE_OK;
+    if (!device_check_lower(lower_mm, &err)) {
+        s.error = err;
+        s.state = CTRL_FAILED;
+        return false;
+    }
+    const bool ok = device_lower_to_mm_pos(lower_mm, rpm, settle);
+    if (ok) {
+        s.target_pose.lower_mm = lower_mm;
+        s.state = CTRL_MOVING;
+        s.error = ARM_SAFE_OK;
+    } else {
+        s.state = CTRL_FAILED;
+    }
+    return ok;
+}
+
+bool ctrl_retract_to_mm_pos(float retract_mm, uint16_t rpm, arm_settle_t settle) {
+    arm_state_t st;
+    device_get_state(&st);
+    arm_safe_error_t err = ARM_SAFE_OK;
+    if (!device_check_retract(retract_mm, &err)) {
+        s.error = err;
+        s.state = CTRL_FAILED;
+        return false;
+    }
+    const bool ok = device_retract_to_mm_pos(retract_mm, rpm, settle);
     if (ok) {
         s.target_pose.retract_mm = retract_mm;
         s.state = CTRL_MOVING;
@@ -268,6 +311,9 @@ bool ctrl_is_busy(void)                      { return device_is_busy(); }
 bool ctrl_is_faulted(void) {
     return device_axis_failed(ARM_AXIS_LIFT) || device_axis_failed(ARM_AXIS_EXTEND);
 }
+// 显式清除（0x3B）。本层只转发：判据与日志都在 device（有轴未停/停止未确认/
+// 轴离线一律拒绝），这样"哪些锁存能清"只有一处口径，不会和 device 分叉。
+bool ctrl_fault_clear(bool force) { return device_fault_clear(force); }
 bool ctrl_get_arm_state(arm_state_t *out)    { return device_get_state(out); }
 
 bool ctrl_stop(void) {

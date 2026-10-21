@@ -343,6 +343,10 @@ bool coarse_needed(void) {
 }
 bool single_large(void) {
     const float min_side = ARM_VIS_TARGET_W_PX * ARM_VIS_BOX_MIN_FRAC;
+    // ⚠ 这里**不判半径带**（2026-10-21 已撤）。半径属于验收判据，不属于行进/入口准入：
+    // 判在这里会让"看到的不是想要的环"变成"不许动"，而对中本身要靠移动才能收敛到
+    // 目标环（成功轮次在环2 半径与环3 半径之间来回穿越）。半径是否对，只在
+    // align_begin_verify()/do_verify() 的最终验收判一次（见 align.cpp）。
     return s.n_rings == 1 && !s.target_edge && shape_ok(s.w_px, s.h_px) &&
            (s.scale_ready || s.w_px >= ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX) &&
            s.w_px >= min_side && s.h_px >= min_side &&
@@ -355,5 +359,11 @@ bool centered(void) {
 bool drive_extend(float band, float gain) {
     const float vd = fabsf(s.v) <= band ? 0.0f :
         clampf(s.v * gain, -ARM_VIS_V_D_MAX, ARM_VIS_V_D_MAX);
+    // ⚠ 这里**不许**再按"期望半径带"夹带（2026-10-21 已撤）。
+    // 曾按方向夹带"再走就出带就把该方向置 0"，实测把对中冻死：成功轮次的 align
+    // 本来就在 d≈44（R≈237 环3）↔ d≈99（R≈187 环2）之间来回穿越，而夹带恰好
+    // 禁止这段穿越（d 与 R 反相：要把 R 从 187 推到 237 必须减小 d），于是 d 被
+    // 冻在 89.5~90.2，每拍 velocity(EXTEND,0)，2.4s 后 MOVE_FAIL。
+    // 结论：半径带只能做**结果验收**，绝不能做行进/入口否决。
     return velocity(ARM_AXIS_EXTEND, vd);
 }

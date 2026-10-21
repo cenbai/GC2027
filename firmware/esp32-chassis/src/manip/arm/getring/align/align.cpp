@@ -31,7 +31,13 @@ bool align_start(const align_request_t *req) {
         req->retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM) return false;
     const int32_t counts = (int32_t)lroundf(req->retract_mm * ARM_EXTEND_COUNTS_PER_MM);
     const bool ok = align_start_at(req->rotate_cmd_deg, counts);
-    if (ok) s_track_id = req->track_id;
+    if (ok) {
+        s_track_id = req->track_id;
+        // 期望半径带必须在 align_start_at 之后写：那里 memset 了整个上下文。
+        // 非有限值/<=0 一律按"不约束"处理，保持原行为。
+        s.accept_radius_mm = (isfinite(req->accept_radius_mm) && req->accept_radius_mm > 0.0f)
+                                 ? req->accept_radius_mm : 0.0f;
+    }
     return ok;
 }
 
@@ -118,12 +124,28 @@ void do_verify(uint32_t now) {
         align_begin_verify();
         return;
     }
+    // ── 半径验收：**半径带的唯一判点** ──────────────────────────────
+    // 到点复核收敛、残余已在死区内，此时才问"我交付的这个环，半径对不对？"
+    // 用观测半径（当前读数 + 残余折算）而不是纯读数：读数只反映臂在哪，
+    // 观测半径才反映"视觉看到的那个环"在哪。
+    // 带外 ⇒ ALIGN_R_WRONG_TARGET（观测类）：轴是好的，认错环了。
+    // 上层会按"丢弃观测、重新发现"处理，并可用 accept_radius_mm 反算 d_expected
+    // 先开环送到该环标称半径再重试 —— 不是把整条链判死。
+    if (radius_band_on() && !radius_observed_in_band()) {
+        LOG.printf("[AV!] 半径验收不过：观测R=%.1f 期望R=%.1f±%.0f（d=%.2f）⇒ WRONG_TARGET\n",
+                      (double)align_radius_observed_mm(), (double)s.accept_radius_mm,
+                      (double)ARM_ALIGN_RADIUS_BAND_MM,
+                      (double)align_ext_mm(ctrl_axis_counts(ARM_AXIS_EXTEND)));
+        finish(ALIGN_R_WRONG_TARGET);
+        return;
+    }
     // 收敛或到次数上限：最后一次数学修正后交付"命令该位姿后残余≈0"的结果
     float psi_v = 0.0f, d_v = 0.0f;
     align_corrected_pose(&psi_v, &d_v);
     s.final_psi = psi_v; s.final_d_mm = d_v; s.verify_done = true;
-    LOG.printf("[AV] 到点复核完成：残余 u=%.1f v=%.1f ⇒ 交付 ψ=%.2f° d=%.2fmm\n",
-                  (double)s.u, (double)s.v, (double)psi_v, (double)d_v);
+    LOG.printf("[AV] 到点复核完成：残余 u=%.1f v=%.1f ⇒ 交付 ψ=%.2f° d=%.2fmm（R=%.1f）\n",
+                  (double)s.u, (double)s.v, (double)psi_v, (double)d_v,
+                  (double)s.accept_radius_mm);
     finish(ALIGN_R_OK);
 }
 bool align_init(void) {
@@ -236,6 +258,11 @@ void align_tick(void) {
             publish(now); return; // 不可信尺寸暂停，不当作机械故障
         }
     }
+    // 期望半径带**不在行进段监测**（2026-10-21 已撤中央带外退出）。
+    // 它只在最终验收（align_begin_verify / do_verify 决定 ALIGN_R_OK）判一次：
+    // 观测半径落在 accept_radius_mm±ARM_ALIGN_RADIUS_BAND_MM 才算通过。
+    // 行进段的判带会把"要靠移动才能收敛到目标环"这一正常过程判死（成功轮次本来
+    // 就在环2 半径与环3 半径之间来回穿越），详见 align_core.cpp drive_extend 注释。
     switch (s.state) {
     case ALIGN_ACQUIRE: enter(ALIGN_SELECT); break;
     case ALIGN_SELECT: enter(ALIGN_COARSE); break;

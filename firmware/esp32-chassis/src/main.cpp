@@ -354,6 +354,40 @@ static void handle_uart_cmd(const uint8_t *d, uint8_t len) {
         } else link_ack(0);
         break;
 
+    // 0x3B ARM_FAULT_CLEAR [force] —— 清故障锁存（0x26/0x25 都解不开的那把锁）
+    //   payload = FE 3B force(1) = 3 字节（同 0x37/0x27 的长度口径）。
+    //   force=0：软类（瞬态通信/回读失联）直接清；硬类（堵转保护/过流过温/无进展/
+    //            越软限位）要求同轴连续确认 3 次，缺一次就只打印确认计数；
+    //   force=1：现场确认机械无卡滞/无顶死后直接清。
+    //   为什么需要这条命令：0x26 的清除路径过去被 dev_check_base 自己挡住，
+    //   唯一解锁方式是 0x25 完整校准（软接触把两轴顶到硬端持续堵转）或复位，
+    //   两者都是机械损伤风险动作（2026-10-21 实机缺陷）。
+    //   ⚠ 不校验 exec_manip_allowed()：清锁存不是运动命令，nav 忙时也必须能清，
+    //     否则一次瞬态总线抖动会一直拖到下一次发车。运动许可仍由
+    //     device_servo_begin 的逐条判据把关（只许安全方向 + 2mm + 限速）。
+    //   清后语义：该轴进入恢复网，直到正常到位一次才恢复常规转速（日志可审计）。
+    case 0x3B:
+        if (len == 3) {
+            link_ack(arm_fault_clear(d[2] != 0) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
+    // 0x3C ARM_MOVE_MM_POS [axis][mm_x10_u16][rpm_u16] —— 位置模式到绝对 mm
+    //   **阶段 0 A/B 测量专用，不是生产命令**。用于对照"同一段行程、同一套安全判据，
+    //   仅逼近方式不同"的耗时差异（电机内部梯形规划 vs 本层每拍重算 + 爬行段 + 保持拍）。
+    //   payload = FE 3C axis mmH mmL rpmH rpmL ⇒ len（含 FE 与 cmd）= 7。
+    //   mm 单位 0.1mm（u16，上限 6553.5mm，覆盖两轴全行程）；axis 0=升降 1=伸缩。
+    //   准入走 device_check_*（与 0x26 同一批判据），运动许可同 0x26 查 exec_manip_allowed。
+    //   ⚠ 只在台架/单轴小行程对照实验里用；不要接进 chain / task / getring。
+    case 0x3C:
+        if (len == 7 && exec_manip_allowed()) {
+            const uint8_t axis = d[2];
+            const float mm = (float)link_read_u16(&d[3]) * 0.1f;
+            const uint16_t rpm = link_read_u16(&d[5]);
+            link_ack(arm_move_mm_pos(axis, mm, rpm) ? 1 : 0);
+        } else link_ack(0);
+        break;
+
     case 0x27: // ARM_POS [axis] —— 只读回读（位移 mm×100 + 编码器计数 + 状态位）
         // 0x36 位置应答在事件层被静默（防打印风暴），故开一条查询命令回读臂侧跟踪值。
         // 应答必须是【13 字节 payload】（桥 split_reports_ex 只认 "AA 0D FE <cmd>" 的

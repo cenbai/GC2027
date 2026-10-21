@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include "zdt_motor.h"
 #include "manip/arm/arm_types.h"
+#include "manip/arm/arm_settle.h"   // 零速保持语义档位（arm 公共口径）
 
 #ifdef __cplusplus
 extern "C" {
@@ -48,9 +49,22 @@ void device_handle_zdt_event(const zdt_event_t *event);          // CAN 事件�
 // lower_to_mm    增大 = 下降（升降轴零点在上端定位块）
 // retract_to_mm  增大 = 回缩（伸缩轴零点在伸长端硬限位）
 // 越限/未校准/离线一律【拒绝】（不钳位），原因由本层打印。
-bool device_lower_to_mm(float lower_mm);
-bool device_retract_to_mm(float retract_mm);
+// settle：本部运动收尾要不要停稳证据（档位见 manip/arm/arm_settle.h）。
+//   默认满拍 = 分级前行为；短拍只改"零速保持几拍就报到位"，不改任何安全判据。
+bool device_lower_to_mm(float lower_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool device_retract_to_mm(float retract_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
 bool device_rotate_to_deg(float rotate_cmd_deg);
+
+// ── 位置模式（0xFD）单轴到绝对 mm：仅阶段 0 A/B 测量用，不是生产路径 ──────
+// 与上面两个入口共用**同一份**预检（校准/离线/停止未确认/在动/软限位/ψ-guard/
+// 故障锁存/恢复网）与 tick 里的全部安全兜底；差别只在"如何逼近目标"：
+// 本层每拍重算梯形速度 (+爬行段+零速保持)  vs  电机内部梯形规划器。
+// lower_mm / retract_mm 语义与上面完全一致（零点同侧、数值增大同向）。
+// ⚠ 只用于单轴小行程对照实验；不要接进 chain / task / getring。
+bool device_lower_to_mm_pos(float lower_mm, uint16_t rpm,
+                            arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool device_retract_to_mm_pos(float retract_mm, uint16_t rpm,
+                              arm_settle_t settle = ARM_SETTLE_CONTACT);
 
 // ── 连续速度（视觉闭环专用）──────────────────────────────────────
 // 与绝对目标的区别：没有目标位置，速度由调用方按误差每拍重算，
@@ -86,6 +100,14 @@ bool device_soft_limit_bypassed(void);
 
 // 停两轴（停止帧 + 补发至 ACK）；不越界去停底盘或其他子系统。
 bool device_stop_all(void);
+
+// ── 故障锁存的清除（0x3B ARM_FAULT_CLEAR）──────────────────────────
+// 为什么需要显式入口：锁存的置位点是速度闭环收尾，"新命令清除锁存"只有经过
+// 恢复网判据才成立（见 device_recovery.cpp）。硬类故障（堵转保护/过流过温/
+// 无进展/越软限位）不自动解——它没有"瞬态"证据，自动解等于默认忽略卡滞。
+// 安全兜底：电机自身的堵转/过流保护始终生效，真卡滞会在下一条动作里再次锁存；
+// force 只跳过"人工确认"这一步，不跳过"有轴未停/轴离线"这两条前置。
+bool device_fault_clear(bool force);
 
 // ── 校准与维护态 ────────────────────────────────────────────────
 // 完整校准（唯一校准入口）：升降软接触回零 → 转臂回校准角 → 伸缩软接触回零

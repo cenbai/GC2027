@@ -7,11 +7,13 @@
 // 模块外只能用 getring/align.h 的对外接口，不得 include 本头。
 
 #include <stdint.h>
+#include <math.h>
 #include "chassis_config.h"
 
 #include "link/arm_cam.h"
 #include "manip/arm/ctrl/ctrl.h"
 #include "manip/arm/getring/align/align.h"   // 对外状态/原因枚举与快照类型（唯一定义）
+#include "manip/arm/getring/ring_geom.h"     // 半径↔伸缩读数唯一换算点（与 scan/getring 共用）
 
 struct AlignContext {
     uint8_t state, reason, preset_step, hold, iters, n_rings, ring_no;
@@ -19,6 +21,11 @@ struct AlignContext {
     float u, v, psi_deg;
     float psi_target_deg, psi_preset_deg;   // 本轮目标角/高侧预置角（运行期，可由 0x2E sub=3 指定）
     int32_t d_preset;                       // 本轮预置的目标伸出距离；<=0 ⇒ 保持当前 d（交接“保半径”起对中）
+    // 本轮"期望平面半径带"（mm；<=0 不约束）。与 d_preset 语义正交：
+    // d_preset 是预置运动命令；本字段是**最终验收判据**的基准（唯一用途），
+    // 用来在交付前回答"我交付的这个环，半径对不对"（环3 R≈237 / 环2 R≈187，间距 50mm）。
+    // 它**不参与行进/入口准入** —— 历史的执行夹带与带外超时出口已全部撤销。
+    float accept_radius_mm;
     bool  handoff;                          // 本轮是“交接”启动（指定目标角）：首个可信框一次性锁定
     bool  handoff_full_locked;              // 交接轮是否已锁到过完整框（只升不降，避免被残框替换）
     int8_t psi_direction;
@@ -31,6 +38,9 @@ struct AlignContext {
     float stable_cu, stable_cv;
     uint32_t psi_ms, quiet_ms, bad_shape_ms, fine_drive_ms, fine_drive_dur_ms, bad_rings_ms, drop_log_ms;
     bool preset_swing, fine_drive_cont;
+    // 预置②的**实测摆幅**：③的观察窗按它取——大摆才需要等满 ARM_VIS_PSI_OBSERVE_MS，
+    // 链条交接里多摆的那几度扫完即静止，等满只是每环白等 250ms。
+    float preset_swing_deg;
     float coarse_gain, coarse_u0, coarse_psi0; int32_t coarse_d0; bool coarse_have;
     float fine_scan_dir, fine_mu_prev;   // 精修单向扫描：方向 + 上一窗 mu（判越零）
     // 换向回差的**轮内在线估计**：换向步落点 u1 = u0·(1−gt/g) − sign(u0)·gt·(b_used−b_true)，
@@ -144,6 +154,36 @@ bool coarse_needed(void);
 bool single_large(void);
 bool centered(void);
 bool drive_extend(float band, float gain = ARM_VIS_V_D_PER_PX);
+
+// ── 期望半径带（**只做最终验收**，不做行进/入口否决）─────────────────
+// 基准是该环的绝对期望半径 accept_radius_mm（由 getring 逐环给）。
+// 演进史（务必理解为什么只剩"验收"这一处）：
+//   · 最初在 single_large()/drive_extend()/旁路①②③/精修脉冲/贴边回收 六处都夹，
+//     实测把对中冻死：成功轮次的 align 本来就在 d≈44（R≈237 环3）↔ d≈99（R≈187
+//     环2）之间来回穿越，而夹带按方向禁止这段穿越（d 与 R 反相），d 被冻在带边界，
+//     每拍 velocity(EXTEND,0)，2.4s 后 MOVE_FAIL。
+//   · 结论：**半径带只能回答"最后交付的这个环对不对"，不能回答"能不能往那边走"。**
+//     行进方向由视觉残差决定（drive_extend/fine 那一套），半径只在验收定夺。
+static inline bool radius_band_on(void) {
+    return s.accept_radius_mm > 0.0f && isfinite(s.accept_radius_mm);
+}
+// 观测推出的半径：当前伸缩读数 + 纵向残余 v 按 kd 折算。换算本体在 ring_geom.h，
+// 这里只提供服务给验收判据。**判带必须用观测半径而不是当前读数**：若只看读数，
+// 裁决与视觉残差脱钩，等于没判。
+static inline float align_radius_observed_mm(void) {
+    const float d_mm = align_ext_mm(ctrl_axis_counts(ARM_AXIS_EXTEND));
+    const float w = (float)s.w_px;
+    if (w <= 1.0f) return ring_radius_mm(d_mm);      // 无框宽就没法折算，退回读数
+    const float kd = (s.kd_est > 1.0f) ? s.kd_est : ring_kd_px_per_mm(w);
+    if (kd < 0.01f || !isfinite(kd)) return ring_radius_mm(d_mm);
+    return ring_radius_mm(d_mm + s.v / kd);
+}
+// 观测到的那个环是否落在该环的期望半径带内（带外 = 看到的不是想要的那个环）。
+// **唯一调用点 = do_verify 的最终验收。**
+static inline bool radius_observed_in_band(void) {
+    if (!radius_band_on()) return true;
+    return fabsf(align_radius_observed_mm() - s.accept_radius_mm) <= ARM_ALIGN_RADIUS_BAND_MM;
+}
 
 // 阶段入口（align.cpp 的 tick 派发）
 void do_preset(uint32_t now);

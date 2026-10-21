@@ -55,6 +55,8 @@ CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式�
 CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态 3 带目标角启动
 CMD_ARM_SCAN = 0x38           # 连续扫描（发现器）：0 启动 1 中止 2 读状态（答 0x39）
 CMD_ARM_RELEASE = 0x37    # 维护态失能/恢复：[state] 1=ZDT广播松轴+舵机脉宽0 0=恢复
+CMD_ARM_FAULT_CLEAR = 0x3B  # 清故障锁存：[force] 0=只清软类(硬类需连续确认) 1=强制清
+CMD_ARM_MOVE_MM_POS = 0x3C  # 位置模式到绝对 mm（阶段 0 A/B 测量专用，不是生产入口）
 CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全网全在固件内闭环）
 CMD_ONBOARD_BATCH = 0x33  # [槽1目标环][槽2目标环][槽3目标环]
 
@@ -294,6 +296,17 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
     return struct.pack(">BBB", STREAM, CMD_ARM_SCAN, sub)
 
 
+def pack_arm_fault_clear(force=0):
+    """0x3B ARM_FAULT_CLEAR [force]：清故障锁存（0x26/0x25 都解不开的那把锁）。
+
+    语义（固件 device_recovery.cpp）：软类（瞬态 TX 失败 / 位置回读失联）直接清；
+    硬类（堵转保护 / 过流过温 / 无进展 / 越软限位）force=0 时只累计人工确认次数，
+    force=1 才真清。清后该轴进入恢复网：只许朝离开硬端的方向、首条 <=2mm、
+    限速 15mm/s，直到正常到位一次才恢复常规转速。
+    """
+    return struct.pack(">BBB", STREAM, CMD_ARM_FAULT_CLEAR, 1 if force else 0)
+
+
 def pack_arm_move_mm(dir_id, mm):
     """0x26 ARM_MOVE_MM [dir][mm_u16]：臂唯一运动入口（0=上升 1=降低 2=伸长 3=收回）。"""
     dir_id = int(dir_id)
@@ -303,6 +316,26 @@ def pack_arm_move_mm(dir_id, mm):
     if not 0 <= mm <= 65535:
         raise ValueError("mm 需 0..65535")
     return struct.pack(">BBBH", STREAM, CMD_ARM_MOVE_MM, dir_id, mm)
+
+
+def pack_arm_move_mm_pos(axis, mm, rpm):
+    """0x3C ARM_MOVE_MM_POS [axis][mm_x10_u16][rpm_u16]：位置模式到绝对 mm。
+
+    **阶段 0 A/B 测量专用，不是生产入口。** 与 0x26 共用同一套安全判据
+    （校准/离线/停止未确认/在动/软限位/ψ-guard/故障锁存/恢复网），
+    差别只在逼近方式：本层每拍重算梯形速度 vs 电机内部梯形规划器。
+    axis 0=升降 1=伸缩；mm 单位 0.1mm（u16）。
+    """
+    axis = int(axis)
+    if axis not in (0, 1):
+        raise ValueError("axis 需 0/1（0=升降 1=伸缩）")
+    mm_x10 = int(round(float(mm) * 10.0))
+    if not 0 <= mm_x10 <= 65535:
+        raise ValueError("mm 需在 0..6553.5")
+    rpm = int(rpm)
+    if not 0 <= rpm <= 65535:
+        raise ValueError("rpm 需 0..65535")
+    return struct.pack(">BBBHH", STREAM, CMD_ARM_MOVE_MM_POS, axis, mm_x10, rpm)
 
 
 def pack_manip_action(action, param=0):

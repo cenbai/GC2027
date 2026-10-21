@@ -57,8 +57,12 @@ bool fine_drive_extend(float mv){
     const float mm=damp*fabsf(mv)/k_d_px_per_mm() + slack;
     const float sp=clampf(fabsf(mv)*ARM_VIS_FINE_V_D_PER_PX,
                           ARM_VIS_FINE_D_MM_S_MIN,ARM_VIS_FINE_D_MM_S);
-    const float ms=clampf(mm/sp*1000.0f,
+    float ms=clampf(mm/sp*1000.0f,
                           ARM_VIS_FINE_D_PULSE_MS,ARM_VIS_FINE_D_PULSE_MAX_MS);
+    // ⚠ 精修纵向脉冲**不夹半径带**（2026-10-21 已撤）。
+    // 曾经在这里把脉宽缩短到带边界，结果是精修无法把伸缩送到目标环的读数，
+    // 与 drive_extend 的夹带叠加成死锁（d 被冻在带边界，每拍不发脉冲）。
+    // 半径是否对只在 do_verify 验收判一次。
     // ⚠ 2026-10-11 试过反号（据 t333 的 d/mv 序列推断"d 增大⇒v 更负"），实测 6/6 跑飞：
     //    v 一路掉到 −22px、d 从 37k 冲到 41k 后超时。那条推断把 d 的变化错记在脉冲头上，
     //    实际是粗段纵向回收在动 d。**本行符号是实测正确的，不要再按日志推断翻它。**
@@ -130,7 +134,9 @@ void do_fine(uint32_t now) {
         command_psi(s.approach_goal-s.psi_deg,true,true);return;
     }
     if (s.approach_phase == 2) {
-        s.approach_phase=0;s.fine_normalized=true;s.fine_n=0;s.quiet_ms=now;
+        // CMD_HOLD 从**命令下发时刻**起算：上一段的快观察窗已经等过 ≥250ms（≫60ms），
+        // 这里从本拍重算等于把同一份静默再付一遍（每条逼近白花 60ms）。
+        s.approach_phase=0;s.fine_normalized=true;s.fine_n=0;s.quiet_ms=s.psi_ms;
         return;
     }
     // EXT不因单帧出带永久抢占水平：一次有界位移脉冲后停车采样，再决策。

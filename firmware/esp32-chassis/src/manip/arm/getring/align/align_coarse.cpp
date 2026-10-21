@@ -48,7 +48,8 @@ void do_preset(uint32_t now) {
     case 1: {
         // ② 只等**升降**抬离到位就摆转臂；伸缩继续在后面并行跑。
         if (s.preset_swing && ctrl_axis_busy(ARM_AXIS_LIFT)) return;
-        if (fabsf(s.psi_preset_deg - s.psi_deg) < ARM_VIS_PSI_MIN_STEP_DEG) { ++s.preset_step; break; }
+        s.preset_swing_deg = fabsf(s.psi_preset_deg - s.psi_deg); // 供③按摆幅选观察窗
+        if (s.preset_swing_deg < ARM_VIS_PSI_MIN_STEP_DEG) { ++s.preset_step; break; }
         if (!command_psi(s.psi_preset_deg - s.psi_deg, false)) return;
         s.command_ms = now; ++s.preset_step;
         LOG.printf("[AV] 预置② ψ=%.1f°\n", (double)s.psi_preset_deg);
@@ -57,7 +58,13 @@ void do_preset(uint32_t now) {
     case 2: {
         // ③ 转臂摆过 100° 才允许大行程下降（用户口径：ψ<100° 夹爪在底盘上方会撞底盘）。
         //    摆完再留一段观察，别在转臂还在扫的时候下降。
-        if (ctrl_rotate_busy() || now - s.command_ms < ARM_VIS_PSI_OBSERVE_MS) return;
+        //    观察窗按**本次摆幅**取：整段 250ms 是给"大摆扫过、画面还在晃"留的；链条交接里预置②
+        //    只是从当前角多摆几度到高侧（本环实测 0~5°，行程 ≤14ms），扫完即静止，250ms 买不到任何
+        //    东西，却每环串行白等 250ms。摆幅已由预置②实测，小摆只留命令后最小静默。
+        const uint32_t swing_obs =
+            (s.preset_swing_deg <= ARM_VIS_PSI_SMALL_DEG)
+                ? (uint32_t)ARM_VIS_CMD_HOLD_MS : (uint32_t)ARM_VIS_PSI_OBSERVE_MS;
+        if (ctrl_rotate_busy() || now - s.command_ms < swing_obs) return;
         if (fabsf(s.psi_target_deg - s.psi_deg) >= ARM_VIS_PSI_MIN_STEP_DEG &&
             !command_psi(s.psi_target_deg - s.psi_deg, false)) return;
         // 下降与转臂减角回示教角并行；伸缩若还没跑完也随它并行（三轴互不干涉）。
@@ -219,7 +226,12 @@ void do_coarse(uint32_t now) {
             const float vd=clampf(-s.v*ARM_VIS_V_D_PER_PX,-ARM_VIS_V_D_MAX,ARM_VIS_V_D_MAX);
             LOG.printf("[AV] 纵向回收 u=%.1f v=%.1f w=%u 环=%u edge=%02x\n",
                           (double)s.u,(double)s.v,s.w_px,s.n_rings,s.edge_sides);
-            velocity(ARM_AXIS_EXTEND, (bottom?1.0f:-1.0f)*fmaxf(fabsf(vd),ARM_VIS_EDGE_D_MM_S));
+            // 贴边回收是纵向通道（直接发速度、不经 drive_extend），但它**不夹半径带**：
+            // 截断框要靠这段纵向回收才能重见完整视野，夹住它就等于让截断框永远收不回来。
+            {
+                const float vedge=(bottom?1.0f:-1.0f)*fmaxf(fabsf(vd),ARM_VIS_EDGE_D_MM_S);
+                velocity(ARM_AXIS_EXTEND, vedge);
+            }
             (void)horiz;
         }
         return;
@@ -256,6 +268,8 @@ void do_coarse(uint32_t now) {
                 return;
             }
             // 残余在反算带内就地接受（位姿由反算保证），否则如实失败。
+            // 旁路①**不再判半径带**：半径是验收判据，在 do_verify 统一定夺；
+            // 在这里拒会让"顶到伸缩极限"这条唯一的脱困路径直接变成 MOVE_FAIL。
             if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
                 // 纵向够不着但可反算：不再走 RANGE/下降（会与 COARSE 互相踢），直接进精修，
                 // 由精修把横向收进 6px 后接受，纵向残余交给结果位姿反算。
@@ -330,6 +344,7 @@ void do_descend(uint32_t now) {
     // 还能继续下降时就直接降（排他本来就是靠下降缩小视场），不必先等闪烁确认；
     // 只有"已经降到不能再降"时才需要区分"多环是真的"还是"边缘伪框闪了一下"。
     const bool can_desc = lift_can_descend() && s.w_px < ARM_VIS_MAX_W_PX && s.h_px < ARM_VIS_MAX_W_PX;
+    // 带外超时由 align.cpp 的派发口统一判（三处阶段各写一遍必然漂移），此处不再重复。
     if (!can_desc && !multi_persist(now)) { stop_velocity(); return; }
     s.bad_rings_ms = 0;
     // 已完整且单环的大框可验收；230只阻止未达标时继续下降，不能否定当前示教位置。
@@ -344,6 +359,7 @@ void do_descend(uint32_t now) {
     }
     if (ext_cannot_move((s.v > 0.0f) ? 1 : -1)) {
         if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
+            // 旁路②**不再判半径带**（理由同旁路①：半径只在 do_verify 验收）。
             LOG.printf("[AV] 下降段伸缩该向已到极限 v=%.1f（反算带内）⇒ 转精修\n", (double)s.v);
             s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false;
             s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0;
@@ -358,6 +374,7 @@ void do_descend(uint32_t now) {
     if (!drive_extend(ARM_VIS_V_STOP_V_PX)) {
         // 伸缩已到行程极限：纵向残余由结果位姿反算补掉，直接进精修，不再空转。
         if (fabsf(s.v) <= ARM_VIS_DZ_V_PX) {
+            // 旁路③**不再判半径带**（理由同旁路①：半径只在 do_verify 验收）。
             LOG.printf("[AV] 下降段伸缩到极限 v=%.1f（在反算带内）⇒ 转精修\n", (double)s.v);
             s.scale_ready = true; s.fine_best_u=1e9f; s.fine_stall=0; s.fine_seen_u=false;
             s.bad_rings_ms=0; s.psi_run=0.0f; s.fine_scan_dir=0.0f; s.fine_d_n=0; s.fine_prev_t=0;

@@ -28,8 +28,14 @@ typedef struct {
     arm_ring_hint_t hint;
     // 启动时指定目标转臂命令角（< 0 表示用宏里的示教角）。
     float  rotate_cmd_deg;
-    // 目标回缩绝对位置（mm；<= 0 表示保持当前半径）。
+    // 目标回缩绝对位置（mm；<= 0 表示保持当前半径）。这是**预置运动命令**，
+    // 不是判据：>0 时 align 先主动把伸缩开到该读数（见 align_coarse 预置①）。
     float retract_mm;
+    // 期望平面半径带（mm；> 0 启用，0 = 不约束 = 原行为）。
+    // 与 retract_mm 故意分开：一个字段不能同时是"停到哪"（执行）和"接受哪个候选"（判据）。
+    // 语义 = 只接受半径落在 accept_radius_mm ± ARM_ALIGN_RADIUS_BAND_MM 的候选，
+    // 且执行段把伸缩夹在该带内，防止对中一路收敛到相邻环（三环塌缩的根因）。
+    float accept_radius_mm;
     uint16_t track_id;      // 回带进结果的轨迹编号（0 = 不指定）
 } align_request_t;
 
@@ -59,7 +65,12 @@ typedef enum {
     ALIGN_R_MULTI_RING,
     ALIGN_R_MOVE_FAIL,
     ALIGN_R_TIMEOUT,      // 历史协议码保留；现行对中不按累计时间发此原因
-    ALIGN_R_ABORTED
+    ALIGN_R_ABORTED,
+    // 观测类失败：验收时发现交付的这个环半径不在期望带内（看到的是隔壁环）。
+    // **不是器件故障**，上层必须按"丢弃观测、重新发现"处理，绝不可归入
+    // OFFLINE/MOVE_FAIL/ABORTED 那条会把整条链判死的分支。
+    // 与 MOVE_FAIL 的区别：MOVE_FAIL = 轴/器件真的动不了；本原因 = 轴好、环认错了。
+    ALIGN_R_WRONG_TARGET
 } align_reason_t;
 
 typedef struct {

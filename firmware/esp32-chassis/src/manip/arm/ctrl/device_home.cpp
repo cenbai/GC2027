@@ -55,7 +55,9 @@ bool device_home_axis(arm_axis_t axis) {
     st->pos = 0;
     st->target = 0;
     st->moving = false;
-    st->fail = false;
+    // 锁存的清除统一走 device_recovery.cpp（那里同时维护类别/恢复网元数据）。
+    // 本函数是"置零"：零点是新的参照，原故障的"位置不可信"前提已整体改变。
+    device_fault_reset((int)axis);
     s_srv[axis].active = false;
     s_srv[axis].cmd_rpm = 0;
     LOG.printf("[A] %s 置零：当前位置 = 0（无运动）\n", st->name);
@@ -98,7 +100,9 @@ bool device_soft_home(arm_axis_t axis, uint16_t rpm, uint16_t poll_ms,
                   hit_ma ? "电流为主" : "位置停滞", (unsigned)timeout_ms);
 
     const uint32_t t0 = millis();
-    st->fail = false;
+    // 校准是原有的解锁路径（用户人工发起的重动作），锁存必须在软接触中途就清：
+    // 否则一旦下面某一步失败，本轴会带着"旧锁存 + 新失败"两笔账，无法复盘。
+    device_fault_reset((int)axis);
     s_soft_home_abort = false;
     const zdt_direction_t dir = direction ? ZDT_CCW : ZDT_CW;
     if (!zdt_set_speed(st->addr, dir, rpm, ARM_MOVE_ACCEL, false)) {

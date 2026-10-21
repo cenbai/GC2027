@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include "zdt_motor.h"
 #include "manip/arm/arm_types.h"
+#include "manip/arm/arm_settle.h"   // 零速保持语义档位（arm 公共口径）
 // ⚠ 对外只有本头：本层**不** include ctrl/device.h 的有效接口面（只在 .cpp 内使用），
 //   以免外部经 ctrl.h 间接拿到器件层；拒绝原因码定义在 arm_types.h（跨层共享结论码）。
 
@@ -84,8 +85,23 @@ bool ctrl_pose_get_status(ctrl_status_t *out);
 
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
 // 供分阶段控制器使用：三轴各自闭环、互不打断。
-bool ctrl_lower_to_mm(float lower_mm);
-bool ctrl_retract_to_mm(float retract_mm);
+//
+// settle 参数 = **这一动的终端位姿要不要"停稳证据"**（档位定义见 arm_settle.h）：
+//   ARM_SETTLE_CONTACT（默认）= 满拍 ARM_SERVO_HOLD_TICKS（12 拍 / 240ms）：
+//       终端位姿参与接触、决定爪指与物料的相对几何，或下一步立刻夹/放；
+//   ARM_SETTLE_TRANSIT      = 短拍 ARM_SERVO_HOLD_TICKS_TRANSIT（4 拍 / 80ms）：
+//       纯过渡步，后续动作是另一根轴或同轴大行程移动，停位余量对最终几何无意义。
+// 默认值 = 分级前的行为 ⇒ 旧调用点一字不改也保持原样（加性接口，不是新语义）。
+// ⚠ 它只决定"多快报到位"，不放松任何安全判据：软限位、ψ-guard、失联、无进展、
+//   停止未确认（active || pending ⇒ busy）全部照旧（判据代码一字未改）。
+bool ctrl_lower_to_mm(float lower_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool ctrl_retract_to_mm(float retract_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
+// 位置模式（0xFD）单轴到绝对 mm：**仅阶段 0 A/B 测量用**，不是生产接口。
+// 准入与几何/软限位判据、故障锁存、恢复网与 ctrl_lower_to_mm 完全相同。
+bool ctrl_lower_to_mm_pos(float lower_mm, uint16_t rpm,
+                          arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool ctrl_retract_to_mm_pos(float retract_mm, uint16_t rpm,
+                            arm_settle_t settle = ARM_SETTLE_CONTACT);
 bool ctrl_rotate_to_deg(float rotate_cmd_deg);
 
 // ── 相对动作（语义即机构动作，正数就是该方向）────────────────────
@@ -139,6 +155,8 @@ bool ctrl_is_calibrated(void);
 bool ctrl_is_present(void);      // 两轴都在线
 bool ctrl_is_busy(void);         // 任一轴未停（含停止未 ACK）
 bool ctrl_is_faulted(void);
+// 故障锁存清除（0x3B）：语义与安全兜底见 device.h / device_recovery.cpp。
+bool ctrl_fault_clear(bool force);
 bool ctrl_get_arm_state(arm_state_t *out);
 
 // 停止：发两轴停止并进入 STOPPING/HOLDING。成功与否如实返回。
