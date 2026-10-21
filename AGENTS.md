@@ -116,7 +116,6 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 
 以下均为已知问题，标签口径见「文档约定」。
 
-- **FIXME** **CAN ERR_PASSIVE 偶发 0x36 丢包 → odom 降级**：查总线终端电阻。
 - **A3 残留速度（丢停止帧 → 永久巡航）**：ZDT 速度模式保持最后速度；三层防护 L1 心跳 `ZDT_HEARTBEAT_MS=500`、L2 停止帧重发、L3 空闲编码器自愈。出现「软件说停了但车/航向在动」先看 `[M]`/`[Z] A3` 日志，别当陀螺漂移。
 - **IMU 配置别乱写**：写模块配置前先读官方完整帧格式；IWT603 的 WZSTATIC 静默归零已由后端上电置 0，勿恢复默认。
 - **航向标度只能正交验证**：odom、闭环残差、转向偏差全与陀螺同源，证明不了标度；唯一判据是 `map_turn_scale_selfcheck()`，异常先怀疑 IMU 量程/标定。
