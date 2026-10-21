@@ -12,6 +12,8 @@ static bool g_rx_task_started = false;
 static bool g_recovered_since_tx = false; // 恢复完成才解除发送快失败
 static can_rx_cb_t g_rx_cb = NULL;
 static uint32_t g_tx_no_ack_cnt = 0;  // 诊断：TX_FAILED(无 ACK) 累计次数
+static uint32_t g_last_errpass_log_ms = 0;  // ERR_PASS 日志限流（详见告警任务注释）
+static uint32_t g_last_busoff_log_ms = 0;   // BUS_OFF 日志限流
 
 static twai_timing_config_t timing_for_baud(int baud_kbps) {
     twai_timing_config_t t = {0};
@@ -48,9 +50,28 @@ static void can_alert_task(void *pv) {
             g_tx_no_ack_cnt++;
         }
         if (alerts & TWAI_ALERT_ERR_PASS) {
-            Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+            // 告警是"进入错误被动"的事件；总线恢复前可能连续/反复触发。rawlog 与桥
+            // 读线程按行转发，每 25ms 一行会把诊断日志和生活日志一起冲掉（实测 30s
+            // 内 1188/1200 行都是它）。这里限流为 2s 一行，保留错误计数以判断趋势。
+            const uint32_t now = millis();
+            if (now - g_last_errpass_log_ms >= 2000u) {
+                g_last_errpass_log_ms = now;
+                twai_status_info_t info;
+                if (twai_get_status_info(&info) == ESP_OK) {
+                    Serial.printf("[C!] ERR_PASSIVE tx_err=%u rx_err=%u no_ack=%lu\n",
+                                  (unsigned)info.tx_error_counter,
+                                  (unsigned)info.rx_error_counter,
+                                  (unsigned long)g_tx_no_ack_cnt);
+                } else {
+                    Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n",
+                                  (unsigned long)g_tx_no_ack_cnt);
+                }
+            }
         }
         if (alerts & TWAI_ALERT_BUS_OFF) {
+            const uint32_t now = millis();
+            if (now - g_last_busoff_log_ms < 1000u) continue;
+            g_last_busoff_log_ms = now;
             twai_status_info_t info;
             if (twai_get_status_info(&info) == ESP_OK) {
                 Serial.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",

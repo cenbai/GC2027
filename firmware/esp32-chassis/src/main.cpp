@@ -164,13 +164,17 @@ static void handle_command(const cmd_item_t *cmd) {
     }
 
     case 0x06: // CALIBRATE [x_i32][y_i32]（可选 [heading_c_i32 0.01°]）
+        // 标定会重定义 Map 位姿/航向基准；控制任务的航向保持目标仍是旧基准下的值，
+        // 若不重新锁存，航向环会"追旧目标"把静止的车转走（0x06 后必须 Stop 一次）。
         if (len == 10) {
             Map_Calibrate((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]));
+            Chassis_Stop();             // 零速 + 航向目标重新锁到新基准的实测航向 + PID 复位
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             link_ack(1);
         } else if (len == 14) {
             Map_CalibrateHeading((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]),
                                  (float)link_read_i32(&d[10]) / 100.0f);
+            Chassis_Stop();             // 同上：基准变了必须重新锁存航向目标
             radar_obst_accum_clear();
             link_ack(1);
         } else link_ack(0);
@@ -223,13 +227,19 @@ static void handle_command(const cmd_item_t *cmd) {
     }
 
     case 0x11: // IMU_GYRO_CALIB —— IWT603 官方陀螺校准（车必须完全静止）
-        link_ack(Imu_CalibrateGyro() ? 1 : 0);
+        if (Imu_CalibrateGyro()) {
+            Chassis_Stop();   // 陀螺零偏/积分口径变化后重新锁存航向目标（静止校准是使用规范）
+            link_ack(1);
+        } else {
+            link_ack(0);
+        }
         break;
 
     case 0x12: // SET_GYRO_SCALE [scale_i16 ×10000] —— 单值新格式（旧三参数废弃）
         if (len == 4) {
             const float scale = (float)link_read_i16(&d[2]) / 10000.0f;
             Imu_SetScale(scale);
+            Chassis_Stop();   // 航向标度变化后重新锁存目标，避免旧目标驱动车转动
             Serial.printf("[I] GYRO SCALE = %.4f（RAM，复位回宏值）\n", (double)scale);
             app_send_gyro_scale_report();   // 立刻回读真值
             link_ack(1);
