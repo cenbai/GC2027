@@ -67,8 +67,9 @@ typedef struct {
 // 语义：任何"这条臂动作被拒"的**原因**都用这套码如实上报，不静默放行。
 // 定义在公共类型面而不是 ctrl/device 内，因为它是跨层共享的**结论码**，
 // 不属于任何一个实现模块；把它放进 device 会让 ctrl.h 被迫包含 device 面。
-// ⚠ 判据分层：器件安全（校准/维护态/离线/故障/停止未确认/行程）归 device；
+// ⚠ 判据分层：器件安全（校准/维护态/离线/停止未确认/行程）归 device；
 //   几何安全（底盘包络 / 下降深度分档）归 ctrl 私有的 safe_geometry。
+//   故障锁存（lower_fault/retract_fault）只如实上报，不作任何判据。
 typedef enum {
     ARM_SAFE_OK = 0,
     ARM_SAFE_NOT_CALIBRATED,   // 本次上电未完成校准 ⇒ 零点不可信
@@ -77,7 +78,7 @@ typedef enum {
     ARM_SAFE_RETRACT_RANGE,    // 伸缩目标越行程
     ARM_SAFE_ROTATE_RANGE,     // 转臂角越量程
     ARM_SAFE_AXIS_OFFLINE,     // 轴离线（响应级判据）
-    ARM_SAFE_AXIS_FAULT,       // 轴故障锁存
+    ARM_SAFE_AXIS_FAULT,       // 轴故障锁存：只作结论码保留，不拦下发（见 device.cpp dev_check_base）
     ARM_SAFE_STOP_PENDING,     // 停止帧未 ACK
     ARM_SAFE_MECHANICAL_GUARD, // 组合位姿会在转臂未就位时深下降
     ARM_SAFE_SWEEP_ENVELOPE,   // 位姿越出"转臂角↔安全伸缩"实测包络
@@ -99,8 +100,8 @@ typedef struct {
     bool retract_busy;                 // 伸缩闭环进行中 / 停止未确认
     bool lower_present;                // 升降轴在线
     bool retract_present;              // 伸缩轴在线
-    bool lower_fault;                  // 升降故障锁存（失联/无进展/限位/电机故障/TX）
-    bool retract_fault;                // 伸缩故障锁存
+    bool lower_fault;                  // 升降故障锁存（失联/越软限位/电机故障位/TX 失败）
+    bool retract_fault;                // 伸缩故障锁存（同上）；只上报，不作下发准入门
     bool calibrated;                   // 本次上电零点是否可信
     bool released;                     // 维护态失能中（人工可自由搬动）
     bool stop_pending;                 // 停止帧已发但未 ACK

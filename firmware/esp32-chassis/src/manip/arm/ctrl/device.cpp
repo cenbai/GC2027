@@ -21,7 +21,8 @@
 
 // ── 台架实测：软限位全旁路（RAM 开关；复位即恢复默认=安全）────────────
 // 用途：人工把机构开到机械极限做实测。只解除"软件限位"类判据；
-// 未校准/维护态/离线/故障/停止未确认等真实故障前置不受影响。
+// 未校准/维护态/离线/停止未确认等真实故障前置不受影响（轴故障锁存不属前置，
+// 它不是当前器件状态，见 dev_check_base 注释）。
 static bool s_limit_bypass = false;
 
 bool device_set_soft_limit_bypass(bool on) {
@@ -49,7 +50,14 @@ static bool dev_check_base(const arm_state_t *s, arm_safe_error_t *e) {
     if (!s->calibrated) { if (e) *e = ARM_SAFE_NOT_CALIBRATED; return false; }
     if (s->released) { if (e) *e = ARM_SAFE_RELEASED; return false; }
     if (s->stop_pending) { if (e) *e = ARM_SAFE_STOP_PENDING; return false; }
-    if (s->lower_fault || s->retract_fault) { if (e) *e = ARM_SAFE_AXIS_FAULT; return false; }
+    // ⚠ 这里**不判** lower_fault/retract_fault：故障锁存是**历史事件**，不是"当前器件
+    // 状态"。把它当准入门 ⇒ 一次失败永久禁两轴，且没有任何恢复路径（实测 2026-10-22
+    // 12:20:07 批次 B：EXT 从 38.2mm 收到 80.2mm 途中，在 ψ=218.6°、深度 144.69mm 处
+    // 910ms 只走 6 counts 被旧"无进展"判据停车并锁存，随后桥 0x26(dir=0,mm=45)
+    // 一路 ACK=0，两轴全部拒绝，只有 0x25 重新校准能解）。
+    // 规范 §一.2/§十一 把"互锁门/自造安全网"列入删除清单；过载保护归驱动器状态位
+    // （0x08/0x80，见 device_handle_zdt_event → s_motor_fault）。锁存本身仍如实上报
+    // （arm_state_t.lower_fault/retract_fault）并由新运动命令清除（device_servo_begin）。
     if (!s->lower_present || !s->retract_present) { if (e) *e = ARM_SAFE_AXIS_OFFLINE; return false; }
     return true;
 }

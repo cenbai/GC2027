@@ -55,6 +55,8 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
 | POST | `/run` | **标定序列（推荐入口）**：`{"zone":1\|2, "steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}], "heading_deg"?:deg, "reset"?:true}`。入口先发一次**带航向 0x06 重置【航向 + odom】**，再逐条原样执行 steps、每条等到位；任一步失败即中止。**`reset:false`**（默认 true）= 不重置、从当前已标定位姿续跑（逐段下发用，见下"标定序列"）。 |
+| GET | `/routine` | 桥本机序列状态（只读）：`running/step/total/done/error/observations`；观测只取协议帧（0x3B），不解析文本日志 |
+| POST | `/routine` | `{"name":"round"\|"return"\|"observe"}` 启动一条桥本机序列（一次触发、桥本地逐步推进）：`round`=粗加工区⇄暂存区站点事务全流程，`return`=只回程，`observe`=`LOCATE → ARM(180,80,100) → HEADING 0 → ALIGN`（**故意不 STOW**，复现"从环位直接摆观测位姿"的回归路径） |
 | POST | `/calibrate` | `{"x":mm,"y":mm,"heading_deg":deg}` → 0x06 带航向：位置 + **就地重定义航向零点**。缺 `heading_deg` 时只播位置，响应里会带 `warning`（见下"标定契约"） |
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |

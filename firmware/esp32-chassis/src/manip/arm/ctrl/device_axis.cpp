@@ -1,4 +1,4 @@
-// ── device 轴级机制：停止补发 + 速度闭环 + 软限位/失联/无进展保护 ─────────
+// ── device 轴级机制：停止补发 + 速度闭环 + 软限位/失联/驱动器故障保护 ─────
 // 从旧 arm_axis.cpp 迁入，运动判据与常量一字未改。
 //
 // 本工程臂端两轴**只有速度模式**（2026-10-09 用户定案）。位置模式的问题是
@@ -6,8 +6,12 @@
 // 代价由本层自己补上：
 //   ① 目标位置由本层维护，每拍用 0x36 回读做闭环；
 //   ② 软限位改成**每拍**判，越界立即停车；
-//   ③ 位置回读失联 120ms 停车；④ 非零驱动无进展 ⇒ 停车；
+//   ③ 位置回读失联 120ms 停车；
+//   ④ 目标位置模式下 cmd_rpm 未变也每 ARM_SERVO_RESEND_MS(100ms) 重发运动帧；
 //   ⑤ L1 心跳保护（ARM_HEARTBEAT_MS）兜住固件卡死。
+// 顶住/堵转**不设固件判据**（规范 §一.2、§十一 把"停滞判据"列入删除清单）：
+// 过载由 X42S 自身 stall/overcurrent 保护承担（config/manip.h 红线②），固件只读
+// 它的状态位 0x08 堵转保护 / 0x80 过流过温（device.cpp 事件路由 → s_motor_fault）。
 // 限速同时是心跳兜底的最坏冲程上限（ARM_SERVO_VMAX_MM_S × 心跳周期）。
 
 #include "manip/arm/ctrl/device_internal.h"
@@ -108,6 +112,8 @@ bool device_servo_send(arm_axis_state_t *st, int32_t signed_rpm) {
     const uint16_t mag = (uint16_t)(signed_rpm < 0 ? -signed_rpm : signed_rpm);
     const bool ok = zdt_set_speed(st->addr, (signed_rpm >= 0) ? ZDT_CW : ZDT_CCW,
                                   mag, ARM_SERVO_ACCEL, false);
+    // 重发节拍基准：任何一次**成功下发**都刷新（含 rpm=0 的停车帧）。
+    if (ok) s_srv[i].cmd_tx_ms = millis();
     if (!ok && signed_rpm == 0) device_request_stop(i);
     return ok;
 }
@@ -209,9 +215,8 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
     sv->rpm_max = (rpm != 0 && rpm < cap) ? rpm : cap;
     sv->active = true;
     sv->target = target;
-    sv->start_ms = sv->progress_ms = sv->pos_ms = millis();
+    sv->start_ms = sv->pos_ms = millis();
     s_feedback_ms[axis].store(sv->pos_ms);
-    sv->pos_ref = st->pos;
     sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
     sv->cmd_rpm = 0;
     st->moving = true;
@@ -223,7 +228,7 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm) {
 // ── 连续速度模式（视觉闭环专用）────────────────────────────────
 // 与 device_servo_begin 的区别：**没有目标位置**，速度由调用方按视觉误差每帧重算。
 // 安全由四件事兜住，一件都不能省：命令新鲜度 TTL、软限位每拍判+停止余量、
-// 位置回读失联、无进展。
+// 位置回读失联、驱动器故障位（0x08/0x80）。不判"无进展"（见文件头）。
 static bool servo_velocity(arm_axis_t axis, float mm_s) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     arm_axis_state_t *st = &s_ax[axis];
@@ -243,9 +248,8 @@ static bool servo_velocity(arm_axis_t axis, float mm_s) {
         sv->vel_mode = true;
         sv->target = st->pos;
         sv->rpm_max = 0;
-        sv->start_ms = sv->progress_ms = sv->pos_ms = now;
+        sv->start_ms = sv->pos_ms = now;
         s_feedback_ms[axis].store(now);
-        sv->pos_ref = st->pos;
         sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
         sv->cmd_rpm = 0;
         st->moving = true;
@@ -343,21 +347,12 @@ void device_servo_tick(void) {
             servo_finish(i, true, "越软限位");
             continue;
         }
-        // 公共兜底 ③：无进展（顶住/堵转）。
-        // 只在**本拍确实给了非零速度**时判：连续速度模式下速度给 0 本来就不该有位移，
-        // 拿"没动"当堵转是误报（实机曾把正常工作的 EXT 误判停车）。
-        if (sv->cmd_rpm != 0) {
-            if (labs(st->pos - sv->pos_ref) > ARM_SERVO_PROGRESS_C2) {
-                sv->pos_ref = st->pos;
-                sv->progress_ms = now;
-            } else if (now - sv->progress_ms > ARM_SERVO_STALL_MS) {
-                servo_finish(i, true, "长时间无进展（顶住/堵转？）");
-                continue;
-            }
-        } else {
-            sv->pos_ref = st->pos;      // 没给速度：把基准跟上，别攒出假停滞
-            sv->progress_ms = now;
-        }
+        // 此处刻意**不判**"长时间无进展/停滞"：它是规范 §一.2、§十一 点名的删除项
+        // （自造安全网只制造失效模式）。顶住/堵转由驱动器状态位承担（上面的
+        // s_motor_fault 分支）。实测 2026-10-22 12:20:07：桥下发 EXT 从 38.2mm 收到
+        // 80.2mm（ψ=218.6°、深度 144.69mm），910ms 只走 6 counts 就被旧判据当"堵转"
+        // 停车并锁存；此后桥 0x26(dir=0,mm=45) 一路 ACK=0、两轴全禁，只有 0x25 校准能解
+        // ——代价（整条流程不可恢复）远超它挡下的风险。
 
         // ── 连续速度模式：速度由调用方给，本层只做保护 ──────────────
         // 连续速度由调用方控制；累计运行时间不作为故障依据。
@@ -431,6 +426,17 @@ void device_servo_tick(void) {
                 continue;
             }
             sv->cmd_rpm = rpm;
+        } else if ((uint32_t)(now - sv->cmd_tx_ms) >= ARM_SERVO_RESEND_MS) {
+            // rpm 未变也要按节拍重发。ZDT 速度模式是"保持最后速度"：固件只在 rpm
+            // 变化时发帧，一旦那一帧丢失、或被驱动器自身保护停到 0，就再没有帧把速度
+            // 写回去 ⇒ 轴永久零进展；而本层已不再有"无进展"判据兜底（见上）。
+            // 重发是幂等命令，节拍(100ms)远快于 ARM_HEARTBEAT_MS(500)。
+            // 实测 2026-10-22 13:27 批次 E：LOCATE_RINGS 内 EXT 冲/顶到 2258 counts 后
+            // 2523ms 零进展、定位 2/3 失败——正是"没有帧把速度写回去"的形态。
+            if (!device_servo_send(st, rpm)) {
+                servo_finish(i, true, "速度命令TX失败");
+                continue;
+            }
         }
     }
 }

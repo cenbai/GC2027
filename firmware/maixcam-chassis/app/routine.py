@@ -95,7 +95,19 @@ RETURN = [
     ("MOVE", 1200, 2050, 150),
 ]
 
-SEQUENCES = {"round": ROUND_TRIP, "return": RETURN}
+# 回归序列（observe）：复现卡死原路径——LOCATE 结束时臂停在环1 工作深度
+# （实测 ψ=218.64° d=38.56mm z=144.69mm），**故意不 STOW** 就直接摆观测位姿。
+# 旧 _arm_goto 在这条路径上先伸缩 ⇒ 910ms 只走 6 counts ⇒ 故障锁存；修好后应先抬到
+# 45mm 安全深度再伸缩/转臂，最后降到 100mm。
+# 用途：实机多轮验收"从环位直接摆观测位姿"这条路径（POST /routine {"name":"observe"}）。
+OBSERVE = [
+    ("LOCATE",),                   # 0x20 action=8：定位结束臂留在环工作深度
+    ("ARM", 180.0, 80.0, 100.0),   # 不 STOW：直接摆标准观测位姿（原卡死路径）
+    ("HEADING", 0.0),              # 0x17 三环线航向订正（一次）+ 转到 0°
+    ("ALIGN",),                    # 0x16 站点精定位闭环
+]
+
+SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE}
 
 
 
@@ -176,24 +188,50 @@ def _arm_stow(bridge):
         _arm_move(bridge, 3, 120.0 - ret)         # 3=收回
 
 
+# 转臂前的安全深度（mm）。口径与固件链式取料一致：ARM_LIFT_TURNTABLE_SAFE_MM=45.0f
+# （见 config/manip.h）；扫掠包络只在 lower_mm > ARM_SAFE_ENVELOPE_MIN_DEPTH_MM(72mm)
+# 时生效，所以深度 ≤45mm 上伸缩/转臂都不受包络限制。lower_mm 越大＝越低。
+ARM_SAFE_LOWER_MM = 45.0
+
+
 def _arm_goto(bridge, psi, retract, lower):
-    """绝对臂位姿。顺序：伸缩 → 转臂 → 升降（从收拢状态出发最稳）。"""
+    """绝对臂位姿。顺序：先抬到安全高度 → 伸缩 → 转臂 → 最后降到目标深度。
+
+    为什么不再是"伸缩 → 转臂 → 升降"：旧顺序的自述前提是"从收拢状态出发"，而
+    LOCATE 结束时臂停在环工作深度（实测环1 ψ=218.64°/d=38.56mm/z=144.69mm），
+    前提被破坏——包络只在 lower_mm>72mm 生效（=144.69 落在包络判据里），带着工作
+    深度直接伸缩会被机构/包络卡死（实机：0x26 下发后 910ms 只走 6 counts，ESP 停车
+    并故障锁存，整轮中止）。固件链式步表（manip/arm/task/chain.cpp build_ring_steps）
+    也是这个口径：先提到收拢高度再伸缩（[8]→[9]）、转臂（[10]），最后才降到目标
+    深度（[11]）。
+    安全深度取 min(当前深度, 目标深度, 45.0mm)（lower_mm 越大越低 ⇒ min = 最高）：
+    当前已在收拢位（当前 ≤ 安全深度）时抬升步不产生任何移动（空动作）。
+    """
     # 伸缩轴回读是 retract_mm：数值增大 = 更回缩。所以 0x26 的方向是反的：
     # 目标比当前大 ⇒ 继续收回（dir=3）；目标比当前小 ⇒ 伸长（dir=2）。
     cur = _arm_pos(bridge, 1)
     cur_ret = float(cur.get("pos_mm", 0.0)) if cur else 0.0
-    if retract > cur_ret + 1.0:
-        _arm_move(bridge, 3, retract - cur_ret)   # 3=收回
-    elif retract < cur_ret - 1.0:
-        _arm_move(bridge, 2, cur_ret - retract)   # 2=伸长
-    _send(bridge, "SERVO_SET(0,%.1f)" % psi, protocol.pack_servo_set(0, float(psi)))
-    time.sleep(0.5)
     cur = _arm_pos(bridge, 0)
     cur_low = float(cur.get("pos_mm", 0.0)) if cur else 0.0
+    # ① 先抬到安全高度：绝不带着工作深度去伸缩/转臂
+    safe_low = min(cur_low, float(lower), ARM_SAFE_LOWER_MM)
+    if cur_low > safe_low + 1.0:
+        _arm_move(bridge, 0, cur_low - safe_low)   # 0=上升
+    # ② 在安全高度上伸缩
+    if retract > cur_ret + 1.0:
+        _arm_move(bridge, 3, retract - cur_ret)    # 3=收回
+    elif retract < cur_ret - 1.0:
+        _arm_move(bridge, 2, cur_ret - retract)    # 2=伸长
+    # ③ 转臂（此时深度 ≤45mm）
+    _send(bridge, "SERVO_SET(0,%.1f)" % psi, protocol.pack_servo_set(0, float(psi)))
+    time.sleep(0.5)
+    # ④ 最后降到目标深度（按抬升后的实际回读算，不拿抬升前的老值）
+    cur = _arm_pos(bridge, 0)
+    cur_low = float(cur.get("pos_mm", 0.0)) if cur else safe_low
     if lower > cur_low + 1.0:
-        _arm_move(bridge, 1, lower - cur_low)     # 1=降低
+        _arm_move(bridge, 1, lower - cur_low)      # 1=降低
     elif lower < cur_low - 1.0:
-        _arm_move(bridge, 0, cur_low - lower)     # 0=上升
+        _arm_move(bridge, 0, cur_low - lower)      # 0=上升
 
 
 def _align_station(bridge, timeout_s=60.0):

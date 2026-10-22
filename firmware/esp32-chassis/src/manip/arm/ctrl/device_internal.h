@@ -4,7 +4,7 @@
 // ── device 内部共享面（只有 ctrl/ 下的实现文件可 include）──────────────
 // device 对外只有一个 device.h；本头把它拆成三个实现文件后仍保持单一公共契约：
 //   device.cpp       器件 API、轴状态、初始化/巡检、事件路由、转臂/夹爪/物料盘、单位换算
-//   device_axis.cpp  两轴速度闭环 + 停止补发 + 软限位/失联/无进展保护
+//   device_axis.cpp  两轴速度闭环 + 停止补发 + 软限位/失联/驱动器故障保护
 //   device_home.cpp  软接触回零 + 完整校准
 // 分文件只是可读性（与旧 arm_axis/arm_home 同源），不是新增抽象层。
 
@@ -52,10 +52,12 @@ typedef struct {
     int32_t  target;        // 目标位置（编码器计数）
     uint16_t rpm_max;       // 本条运动的限速（rpm，已含安全上限）
     uint32_t start_ms;
-    uint32_t progress_ms;   // 最近一次"位置有进展"
     uint32_t pos_ms;
-    int32_t  pos_ref;       // 进展判定基准
     int32_t  cmd_rpm;       // 最近下发的带符号转速
+    // 最近一次运动帧**实际下发**时刻：目标位置模式下 rpm 未变时也要按
+    // ARM_SERVO_RESEND_MS 重发（速度模式漏一帧/被驱动器停到 0 后固件不会再发，
+    // 而本层没有"无进展"判据兜底 ⇒ 必须靠重发把速度写回去）。
+    uint32_t cmd_tx_ms;
     bool     vel_mode;      // 连续速度模式（视觉闭环专用）：没有目标位置
     uint32_t cmd_vel_ms;    // 最近一次速度指令时刻（新鲜度看门狗）
     float    cmd_mm_s;      // 最近一次速度指令（mm/s，带符号）

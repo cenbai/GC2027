@@ -114,9 +114,9 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 | 设计公理 / 设备归属 / 坐标归属 | [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §一（A0–A5） |
 | 模块边界 / 对外接口 | 本文件 + [arm.h](arm.h) + [arm_types.h](arm_types.h) |
 | 安全地图 / 深度上限 / 包络 / ψ-guard | [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §5.3 + [src/config/manip.h](../../config/manip.h) 的 `ARM_SAFE_*`/`ARM_LIFT_PSI_GUARD_*` 段 + [ctrl/safe_geometry.h](ctrl/safe_geometry.h) |
-| 运动下发 / 预检 / 停止未确认 | [ctrl/ctrl.h](ctrl/ctrl.h) + [ctrl/device.h](ctrl/device.h) + `ARM_STOP_STILL_MS` |
+| 运动下发 / 预检 / 停止未确认 / 运动帧重发 | [ctrl/ctrl.h](ctrl/ctrl.h) + [ctrl/device.h](ctrl/device.h) + `ARM_STOP_STILL_MS` + `ARM_SERVO_RESEND_MS` |
 | 器件边界 / 校准 / 软限位 | [ctrl/device_axis.cpp](ctrl/device_axis.cpp) + [ctrl/device_home.cpp](ctrl/device_home.cpp) + [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §二/§9.3 |
-| 定位 / 扫描 / 对中 | [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §5.5–5.7 + [getring/](getring/) |
+| 定位 / 扫描 / 对中 | [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §5.5–5.7 + [getring/](getring/) + `ARM_SWEEP_OUTER_MARGIN_MM`（扫弧/预测外端余量） |
 | 链式取放 / 步表 | [docs/机械臂模块设计.md](../../../../../docs/机械臂模块设计.md) §5.9 + [task/chain.h](task/chain.h) + [task/chain.cpp](task/chain.cpp) |
 | 原子动作 / 逐槽取料参数 | [task/task.h](task/task.h) + [task/task.cpp](task/task.cpp) |
 | 夹爪 / 物料盘任务动作 | [task/effector.h](task/effector.h) + [task/effector.cpp](task/effector.cpp) |
@@ -129,6 +129,8 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 - **转臂无位置反馈**：`servo_busy` 只是按 PWM 斜坡估算，不代表机械已到位；命令角↔脉宽映射按 270° 量程推算，`ARM_ROT_SOFT_MAX_DEG=230°` 只是软件上限，物理朝向需目视确认。
 - **扫描/对中/链式的"到位"依赖估算与视觉确认**，现场必须目视复核，不能只看日志。
 - **停止 ACK 丢失**：除 ACK 外，`ARM_STOP_STILL_MS`（200ms 位置回读连续不变）可作为停止已生效的第二证据；这是放宽解锁，不是失败门。
+- **两轴保护与"故障锁存"口径**（改 device 前必读）：下发准入只判**当前**状态（校准/维护态/停止未确认/离线/行程）；`lower_fault/retract_fault` 是历史锁存，只上报不拦，新运动命令清除（规范 §一.2/§十一 删除自造安全网；实测 2026-10-22 12:20 一次锁存曾让两轴全禁、只有 0x25 能解）。顶住/堵转**没有固件判据**：过载归驱动器状态位 `0x08`/`0x80`。目标位置模式 `cmd_rpm` 未变时每 `ARM_SERVO_RESEND_MS`（100ms）重发运动帧，防止"漏一帧/被驱动器停到 0 后再无帧"变成永久零进展。
+- **扫弧/环1 预测的外端余量**：伸缩读数下限是 `ARM_SWEEP_OUTER_MARGIN_MM`（10mm），不是 0——伸缩零点＝伸长端机械限位，d≈0 顶住即堵转（实测 2026-10-22 13:27 目标 6.2mm 顶在 4.25mm 后零进展）。
 - 主机回归 `tests/host/`（`main` 分支）直接编真实源码做故障注入；当前分支无此目录，主机侧以 `pio run` + Python 回归为准。
 
 ## TODO（勿当成已验收；标签：TODO=计划内 / FIXME=已知缺陷 / XXX=需决策）
@@ -147,3 +149,4 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 4. 像素/方位角 → mm/度只允许在 `align` 换算一次；task/chain 重算即回退。
 5. 包络/深度不得改回"直边 + 反算 38.891mm"旧模型；只用实测表 + 72/170 两档。
 6. 禁止把定位工作塞进 chain；禁止 chain/task 直接调 device/舵机/CAN。
+7. "长时间无进展/停滞"判据与"轴故障锁存"下发准入门不得加回：过载归驱动器状态位（`0x08`/`0x80`），锁存只上报不拦；两轴保护保持为"失联 + 每拍软限位 + 驱动器故障位"三条（规范 §一.2/§十一）。

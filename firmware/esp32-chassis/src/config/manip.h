@@ -822,9 +822,15 @@
 #define ARM_SERVO_VMIN_C2        4000     // 起步最小速度 counts/s，防死区外爬不动
 #define ARM_SERVO_DEAD_COUNTS    260      // 到位死区（LIFT 0.16mm / EXT 0.49mm）
 #define ARM_SERVO_FB_TIMEOUT_MS  120      // 位置回读失联 ⇒ 停车（最内层兜底）
-#define ARM_SERVO_STALL_MS       900      // 位置长时间无进展 ⇒ 停车（顶硬端/堵转）
-#define ARM_SERVO_PROGRESS_C2    60       // 判"有进展"的最小位移 counts
-// 目标位置运动不以绝对时长判故障；失联/无进展/限位保护在每拍执行。
+// 目标位置模式下 cmd_rpm 未变时的运动帧重发节拍（ms）。
+// 速度模式＝"保持最后速度"：固件只在 rpm 变化时发帧，一旦那帧丢了、或被驱动器
+// 自身保护停到 0，就再没有帧把速度写回去 ⇒ 目标永远不推进。本层不再有"无进展"
+// 判据兜底（规范 §一.2/§十一 把停滞判据列入删除清单），所以必须靠周期重发把
+// 速度写回去。100ms = 5 拍闭环，远快于 ARM_HEARTBEAT_MS(500)。
+#ifndef ARM_SERVO_RESEND_MS
+#define ARM_SERVO_RESEND_MS      100
+#endif
+// 目标位置运动不以绝对时长判故障；失联/软限位/驱动器故障位在每拍执行。
 
 #define ARM_SERVO_VEL_TTL_MS     300     // 连续速度模式：调用方停更 ⇒ 自动停车
 #define ARM_SERVO_VEL_MARGIN_C2  3000    // 软限位前的停止余量（counts）
@@ -1011,6 +1017,14 @@
 // 环2 扫弧：伸缩可达上限取实测缩回极限 117.27mm（收回读数）。
 #ifndef ARM_RING2_SWEEP_RETRACT_MAX_MM
 #define ARM_RING2_SWEEP_RETRACT_MAX_MM   117.27f
+#endif
+// 扫弧站点 / 环1 预测的伸缩读数**外端下限**（收回读数 mm）。
+// 伸缩零点＝伸长端机械限位（读数越小越靠近零点，顶住＝持续堵转，实测 1141mA），
+// 所以任何站点或预测落点都不得把 EXT 指向 d≈0：0.0f 下限是构造出来的，机械上
+// 不可达也不该去够。实测 2026-10-22 13:27 批次 E：LOCATE_RINGS 内 EXT 目标
+// 3318 counts(6.2mm)，冲到 2258 counts(4.25mm) 后 2523ms 零进展 ⇒ 三环定位 2/3 失败。
+#ifndef ARM_SWEEP_OUTER_MARGIN_MM
+#define ARM_SWEEP_OUTER_MARGIN_MM        10.0f
 #endif
 // 环列方向先验：环2 只会在环3 的同一侧（环列是一条直线，环3 是端点，
 // 另一侧没有环）。+1 = 环2 在环3 的 ψ 增大侧（本机对位实测：环3 ψ≈131 时环2 ψ≈170）；

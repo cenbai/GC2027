@@ -208,7 +208,11 @@ static void sweep_station(const ring_arc_t &arc, float t, float *psi, float *d_m
     const float d_max = (ARM_RING2_SWEEP_RETRACT_MAX_MM < d_soft)
                             ? ARM_RING2_SWEEP_RETRACT_MAX_MM : d_soft;
     *psi = norm_psi_deg(atan2f(py, px) / deg2rad);
-    *d_mm = clampf_local(ARM_VIS_R0_MM - R, 0.0f, d_max);
+    // 外端下限用 ARM_SWEEP_OUTER_MARGIN_MM，不用 0.0f：伸缩读数 0 ＝ 伸长端**机械
+    // 限位**（该端没有软限位余量可退），站点把 d 压到 0 等于拿 EXT 去顶死堵转。
+    // 实测 2026-10-22 13:27 批次 E：LOCATE_RINGS 内 EXT 目标 3318 counts(6.2mm)，
+    // 冲到 2258 counts(4.25mm) 后 2523ms 零进展 ⇒ 三环定位 2/3 失败。
+    *d_mm = clampf_local(ARM_VIS_R0_MM - R, ARM_SWEEP_OUTER_MARGIN_MM, d_max);
 }
 
 static void sweep_build_path(void) {
@@ -492,10 +496,17 @@ static void predict_ring1_from(const arm_ring_pose_result_t &r3res,
     const float R1 = sqrtf(p1x * p1x + p1y * p1y);
     const float psi1 = norm_psi_deg(atan2f(p1y, p1x) / deg2rad);
     // 反算预测伸缩读数（把平面半径按同一标定换回读数）
-    const float d1 = (ARM_VIS_R0_MM - R1 - ARM_RING_D_OFFSET_MM) / ARM_RING_D_SCALE;
+    const float d1_raw = (ARM_VIS_R0_MM - R1 - ARM_RING_D_OFFSET_MM) / ARM_RING_D_SCALE;
+    // 预测落点同样受外端余量约束：预测越出 d≈0 时不能照发（那是拿伸缩去顶伸长端
+    // 机械限位），收到最近可达点，再由紧随的对中精修。判据与 sweep_station 同源。
+    const float d1 = (d1_raw < ARM_SWEEP_OUTER_MARGIN_MM) ? ARM_SWEEP_OUTER_MARGIN_MM : d1_raw;
     const float z1 = r2res.pose.lower_mm;    // 三环同一平面：沿用环2 的深度
     Serial.printf("[GR] 环1 预测（P1=2P2−P3）：ψ=%.2f° d=%.2fmm r=%.1fmm z=%.2fmm\n",
                   (double)psi1, (double)d1, (double)R1, (double)z1);
+    if (d1 != d1_raw) {
+        Serial.printf("[GR] 环1 预测伸缩 %.2fmm 触外端余量 %.1fmm ⇒ 收至 %.2fmm\n",
+                      (double)d1_raw, (double)ARM_SWEEP_OUTER_MARGIN_MM, (double)d1);
+    }
     s_pred_psi_deg = psi1; s_pred_d_mm = d1; s_pred_z_mm = z1;
 }
 

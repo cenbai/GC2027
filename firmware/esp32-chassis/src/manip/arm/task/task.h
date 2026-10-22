@@ -37,7 +37,7 @@ typedef enum {
 typedef enum {
     ARM_TASK_RES_OK        = 0,
     ARM_TASK_RES_TIMEOUT   = 1,  // 历史协议码保留；现行序列不按累计时间发此结果
-    ARM_TASK_RES_ARM_ERR   = 2,  // 臂真实故障（反馈失联/无进展/限位/电机故障/离线/TX）
+    ARM_TASK_RES_ARM_ERR   = 2,  // 臂真实故障（反馈失联/越软限位/电机故障位/离线/TX 失败）
     ARM_TASK_RES_BAD_PARAM = 3,
     ARM_TASK_RES_INTERNAL  = 4,
 } arm_task_result_t;
