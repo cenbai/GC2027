@@ -193,6 +193,13 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #ifndef ALIGN_FINE_STALL_SAT
 #define ALIGN_FINE_STALL_SAT 200
 #endif
+// 终态观察窗的最少新帧数：4 帧 ≈ 68ms@58.9FPS。
+// 与 manip.h 对 ARM_VIS_SETTLE_MS 的声明口径一致（"按新帧数保证，不靠时长"）；
+// ARM_VIS_SETTLE_MS=250 保留为兜底上限。
+#ifndef ALIGN_SETTLE_MIN_FRAMES
+#define ALIGN_SETTLE_MIN_FRAMES 4
+#endif
+
 // 终态（SETTLE）被判"落点偏置、退回精修"所需的最少越带新帧数与最短观察时间（ms）。
 #ifndef ALIGN_SETTLE_KICK_FRAMES
 #define ALIGN_SETTLE_KICK_FRAMES 8

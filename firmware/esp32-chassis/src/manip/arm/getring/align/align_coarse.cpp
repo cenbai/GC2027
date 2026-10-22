@@ -36,11 +36,13 @@ void align_do_preset(uint32_t now) {
             (s.psi_deg < ARM_LIFT_PSI_GUARD_DEG ||
              fabsf(s.psi_preset_deg - s.psi_deg) > ARM_VIS_PSI_SMALL_DEG));
         s.preset_swing = swing_big;
-        if (swing_big && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_STOW_PULSES))) { align_finish(ALIGN_R_MOVE_FAIL); return; }
+        // 过渡档：抬离只是给转臂让位（下一步是另一根轴），升降终端位姿不参与接触。
+        if (swing_big && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_STOW_PULSES), ARM_SETTLE_TRANSIT)) { align_finish(ALIGN_R_MOVE_FAIL); return; }
         // d_preset<=0 = 交接"保半径"：扫描刚在这个 d 上看见环，就地从当前 d 起对中，
         // 不拉回示教 d（半径不带过来，环可能直接不在视野里）。
+        // 过渡档：伸缩只是把对中起始半径摆好（下一步是视觉观测），终端位姿不参与接触。
         if (s.d_preset > 0 &&
-            !ctrl_retract_to_mm(align_ext_mm(s.d_preset))) { align_finish(ALIGN_R_MOVE_FAIL); return; }
+            !ctrl_retract_to_mm(align_ext_mm(s.d_preset), ARM_SETTLE_TRANSIT)) { align_finish(ALIGN_R_MOVE_FAIL); return; }
         s.command_ms = now; ++s.preset_step;
         LOG.printf("[AV] 预置① %s ∥ d=%d%s\n", swing_big?"抬离 z=15000":"免抬离",
                       (int)(s.d_preset > 0 ? s.d_preset : ctrl_axis_counts(ARM_AXIS_EXTEND)),
@@ -67,7 +69,8 @@ void align_do_preset(uint32_t now) {
         if (fabsf(s.psi_target_deg - s.psi_deg) >= ARM_VIS_PSI_MIN_STEP_DEG &&
             !align_command_psi_deg(s.psi_target_deg - s.psi_deg, false)) return;
         // 下降与转臂减角回示教角并行；伸缩若还没跑完也随它并行（三轴互不干涉）。
-        if (!ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS))) { align_finish(ALIGN_R_MOVE_FAIL); return; }
+        // 过渡档：到工作深度后立即开相机进 ACQUIRE 视觉观测，升降终端位姿不参与接触。
+        if (!ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT)) { align_finish(ALIGN_R_MOVE_FAIL); return; }
         // 相机提前进入周期流：下降过程中就在收帧，到位那一刻就有可用帧，省掉接管延迟。
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         s.command_ms = now; ++s.preset_step;
@@ -85,8 +88,9 @@ void align_do_preset(uint32_t now) {
                 if (s.preset_retries < UINT8_MAX) ++s.preset_retries; // 仅统计
                 LOG.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
                               (long)ctrl_axis_counts(ARM_AXIS_LIFT), (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
-                if ((lift_out && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS))) ||
-                    (ext_out && !ctrl_retract_to_mm(align_ext_mm(s.d_preset)))) {
+                // 过渡档：纠正预置位后仍要进 ACQUIRE 视觉观测，两轴终端位姿都不参与接触。
+                if ((lift_out && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT)) ||
+                    (ext_out && !ctrl_retract_to_mm(align_ext_mm(s.d_preset), ARM_SETTLE_TRANSIT))) {
                     align_finish(ALIGN_R_MOVE_FAIL); return;
                 }
                 s.command_ms = now; return;
@@ -238,7 +242,8 @@ void align_do_coarse(uint32_t now) {
                     s.kd_probe_d0 = ctrl_axis_counts(ARM_AXIS_EXTEND);
                     const float d_t = (float)s.kd_probe_d0 / ARM_EXTEND_COUNTS_PER_MM + ALIGN_KD_PROBE_MM;
                     LOG.printf("[AV] 顶到伸缩极限：径向探针 +%.1fmm 标定 kd（v=%.1f）\n", (double)ALIGN_KD_PROBE_MM, (double)s.v);
-                    ctrl_retract_to_mm(d_t);
+                    // 过渡档：探针只用于实测 kd（下一步读位置/视觉），终端位姿不参与接触。
+                    ctrl_retract_to_mm(d_t, ARM_SETTLE_TRANSIT);
                     return;
                 }
                 if (ctrl_axis_busy(ARM_AXIS_EXTEND)) return;      // 等探针停下

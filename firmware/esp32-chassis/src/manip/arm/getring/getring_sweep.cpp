@@ -306,7 +306,8 @@ void getring_sweep_step(void) {
     // 站点半径上限已在 getring_ring2_arc_from_ring3 里按"深位缩回会顶底盘"的实测值封顶
     // （ARM_RING2_SWEEP_RETRACT_MAX_MM），这里不再重复叠一层几何地图判定：
     // 那张地图是"降到底盘高度以下"的口径，套到工作深度上会拒掉实测可用的站点。
-    const bool ok = ctrl_retract_to_mm(d_mm) && ctrl_rotate_to_deg(psi);
+    // 过渡档：站点到位后立刻取帧观测，伸缩终端位姿不参与接触 ⇒ 短拍停稳即可。
+    const bool ok = ctrl_retract_to_mm(d_mm, ARM_SETTLE_TRANSIT) && ctrl_rotate_to_deg(psi);
     if (!ok) {
         // 单站命令被拒：不让整条搜索中断，跳过该站继续画弧。
         LOG.println("[GR!] 扫弧站命令被拒，跳过该站");

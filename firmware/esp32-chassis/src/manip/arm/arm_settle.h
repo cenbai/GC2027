@@ -31,9 +31,11 @@ typedef enum {
     ARM_SETTLE_TRANSIT = 1,
 } arm_settle_t;
 
-// 过渡步的零速保持拍数。为什么不能更少：零速帧下发后电机仍要跑完内部减速斜坡，
-// 至少要保留"速度已给 0 + 位置连续数拍不变"的最小证据链。
-#define ARM_SERVO_HOLD_TICKS_TRANSIT 4
+// 过渡步的零速保持拍数：纯过渡步的下一动作在另一执行器/另一轴上，终端位姿不参与接触，
+// 只需"位置在 HOLD_TOL 带内连续 2 拍不变"的最小停稳证据（2 拍 × 20ms = 40ms）。
+// 接触位姿仍用满拍 ARM_SERVO_HOLD_TICKS（4 拍 = 80ms）：接触步必须等满减速斜坡。
+// 约束：本值必须 ≤ ARM_SERVO_HOLD_TICKS（servo_hold_need 对 0/越界值会静默回落到满拍）。
+#define ARM_SERVO_HOLD_TICKS_TRANSIT 2
 
 #ifdef __cplusplus
 }

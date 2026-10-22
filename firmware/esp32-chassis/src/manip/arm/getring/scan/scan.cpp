@@ -255,7 +255,8 @@ static void move_box_to_center(const arm_cam_item_t &box) {
                   (unsigned)box.w_px, (unsigned)box.h_px, (double)box.cu_px,
                   (double)box.cv_px, (double)dpsi, (double)dd_mm,
                   (double)tgt_psi, (double)tgt_d_mm);
-    ctrl_retract_to_mm(tgt_d_mm);
+    // 过渡档：下一步是视觉观测/结束，伸缩终端位姿不参与接触 ⇒ 短拍停稳即可。
+    ctrl_retract_to_mm(tgt_d_mm, ARM_SETTLE_TRANSIT);
     ctrl_rotate_to_deg(tgt_psi);
     sc.psi = tgt_psi;
 }

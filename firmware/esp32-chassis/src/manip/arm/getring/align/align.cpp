@@ -97,13 +97,14 @@ void align_begin_verify(void) {
     float psi_v = 0.0f, d_v = 0.0f;
     align_corrected_pose(&psi_v, &d_v);
     align_stop_velocity();
+    // 过渡档：到点复核的修正是为了随后 VERIFY 视觉复核（终端位姿不参与接触），两轴都短拍停稳。
     const int32_t z_err = ARM_LIFT_GROUND_CONTACT_COUNTS - ctrl_axis_counts(ARM_AXIS_LIFT);
     if (z_err > ARM_SERVO_DEAD_COUNTS || z_err < -(int32_t)ARM_SERVO_DEAD_COUNTS)
-        ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS));
+        ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT);
     const int32_t d_now = ctrl_axis_counts(ARM_AXIS_EXTEND);
     const int32_t d_want = (int32_t)lroundf(d_v * ARM_EXTEND_COUNTS_PER_MM);
     if (d_want - d_now > ARM_SERVO_DEAD_COUNTS || d_now - d_want > ARM_SERVO_DEAD_COUNTS)
-        ctrl_retract_to_mm(d_v);
+        ctrl_retract_to_mm(d_v, ARM_SETTLE_TRANSIT);
     // 转臂量化步 ≈0.17°，差不到一个可执行步就没有修正量。
     if (fabsf(ctrl_rotate_command_deg() - psi_v) > ALIGN_ROT_CMD_EPS_DEG) ctrl_rotate_to_deg(psi_v);
     s.verify_ms = millis();

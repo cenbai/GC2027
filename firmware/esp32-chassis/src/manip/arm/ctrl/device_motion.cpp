@@ -106,6 +106,9 @@ static void servo_reject_log(arm_axis_t axis, servo_reject_t rej, int32_t target
 bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
                         uint8_t hold_ticks_need) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    // 日志完整性：控制拍攒下的上一条动作摘要要及时打印；否则同轴下一条动作会覆盖
+    // 单槽 s_report[]，rawlog 里就缺失"到位"行。不改变动作语义（此处未持锁、未入临界区）。
+    device_flush_reports();
     bool in_deadzone = false;
     int32_t pos_now = 0;
     servo_reject_t rej;
@@ -178,6 +181,8 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
 bool device_servo_begin_pos(arm_axis_t axis, int32_t target, uint16_t rpm,
                             uint8_t hold_ticks_need) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
+    // 日志完整性：同 device_servo_begin，先把上一条动作摘要打印出来再开始新动作。
+    device_flush_reports();
     bool in_deadzone = false;
     int32_t pos_now = 0;
     servo_reject_t rej;

@@ -98,7 +98,8 @@ static bool getring_relocate_step(void) {
         LOG.println("[GR] 已到标称半径 ⇒ 丢弃旧观测，重新起对中");
         return true;
     }
-    if (!ctrl_retract_to_mm(s_gr_relocate_d_mm)) {
+    // 过渡档：送到标称半径后立即重起对中（视觉观测），伸缩终端位姿不参与接触。
+    if (!ctrl_retract_to_mm(s_gr_relocate_d_mm, ARM_SETTLE_TRANSIT)) {
         LOG.println("[GR!] 重新定位的伸缩命令被拒（构型/器件准入）");
         s_gr_relocate_pending = false;
         s_gr_hint_valid = false;

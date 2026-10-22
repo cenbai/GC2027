@@ -225,7 +225,9 @@ void align_do_settle(uint32_t now) {
     }
     s.bad_center_ms = 0;
     if (ctrl_rotate_busy() || s.psi_pending) return;
-    // 每拍都检验，中间超差立即重置；时间窗之后还需连续N个独立新帧。
-    if (now - s.t_state < ARM_VIS_SETTLE_MS) return;
+    // 每拍都检验，中间超差立即重置；终态观察窗按**新帧数**（与 manip.h 对该窗口声明的
+    // "按新帧数保证，不靠时长"口径一致），ARM_VIS_SETTLE_MS 只作兜底上限（帧断流时不会无限等）。
+    if ((uint32_t)(s.frame_id - s.settle_frame0) < ALIGN_SETTLE_MIN_FRAMES &&
+        now - s.t_state < ARM_VIS_SETTLE_MS) return;
     if (++s.hold >= ARM_VIS_N_HOLD) { s.verify_iter = 0; align_begin_verify(); }   // 先到点复核再交付
 }

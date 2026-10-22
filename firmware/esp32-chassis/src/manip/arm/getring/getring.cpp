@@ -160,8 +160,9 @@ bool getring_next(void) {
         // ⚠ 扫弧必须在**视觉工作深度**上进行：扫弧站的伸缩/像素增益都是在该深度标定的。
         // 链式流程上一动作（放料后抬离）结束在更浅的位置，不回到工作深度就扫，
         // 框尺度与增益全错，扫到了也对不上。
+        // 过渡档：回到工作深度后立即开始扫弧取帧，升降终端位姿不参与接触 ⇒ 短拍停稳即可。
         if (!ctrl_lower_to_mm((float)ARM_LIFT_GROUND_CONTACT_COUNTS /
-                              ARM_LIFT_COUNTS_PER_MM)) {
+                                  ARM_LIFT_COUNTS_PER_MM, ARM_SETTLE_TRANSIT)) {
             LOG.println("[GR!] 链式：扫弧前回到工作深度的命令被拒");
             getring_fail(3);
             return false;
@@ -194,8 +195,9 @@ bool getring_next(void) {
         // 顺序：抬到转臂安全高度 → 改半径 → 转臂 → 再下降（下降由 align 预置③
         // "工作深度"完成，它保留当前半径，正好接上这一步摆好的构型）。
         const float safe_z = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
-        const bool ok_l = ctrl_lower_to_mm(safe_z);
-        const bool ok_d = ctrl_retract_to_mm(s_gr_pred_d_mm);
+        // 过渡档：到预测位后由对中接管（下一步是视觉观测），两轴终端位姿都不参与接触。
+        const bool ok_l = ctrl_lower_to_mm(safe_z, ARM_SETTLE_TRANSIT);
+        const bool ok_d = ctrl_retract_to_mm(s_gr_pred_d_mm, ARM_SETTLE_TRANSIT);
         const bool ok_p = ctrl_rotate_to_deg(s_gr_pred_psi_deg);
         if (!ok_l || !ok_d || !ok_p) {
             LOG.printf("[GR!] 链式：环1 预测位命令被拒（lift=%d ext=%d rot=%d）\n",

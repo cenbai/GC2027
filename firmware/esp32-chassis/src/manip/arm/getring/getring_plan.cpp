@@ -79,8 +79,9 @@ void getring_predict_ring1(void) {
     LOG.println("[GR] → 移动到环1 预测位，随后对中环1");
     // 同链式：安全高度上改半径/角度，工作深度的下降交给 align 的预置③。
     const float safe_z = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
-    const bool ok_l = ctrl_lower_to_mm(safe_z);
-    const bool ok_d = ctrl_retract_to_mm(s_gr_pred_d_mm);
+    // 过渡档：预测位只是对中的粗种子（下一步是视觉观测），两轴终端位姿不参与接触。
+    const bool ok_l = ctrl_lower_to_mm(safe_z, ARM_SETTLE_TRANSIT);
+    const bool ok_d = ctrl_retract_to_mm(s_gr_pred_d_mm, ARM_SETTLE_TRANSIT);
     const bool ok_p = ctrl_rotate_to_deg(s_gr_pred_psi_deg);
     if (!ok_l || !ok_d || !ok_p) {
         LOG.printf("[GR!] 环1 预测位命令被拒（lift=%d ext=%d rot=%d）\n",

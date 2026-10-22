@@ -49,6 +49,7 @@ struct AlignContext {
     float fine_horiz_u0;                    // 上一条水平步发出时的 |mu|（px）：停滞只按水平步判
     bool fine_horiz_pending;
     uint32_t bad_center_ms, fine_last_frame;
+    uint32_t settle_frame0;                 // 进入 SETTLE 时刻的 frame_id（终态观察窗按新帧数计）
     uint8_t settle_bad_count;               // SETTLE 累计越带新帧数：离群帧不踢，反复越带及时复测
     uint16_t stream_wd_n;
     uint8_t stream_wd_phase;                // 断流重试边沿相位：0=该落 STANDBY、1=该回 PERIODIC

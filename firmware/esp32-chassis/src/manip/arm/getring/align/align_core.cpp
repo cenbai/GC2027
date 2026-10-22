@@ -72,7 +72,7 @@ void align_finish(uint8_t reason) {
 void align_enter(uint8_t state) {
     s.state = state; s.t_state = millis(); s.hold = 0; s.quiet_ms = 0; s.fine_n = 0; s.fine_since=0;
     s.fine_drive_ms = 0; s.fine_drive_dur_ms = 0;
-    if(state==ALIGN_SETTLE) s.settle_bad_count=0;
+    if(state==ALIGN_SETTLE) { s.settle_bad_count=0; s.settle_frame0=s.frame_id; }   // 终态窗按新帧数计
     if(state!=ALIGN_SETTLE)s.fine_margin_ok=false;
     LOG.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
                   align_state_name(state), (double)s.u, (double)s.v,
@@ -132,6 +132,10 @@ bool align_psi_ready(uint32_t now) {
     // 高侧预置只是给最终减角一个同向起点：等伺服把绝对目标走完即可，
     // 结构余振不影响落点，不必再套一整段稳定窗（每段省~1.5s）。
     if (s.psi_quick) {
+        // 墙钟观察窗兜的是舵机小步的**机械响应**时间，不是图像管线延迟。
+        // 实测（本模块 2026-10-22）：压到「伺服空闲 + 3 个新帧」(≈51ms) 后，粗修循环
+        // 会在同一批新帧上重复下发同向步长（帧到即算一步），步长叠加 ⇒ 画面跳环、
+        // 粗修步数 8→32/82、整轮 40.1s→43.4/51.8s。故必须以时长兜住机械响应。
         if (now - s.psi_ms < ARM_VIS_PSI_OBSERVE_MS) return false;
         s.psi_pending = false; return true;
     }
@@ -248,6 +252,7 @@ bool align_read_target(void) {
     uint8_t dropped = 0;
     int best = -1; float best_dist = 1.0e9f;
     uint32_t area_max = 0; bool full_found = false;
+    bool lock_ready = false;   // 本帧已选出"可直接锁定"的候选（完整框，或交接模式的单候选贴边兜底）
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
         if (!align_is_ring(it)) continue;
@@ -284,20 +289,20 @@ bool align_read_target(void) {
             // 是否新环由对中结果的角度去重判定（见 getring），不在这里猜。
             const bool full = edge_sides(it) == 0 && align_shape_ok(it.w_px, it.h_px) &&
                               it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX;
-            if (full && best < 0) { best = i; best_dist = 0.0f; s.handoff_full_locked = true; }
+            if (full && best < 0) { best = i; best_dist = 0.0f; s.handoff_full_locked = true; lock_ready = true; }
             // 当帧**只有一个**环候选、它虽被边缘裁切但不小于采集门时，不能空等：
             // 裁切框的中心偏、方向不偏，粗段照样能把它拉回画面，进框后自动升级为完整框。
             // 多个候选时仍然只认完整框 —— 防"在交接角锁到上一轮刚对过的那个环"。
             else if (!s.handoff_full_locked && best < 0 && n_ringish == 1 &&
                      it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX) {
-                best = i; best_dist = 0.0f;
+                best = i; best_dist = 0.0f; lock_ready = true;
             }
         } else {
             const bool full = edge_sides(it) == 0 && align_shape_ok(it.w_px, it.h_px) &&
                               it.w_px >= ARM_VIS_ACQUIRE_MIN_PX && it.h_px >= ARM_VIS_ACQUIRE_MIN_PX;
             const uint32_t area = (uint32_t)it.w_px * it.h_px;
             if ((full && !full_found) || (full == full_found && (best < 0 || area > area_max))) {
-                best = i; area_max = area; full_found = full;
+                best = i; area_max = area; full_found = full; lock_ready = full;
             }
         }
     }
@@ -307,7 +312,10 @@ bool align_read_target(void) {
                       (unsigned)dropped, maxw, maxh, (int)ARM_VIS_DROP_SMALL_PX);
     }
     if (best < 0) return false;
-    if(s.state==ALIGN_ACQUIRE && !s.have_target && !full_found && millis()-s.t_state<ARM_VIS_ACQUIRE_FULL_MS) return false;
+    // ACQUIRE 只等"可锁定候选出现"这个事件；ARM_VIS_ACQUIRE_FULL_MS 仅作兜底上限。
+    // 可锁定条件（完整框 / 交接模式的单候选贴边兜底）与原来一字不变——原来交接分支
+    // 从不置 full_found，导致该门在链式三环恒等满 500ms（与"先等完整可信目标"的意图相反）。
+    if(s.state==ALIGN_ACQUIRE && !s.have_target && !lock_ready && millis()-s.t_state<ARM_VIS_ACQUIRE_FULL_MS) return false;
     const arm_cam_item_t &t = items[best];
     if (edge_sides(t) == 0 && !align_shape_ok(t.w_px, t.h_px)) {
         // 非截断的异常大框不能改写可信跟踪锚；否则原目标恢复后被尺寸门拒绝。
