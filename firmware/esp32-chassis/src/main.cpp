@@ -15,6 +15,7 @@
 #include "chassis/Mecanum.h"
 #include "chassis/StepMotor.h"
 #include "est/Station_Heading.h"   // 站点三环线航向测量（0x17）
+#include "est/Station_Error.h"     // 站点点集刚体拟合（0x18 转向误差量测）
 #include "config/manip.h"          // ARM_RING_PITCH_MM（三环环心距，唯一来源）
 
 #include "link/link.h"
@@ -77,6 +78,29 @@ static portMUX_TYPE s_q_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // 站点三环航向测量状态（0x17）：参考线角在首次测量时建立；RAM，复位清零。
 static station_heading_t s_station_heading;
+
+// 转向误差标定状态（0x18）：参考点集 + 同一时刻的 IMU/轮速/地图航向快照。
+// 为什么要快照：0x18 比的是"相对参考点的刚体变换"，IMU/轮速通道只有相对增量有意义；
+// 0x06/0x17 会重置轮速航向累加器（Mecanum_ResetOdom），所以参考点必须在最后一次重锚之后建。
+static station_err_ref_t s_station_err_ref;
+static float s_err_ref_yaw_imu;
+static float s_err_ref_yaw_enc;
+static float s_err_ref_heading;
+
+// 读 arm action=8 交付的三条已验证环位姿（臂系平面坐标 mm）。返回条数（0..3）。
+// 0x17/0x18 共用：几何换算只在 arm 门面内，本文件不复制半径公式。
+static uint8_t read_ring_points(float *px, float *py) {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < 3; ++i) {
+        float x = 0.0f, y = 0.0f;
+        if (arm_locate_ring_get(i, &x, &y, NULL)) {
+            px[n] = x;
+            py[n] = y;
+            ++n;
+        }
+    }
+    return n;
+}
 
 static void cmd_push(const uint8_t *payload, uint8_t len) {
     if (payload == NULL || len == 0 || len > LINK_MAX_PAYLOAD) return;
@@ -293,15 +317,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const float target_deg = (float)link_read_i16(&d[2]) / 100.0f;
         link_ack(1);
         float px[3], py[3];
-        uint8_t n = 0;
-        for (uint8_t i = 0; i < 3; ++i) {
-            float x = 0.0f, y = 0.0f;
-            if (arm_locate_ring_get(i, &x, &y, NULL)) {
-                px[n] = x;
-                py[n] = y;
-                ++n;
-            }
-        }
+        const uint8_t n = read_ring_points(px, py);
         if (n < 3) {
             Serial.printf("[ST!] 三环定位不足：%u/3（不订正）\n", (unsigned)n);
             send_arrived(2);
@@ -333,6 +349,66 @@ static void handle_command(const cmd_item_t *cmd) {
                       (double)h_true, (double)target_deg);
         if (Chassis_TurnTo(target_deg)) send_arrived(1);
         else send_arrived(2);
+        break;
+    }
+
+    case 0x18: { // STATION_TURNMEAS [op] —— 转向误差标定：建参考 / 量测
+        // 前置：arm action=8（三环批量定位）已完成，三环已验证位姿在固件里。
+        //   op=0：把当前三环点集连同 IMU/轮速/地图航向一起记为参考（一次实验一次）；
+        //   op=1：量测相对参考的刚体变换 → 0x3E + [TE] 日志 + 航向 NEES。
+        // **只量测不动车、不改位姿**；实验期不得发 0x06（重播种会重置 KF 与轮速航向基准）。
+        if (len != 3) { link_ack(0); break; }
+        const uint8_t op = d[2];
+        float px[3], py[3];
+        const uint8_t n = read_ring_points(px, py);
+        if (n < 3) {
+            Serial.printf("[TE!] 三环不足 %u/3（op=%u）\n", (unsigned)n, (unsigned)op);
+            link_ack(0);
+            break;
+        }
+        if (op == 0) {
+            const bool ok = Station_Error_Capture(&s_station_err_ref, px, py);
+            s_err_ref_yaw_imu = Imu_YawRad();
+            s_err_ref_yaw_enc = Mecanum_EncYawRad();
+            s_err_ref_heading = Map_HeadingDeg();
+            Serial.printf("[TE] 参考点集 %s：环=(%.1f,%.1f)(%.1f,%.1f)(%.1f,%.1f) "
+                          "yaw_imu=%.2f° yaw_enc=%.2f° h=%.2f°\n",
+                          ok ? "建立" : "失败",
+                          (double)px[0], (double)py[0], (double)px[1], (double)py[1],
+                          (double)px[2], (double)py[2],
+                          (double)(s_err_ref_yaw_imu * 57.29578f),
+                          (double)(s_err_ref_yaw_enc * 57.29578f),
+                          (double)s_err_ref_heading);
+            link_ack(ok ? 1 : 0);
+            break;
+        }
+        if (op == 1) {
+            float dpsi = 0.0f, dx = 0.0f, dy = 0.0f, rmse = 0.0f;
+            const bool ok = Station_Error_Delta(&s_station_err_ref, px, py,
+                                                &dpsi, &dx, &dy, &rmse);
+            const float dpsi_imu = (Imu_YawRad() - s_err_ref_yaw_imu) * 57.29578f;
+            const float dpsi_enc = (Mecanum_EncYawRad() - s_err_ref_yaw_enc) * 57.29578f;
+            // 真值航向（场地视觉角）= 参考 Map 航向 − 实测逆时针转角
+            const float h_true = Chassis_Wrap180(s_err_ref_heading - dpsi);
+            const float nees_h = Map_KF_HeadingNeES(h_true);
+            float kx = 0.0f, ky = 0.0f, kh = 0.0f;
+            Map_Pose(&kx, &ky, &kh);
+            app_send_turnmeas_report((int16_t)lroundf(dpsi * 100.0f),
+                                     (int16_t)lroundf(dx * 10.0f),
+                                     (int16_t)lroundf(dy * 10.0f),
+                                     (int16_t)lroundf(rmse * 10.0f),
+                                     ok ? 0x01u : 0x00u);
+            Serial.printf("[TE] dpsi_arm=%.2f dpsi_imu=%.2f dpsi_enc=%.2f "
+                          "dx=%.1f dy=%.1f rmse=%.1f | kf=(%.1f,%.1f,%.2f) "
+                          "h_true=%.2f nees_h=%.2f\n",
+                          (double)dpsi, (double)dpsi_imu, (double)dpsi_enc,
+                          (double)dx, (double)dy, (double)rmse,
+                          (double)kx, (double)ky, (double)kh,
+                          (double)h_true, (double)nees_h);
+            link_ack(ok ? 1 : 0);
+            break;
+        }
+        link_ack(0);
         break;
     }
 
@@ -391,6 +467,7 @@ static void status_task(void *) {
             last_gyro_ms = millis();
             app_send_gyro_scale_report();   // 0x0B：开机帧常丢，5s 补发真值
         }
+        app_send_attitude_report();   // 0x3D 姿态原始观测：与状态帧同拍（姿态通道要有时间序列）
         arm_cam_tick();   // 臂端相机链路统计（内部 1Hz 限流）：放本任务，命令任务阻塞时也跑
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -435,6 +512,7 @@ void setup() {
     // 3) 定位层：播种启停区1/朝西 + 启动 20ms 位姿积分任务
     Map_Init();
     Station_Heading_Init(&s_station_heading);   // 三环航向参考角：首次测量建立
+    Station_Error_Init(&s_station_err_ref);     // 转向误差参考点集（0x18 op=0 建立）
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）
     Chassis_Init();
@@ -461,8 +539,8 @@ void setup() {
     xTaskCreate(radar_task, "radar", 4096, NULL, 2, NULL);
 
     // 固件身份行：烧录后先核对这一行，再谈任何实机结论。
-    Serial.println("[M] FW build 2026-10-21 chassis_plus rewrite=linear-actions "
-                   "map=field-pose cmdq=16 path=0x0C");
+    Serial.println("[M] FW build 2026-10-22 chassis_plus rewrite=linear-actions "
+                   "map=field-pose cmdq=16 path=0x0C kf=on stn=0x17 turnmeas=0x18");
     Serial.println("Ready.");
 
     app_send_boot_report();   // 0x0A + 0x0B 真值回读

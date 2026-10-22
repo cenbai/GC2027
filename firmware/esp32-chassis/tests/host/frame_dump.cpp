@@ -9,7 +9,8 @@
 #include "harness.h"
 
 #include "chassis/Chassis.h"   // Chassis_IsMoving
-#include "chassis/Imu.h"       // Imu_GetScale
+#include "chassis/Imu.h"       // Imu_GetScale / Imu_YawRad / Imu_RateDps
+#include "chassis/Mecanum.h"   // Mecanum_EncYawRad（0x3D 第二条航向通道）
 #include "chassis/Map.h"       // Map_Pose / Map_Calibrated
 #include "manip/mast.h"        // mast_state_known / mast_is_settling
 #include "esp_system.h"        // esp_reset_reason
@@ -32,6 +33,13 @@ void Map_Pose(float *x_mm, float *y_mm, float *heading_deg) {
 bool Map_Calibrated(void) { return g_calibrated; }
 bool Chassis_IsMoving(void) { return g_moving; }
 float Imu_GetScale(void) { return g_scale; }
+// 姿态通道（0x3D）：两条航向各自独立给值，交叉核对才看得出字段有没有串位。
+static float g_yaw_imu = 1.2340f;     // rad
+static float g_yaw_enc = 1.2000f;     // rad
+static float g_rate    = -2.50f;      // dps
+float Imu_YawRad(void) { return g_yaw_imu; }
+float Imu_RateDps(void) { return g_rate; }
+float Mecanum_EncYawRad(void) { return g_yaw_enc; }
 bool mast_state_known(void) { return true; }
 bool mast_is_settling(void) { return false; }
 esp_reset_reason_t esp_reset_reason(void) { return ESP_RST_POWERON; }
@@ -73,6 +81,14 @@ int main(void) {
     Serial.tx.clear();
     app_send_align_report(0, 2, -321, 456, -578, 789);
     dump_frames("align");
+
+    Serial.tx.clear();
+    app_send_attitude_report();
+    dump_frames("attitude");
+
+    Serial.tx.clear();
+    app_send_turnmeas_report(-116, 2, 47, 16, 0x01);
+    dump_frames("turnmeas");
 
     return 0;
 }

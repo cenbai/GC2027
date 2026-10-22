@@ -208,7 +208,8 @@ def make_server(bridge, panel, flash=None):
                                           "POST /run", "POST /calibrate",
                                           "POST /move", "POST /turn", "POST /stop",
                                           "POST /imu_calib", "POST /gyro_scale",
-                                          "POST /align_station", "POST /servo",
+                                          "POST /align_station", "POST /turn_meas",
+                                          "POST /servo",
                                           "POST /servo_us", "POST /arm_move_mm",
                                           "POST /arm_calibrate", "POST /arm_scan",
                                           "POST /arm_visual_center", "POST /arm_release",
@@ -742,6 +743,26 @@ def make_server(bridge, panel, flash=None):
                                 {"heading_deg": hd,
                                  "note": "完成看 ARRIVED(reason=1)；失败 reason=2（环不足/量测不合格）"},
                                 "ESP32 拒绝航向订正（旧固件/参数非法）")
+                return
+
+            if self.path.startswith("/turn_meas"):
+                # 0x18 STATION_TURNMEAS：转向误差标定（只量测不动车、不改位姿）。
+                #   op=0 建参考点集（一次实验只做一次）
+                #   op=1 量测 → 0x3E（dpsi/dx/dy/rmse），样本进 /status.turn_history
+                # 前置：0x20 action=8 三环定位已完成；实验期不得发 0x06（会重置 KF）。
+                try:
+                    op = int(body.get("op", 1))
+                    payload = protocol.pack_station_turnmeas(op)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"op":0|1}：%s' % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "STATION_TURNMEAS(op=%d)" % op, payload)
+                self._reply_cmd("turn_meas", written, acked, status,
+                                {"op": op,
+                                 "note": "op=1 的结果看 /status.turnmeas 与 turn_history（0x3E）"},
+                                "ESP32 拒绝转向误差量测（环不足/旧固件）")
                 return
 
             if self.path.startswith("/align_station"):

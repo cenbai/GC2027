@@ -295,6 +295,20 @@ void Map_NoteStationHeading(float heading_deg) {
                   (double)heading_deg, (double)nu, (double)s_h, updated ? 1 : 0);
 }
 
+// ── KF 航向一致性诊断（1 自由度 NEES）────────────────────────────────
+// ν = h_true − x[2]（wrap180），NEES = ν²/P_θθ（理论期望 1）。只读：不做判据、不改状态。
+// 量测精度标定就看它：NEES 远小于 1 ⇒ P 偏保守（占位参数的典型症状）。
+float Map_KF_HeadingNeES(float heading_deg) {
+    if (!s_kf_ready) return NAN;
+    float nu = 0.0f, p = 0.0f;
+    taskENTER_CRITICAL(&s_mux);
+    nu = wrap180(heading_deg - s_kf.x[2]);
+    p = s_kf.P[2][2];
+    taskEXIT_CRITICAL(&s_mux);
+    if (!(p > 1e-9f)) return NAN;
+    return nu * nu / p;
+}
+
 // ── 0x17 航向订正（中间步）：只重写航向基准，位置保持，站点量测挂起保留 ──
 void Map_SetHeadingVision(float heading_deg) {
     const float yaw_deg = Imu_YawRad() * DEG_PER_RAD;

@@ -30,6 +30,7 @@ import struct
 
 HEAD = 0xAA
 STREAM = 0xFE
+RAD2DEG = 57.29577951308232   # 原始观测（mrad）→ 度的唯一换算系数
 REPORT_LEN = 15
 ACK_LEN = 4
 
@@ -52,6 +53,7 @@ CMD_TURN_TO = 0x08
 CMD_PATH_LEG = 0x0C      # 连续路径：一条腿的点位序列（场地系 mm；腿内不停车、腿末 ARRIVED(0)）
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_STATION_HEADING = 0x17 # 站点三环线航向订正：[target_heading_cdeg_i16]；一次，完成回 ARRIVED
+CMD_STATION_TURNMEAS = 0x18  # 转向误差标定：[op] 0=建参考点集 1=量测（只量测不动车；结果 0x3E）
 CMD_IMU_GYRO_CALIB = 0x11
 CMD_SET_GYRO_SCALE = 0x12
 CMD_SET_RADAR_DUTY = 0x13
@@ -74,6 +76,8 @@ RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应�
 RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
+RPT_ATTITUDE = 0x3D    # 姿态原始观测：yaw_imu_mrad_i32 / yaw_enc_mrad_i32 / rate_cdps_i16 / flags
+RPT_TURNMEAS = 0x3E    # 三环点集误差（0x18 op=1）：dpsi_cdeg / dx_dmm / dy_dmm / rmse_dmm / flags
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "无法执行（几何退化/传感器无数据）"}
 
@@ -386,6 +390,20 @@ def pack_station_heading(target_heading_cdeg):
     return struct.pack(">BBh", STREAM, CMD_STATION_HEADING, int(target_heading_cdeg))
 
 
+def pack_station_turnmeas(op):
+    """0x18 STATION_TURNMEAS：转向误差标定。
+
+    op=0 建参考点集（连同 IMU/轮速/地图航向快照，一次实验只做一次）；
+    op=1 量测相对参考的刚体变换 → 0x3E（=> snapshot["turnmeas"] / turn_history）。
+    **只量测不动车、不改位姿**；前置 = 0x20 MANIP_ACTION(8) 三环定位已完成。
+    实验期不得发 0x06：重播种会重置 KF 与轮速航向累加器。
+    """
+    op = int(op)
+    if op not in (0, 1):
+        raise ValueError("op 只能是 0(建参考) 或 1(量测)")
+    return struct.pack(">BBB", STREAM, CMD_STATION_TURNMEAS, op)
+
+
 def pack_manip_action(action, param=0):
     """0x20 MANIP_ACTION [action][param]：取放原子动作。
 
@@ -490,7 +508,7 @@ def split_reports_ex(buf):
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
                       RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
-                      RPT_ARM_SCAN, RPT_STATION_ALIGN)]
+                      RPT_ARM_SCAN, RPT_STATION_ALIGN, RPT_ATTITUDE, RPT_TURNMEAS)]
     while True:
         i = -1
         for tag in tags:
@@ -539,6 +557,33 @@ def parse_report(frame):
                 "present": bool(flags & 1), "busy": bool(flags & 2),
                 "failed": bool(flags & 4), "calibrated": bool(flags & 8),
                 "pos_mm": mm100 / 100.0, "pos": pos}
+    if cmd == RPT_ATTITUDE:
+        # payload(13) = FE 3D yaw_imu_mrad_i32 yaw_enc_mrad_i32 rate_cdps_i16 flags
+        # 只报原始量：度/rad 换算与标度分析都在上位机，固件不做标定判断。
+        yaw_imu_mrad = struct.unpack(">i", frame[4:8])[0]
+        yaw_enc_mrad = struct.unpack(">i", frame[8:12])[0]
+        rate_cdps = struct.unpack(">h", frame[12:14])[0]
+        return {"kind": "attitude",
+                "yaw_imu_mrad": yaw_imu_mrad, "yaw_enc_mrad": yaw_enc_mrad,
+                "rate_cdps": rate_cdps, "moving": bool(frame[14] & 1),
+                # 度：原始量换算的唯一落点（口径单一来源，调用方不再自己换算）
+                "yaw_imu_deg": yaw_imu_mrad / 1000.0 * RAD2DEG,
+                "yaw_enc_deg": yaw_enc_mrad / 1000.0 * RAD2DEG,
+                "rate_dps": rate_cdps / 100.0}
+    if cmd == RPT_TURNMEAS:
+        # payload(13) = FE 3E dpsi_cdeg_i16 dx_dmm_i16 dy_dmm_i16 rmse_dmm_i16 flags
+        dpsi_cdeg = struct.unpack(">h", frame[4:6])[0]
+        dx_dmm = struct.unpack(">h", frame[6:8])[0]
+        dy_dmm = struct.unpack(">h", frame[8:10])[0]
+        rmse_dmm = struct.unpack(">h", frame[10:12])[0]
+        return {"kind": "turnmeas",
+                "dpsi_cdeg": dpsi_cdeg, "dx_dmm": dx_dmm,
+                "dy_dmm": dy_dmm, "rmse_dmm": rmse_dmm,
+                "valid": bool(frame[12] & 1),
+                # 度/mm：原始量换算的唯一落点（见 parse_report 上方注释）
+                "dpsi_deg": dpsi_cdeg / 100.0,
+                "dx_mm": dx_dmm / 10.0, "dy_mm": dy_dmm / 10.0,
+                "rmse_mm": rmse_dmm / 10.0}
     if cmd == RPT_BATCH_PROGRESS:
         return {"kind": "batch_progress", "slot": frame[4], "ring": frame[5]}
     if cmd == RPT_ACTION_RESULT:

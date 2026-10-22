@@ -30,6 +30,18 @@ from . import protocol
 class RoutineError(Exception):
     pass
 
+# ── 标准观测位姿（唯一来源）──────────────────────────────────────────
+# 0x16 精定位的 J(∂u/∂f,∂u/∂r,∂v/∂f,∂v/∂r) 与参考像素 ALIGN_REF_U/V_PX 只在
+# 「ψ=180°、伸缩读数 80mm、升降 100mm、环号 2」这一位姿标定
+# （docs/实测/2026-10-20-站点精定位闭环.md）。臂端相机装在伸缩随动板上 ⇒ 外参随臂位姿变化，
+# 同一个 J 换位姿用就是把残差解到错方向：实测 2026-10-22 从三环扫描结束的环1 位姿直接
+# 发 0x16，固件按错的 J 反解、68 轮才勉强进带（du/dv 越修越大，桥先超时抛错，车还在
+# 固件的阻塞动作里自己走）。⇒ 任何 0x16 之前都必须先摆到这个位姿。
+OBS_PSI_DEG = 180.0
+OBS_RETRACT_MM = 80.0
+OBS_LOWER_MM = 100.0
+
+
 # ── 序列定义 ─────────────────────────────────────────────────────────
 # round：粗加工区 ⇄ 暂存区，去回同一条路径；每站「精定位 → 重播种标定」。
 #
@@ -102,12 +114,34 @@ RETURN = [
 # 用途：实机多轮验收"从环位直接摆观测位姿"这条路径（POST /routine {"name":"observe"}）。
 OBSERVE = [
     ("LOCATE",),                   # 0x20 action=8：定位结束臂留在环工作深度
-    ("ARM", 180.0, 80.0, 100.0),   # 不 STOW：直接摆标准观测位姿（原卡死路径）
+    ("ARM", OBS_PSI_DEG, OBS_RETRACT_MM, OBS_LOWER_MM),   # 不 STOW：直接摆观测位姿（原卡死路径）
     ("HEADING", 0.0),              # 0x17 三环线航向订正（一次）+ 转到 0°
     ("ALIGN",),                    # 0x16 站点精定位闭环
 ]
 
-SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE}
+# 转向误差标定（主攻：一次只收敛"航向转角"这一个变量）。
+# 自包含：常态起跑也能从任意位姿重建"位置真值(0x16 像素)+航向真值(0x17 三环线)"。
+# 站点事务顺序按定案"先航向后位置"：0x16 的场地系换算要用真实航向。
+# 起步前唯一一次 0x06（只锚位置，航向基准用 0x17 的真值），此后全程不发 0x06。
+TURN_ERR = [
+    ("LOCATE",),                   # 三环定位（0x17 需要三环点集）
+    ("STOW",),                     # 定位结束臂在环位（工作深度）：转车前收臂
+    ("HEADING", 0.0),              # 0x17：三环线 → 航向真值 → 物理转到 0°
+    ("ALIGN",),                    # 0x16：像素 → 位置真值（自带观测位姿摆位）
+    ("CALIB_POS", 1200, 2050),     # 起步前唯一一次重播种：只锚位置（航向基准不动）
+    ("LOCATE",),                   # 0x16 动过车 ⇒ 环表作废，重新定位
+    ("TURNREF",),                  # 0x18 op=0 建参考点集（必须在最后一次 0x17/0x06 之后）
+    ("TURNERR", 10, 5, 0.0),       # 10 个独立样本 + 5 个累积样本，基准航向 0°
+]
+
+# 样本段单独成条：prep（LOCATE→STOW→HEADING→ALIGN→CALIB_POS→LOCATE→TURNREF）已经跑过、
+# 参考点集已在固件 RAM 里时，用它接续；被 CAN 抖动打断后不必从头再做一遍起步事务。
+TURN_LOOP = [
+    ("TURNERR", 10, 5, 0.0),
+]
+
+SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE,
+             "turn_err": TURN_ERR, "turn_loop": TURN_LOOP}
 
 
 
@@ -234,12 +268,32 @@ def _arm_goto(bridge, psi, retract, lower):
         _arm_move(bridge, 0, cur_low - lower)      # 0=上升
 
 
-def _align_station(bridge, timeout_s=60.0):
+def _arm_observe(bridge):
+    """进 0x16 要求的标准观测位姿（J/参考像素的标定位姿，见 OBS_* 段）。
+
+    为什么收在 _align_station 里：0x16 的 J 与参考像素只在该位姿成立，而 LOCATE 结束时
+    臂停在环1 工作深度、STOW 后停在收拢位——都不是标定位姿。把"先摆位姿"做成 0x16 事务的
+    第一步，调用点就无处可漏（2026-10-22 两次踩过：一次是环位直接发 0x16 跑了 68 轮，
+    一次是收拢位直接发 0x16，把车带偏 112mm 还"自认为"进了精度带——像素闭环只认环心，
+    不认臂位姿，位姿错了它照样收敛到错的地方）。
+    _arm_goto 自身先抬到安全高度再伸缩/转臂（见其 docstring），从任何位姿进入都安全。
+    """
+    _arm_goto(bridge, OBS_PSI_DEG, OBS_RETRACT_MM, OBS_LOWER_MM)
+
+
+def _align_station(bridge, timeout_s=300.0):
     """0x16 站点精定位闭环：固件自己测环心→算修正→动底盘，1~2 步收敛；等 0x3B 结果。
+
+    **第一步先把臂摆到标准观测位姿**（J 的标定位姿，见 _arm_observe）。
 
     判据：code=0 才算进精度带（验收 1cm）；其它 code 是固件如实上报的失败/边界，
     本函数原样返回，由序列日志与调用方看 note——不把失败伪装成"到位"。
+
+    等待上限给足：固件按设计没有"整段时长门/迭代上限"（只认视觉无新帧、或操作员 STOP），
+    正常位姿下几轮就进带。桥等不够就先抛，等于把仍在动的车丢进无人监管的阻塞动作里
+    （实测 2026-10-22：从环1 位姿直接精定位，固件 68 轮才进带，桥 60s 先超时）。
     """
+    _arm_observe(bridge)
     since = (bridge.snapshot().get("station_align") or {}).get("at", 0.0)
     _send(bridge, "STATION_ALIGN(start)", protocol.pack_station_align(0))
     t0 = time.time()
@@ -293,15 +347,20 @@ def _locate_rings(bridge, timeout_s=240.0):
     raise RoutineError("三环定位等 0x29 超时 %.0fs" % timeout_s)
 
 
-def _locate_or_align(bridge):
+def _locate_or_align(bridge, allow_realign=True):
     """三环定位；失败时回退一次"先位置闭环、再定位"。
 
     失败原因通常是车离站点太远（尤其回程 odom 残差），扫描入口帧里没有环。
     回退用 0x16 车体系像素闭环把车拉回站点，再重做一次定位；不是航向订正的迭代。
     回退后仍失败就如实抛错（不原地死循环）。
+
+    allow_realign=False：**累积样本**用它——那些样本要的就是"不修正看漂移"，
+    回退对齐会把车拉回参考位、把要测的累积量抹掉，所以累积段宁可如实失败也不修正。
     """
     if _locate_rings(bridge):
         return
+    if not allow_realign:
+        raise RoutineError("三环定位失败（累积段不允许回退对齐：会把累积量抹掉）")
     bridge.log("三环定位失败 → 回退：先 0x16 对齐再重试一次")
     _arm_goto(bridge, 180.0, 80.0, 100.0)
     sa = _align_station(bridge)
@@ -309,6 +368,69 @@ def _locate_or_align(bridge):
         raise RoutineError("回退对齐未进精度带：code=%s" % sa.get("code"))
     if not _locate_rings(bridge):
         raise RoutineError("三环定位失败（回退对齐后重试仍失败）")
+
+
+def _turn_to(bridge, heading_deg, timeout_s=60.0):
+    """0x08 TURN_TO 绝对航向 + 等 ARRIVED(reason=1)。"""
+    since = (bridge.last_arrived() or {}).get("at", 0.0)
+    _send(bridge, "TURN_TO(%.1f)" % float(heading_deg),
+          protocol.pack_turn_to(int(round(float(heading_deg) * 100))))
+    return _wait_arrival(bridge, since)
+
+
+def _turn_meas(bridge, op):
+    """0x18 转向误差标定：op=0 建参考 / op=1 量测（回 0x3E → /status.turnmeas）。"""
+    since = (bridge.snapshot().get("turnmeas") or {}).get("at", 0.0)
+    _send(bridge, "STATION_TURNMEAS(op=%d)" % int(op),
+          protocol.pack_station_turnmeas(int(op)))
+    if op == 0:
+        return None
+    t0 = time.time()
+    while time.time() - t0 < 5.0:
+        tm = bridge.snapshot().get("turnmeas")
+        if tm and tm.get("at", 0.0) > since:
+            return tm
+        time.sleep(0.02)
+    raise RoutineError("转向误差量测超时（0x3E 未到）")
+
+
+def _turn_error_loop(bridge, n_indep, n_cum, base_deg):
+    """转向误差标定主循环（一次一圈 = 4×90° 绝对 TURN_TO）。
+
+    每个样本：收臂 → 转 4×90° 回原航向 → 摆标准观测位姿 → 三环定位 → 0x18 量测。
+    前 n_indep 个样本测完用 0x16 把车拉回参考位（独立样本，偏差不累积）；
+    后 n_cum 个样本**不修正**（看累积）。全程不发 0x06：重播种会重置 KF 与轮速航向基准。
+    为什么必须 4×90°：TURN_TO(360) 被 Chassis_Wrap180 归一成 0 ⇒ 空动作。
+    """
+    samples = []
+    total = int(n_indep) + int(n_cum)
+    for k in range(total):
+        independent = k < int(n_indep)
+        _arm_stow(bridge)                  # 臂此刻在环位工作深度：转车前必须收臂
+        for i in range(1, 5):
+            _turn_to(bridge, float(base_deg) + 90.0 * i)
+        _arm_goto(bridge, OBS_PSI_DEG, OBS_RETRACT_MM, OBS_LOWER_MM)
+        _locate_or_align(bridge, allow_realign=independent)
+        tm = _turn_meas(bridge, 1)
+        att = bridge.snapshot().get("attitude") or {}
+        rec = {"kind": "turn_sample", "index": k + 1, "independent": bool(independent),
+               "dpsi_arm_deg": tm.get("dpsi_deg"), "dx_mm": tm.get("dx_mm"),
+               "dy_mm": tm.get("dy_mm"), "rmse_mm": tm.get("rmse_mm"),
+               "valid": tm.get("valid"),
+               "yaw_imu_deg": att.get("yaw_imu_deg"),
+               "yaw_enc_deg": att.get("yaw_enc_deg")}
+        if independent:
+            sa = _align_station(bridge)     # 拉回参考位（独立样本的前提）
+            rec["align_code"] = sa.get("code")
+            rec["df0_mm"] = sa.get("df0_mm")
+            rec["dr0_mm"] = sa.get("dr0_mm")
+            if sa.get("code") != 0:
+                raise RoutineError("样本 %d 拉回参考位失败：code=%s" % (k + 1, sa.get("code")))
+        samples.append(rec)
+        bridge.log("[TURN] 样本 %d/%d indep=%s dpsi=%.2f dx=%.1f dy=%.1f rmse=%.1f"
+                   % (k + 1, total, independent, rec["dpsi_arm_deg"] or 0.0,
+                      rec["dx_mm"] or 0.0, rec["dy_mm"] or 0.0, rec["rmse_mm"] or 0.0))
+    return samples
 
 
 def _heading(bridge, target_deg, timeout_s=60.0):
@@ -412,6 +534,30 @@ class Routine:
                 elif op == "CALIB":
                     _, cx, cy, chd = step
                     _calib(bridge, cx, cy, chd)
+                elif op == "CALIB_POS":
+                    # 0x06 两参数：只锚位置（航向基准不动）。用在"位置真值已由 0x16 建立、
+                    # 航向真值已由 0x17 建立"之后清掉 odom 位置偏移——不重新定义车头朝向。
+                    _, cx, cy = step
+                    _send(bridge, "CALIBRATE_POS(%d,%d)" % (cx, cy),
+                          protocol.pack_calibrate(int(cx), int(cy)))
+                    time.sleep(0.3)
+                    st = bridge.snapshot()
+                    if not st.get("calibrated"):
+                        raise RoutineError("位置重播种未生效（calibrated 仍为假）")
+                    obs.append({"calib_pos": {"x": cx, "y": cy,
+                                              "heading_deg": st.get("heading_deg")}})
+                    self._set(observations=list(obs))
+                elif op == "TURNREF":
+                    _turn_meas(bridge, 0)      # 0x18 op=0：建参考点集（含 IMU/轮速/航向快照）
+                    att = bridge.snapshot().get("attitude") or {}
+                    obs.append({"turn_ref": {"yaw_imu_deg": att.get("yaw_imu_deg"),
+                                             "yaw_enc_deg": att.get("yaw_enc_deg")}})
+                    self._set(observations=list(obs))
+                elif op == "TURNERR":
+                    _, n_ind, n_cum, base_hd = step
+                    samples = _turn_error_loop(bridge, n_ind, n_cum, float(base_hd))
+                    obs.append({"turn_samples": samples})
+                    self._set(observations=list(obs))
                 elif op == "WAIT":
                     time.sleep(float(step[1]))
                 else:

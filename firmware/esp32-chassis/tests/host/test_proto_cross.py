@@ -79,20 +79,22 @@ def main():
                   % (_bp.CORNER_R_MM, fw_consts["path_corner_r_mm"]))
         except ImportError:
             print("WARN 无法导入桥 params.py，跳过 CORNER_R_MM 跨端核对")
-    # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B)
-    check(len(frames) == 6, "预期 6 帧，实得 %d" % len(frames))
-    if len(frames) != 6:
+    # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B) / attitude(3D) / turnmeas(3E)
+    check(len(frames) == 8, "预期 8 帧，实得 %d" % len(frames))
+    if len(frames) != 8:
         print("FAIL test_proto_cross: 帧数不符"); return 1
 
-    boot, boot_gyro, status, arrived, gyro, align = frames
+    boot, boot_gyro, status, arrived, gyro, align, attitude, turnmeas = frames
     expect_cmd(boot, protocol.RPT_BOOT, "0x0A")
     expect_cmd(boot_gyro, protocol.RPT_GYRO_SCALE, "0x0B(boot)")
     expect_cmd(status, protocol.RPT_STATUS, "0x05")
     expect_cmd(arrived, protocol.RPT_ARRIVED, "0x09")
     expect_cmd(gyro, protocol.RPT_GYRO_SCALE, "0x0B")
     expect_cmd(align, protocol.RPT_STATION_ALIGN, "0x3B")
+    expect_cmd(attitude, protocol.RPT_ATTITUDE, "0x3D")
+    expect_cmd(turnmeas, protocol.RPT_TURNMEAS, "0x3E")
 
-    # 一次性把 6 帧 + 混入的文字日志喂给桥侧切帧器：必须原样切回 6 帧、junk 只含日志
+    # 一次性把 8 帧 + 混入的文字日志喂给桥侧切帧器：必须原样切回 8 帧、junk 只含日志
     stream = b"[M] Map seeded (2250, 150) heading 180 deg\n" + b"".join(frames) + \
              b"[Z] A1 STATUS=0x00\n"
     got, rest, junk = protocol.split_reports_ex(stream)
@@ -141,6 +143,27 @@ def main():
     check(near(r["df0_mm"], -57.8, 1e-2) and near(r["dr0_mm"], 78.9, 1e-2),
           "0x3B df0/dr0=%r/%r" % (r["df0_mm"], r["dr0_mm"]))
     check(r["code"] in protocol.STATION_ALIGN_CODE, "0x3B 结果码未登记")
+
+    # ── 0x3D 姿态原始观测（转向误差标定的观测通道）──
+    # 固件桩：yaw_imu=1.2340rad / yaw_enc=1.2000rad / rate=−2.50dps
+    r = protocol.parse_report(attitude)
+    check(r["kind"] == "attitude", "0x3D kind=%r" % r)
+    check(r["yaw_imu_mrad"] == 1234, "0x3D yaw_imu_mrad=%r" % r["yaw_imu_mrad"])
+    check(r["yaw_enc_mrad"] == 1200, "0x3D yaw_enc_mrad=%r" % r["yaw_enc_mrad"])
+    check(r["rate_cdps"] == -250, "0x3D rate_cdps=%r" % r["rate_cdps"])
+    check(near(r["yaw_imu_deg"], 70.7030, 1e-3), "0x3D yaw_imu_deg=%r" % r["yaw_imu_deg"])
+    check(near(r["yaw_enc_deg"], 68.7549, 1e-3), "0x3D yaw_enc_deg=%r" % r["yaw_enc_deg"])
+    check(near(r["rate_dps"], -2.5, 1e-6), "0x3D rate_dps=%r" % r["rate_dps"])
+
+    # ── 0x3E 三环点集误差（0x18 op=1）──
+    # 桩值 = 批次 B 样本 1 的原始帧：dpsi=−1.16° / dx=0.2mm / dy=4.7mm / rmse=1.6mm
+    r = protocol.parse_report(turnmeas)
+    check(r["kind"] == "turnmeas", "0x3E kind=%r" % r)
+    check(r["valid"] is True, "0x3E valid=%r" % r["valid"])
+    check(near(r["dpsi_deg"], -1.16, 1e-9) and near(r["dx_mm"], 0.2, 1e-9),
+          "0x3E dpsi/dx=%r/%r" % (r["dpsi_deg"], r["dx_mm"]))
+    check(near(r["dy_mm"], 4.7, 1e-9) and near(r["rmse_mm"], 1.6, 1e-9),
+          "0x3E dy/rmse=%r/%r" % (r["dy_mm"], r["rmse_mm"]))
 
     # ── ACK：0xAA 0x02 0x01 status 独立于 15B 定长帧 ──
     ack = b"junk" + protocol.wrap(bytes([0x01, 1])) + b"tail"

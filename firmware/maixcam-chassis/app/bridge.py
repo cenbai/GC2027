@@ -77,6 +77,14 @@ class Bridge:
         # ESP32 复位不清空——这是日志不是状态，复位不该丢已有样本（坐标基准另行 /status 看）。
         self.align_history = []
         self.ALIGN_HISTORY_MAX = 400
+        self.attitude = None     # 姿态原始观测（固件 0x3D：IMU/轮速两条航向 + 角速率）
+        self.turnmeas = None     # 三环点集误差（固件 0x3E；0x18 op=1 后即得）
+        # 转向误差样本历史（0x3E 逐条追加，有界）：KF_* 离线标定的样本源。
+        # 为什么存在桥里：一次实验 15 个样本、每个 ~60s，外部脚本轮询会漏；且
+        # ESP 日志环只有 ~175s，样本的 IMU/轮速通道（[TE] 行）会滚丢。
+        # 与 align_history 同口径：ESP32 复位不清空（是日志不是状态）。
+        self.turn_history = []
+        self.TURN_HISTORY_MAX = 400
         # 定位计时（POST /locate_start）。只记"谁在什么时候触发了生产定位入口"
         # 与桥收到的 [T] 固件日志（time.monotonic 基准），用于算 T_loc；
         # 桥不参与任何控制/判据，也不因此发第二条命令。
@@ -330,6 +338,17 @@ class Bridge:
                 self.align_history.append(dict(r, at=now))
                 if len(self.align_history) > self.ALIGN_HISTORY_MAX:
                     del self.align_history[:len(self.align_history) - self.ALIGN_HISTORY_MAX]
+            elif r["kind"] == "attitude":
+                # 姿态原始观测（0x3D）：每条都留最新；这是"静止是否还在爬"这类
+                # 零偏问题的唯一时间序列来源，桥只存不算。
+                self.attitude = dict(r); self.attitude["at"] = now
+            elif r["kind"] == "turnmeas":
+                # 转向误差样本（0x3E）：dpsi/dx/dy/rmse（0x18 op=1 的刚体拟合结果）。
+                # valid=False 照样入历史：那是固件如实上报的拟合失败，不能伪装成成功。
+                self.turnmeas = dict(r); self.turnmeas["at"] = now
+                self.turn_history.append(dict(r, at=now))
+                if len(self.turn_history) > self.TURN_HISTORY_MAX:
+                    del self.turn_history[:len(self.turn_history) - self.TURN_HISTORY_MAX]
             elif r["kind"] == "batch_progress":
                 # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
                 if self._batch_pending:
@@ -405,6 +424,8 @@ class Bridge:
                 self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
                 self.station_align = None           # 复位后精定位状态机回 IDLE
+                self.turnmeas = None                # 复位后点集参考已丢（RAM）⇒ 结果作废
+                self.attitude = None                # 复位后 IMU 航向已归零：旧姿态无参照
                 self.locate = None                  # 复位后定位计时会话作废
                 self.locate_log = []
                 self.batch_progress = []
@@ -584,6 +605,9 @@ class Bridge:
         snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
         snap["station_align"] = dict(self.station_align) if self.station_align else None
+        snap["attitude"] = dict(self.attitude) if self.attitude else None
+        snap["turnmeas"] = dict(self.turnmeas) if self.turnmeas else None
+        snap["turn_history"] = list(self.turn_history)
         #   站点精定位闭环结果（/align_station；0x16 启动后由 0x3B 事件写入）
         # 定位计时口径（POST /locate_start 触发；[T] 行由固件 getring 打印）：
         #   locate.t0/mono0   = 桥触发那一刻（host 时基，命令写出前）

@@ -7,7 +7,8 @@
 #include "esp_system.h"
 
 #include "chassis/Chassis.h"   // Chassis_IsMoving
-#include "chassis/Imu.h"       // Imu_GetScale
+#include "chassis/Imu.h"       // Imu_GetScale / Imu_YawRad / Imu_RateDps
+#include "chassis/Mecanum.h"   // Mecanum_EncYawRad（轮速航向通道）
 #include "chassis/Map.h"       // Map_Pose / Map_Calibrated
 #include "manip/mast.h"        // mast_state_known / mast_is_settling（0x05 flags bit2）
 #include "../link/link.h"      // link_tx_usb
@@ -83,5 +84,29 @@ void app_send_align_report(uint8_t code, uint8_t iters,
     put_i16(&f[8], df0_dmm);
     put_i16(&f[10], dr0_dmm);
     f[12] = 0;
+    link_tx_usb(f, sizeof f);
+}
+
+// ── 0x3D 姿态原始观测：IMU 与轮速两条航向通道 + 角速率 ──────────────
+// 只报原始量：转角换算、标度、零偏都留给分析侧（固件不做标定判断）。
+void app_send_attitude_report(void) {
+    uint8_t f[13] = {0xFE, 0x3D};
+    put_i32(&f[2], (int32_t)lroundf(Imu_YawRad() * 1000.0f));        // mrad（逆时针为正）
+    put_i32(&f[6], (int32_t)lroundf(Mecanum_EncYawRad() * 1000.0f)); // mrad（同上，轮速口径）
+    put_i16(&f[10], (int16_t)lroundf(Imu_RateDps() * 100.0f));       // 0.01 dps
+    f[12] = Chassis_IsMoving() ? 0x01u : 0x00u;
+    link_tx_usb(f, sizeof f);
+}
+
+// ── 0x3E 三环点集误差（0x18 op=1）──────────────────────────────────
+void app_send_turnmeas_report(int16_t dpsi_cdeg, int16_t dx_dmm, int16_t dy_dmm,
+                                     int16_t rmse_dmm, uint8_t flags) {
+    uint8_t f[13] = {0xFE, 0x3E};
+    put_i16(&f[2], dpsi_cdeg);
+    put_i16(&f[4], dx_dmm);
+    put_i16(&f[6], dy_dmm);
+    put_i16(&f[8], rmse_dmm);
+    f[10] = flags & 0x01u;
+    // f[11..12] 保持 0：桥按 15B 定长切帧。
     link_tx_usb(f, sizeof f);
 }

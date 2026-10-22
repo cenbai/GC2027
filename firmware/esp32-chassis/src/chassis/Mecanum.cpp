@@ -71,6 +71,7 @@ void Mecanum_Stop(void) { StepMotor_StopNow(); }
 static portMUX_TYPE s_odom_mux = portMUX_INITIALIZER_UNLOCKED;
 static float s_pending_dx_mm;
 static float s_pending_dy_mm;
+static float s_enc_yaw_rad;          // 轮速航向累加（rad，逆时针为正；ResetOdom 清零）
 static bool s_delta_ready;
 static bool s_odom_valid;            // 四轮基准已锁存（首组读数只作基准，不积分）
 static int32_t s_prev_counts[WHEEL_COUNT];
@@ -105,6 +106,9 @@ static void mecanum_odom_task(void *arg) {
         // dx_f 按前进标度 MOVE_GAIN_F、dy_l 按横向标度 MOVE_GAIN_L 修正（卷尺 A/B 定标）。
         s_pending_dx_mm += -(w[0] + w[1] + w[2] + w[3]) / 4.0f * MOVE_GAIN_F;
         s_pending_dy_mm += -(w[0] - w[1] - w[2] + w[3]) / 4.0f * MOVE_GAIN_L;
+        // 轮速航向：逆解里旋转项是 ±rot_mm_s ⇒ 旋转分量位移 = (−w0+w1−w2+w3)/4。
+        // 平移增益 MOVE_GAIN_F/L 只标定平移，旋转通道不套（R 的有效值由实测定，见 docs/实测）。
+        s_enc_yaw_rad += ((-w[0] + w[1] - w[2] + w[3]) / 4.0f) / TURN_RADIUS_MM;
         s_delta_ready = true;
         portEXIT_CRITICAL(&s_odom_mux);
     }
@@ -119,6 +123,7 @@ bool Mecanum_Init(void) {
     portENTER_CRITICAL(&s_odom_mux);
     s_pending_dx_mm = 0.0f;
     s_pending_dy_mm = 0.0f;
+    s_enc_yaw_rad = 0.0f;
     s_delta_ready = false;
     s_odom_valid = false;
     memset(s_prev_counts, 0, sizeof s_prev_counts);
@@ -143,10 +148,19 @@ bool Mecanum_TakeDelta(float *dx_f_mm, float *dy_l_mm) {
     return ready;
 }
 
+float Mecanum_EncYawRad(void) {
+    float v;
+    portENTER_CRITICAL(&s_odom_mux);
+    v = s_enc_yaw_rad;
+    portEXIT_CRITICAL(&s_odom_mux);
+    return v;
+}
+
 void Mecanum_ResetOdom(void) {
     portENTER_CRITICAL(&s_odom_mux);
     s_pending_dx_mm = 0.0f;
     s_pending_dy_mm = 0.0f;
+    s_enc_yaw_rad = 0.0f;
     s_delta_ready = false;
     s_odom_valid = false;   // 下一组四轮读数重新锁存为基准（重置时刻的位姿锚点）
     portEXIT_CRITICAL(&s_odom_mux);

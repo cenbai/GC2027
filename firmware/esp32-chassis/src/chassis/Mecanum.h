@@ -19,7 +19,12 @@ void Mecanum_Stop(void);
 // 无新数据返回 false。
 bool Mecanum_TakeDelta(float *dx_f_mm, float *dy_l_mm);
 
-// 清里程计（四轮位置基准重新锁存；位姿重锚时由 Map 调用）。
+// 清里程计（四轮位置基准重新锁存；位姿重锚时由 Map 调用）。轮速航向同时清零。
 void Mecanum_ResetOdom(void);
+
+// 轮速运动学航向（rad，逆时针为正，与 Imu_YawRad 同号）：旋转分量位移 / 等效转向半径累加。
+// 与 IMU 是两条独立通道（0x3D 姿态观测同时上报），供转向误差/KF 标定对比——
+// 它证不了陀螺标度，但能给出"轮子以为转了多少"的独立口径。
+float Mecanum_EncYawRad(void);
 
 #endif // CHASSIS_MECANUM_H

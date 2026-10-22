@@ -29,6 +29,18 @@ void app_send_boot_report(void);
 // 改完标度 / BOOT 时回读，之后状态帧任务每 5s 补发（开机帧常丢）。
 void app_send_gyro_scale_report(void);
 
+// 0x3D 姿态原始观测（转向误差标定的观测通道）：
+// [yaw_imu_mrad_i32][yaw_enc_mrad_i32][rate_cdps_i16][flags]（11B 用满）
+// flags bit0 = Chassis_IsMoving。两条航向通道独立上报，不在固件里做任何换算。
+void app_send_attitude_report(void);
+
+// 0x3E 三环点集误差（0x18 op=1 的结果）：
+// [dpsi_cdeg_i16][dx_dmm_i16][dy_dmm_i16][rmse_dmm_i16][flags][2×0]
+// dpsi 与 Imu_YawRad 同号（逆时针为正）；dx/dy 是**臂系**位移（臂轴↔车体轴旋转未标定，
+// 只比模长/趋势）；flags bit0 = 拟合有效。
+void app_send_turnmeas_report(int16_t dpsi_cdeg, int16_t dx_dmm, int16_t dy_dmm,
+                                     int16_t rmse_dmm, uint8_t flags);
+
 // 0x3B 站点精定位结果：[code][iters][du_i16 0.01px][dv_i16][df0_i16 0.1mm][dr0_i16]
 // code/iters/du/dv/df0/dr0 语义见 chassis/Chassis.h 的 chassis_align_result_t。
 void app_send_align_report(uint8_t code, uint8_t iters,
