@@ -33,7 +33,7 @@ cd firmware/esp32-chassis && python tests/host/run.py
 - `stubs/harness.h`：伪时钟（`vTaskDelay` 推进 `host_us`）、FreeRTOS 最小替身、逃生口 `host_vtask_limit`（无限循环任务跑到指定拍数抛 `HostStopTask`，测试 catch 后检查该段内的效果）、串口替身（`Serial.tx` 捕获发送字节）。
 - `stubs/Arduino.h` / `stubs/freertos/`* / `stubs/esp_system.h`：仅声明真实源码用到的符号。
 - 白盒做法（`#include` 真实 `.cpp`）**不复制实现**：断言直接读被测源文件的文件级 static 控制量；改实现时回归跟着变，不存在"两份实现互相验证"。
-- `stubs/arm_fakes.h` / `.cpp`（arm 用例专用）：假 ZDT 两轴按 `host_us` 虚拟时钟积分编码器计数/速度、顶住时相电流升高，事件统一经 `ctrl_handle_zdt_event` 走真实 device 路由；假四路舵机按路脉宽/角度区间 + 14 位 LEDC 量化 + `SERVO_SPEED_DPS` 到位估算；假臂端相机按**当前真实位姿**反算像素（u=k_psi·Δψ、v=kd·Δd、框宽随下降深度），异步 17ms/帧，可注入断流。**不编** `src/zdt_motor.cpp`、`src/can.cpp`、`src/devices/servo/servo.cpp`、`src/link/arm_cam.cpp`。
+- `stubs/arm_fakes.h` / `.cpp`（arm 用例专用）：假 ZDT 两轴按 `host_us` 虚拟时钟积分编码器计数/速度、顶住时相电流升高，事件统一经 `ctrl_handle_zdt_event` 走真实 device 路由；**0x36 位置应答按命令后 1ms 异步派发**（真实 CAN 往返），`host_on_tick` 开头用 `fake_devices_poll()` 模拟 CAN RX 任务——这样才能覆盖"从空闲进入闭环未重置回读新鲜度基准 ⇒ 首拍假报失联"这类实机回归（`test_arm_servo` 的 begin/begin_pos/velocity 三入口契约）；假四路舵机按路脉宽/角度区间 + 14 位 LEDC 量化 + `SERVO_SPEED_DPS` 到位估算；假臂端相机按**当前真实位姿**反算像素（u=k_psi·Δψ、v=kd·Δd、框宽随下降深度），异步 17ms/帧，可注入断流。**不编** `src/zdt_motor.cpp`、`src/can.cpp`、`src/devices/servo/servo.cpp`、`src/link/arm_cam.cpp`。
 - arm 动作在重构后是**阻塞函数**：用例直接 `arm_cmd_handle(payload,len)`（动作命令阻塞到收尾），控制拍由 `host_on_tick = ctrl_control_step()` 在 `vTaskDelay(1)` 前驱动；假器件不需要额外推进钩子。阻塞动作的用例必须自带上界：`test_arm_chain` 用虚拟时钟预算（超预算置 STOP），`arm_frame_dump` 每个阻塞动作给预算，`run.py` 另有子进程超时兜底。
 
 ## 说明 / 边界

@@ -153,9 +153,14 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
     sv->hold_pos = pos_now;
     sv->pos_start = sv->pos_lo = sv->pos_hi = pos_now;
     sv->tick_n = 0;
+    // 进入闭环的瞬间必须重置"回读新鲜度"基准：空闲期位置回读只有 ARM_POLL_MS(200ms)
+    // 一次，而闭环第一拍就按 ARM_SERVO_FB_TIMEOUT_MS(120ms) 判失联 ⇒ 不重置会假报
+    // "位置回读失联"（实机表现：目标==起点、十几 ms 就异常收尾）。
+    // 同时作废上一条动作遗留的电机故障位（它是动作结果，不跨命令）。
+    s_feedback_ms[axis].store(now);
+    s_motor_fault[axis].store(false);
     DEVICE_UNLOCK();
 
-    s_feedback_ms[axis].store(now);
     LOG.printf("[A] %s 速度闭环 -> %ld counts（当前 %ld，限速 %u rpm，零速保持 %u 拍）\n",
                s_ax[axis].name, (long)target, (long)pos_now, (unsigned)rpm_cap,
                (unsigned)need);
@@ -222,9 +227,12 @@ bool device_servo_begin_pos(arm_axis_t axis, int32_t target, uint16_t rpm,
     sv->hold_pos = pos_now;
     sv->pos_start = sv->pos_lo = sv->pos_hi = pos_now;
     sv->tick_n = 0;
+    // 与速度模式同口径：进入闭环瞬间重置回读新鲜度基准（否则空闲期 200ms 轮询会让
+    // 第一拍假报失联），并作废上一条动作遗留的电机故障位。
+    s_feedback_ms[axis].store(now);
+    s_motor_fault[axis].store(false);
     DEVICE_UNLOCK();
 
-    s_feedback_ms[axis].store(now);
     LOG.printf("[A] %s 位置模式 -> %ld counts（当前 %ld，%ld 脉冲，%u rpm，%u 拍）\n",
                s_ax[axis].name, (long)target, (long)pos_now, (long)pulses,
                (unsigned)rpm_cap, (unsigned)need);
@@ -241,6 +249,7 @@ bool device_servo_velocity(arm_axis_t axis, float mm_s) {
     if (axis < 0 || axis >= ARM_AXIS_COUNT) return false;
     if (!isfinite(mm_s)) return false;
     bool reject = false;
+    const uint32_t now = millis();
     DEVICE_LOCK();
     arm_axis_state_t *st = &s_ax[axis];
     arm_servo_t *sv = &s_srv[axis];
@@ -258,12 +267,18 @@ bool device_servo_velocity(arm_axis_t axis, float mm_s) {
             sv->pos_tx = false;
             sv->target = st->pos;
             sv->rpm_max = 0;
-            sv->start_ms = millis();
-            sv->progress_ms = sv->start_ms;
+            sv->start_ms = now;
+            sv->progress_ms = now;
             sv->progress_pos = st->pos;
             sv->cmd_rpm = 0;
             sv->tick_n = 0;
             sv->pos_start = sv->pos_lo = sv->pos_hi = st->pos;
+            // 与 begin/begin_pos 同口径：进入闭环瞬间重置回读新鲜度基准，并作废上一条
+            // 动作遗留的电机故障位。空闲期回读只有 200ms 一次，而闭环第一拍就按
+            // 120ms 判失联 ⇒ 不重置会假报失联（实机：连续速度启动 11ms 就异常收尾，
+            // 目标==起点、反馈龄 179ms）。
+            s_feedback_ms[axis].store(now);
+            s_motor_fault[axis].store(false);
         }
         sv->cmd_mm_s = mm_s;
         // 后发命令优先：作废可能挂着的"零速帧"（release→同拍重新给速度的常见序列）。

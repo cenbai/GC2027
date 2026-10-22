@@ -1,5 +1,7 @@
 // 主机回归（arm）3/6：轴速度闭环 / 位置模式 / 准入拒绝（真实 device_axis + device）
 // 驱动：0x26 ARM_MOVE_MM（速度闭环）、0x3C ARM_MOVE_MM_POS（位置模式）、0x21 舵机。
+// 含"闭环入口新鲜度契约"：空闲 ≥300ms 后从 begin / begin_pos / velocity 三个入口进入闭环，
+// 首拍不得以"位置回读失联"异常收尾（实机回归：链式第 2 环对中随机失败）。
 // 断言物理语义：落点残差进死区、零速保持拍数、软限位/ψ-guard/未校准拒绝且机构不动。
 #include "arm_test_host.h"
 #include "chassis_config.h"
@@ -44,6 +46,26 @@ static bool issue_servo(uint8_t id, int16_t ddeg) {
 
 static bool wait_axis_idle(uint8_t axis, uint32_t max_ms = 60000) {
     return arm_host_pump_until([axis] { return !ctrl_axis_busy(axis); }, max_ms);
+}
+
+static bool wait_all_idle(uint32_t max_ms = 60000) {
+    return arm_host_pump_until([] { return !ctrl_is_busy(); }, max_ms);
+}
+
+// 把时序摆到实机故障触发条件：轴空闲 ≥300ms（空闲期位置回读只有 ARM_POLL_MS=200ms
+// 一次的器件巡检），且此刻距上一次回读已过 >ARM_SERVO_FB_TIMEOUT_MS。
+// 位置回读应答是异步到达的（假层按命令后 1ms 派发），所以闭环首拍看到的是旧反馈时刻。
+static void idle_to_stale_feedback(void) {
+    const uint32_t t0 = (uint32_t)(host_us / 1000u);
+    arm_host_pump_until([t0] { return (uint32_t)(host_us / 1000u) >= t0 + 320u; }, 5000);
+    const uint32_t c0 = fake_axis_read_frames(FAKE_ZDT_ADDR_LIFT);
+    arm_host_pump_until([c0] { return fake_axis_read_frames(FAKE_ZDT_ADDR_LIFT) > c0; }, 5000);
+    const uint32_t poll_ms = fake_axis_last_read_ms(FAKE_ZDT_ADDR_LIFT);
+    arm_host_pump_until([poll_ms] {
+        return (uint32_t)(host_us / 1000u) >= poll_ms + 150u;
+    }, 5000);
+    TEST_CHECK((uint32_t)(host_us / 1000u) - fake_axis_last_read_ms(FAKE_ZDT_ADDR_LIFT) >
+               ARM_SERVO_FB_TIMEOUT_MS);
 }
 
 int main(void) {
@@ -162,5 +184,61 @@ int main(void) {
         TEST_CHECK(wait_axis_idle(0));
     }
 
+    // ── 7) 闭环入口新鲜度契约：从空闲进入闭环不得在首拍假报"位置回读失联" ──
+    // 空闲期位置回读只有 ARM_POLL_MS=200ms 一次，而失联判据 = ARM_SERVO_FB_TIMEOUT_MS；
+    // 速度模式 begin（0x26）/ 位置模式 begin_pos（0x3C）/ 连续速度 velocity 三个入口
+    // 在启动时都必须重置反馈新鲜度基准，否则第一拍就以"位置回读失联"异常收尾
+    // （实机表现：链式第 2 环对中随机失败，闭环 11ms 结束）。
+    for (int entry = 0; entry < 3; ++entry) {
+        TEST_CHECK(wait_all_idle());
+        if (entry == 0) {
+            // 速度模式：0x26 相对 mm，闭环从空闲启动
+            idle_to_stale_feedback();
+            const int32_t z0 = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
+            TEST_CHECK(issue_move_mm(1, 20));
+            TEST_CHECK(!ctrl_axis_failed(0));          // 不得异常收尾
+            TEST_CHECK_NEAR(20.0, (double)(fake_axis_counts(FAKE_ZDT_ADDR_LIFT) - z0) /
+                            ARM_LIFT_COUNTS_PER_MM, speed_residual_bound_mm(ARM_LIFT_COUNTS_PER_MM));
+        } else if (entry == 1) {
+            // 位置模式：0x3C 绝对 mm，闭环从空闲启动
+            idle_to_stale_feedback();
+            const float cur = arm_axis_mm(0);
+            const float target_mm = (cur < 60.0f) ? cur + 5.0f : cur - 5.0f;
+            const uint16_t mm_x10 = (uint16_t)lroundf(target_mm * 10.0f);
+            TEST_CHECK(issue_move_mm_pos(0, mm_x10, 150));
+            TEST_CHECK(!ctrl_axis_failed(0));
+            TEST_CHECK_NEAR(target_mm, arm_axis_mm(0), speed_residual_bound_mm(ARM_LIFT_COUNTS_PER_MM));
+        } else {
+            // 连续速度（视觉闭环入口）：从空闲启动后必须保持，不得首拍失联收尾。
+            idle_to_stale_feedback();
+            const int32_t z0 = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
+            TEST_CHECK(ctrl_lower_velocity(20.0f));
+            arm_host_pump_ms(ARM_SERVO_TICK_MS + 2);   // 至少过一个闭环节拍
+            TEST_CHECK(!ctrl_axis_failed(0));
+            TEST_CHECK(ctrl_velocity_active(0));
+            arm_host_pump_ms(2u * (uint32_t)ARM_SERVO_TICK_MS);
+            TEST_CHECK((int32_t)(fake_axis_counts(FAKE_ZDT_ADDR_LIFT) - z0) > 1000);   // 真的动了
+            // TTL 已删除：不再更新速度命令也保持（退出连续速度只能由调用方显式 release）。
+            arm_host_pump_ms(3u * (uint32_t)ARM_SERVO_TICK_MS);
+            TEST_CHECK(ctrl_velocity_active(0));
+            TEST_CHECK(!ctrl_axis_failed(0));
+            ctrl_release_lower_velocity();
+            TEST_CHECK(wait_axis_idle(0));
+            const int32_t z1 = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
+            arm_host_pump_ms(100);
+            TEST_CHECK(fake_axis_counts(FAKE_ZDT_ADDR_LIFT) == z1);   // release 后零速停住
+        }
+    }
+
+    if (g_fail) {
+        // 失败时把固件日志尾部打到 stderr：断言只说"哪条语义不成立"，定位还需要事件流。
+        std::fprintf(stderr, "DBG queued=%u delivered=%u pending=%u reads=%u\n",
+                     (unsigned)fake_events_queued(), (unsigned)fake_events_delivered(),
+                     (unsigned)fake_events_pending(),
+                     (unsigned)fake_axis_read_frames(FAKE_ZDT_ADDR_LIFT));
+        const std::string &lg = Serial.log;
+        const size_t n = lg.size() > 4000 ? 4000 : lg.size();
+        std::fprintf(stderr, "--- Serial.log tail ---\n%s\n", lg.substr(lg.size() - n).c_str());
+    }
     return arm_host_finish("test_arm_servo", g_fail);
 }

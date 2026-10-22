@@ -20,7 +20,11 @@
 
 // 控制拍：挂到 host_on_tick。真机上这是 ctrl_init() 创建的独立任务；
 // 主机回归没有 FreeRTOS 任务，就在每次 vTaskDelay 前手动跑一拍。
-inline void arm_host_control_step(void) { ctrl_control_step(); }
+// 先派发假器件里到期的异步事件（等价于真机的 CAN RX 任务先于控制拍运行）。
+inline void arm_host_control_step(void) {
+    fake_devices_poll();
+    ctrl_control_step();
+}
 
 // 初始化：复位假器件与虚拟时钟 → arm_cmd_init（arm_init + 0x29/0x30 回调注册）。
 inline bool arm_host_boot(void) {
@@ -35,7 +39,7 @@ inline bool arm_host_boot(void) {
 // 推进 ms 毫秒：显式跑控制拍再推进虚拟时钟（非阻塞场景/速度闭环用）。
 inline void arm_host_pump_ms(uint32_t ms) {
     for (uint32_t i = 0; i < ms; ++i) {
-        ctrl_control_step();
+        arm_host_control_step();
         delay(1);
     }
 }
@@ -45,7 +49,7 @@ template <typename Fn>
 inline bool arm_host_pump_until(Fn idle, uint32_t max_ms) {
     for (uint32_t t = 0; t < max_ms; ++t) {
         if (idle()) return true;
-        ctrl_control_step();
+        arm_host_control_step();
         delay(1);
     }
     return idle();

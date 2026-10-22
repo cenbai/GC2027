@@ -64,6 +64,8 @@ struct FakeAxis {
     uint32_t last_zero_ms = 0;
     uint32_t last_move_ms = 0;
     uint32_t pos_frames = 0;
+    uint32_t read_frames = 0;
+    uint32_t last_read_ms = 0;
     int32_t  last_pulses = 0;
     uint16_t last_pos_rpm = 0;
     uint8_t  last_pos_mode = 0;
@@ -83,6 +85,50 @@ static void emit(uint8_t addr, zdt_event_t *ev) {
     ev->addr = addr;
     ctrl_handle_zdt_event(ev);
 }
+
+// ── 异步事件队列：0x36 位置应答按"命令后 1ms 到达"派发（真实 CAN 往返）──
+// 为什么必须异步：闭环推进在**本拍**读完 0x36 后立刻用"上一拍的反馈时刻"判失联；
+// 同步派发会把本拍的读当成已回包，掩盖"从空闲进入闭环未重置新鲜度基准"的真实缺陷。
+struct PendingEvent { zdt_event_t ev; uint64_t due_us; bool used; };
+static PendingEvent s_pending[8];
+static uint32_t s_events_queued = 0;
+static uint32_t s_events_delivered = 0;
+static uint32_t s_events_pending = 0;
+
+static void queue_event(const zdt_event_t *ev, uint32_t delay_us) {
+    for (int i = 0; i < 8; ++i) {
+        if (s_pending[i].used) continue;
+        s_pending[i].ev = *ev;
+        s_pending[i].due_us = host_us + delay_us;
+        s_pending[i].used = true;
+        ++s_events_queued;
+        ++s_events_pending;
+        return;
+    }
+}
+
+static void flush_pending(void) {
+    for (;;) {
+        int best = -1;
+        uint64_t best_due = ~0ULL;
+        for (int i = 0; i < 8; ++i) {
+            if (!s_pending[i].used) continue;
+            if (s_pending[i].due_us > host_us) continue;
+            if (s_pending[i].due_us < best_due) { best_due = s_pending[i].due_us; best = i; }
+        }
+        if (best < 0) return;
+        zdt_event_t ev = s_pending[best].ev;
+        s_pending[best].used = false;
+        --s_events_pending;
+        ++s_events_delivered;
+        ctrl_handle_zdt_event(&ev);
+    }
+}
+
+void fake_devices_poll(void) { flush_pending(); }
+uint32_t fake_events_queued(void) { return s_events_queued; }
+uint32_t fake_events_delivered(void) { return s_events_delivered; }
+uint32_t fake_events_pending(void) { return s_events_pending; }
 
 // 速度命令下"该不该被限位挡住"：位置已在限位上且命令还往外推。
 static bool pushing_limit(int i) {
@@ -116,6 +162,7 @@ static void integrate(int i, uint64_t now_us) {
 // ── zdt_motor 接口（只实现 arm 域实际使用的部分）───────────────────
 bool zdt_set_speed(zdt_addr_t addr, zdt_direction_t direction, uint16_t rpm,
                    uint8_t acceleration, bool sync) {
+    flush_pending();
     (void)acceleration; (void)sync;
     const int i = zdt_index(addr);
     if (i < 0) return false;
@@ -136,6 +183,7 @@ bool zdt_set_speed(zdt_addr_t addr, zdt_direction_t direction, uint16_t rpm,
 }
 
 bool zdt_stop(zdt_addr_t addr, bool sync) {
+    flush_pending();
     (void)sync;
     const int i = zdt_index(addr);
     if (i < 0) return false;
@@ -153,6 +201,7 @@ bool zdt_stop(zdt_addr_t addr, bool sync) {
 
 bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
                       uint8_t acceleration, zdt_position_mode_t mode, bool sync) {
+    flush_pending();
     (void)acceleration; (void)sync;
     const int i = zdt_index(addr);
     if (i < 0) return false;
@@ -175,23 +224,28 @@ bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
 }
 
 bool zdt_read_position(zdt_addr_t addr) {
+    flush_pending();
     const int i = zdt_index(addr);
     if (i < 0) return false;
     hook_maybe();
     integrate(i, host_us);
     FakeAxis &a = s_zdt[i];
+    ++a.read_frames;
+    a.last_read_ms = (uint32_t)(host_us / 1000u);
     if (a.silent) return true;   // 静默注入：命令入队但无应答（离线/丢帧）
     zdt_event_t ev;
     memset(&ev, 0, sizeof(ev));
+    ev.addr = addr;              // 事件地址必须带上（device_axis_of 靠它路由）
     ev.type = ZDT_EVENT_SIGNED_U32;
     ev.function = 0x36;
     ev.value.signed_u32.negative = a.pos < 0;
     ev.value.signed_u32.magnitude = (uint32_t)(a.pos < 0 ? -a.pos : a.pos);
-    emit(addr, &ev);
+    queue_event(&ev, 1000);      // 应答 1ms 后到达（CAN 往返）
     return true;
 }
 
 bool zdt_read_motor_status(zdt_addr_t addr) {
+    flush_pending();
     const int i = zdt_index(addr);
     if (i < 0) return false;
     if (s_zdt[i].silent) return true;
@@ -206,6 +260,7 @@ bool zdt_read_motor_status(zdt_addr_t addr) {
 }
 
 bool zdt_read_system_state(zdt_addr_t addr) {
+    flush_pending();
     const int i = zdt_index(addr);
     if (i < 0) return false;
     hook_maybe();
@@ -222,6 +277,7 @@ bool zdt_read_system_state(zdt_addr_t addr) {
 }
 
 bool zdt_zero_current_position(zdt_addr_t addr) {
+    flush_pending();
     const int i = zdt_index(addr);
     if (i < 0) return false;
     integrate(i, host_us);
@@ -235,6 +291,7 @@ bool zdt_zero_current_position(zdt_addr_t addr) {
 }
 
 bool zdt_read_heartbeat_timeout(zdt_addr_t addr) {
+    flush_pending();
     if (zdt_index(addr) < 0) return false;
     zdt_event_t ev;
     memset(&ev, 0, sizeof(ev));
@@ -253,6 +310,7 @@ bool zdt_set_heartbeat_timeout(zdt_addr_t addr, uint32_t timeout_ms, bool save) 
 bool zdt_clear_fault(zdt_addr_t addr) { return zdt_index(addr) >= 0; }
 
 bool zdt_send_command(zdt_addr_t addr, uint8_t function, const uint8_t *body, uint16_t body_len) {
+    flush_pending();
     (void)addr; (void)function; (void)body; (void)body_len;
     return true;
 }
@@ -564,6 +622,8 @@ bool mast_set(bool up) { (void)up; return true; }
 void fake_devices_reset(void) {
     s_log_n = 0;
     s_hook = nullptr;
+    for (int i = 0; i < 8; ++i) s_pending[i].used = false;
+    s_events_queued = s_events_delivered = s_events_pending = 0;
     for (int i = 0; i < 2; ++i) {
         s_zdt[i] = FakeAxis{};
         s_zdt[i].lo = 0;
@@ -619,6 +679,14 @@ uint32_t fake_axis_last_zero_ms(uint8_t addr) {
 uint32_t fake_axis_last_move_ms(uint8_t addr) {
     const int i = zdt_index(addr);
     return i < 0 ? 0 : s_zdt[i].last_move_ms;
+}
+uint32_t fake_axis_read_frames(uint8_t addr) {
+    const int i = zdt_index(addr);
+    return i < 0 ? 0 : s_zdt[i].read_frames;
+}
+uint32_t fake_axis_last_read_ms(uint8_t addr) {
+    const int i = zdt_index(addr);
+    return i < 0 ? 0 : s_zdt[i].last_read_ms;
 }
 int32_t fake_axis_last_pos_pulses(uint8_t addr) {
     const int i = zdt_index(addr);

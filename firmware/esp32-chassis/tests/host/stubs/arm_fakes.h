@@ -25,6 +25,9 @@ extern "C" {
 
 // 复位全部假器件（不动虚拟时钟；测试自己 host_reset_clock）。
 void fake_devices_reset(void);
+// 派发已到期的异步事件（模拟 CAN RX 任务在控制拍之间运行）。
+// 主机回归在每次 host_on_tick 开头调它；假器件的其它 API 入口也会先派发到期事件。
+void fake_devices_poll(void);
 
 // 编码器计数（= 0x36 回读值；校准零点由 zdt_zero_current_position 置 0）。
 int32_t fake_axis_counts(uint8_t addr);
@@ -50,6 +53,15 @@ uint32_t fake_axis_pos_cmd_frames(uint8_t addr);
 void fake_axis_set_limits(uint8_t addr, int32_t lo_counts, int32_t hi_counts);
 // 模拟该地址不应答（离线/丢帧注入）。
 void fake_axis_set_silent(uint8_t addr, bool silent);
+// 0x36 回读命令计数与最后一次命令时刻。用于构造"反馈龄超过失联阈值"的确定性时序：
+// 真实 CAN 的应答是异步到达的（本假层按命令后 1ms 派发），闭环首拍看到的是**上一拍**
+// 的反馈时刻——这正是"从空闲进入闭环未重置新鲜度基准"会假报失联的原因。
+uint32_t fake_axis_read_frames(uint8_t addr);
+uint32_t fake_axis_last_read_ms(uint8_t addr);
+// 异步事件统计（诊断"回包到底有没有派发出去"）：入队/派发/积压。
+uint32_t fake_events_queued(void);
+uint32_t fake_events_delivered(void);
+uint32_t fake_events_pending(void);
 // 模拟电机状态位（0x08 堵转 / 0x80 过流）：下一次 0x37（读状态）回该值。
 void fake_axis_set_motor_status_flags(uint8_t addr, uint8_t flags);
 
