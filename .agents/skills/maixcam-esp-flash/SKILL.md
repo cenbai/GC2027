@@ -1,6 +1,6 @@
 ---
 name: maixcam-esp-flash
-description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧录 PlatformIO 固件。用户提到“通过 MaixCAM 烧录 ESP”、“MaixCAM 给 ESP 下载”、“ESP 连在 MaixCAM USB 上”、“/dev/ttyACM0 烧录”、“远程刷 ESP32”或需要检查该下载链路时使用。默认使用 MaixCAM SSH 和远端 esptool；烧录是对硬件状态的外部更改，未获明确授权时只检查、不烧录。
+description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧录 PlatformIO 固件。用户提到“通过 MaixCAM 烧录 ESP”、“MaixCAM 给 ESP 下载”、“ESP 连在 MaixCAM USB 上”、“/dev/ttyACM0 烧录”、“远程刷 ESP32”或需要检查该下载链路时使用。默认使用 MaixCAM SSH 和远端 esptool；目标 MaixCAM 默认自动解析（角色 mDNS 发现 → 设备名，IP 漂了不用改）；烧录是对硬件状态的外部更改，未获明确授权时只检查、不烧录。
 ---
 
 # MaixCAM → ESP32-S3 USB 烧录
@@ -28,7 +28,7 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 
 | 项目 | 值 |
 |---|---|
-| MaixCAM SSH | `root@192.168.43.8`（历史出现过 .28/.29），密码 `root` |
+| MaixCAM SSH | `root@maixcam-714d.local`（设备名，IP 随 DHCP 漂；当前 IP 用 `discover` 查），密码 `root` |
 | 桥 HTTP | `http://<MaixCAM>:8080`（`/esp/*` 接口，见桥 README） |
 | ESP USB 端口 | `/dev/ttyACM0` |
 | 芯片 | ESP32-S3 |
@@ -37,9 +37,14 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 | 项目固件 | `firmware/esp32-chassis` |
 | 构建产物 | `firmware/esp32-chassis/.pio/build/esp32-s3-devkitc-1/firmware.bin` |
 
-> ⚠️ MaixCAM 的 IP 会随热点/网络环境变化（历史出现过 .29 与 .28）。连不上时先 `ping` 确认当前 IP，用 `--host <ip>` 或环境变量 `MAIXCAM_HOST=<ip>` 覆盖，不要改脚本默认值。
+> ⚠️ 底盘相机的 IP 会随热点/网络环境变化，**不要写死**。脚本默认按顺序解析目标：`--host` > `MAIXCAM_HOST` > mDNS 自动发现（`maixcam-ssh` 技能 `discover --role chassis`）> 设备名 `maixcam-714d.local`。
+> 烧录/桥都在底盘相机上，所以默认找 chassis；连不上时先跑发现确认它在不在线：
+>
+> ```bash
+> python ../maixcam-ssh/scripts/maixcam_ssh.py discover --check
+> ```
 
-使用本项目的 `maixcam-ssh` skill 连接 MaixCAM。若该 skill 未加载，可通过 Paramiko 使用上表 SSH 参数执行命令。
+使用本项目的 `maixcam-ssh` skill 连接 MaixCAM（同一套设备发现与地址解析）。若该 skill 未加载，可通过 Paramiko 使用上表 SSH 参数执行命令。
 
 ## 授权边界
 
@@ -70,7 +75,7 @@ description: 通过 MaixCAM Pro 的 USB Host 为 ESP32-S3 编译、上传和烧�
 ### 只检查链路（不上传、不烧录）
 
 ```bash
-python "./scripts/maixcam_esp_flash.py" --host <MaixCAM> check
+python "./scripts/maixcam_esp_flash.py" check      # --host 可省略，默认自动解析底盘相机
 ```
 
 脚本会确认桥 HTTP（`/esp/state`）、串口 open/maintenance 状态与 ESP 连接。这是用户只要求检查链路时使用的命令。
@@ -92,7 +97,7 @@ python "./scripts/maixcam_esp_flash.py" log --duration 8
 在项目根目录执行：
 
 ```bash
-python "./scripts/maixcam_esp_flash.py" --host <MaixCAM> flash \
+python "./scripts/maixcam_esp_flash.py" flash \
   --project "E:/Project/GC2027/firmware/esp32-chassis"
 ```
 
@@ -102,10 +107,13 @@ python "./scripts/maixcam_esp_flash.py" --host <MaixCAM> flash \
 常用可选参数：
 
 ```text
+--host <设备名|IP>          覆盖目标 MaixCAM（默认自动解析，一般不用给）
 --no-build                  使用已有 firmware.bin，不重新构建
 --firmware <文件>           指定现成的 firmware.bin
 --environment <名称>        指定 PlatformIO 环境
+--via bridge|ssh            烧录通路（默认 bridge 走桥；ssh = 备用链路，要求串口空闲）
 --port /dev/ttyACM0         指定 MaixCAM 上的 USB 串口节点
+--http-port 8080            桥 HTTP 端口
 --baud 460800               指定 esptool 烧录波特率
 --address 0x10000           指定写入地址
 ```

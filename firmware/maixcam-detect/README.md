@@ -50,10 +50,12 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 python deploy.py --full --keep   # 全量推送 + 启动 + 保持运行
 python deploy.py --run           # 推送 + 启动 + 前台实时日志
 python deploy.py --stop          # 停止 + 清 auto_start + 回桌面
-python deploy.py --host 192.168.43.xx
+python deploy.py --host <IP>
 ```
 
-设备 IP 默认 `192.168.43.5`。app 装在 `/maixapp/apps/ring-detect/`，
+目标设备默认按角色 mDNS 自动发现（`maixcam-ssh` 技能的 `discover --role arm`），
+失败则退到设备名 `maixcam-a248.local`；`--host` / `MAIXCAM_IP` 可覆盖。
+app 装在 `/maixapp/apps/ring-detect/`，
 经 `/maixapp/auto_start.txt` 注册，日志在 `/maixapp/tmp/last_run.log`。
 
 ## 实测（LicheeRv Nano / SG2002, MaixPy 4.12.5, 320×320）

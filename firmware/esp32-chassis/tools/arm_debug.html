@@ -3,8 +3,9 @@
   机械臂调试台（GC2027 智能搬运 · 机械臂/操纵子系统快速调试 UI）
 
   用法：本地浏览器直接打开本文件即可（file:// 可用，已实测）：
-      arm_debug.html?host=192.168.100.104:8080
-  不带 ?host= 时默认 192.168.100.104:8080，并在 localStorage 记住上次填的地址。
+      arm_debug.html?host=maixcam-714d.local:8080
+  不带 ?host= 时默认 maixcam-714d.local:8080（设备名走 mDNS，桥的 IP 变了也不用改），
+  并在 localStorage 记住上次填的地址。
   页面只调用底盘 MaixCAM 桥（app/httpd.py）的既有 HTTP 接口，不直接碰串口/CAN；
   桥再转成 0xAA 帧下发 ESP32。接口一览见页面右下「接口对照与安全须知」。
 
@@ -115,7 +116,7 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
   <div class="brand">机械臂调试台<span class="sub">GC2027 · 底盘桥 /arm_* 接口 · 单文件无依赖</span></div>
   <div class="row">
     <label for="host">桥地址</label>
-    <input type="text" id="host" placeholder="192.168.100.104:8080" title="底盘 MaixCAM 桥的 IP:端口，可用 URL 加 ?host=IP:8080 覆盖">
+    <input type="text" id="host" placeholder="maixcam-714d.local:8080" title="底盘 MaixCAM 桥的地址:端口（设备名或 IP 均可），可用 URL 加 ?host=地址:8080 覆盖">
     <button id="btnConnect" class="primary">连接</button>
   </div>
   <div class="pills">
@@ -504,7 +505,7 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
    · 不臆造接口数据：/status 没给的字段就显示 "—"。
    ════════════════════════════════════════════════════════════ */
 
-var DEFAULT_HOST = "192.168.100.104:8080";
+var DEFAULT_HOST = "maixcam-714d.local:8080";
 var API = "http://" + DEFAULT_HOST;
 var connected = false;
 var posCache = { 0: null, 1: null };

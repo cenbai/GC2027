@@ -281,8 +281,11 @@ def build_animation(rec, outdir=None, fps=4):
 
 
 # ─────────────────────────── 实时 ───────────────────────────
-BRIDGE = os.environ.get("BRIDGE_HOST", "192.168.100.104:8080")
-CAM = ("192.168.100.105", "root", "root")
+# 设备名（系统 mDNS 解析）优先：IP 随 DHCP 漂，名字不变
+BRIDGE = os.environ.get("BRIDGE_HOST",
+                        os.environ.get("MAIXCAM_CHASSIS_HOST", "maixcam-714d")
+                        + ".local:8080")
+CAM = (os.environ.get("MAIXCAM_ARM_HOST", "maixcam-a248") + ".local", "root", "root")
 LIVE_STREAM = "/maixapp/tmp/vision_stream.jsonl"
 LIVE_FLAG = "/maixapp/tmp/vision_stream.on"
 
@@ -306,8 +309,10 @@ class _Live:
 
 
 def _get(path, timeout=5):
+    """直连桥（不走系统代理：FQ 代理只对纯 IP 放行，对 .local 会转给代理得到 502）。"""
     import urllib.request
-    return json.load(urllib.request.urlopen("http://" + BRIDGE + path, timeout=timeout))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return json.load(opener.open("http://" + BRIDGE + path, timeout=timeout))
 
 
 def cmd_live(out_png, max_seconds=0.0, gif=True, window=False):

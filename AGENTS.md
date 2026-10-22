@@ -14,7 +14,7 @@
 | `firmware/maixcam-streaming/` | MaixCAM 图传 app |
 | `firmware/桌面圆环检测/` | PC 桌面圆环检测工具（Windows 一键脚本） |
 | `docs/` | 现行案设计文档（中文）。**底盘架构与编码规范唯一来源：[docs/底盘固件架构与编码规范.md](docs/底盘固件架构与编码规范.md)**；`docs/new/` = 规划案/历史提案 |
-| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn` 且地址硬编码（待迁移） |
+| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn`；桥地址均默认按设备名解析 |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`、`maixcam-esp-flash`、`zdt-motor`、`can-nalyst-ii` |
 | `temp/` | 临时脚本/截图（git 忽略，勿入库） |
 
@@ -30,38 +30,42 @@
 # 主机回归（无硬件；g++ 编真实底盘源码 + Arduino/FreeRTOS 桩）
 (cd firmware/esp32-chassis && python tests/host/run.py)
 
-# 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）
-python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 check
-python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 flash --project firmware/esp32-chassis
+# MaixCAM 发现（IP 常变，脚本默认自动发现；要人工查看时用这条）
+python .agents/skills/maixcam-ssh/scripts/maixcam_ssh.py discover --check   # 设备名 / 当前 IP / 角色
 
-# 部署 / 调试（MaixCAM 在线）
-(cd firmware/maixcam-chassis && python deploy.py --host 192.168.100.104)         # 部署并启动 app
-(cd firmware/maixcam-chassis && python deploy.py --host 192.168.100.104 --shot)  # 拉屏幕截图
-curl --noproxy '*' http://192.168.100.104:8080/status   # 位置/航向/标定唯一可信来源
+# 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）
+python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py check
+python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py flash --project firmware/esp32-chassis
+
+# 部署 / 调试（MaixCAM 在线；默认按角色 mDNS 解析底盘相机，不用给 --host）
+(cd firmware/maixcam-chassis && python deploy.py)         # 部署并启动 app
+(cd firmware/maixcam-chassis && python deploy.py --shot)  # 拉屏幕截图
+curl --noproxy '*' http://maixcam-714d.local:8080/status   # 位置/航向/标定唯一可信来源（必须 --noproxy，见下）
 
 # 标定序列（入口带航向重置；zone=1|2，steps 为 turn/move）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/run -H 'Content-Type: application/json' \
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/run -H 'Content-Type: application/json' \
   -d '{"zone":1,"steps":[{"turn":90},{"move":[2250,450]}]}'
 
 # 站点精定位闭环（0x16；结果看 GET /status.station_align）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/align_station -d '{"op":0}'
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/align_station -d '{"op":0}'
 
 # 链式取放的环→槽映射（1..3 的排列；默认占位 1/2/3）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/chain_map -H 'Content-Type: application/json' \
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/chain_map -H 'Content-Type: application/json' \
   -d '{"ring_for_slot":[1,2,3]}'
 
 # 复位/搬车后重播种（带航向；例：启停区1、车头朝西 180°）
 curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
-  -d '{"x":2250,"y":150,"heading_deg":180}' http://192.168.100.104:8080/calibrate
+  -d '{"x":2250,"y":150,"heading_deg":180}' http://maixcam-714d.local:8080/calibrate
 ```
 
 - 移动/转向试验统一走 `POST /run {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列。
 - 构建/回归通过 ≠ 物理验收；实机动作（移动/转向/标定/烧录/重启）需明确授权。
-- MaixCAM 设备：SSH `root/root`，地址随热点漂移。`deploy.py` 与 [script/square_lap.py](script/square_lap.py) 用 `--host`/`MAIXCAM_IP`；`script/rotate_*.py` 地址硬编码；SSH/烧录技能用 `MAIXCAM_HOST`。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
+- 访问设备名（`.local`）的 HTTP **必须绕开系统代理**（`curl --noproxy '*'`；Python 用 `build_opener(ProxyHandler({}))`，仓库脚本已内置）：代理的绕过规则只对纯 IP 生效，`.local` 会被转给代理得到 502。实测依据见 [docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md](docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md)。
+- MaixCAM 设备：SSH `root/root`。**别写死 IP**——设备名固定、IP 随 DHCP 漂：底盘相机 `maixcam-714d.local`、臂端相机 `maixcam-a248.local`；要当前 IP 跑 [maixcam-ssh 技能](.agents/skills/maixcam-ssh/SKILL.md) 的 `discover`（mDNS，与 MaixVision 同机制）。`deploy.py`/烧录技能/[script/](script/) 下各脚本默认自动解析目标（`--host`/`MAIXCAM_IP`/`MAIXCAM_HOST` 可覆盖）。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
 
 ## 架构红线
 
-- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`192.168.100.104`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)）；**未落地**扫码/任务码识别与按任务码推进的完整任务状态机。**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`192.168.100.105`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
+- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`maixcam-714d.local`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)）；**未落地**扫码/任务码识别与按任务码推进的完整任务状态机。**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`maixcam-a248.local`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
 - **ESP32-S3 = 唯一运动执行者，执行模型 = 「命令任务 + 独立控制拍 + 同步刷新」**（[规范](docs/底盘固件架构与编码规范.md) §四）：`loop()` 是命令任务——一次一条、串行执行阻塞动作（MOVE_TO/TURN_TO/STATION_ALIGN/整条腿 PATH_LEG 等），串行本身就是互斥，**不设命令互斥锁/执行域互锁/状态机**；2ms 控制任务（航向 PID + 麦轮逆解）与 10ms 四轮帧刷新任务独立于命令任务，阻塞动作期间照常运行；**航向环只在动作驱动期间出力**（动作设置点置位、`Chassis_Stop` 清除，空闲四轮零速不跑 PID——等价参考队把 PID 写在动作 while 内，不是时间窗门限）。`0x02 STOP` 由 USB RX 任务置中断标志（≤2ms 停下阻塞动作），命令任务再停轮/停臂/冻结序列。**禁止**再引入：底盘运动总锁、未标定拒绝、执行域互锁、单槽命令队列、到位稳定窗/复核、停滞/进度/配额判据、心跳/停止重发/空闲自愈/看门狗、边界保护。
 - **地图唯一维护者 = ESP32 [src/chassis/Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)**：坐标系基准、车体系位移→场地系积分、标定重播种、`/status` 位姿。**位姿只用于规划输入与上报，不进入底盘控制环**（动作按"方向+距离+航向"执行）；相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→底盘位移的换算与闭环全部在 ESP32（A3）。
 - **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 [src/link/arm_link.*](firmware/esp32-chassis/src/link/arm_link.h)，消息层在 [src/link/arm_cam.*](firmware/esp32-chassis/src/link/arm_cam.h)）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。

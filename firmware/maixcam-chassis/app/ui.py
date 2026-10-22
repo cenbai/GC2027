@@ -32,7 +32,8 @@ def _lan_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            s.connect(("192.168.43.1", 80))
+            # 只选路不发包，目标地址不参与实际通信；用文档保留地址避免暗示真实网段
+            s.connect(("203.0.113.1", 80))
             return s.getsockname()[0]
         finally:
             s.close()

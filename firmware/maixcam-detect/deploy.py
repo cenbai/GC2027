@@ -18,12 +18,17 @@ fork 前释放 camera/display 资源，使 app 获得完整权限。
   python deploy.py --full --run              # 全量推送 + 启动
   python deploy.py app/params.py             # 推送指定文件
   python deploy.py --keep                    # 推送 + 启动 + 保持运行
-  python deploy.py --host 192.168.43.5       # 指定目标 IP（默认）
+  python deploy.py --host 192.168.100.103    # 指定目标 IP（一般不用给，默认自动发现）
   python deploy.py --stop                    # 停止 app + 清除 auto_start
   python deploy.py --stop --run              # 停止 -> 推送 -> 启动
+
+目标 IP 不写死，解析顺序：--host > 环境变量 MAIXCAM_IP >
+mDNS 自动发现臂端相机（maixcam-ssh 技能 discover --role arm，与 MaixVision 同机制）>
+设备名 maixcam-a248.local（系统 mDNS）> 历史候选地址。
 """
 import os
 import socket
+import subprocess
 import sys
 import time
 
@@ -31,7 +36,15 @@ import paramiko
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
-HOST = '192.168.43.5'           # 臂端 MaixCAM（环检测板）
+# 设备名（avahi 主机名，出厂 maixcam-xxxx，设备上固定；IP 会随 DHCP 漂）
+ARM_NAME = os.environ.get('MAIXCAM_ARM_HOST', 'maixcam-a248')
+# 历史地址兜底（mDNS 全不可用时的最后退路）
+HOST_CANDIDATES = (ARM_NAME + '.local', '10.42.0.1',
+                   '192.168.43.5', '192.168.43.35')
+# 发现逻辑在技能脚本里（与 MaixVision 同机制，纯标准库）：maixcam-ssh 的 discover 子命令
+DISCOVER = os.path.join(ROOT, '..', '..', '.agents', 'skills', 'maixcam-ssh',
+                        'scripts', 'maixcam_ssh.py')
+HOST = ARM_NAME + '.local'      # 臂端 MaixCAM（环检测板）；main() 里再按需解析成 IP
 USER = 'root'
 PWD = 'root'
 APP_ID = 'ring-detect'
@@ -139,6 +152,53 @@ def push_files(sftp, files):
         remote = '/'.join([REMOTE.rstrip('/'), rel.replace('\\', '/')])
         sftp.put(local, remote)
         print('  [推] %s (%d B)' % (rel, os.path.getsize(local)))
+
+
+def mdns_discover(role):
+    """调 maixcam-ssh 技能的 discover 子命令，拿角色对应的当前 IP（纯标准库 mDNS）。
+
+    与 MaixVision 的发现机制相同（_ssh._tcp.local PTR + A）。拿不到返回 None。
+    """
+    path = os.path.abspath(DISCOVER)
+    if not os.path.isfile(path):
+        return None
+    try:
+        out = subprocess.run([sys.executable, path, 'discover', '--role', role,
+                              '--wait', '3'],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    ip = (out.stdout or '').strip().splitlines()[-1] if out.stdout.strip() else ''
+    if out.returncode == 0 and ip:
+        print('[发现] mDNS 命中 %s 相机 %s' % (role, ip))
+        return ip
+    return None
+
+
+def resolve_host(explicit=None):
+    """--host > MAIXCAM_IP > mDNS 自动发现 > 设备名/候选地址探测（SSH 22 端口）。"""
+    if explicit:
+        return explicit
+    env = os.environ.get('MAIXCAM_IP')
+    if env:
+        return env
+    found = mdns_discover('arm')
+    if found:
+        return found
+    for host in HOST_CANDIDATES:
+        s = socket.socket()
+        s.settimeout(1.0)
+        try:
+            s.connect((host, 22))
+            print('[探测] 命中 %s' % host)
+            return host
+        except Exception:
+            continue
+        finally:
+            s.close()
+    print('错误：mDNS 没发现、候选地址也连不上（%s）；用 --host 指定或设 MAIXCAM_IP'
+          % ', '.join(HOST_CANDIDATES))
+    sys.exit(1)
 
 
 def connect():
@@ -292,6 +352,8 @@ def main():
     if unknown:
         print('错误：未知参数 ' + ', '.join(unknown))
         sys.exit(2)
+
+    HOST = resolve_host(HOST if '--host' in sys.argv else None)
 
     stop_only = do_stop and not (do_run or do_full or do_keep or args)
     push_list = None

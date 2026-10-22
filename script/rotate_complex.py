@@ -2,22 +2,31 @@
 """复杂转向测试：顺时针 2 圈 + 逆时针 2 圈 + 顺时针 1 圈。
 共 20×90° = 1800° 轮转总角，净转 +360° → 最终朝向 = 起始朝向。
 判据：实机量车头物理朝向与起始一致（odom 自洽不作数）。
-用法：python temp/rotate_complex.py
-依赖：桥 http://192.168.43.28:8080（已标定）
+用法：python script/rotate_complex.py
+依赖：底盘调试桥（已标定），地址默认走设备名，IP 变了也不用改
+
+桥地址解析：环境变量 MAIXCAM_IP > 环境变量 MAIXCAM_CHASSIS_HOST 指定的设备名
+（默认 maixcam-714d.local）。要查当前 IP：
+  python .agents/skills/maixcam-ssh/scripts/maixcam_ssh.py discover --role chassis
 """
 import json
+import os
 import sys
 import time
 import urllib.request
 
-API = "http://192.168.43.28:8080"
+API = "http://%s:8080" % os.environ.get(
+    "MAIXCAM_IP",
+    os.environ.get("MAIXCAM_CHASSIS_HOST", "maixcam-714d") + ".local")
+# 直连 opener：系统代理只对纯 IP 放行，对 .local 会转给代理得到 502
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 CW = [90, 180, 270, 0]     # +90°×4：顺时针一圈（航向递增=物理顺时针，已实测）
 CCW = [270, 180, 90, 0]    # -90°×4：逆时针一圈
 
 
 def get_status():
-    r = urllib.request.urlopen(API + "/status", timeout=8)
+    r = _OPENER.open(API + "/status", timeout=8)
     return json.loads(r.read().decode("utf-8", "replace"))
 
 
@@ -27,7 +36,7 @@ def post(path, d):
         data=json.dumps(d).encode(),
         headers={"Content-Type": "application/json"},
     )
-    return json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8", "replace"))
+    return json.loads(_OPENER.open(req, timeout=8).read().decode("utf-8", "replace"))
 
 
 def norm180(a):
