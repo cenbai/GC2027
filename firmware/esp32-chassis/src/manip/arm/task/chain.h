@@ -1,22 +1,17 @@
 #ifndef MANIP_ARM_TASK_CHAIN_H
 #define MANIP_ARM_TASK_CHAIN_H
 
-// ── chain：三环链式取放（定位一环 → 取料 → 放料 → 下一环）─────────────
-// 与 task 的静态步表（PICK_TURNTABLE / PICK_ONBOARD）分开：
-//   链式流程每一环的目标位姿都是**运行时**从视觉定位拿到的，环与物料槽的
-//   对应关系也是运行时下发的（命题：物料按任务码颜色/顺序摆放、转盘停位随机），
-//   静态步表表达不了，且上一版把它硬塞进步表下标里，越界写坏了步表导致卡死。
+// ── chain：三环链式取放（定位一环 → 取料 → 放料 → 下一环）────────────────
+// 职责：按定位顺序（环3→环2→环1）逐环取放；每环步表在定位交付后按该环位姿与
+//       环→槽映射运行时构建，步序固定、按序下发。
+// 单位：步表只用 mm / 度 / ms（config/manip.h 的计数宏在展开步表时换算一次）。
+// 依赖：ctrl（唯一运动入口）、getring（逐环交付的已验证位姿）、effector（夹爪/物料盘）、
+//       task（逐槽取料参数唯一来源）。
+// 禁止：碰像素或几何换算（定位全归 getring）；做安全判定（安全在 ctrl/device 边界）；
+//       直接调 device / 舵机 / CAN。
 //
-// 分工（红线）：
-//   · 定位（扫描/扫弧/预测/对中）全部由 getring 负责，本模块**不碰像素也不碰几何**，
-//     只消费 getring 交付的可执行位姿（arm_ring_pose_result_t）；
-//   · 运动只经 ctrl（mm/度）；夹爪/物料盘只经 effector；
-//   · 本模块只做"动作编排 + 每步到位核对 + 失败如实上报"，不做安全判定。
-//
-// 轨迹连续性（提速的主要来源）：
-//   每环只在 物料盘取料位 ↔ 该环放料位 之间往返，**不回 HOME、不回扫描入口**；
-//   下一环的搜索由 getring 从当前臂位姿按几何预测继续（扫弧/预测），
-//   省掉"回 135° 再摆回"的往返。
+// 轨迹连续：每环只在"物料盘取料位 ↔ 该环放料位"之间往返，放料结束停在该环精确位姿
+// （环深度/半径/角）；下一环搜索从当前位姿继续（扫弧/预测），不回 HOME、不回扫描入口。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,40 +20,24 @@
 extern "C" {
 #endif
 
-// 启动链式取放（param 忽略）。false = 正忙 / 未校准 / 轴故障 / 定位流程未就绪。
+// 启动链式取放（param 忽略）。false = 正忙 / 未校准 / 轴离线 / 定位流程未清干净。
 bool chain_start(void);
-
-// 主循环周期推进（由 arm_task_tick 调用，非阻塞）。
+// 推进一拍（由 task_tick 调用；内部状态机只作逐环取放的迭代节拍，非对外接口）。
 void chain_tick(void);
-
-// 是否在跑（供 arm_is_busy / exec 互锁使用）。
+// 是否在跑（供 arm_is_busy 汇总）。
 bool chain_busy(void);
-
-// 0x02 STOP：冻结（不再推进、不回报，与 task 的冻结语义一致）。
+// 0x02 STOP：冻结（不再推进、不上报，与 task 的冻结语义一致）。
 void chain_freeze(void);
 
-// 运行时环→槽映射（map[i] = 环 i+1 使用的物料槽，必须 1..3 的排列）。
-// 默认 1→1 / 2→2 / 3→3（占位）。下发入口 0x3A CHAIN_MAP / 桥 POST /chain_map。
+// 运行时环→槽映射：map[i] = 环 i+1 使用的物料槽，必须是 1..3 的排列。
+// 默认值在 config/manip.h（ARM_CHAIN_SLOT_OF_RING*）；下发入口 0x3A CHAIN_MAP。
+// false = 映射非法（重复/越界），不改变现有值。
 bool chain_set_map(const uint8_t map[3]);
 bool chain_get_map(uint8_t out[3]);
 
-// 最近一轮的进度（诊断/上报用）：已完成的环数、当前环号、结果码。
-typedef struct {
-    uint8_t  state;          // 0=空闲 1=运行 2=完成 3=失败（被冻结时仍为 3，但不上报）
-    uint8_t  round;          // 已完成（取放到位）的环数 0..3
-    uint8_t  ring_no;        // 当前处理的环号（0=未开始）
-    uint8_t  reason;         // 0=OK，其余见 arm_task_result_t
-    uint32_t elapsed_ms;     // 只作统计，不作失败判据
-} chain_status_t;
-void chain_get_status(chain_status_t *out);
-
-// 取走"刚刚结束"的结果（只为 0x29 上报用）：返回 true 表示本次调用消费掉一次
-// 完成/失败事件，*result 为 arm_task_result_t 码。被 0x02 STOP 冻结时**不**交付
-// （与 task 的冻结语义一致：冻结不发结果）。
+// 取走本轮结果（供 0x29 上报）：true = 本次消费掉一次完成/失败事件，*result 为
+// task_result_t 码；被 0x02 STOP 冻结的不交付（冻结不上报）。
 bool chain_take_result(uint8_t *result);
-
-// 是否被 STOP 冻结（冻结的任务不再回报结果）。
-bool chain_frozen(void);
 
 #ifdef __cplusplus
 }

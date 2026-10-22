@@ -1,32 +1,26 @@
-// ── effector 实现：末端与车载物料盘的任务动作入口 ────────────────────
-// 语义与归属理由见 effector.h。本层只做参数合法性 + 语义命名，
-// 器件安全（校准/维护态/离线/故障）由 device 层在真正下发前强制。
-//
-// 夹爪角度语义（量程 180°，见 config/manip.h 与设备层同源注释）：
-//   张开 = SERVO_GRIPPER_OPEN_DEG(90°，安全位，退出相机视野)、
-//   闭合 = SERVO_GRIPPER_CLOSE_DEG(10°，仅夹取时闭合)。
-//   ⚠ 软件角度不等于夹持力：齿轮相位/松紧改变后必须重新逐档试夹。
-//   上电必须去张开侧；去闭合会持续堵转。
+// ── effector：夹爪与车载物料盘的任务动作 ────────────────────────────────
+// 职责：把"夹爪开合 / 物料盘选槽"包成语义入口，并判参数合法性。
+// 单位：角度一律度（_deg）；槽号无量纲（1..ARM_TRAY_SLOT_COUNT）。
+// 依赖：只经 ctrl 的对外面访问机构（ctrl.h）；不 include device.h，不碰 counts/脉宽。
+// 禁止：重复器件安全判定（校准/维护态/离线由 ctrl→device 在下发前强制）；
+//       把夹爪/物料盘当成轴位姿（那不是 ctrl 的位姿权能）。
 
 #include "manip/arm/task/effector.h"
 
 #include "chassis_config.h"
-// ⚠ 依赖边界：本模块只经 ctrl 的对外面访问机构（ctrl.h），不得直接 include
-//    device.h —— 器件层是 ctrl 的私有下游，跨层直连会把树状依赖变成网（历史问题）。
+// 依赖边界：只经 ctrl 的对外面（ctrl.h）访问机构；不得 include device.h——
+// 器件层是 ctrl 的私有下游，跨层直连会把树状依赖变成网。
 #include "manip/arm/ctrl/ctrl.h"
 
-bool effector_gripper_open(void)  { return ctrl_gripper_open(); }
-bool effector_gripper_close(void) { return ctrl_gripper_close(); }
-
-bool effector_gripper_set_deg(float deg) {
-    // 角度合法性在这里判（任务参数问题），器件边界（校准/维护态/离线）在 ctrl → device 判。
-    if (!(deg >= GRIPPER_MIN_DEG && deg <= GRIPPER_MAX_DEG)) return false;
-    return ctrl_gripper_set_deg(deg);
+bool effector_gripper_set_deg(float angle_deg) {
+    // 角度合法性是任务参数问题，在这里判；器件边界（校准/维护态/离线）在 ctrl→device 判。
+    if (!(angle_deg >= GRIPPER_MIN_DEG && angle_deg <= GRIPPER_MAX_DEG)) return false;
+    return ctrl_gripper_set_deg(angle_deg);
 }
 
 bool effector_tray_select(uint8_t slot) {
     if (slot < 1 || slot > ARM_TRAY_SLOT_COUNT) return false;
     return ctrl_tray_select(slot);
 }
-bool effector_tray_set_deg(float deg) { return ctrl_tray_set_deg(deg); }
+bool effector_tray_set_deg(float angle_deg) { return ctrl_tray_set_deg(angle_deg); }
 float effector_tray_slot_deg(uint8_t slot) { return ctrl_tray_slot_deg(slot); }

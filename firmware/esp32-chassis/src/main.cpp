@@ -360,6 +360,7 @@ static void on_usb_frame(const uint8_t *payload, uint8_t len) {
     if (len >= 2 && payload[0] == 0xFE) {
         if (payload[1] == 0x02 && len == 2) {
             Chassis_RequestStop();      // 0x02 STOP：≤2ms 内打断正在执行的阻塞动作
+            arm_request_stop();         // 臂侧阻塞动作同时效退出（臂等待循环每拍查）
         } else if (payload[1] == 0x16 && len == 3 && payload[2] == 2) {
             Chassis_RequestStop();      // 0x16 op=2：中止精定位
         }
@@ -476,8 +477,8 @@ void loop() {
         return;
     }
 
-    // 空闲周期项：只有臂需要"命令任务单线程"语义（命令与 arm_tick 必须串行）；
-    // 雷达/臂端相机链路已拆到独立任务（阻塞动作期间照常跑）。
-    arm_tick();          // 臂：器件反馈 + 控制闭环 + 定位/取放序列
+    // 空闲周期项只剩"上电启动动作"（一次性自动校准）。臂的控制拍在 ctrl 的独立
+    // 任务里跑，臂的定位/取放编排在命令任务的阻塞动作里推进——loop 不再有周期控制。
+    arm_boot_service();
     delay(1);
 }
