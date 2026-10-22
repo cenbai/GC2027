@@ -47,8 +47,10 @@ class RingDigitDetector:
     """YOLO 两级检测器。构造阶段不碰硬件/模型，load() 才初始化（Framework 约定）。"""
 
     def __init__(self, dual_buff=False, conf_th=0.25, iou_th=0.45,
-                 assoc_frac=1.3):
+                 assoc_frac=1.3, classify_no=True):
         self.dual_buff = bool(dual_buff)
+        # 是否读环号（第二级分类器）。闭环不用环号，关掉省 ~4ms/裁剪。
+        self.classify_no = bool(classify_no)
         self.conf_th = float(conf_th)
         self.iou_th = float(iou_th)
         # 数字框落在环框内则直接配对；落在框外时按环心距离兜底，
@@ -148,18 +150,22 @@ class RingDigitDetector:
                 rings.append({"box": box, "score": float(o.score)})
             elif name == BALL:
                 balls.append({"box": box, "score": float(o.score)})
-        # 先读所有数字，再配对（配对只需一次遍历）
-        for num in nums:
-            x, y, w, h = num["box"]
-            x1, y1 = max(0, x), max(0, y)
-            w = min(img.width() - x1, w)
-            h = min(img.height() - y1, h)
-            if w > 4 and h > 4:
-                num["digit"], num["digit_score"] = self._read_digit(
-                    img.crop(x1, y1, w, h))
-            else:
-                num["digit"], num["digit_score"] = None, 0.0
-        self._associate(rings, nums)
+        # 先读所有数字，再配对（配对只需一次遍历）。
+        # classify_no=False 时整段跳过：第二级分类约 4ms/裁剪，是本循环帧率的主要杀手
+        # （实测关掉后 30fps→42.6fps）。此时 ring_no 保持 None —— 闭环只用框心/框宽/
+        # score/flags 做换算，ESP32 拿不到环号时按定位顺序兜底。
+        if self.classify_no:
+            for num in nums:
+                x, y, w, h = num["box"]
+                x1, y1 = max(0, x), max(0, y)
+                w = min(img.width() - x1, w)
+                h = min(img.height() - y1, h)
+                if w > 4 and h > 4:
+                    num["digit"], num["digit_score"] = self._read_digit(
+                        img.crop(x1, y1, w, h))
+                else:
+                    num["digit"], num["digit_score"] = None, 0.0
+            self._associate(rings, nums)
         out = [(r["box"][0], r["box"][1], r["box"][2], min(r["box"][3], r["box"][2]),
                 r["score"], r.get("ring_no")) for r in rings]
         # ⚠ 环框 h = min(h, w)：圆环外接框几何上 h<=w（直径=宽），而模型对下边界的

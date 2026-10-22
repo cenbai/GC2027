@@ -61,7 +61,8 @@ class DetectOnly(Component):
             dual_buff=params.DET_DUAL_BUFF,
             conf_th=params.DET_CONF_TH,
             iou_th=params.DET_IOU_TH,
-            assoc_frac=params.DET_ASSOC_FRAC)
+            assoc_frac=params.DET_ASSOC_FRAC,
+            classify_no=params.DET_CLASSIFY_RING_NO)
         self._detector_ready = False
         self._next_model_retry = 0.0
         self._next_link_retry = 0.0

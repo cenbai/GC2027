@@ -428,7 +428,8 @@ static void finish_ok(void) {
 static uint8_t resolve_ring_no(const arm_ring_pose_result_t *res) {
     const uint8_t by_order[3] = {3, 2, 1};
     const uint8_t rn = by_order[s_round < 3 ? s_round : 2];
-    if (res->ring_no != rn) {
+    // ring_no==0 = 相机端未做环号分类（无第二级分类的配置），不是误读，不刷警告。
+    if (res->ring_no != 0 && res->ring_no != rn) {
         LOG.printf("[C!] 视觉环号=%u 与定位顺序环%u 不一致（按顺序执行；"
                    "若反复出现需核对视野/环号识别）\n",
                    (unsigned)res->ring_no, (unsigned)rn);
