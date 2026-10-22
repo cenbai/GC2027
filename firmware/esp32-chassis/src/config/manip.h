@@ -1093,6 +1093,17 @@
 #ifndef ARM_RING2_EXPECT_R_MM
 #define ARM_RING2_EXPECT_R_MM      186.2f
 #endif
+// 环3 与 环2 的平面半径差（mm）：三环等距排列的**场地几何量**，与伸缩零点/装配无关。
+// 由标定值反解：237.4 − 186.2 = 51.2。
+// 用途：环2 的期望半径改为"本环实测的环3 半径 − 本间距"现场推导（见 getring.cpp
+// expected_r_for()）。为什么不能只用上面那个绝对值：它把标定当时的**伸缩零点**一起
+// 写死了；2026-10-22 实机实测三环 d 整体比标定期大 19~28mm（零点漂移），
+// 绝对值就成了"永远差 20mm 的门"——正确观测被拒（环2 观测 R=161.6 对期望 186.2±22），
+// 而偏差小的隔壁环反而通过（环3 观测 R=219.4 落进 237.4±22 被当成环2 接受），
+// 三环塌缩到同一点。间距是差值，零点漂移对它无影响。
+#ifndef ARM_RING_SPACING_MM
+#define ARM_RING_SPACING_MM        51.2f
+#endif
 // 环2 扫弧：伸缩可达上限取实测缩回极限 117.27mm（收回读数）。
 #ifndef ARM_RING2_SWEEP_RETRACT_MAX_MM
 #define ARM_RING2_SWEEP_RETRACT_MAX_MM   117.27f
