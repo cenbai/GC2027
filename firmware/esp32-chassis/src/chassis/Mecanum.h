@@ -1,0 +1,25 @@
+#ifndef CHASSIS_MECANUM_H
+#define CHASSIS_MECANUM_H
+
+#include <stdbool.h>
+
+// ══ 麦轮：逆解 + 轮编码器里程计（对应参考队 CarBody/Mecanum.c）══
+// 车体系：+X=车头前、+Y=车体左；ω_ccw 逆时针为正。
+// 本模块只做运动学换算：速度命令 → 四轮目标；四轮增量 → 车体系位移。
+// 场地系位姿积分与标定在 Map 模块（本模块不知道场地坐标）。
+
+// 使能四轮 + 清里程计基准；启动 20ms 编码器轮询任务。
+bool Mecanum_Init(void);
+
+// 逆解并写四轮目标。零速 = 停车。超出轮速上限时等比限幅。
+void Mecanum_Drive(float vx_f_mm_s, float vy_l_mm_s, float omega_ccw_dps);
+void Mecanum_Stop(void);
+
+// 取车体系位移增量（mm）：四轮新编码器读数齐后累加，取走即清零。
+// 无新数据返回 false。
+bool Mecanum_TakeDelta(float *dx_f_mm, float *dy_l_mm);
+
+// 清里程计（四轮位置基准重新锁存；位姿重锚时由 Map 调用）。
+void Mecanum_ResetOdom(void);
+
+#endif // CHASSIS_MECANUM_H

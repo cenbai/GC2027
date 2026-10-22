@@ -1,81 +1,87 @@
 #include "chassis_events.h"
 
 #include <Arduino.h>
-#include "link/usb_tx.h"
+#include <math.h>
+#include <string.h>
+
 #include "esp_system.h"
 
-#include "imu.h"   // imu_get_gyro_scale
-#include "../link/link.h"
+#include "chassis/Chassis.h"   // Chassis_IsMoving
+#include "chassis/Imu.h"       // Imu_GetScale
+#include "chassis/Map.h"       // Map_Pose / Map_Calibrated
+#include "manip/mast.h"        // mast_state_known / mast_is_settling（0x05 flags bit2）
+#include "../link/link.h"      // link_tx_usb
 
-// 陀螺标度回读帧：0xAA 0x0D 0xFE 0x0B [cw_i16][ccw_i16][coarse_i16]（各 ×10000）
-// 为什么要有回读：web 改标度是写进 RAM 的，ESP32 一复位就回到编译期宏值。
-// 只信"桥里缓存的值"会踩这个坑，所以固件每次改完 + 每次 BOOT 都主动上报真值。
-void app_send_gyro_scale_report(void) {
-    float cw = 0.0f, ccw = 0.0f, coarse = 0.0f;
-    imu_get_gyro_scale(&cw, &ccw, &coarse);
-    const int16_t cw_i     = (int16_t)(cw * 10000.0f + 0.5f);
-    const int16_t ccw_i    = (int16_t)(ccw * 10000.0f + 0.5f);
-    const int16_t coarse_i = (int16_t)(coarse * 10000.0f + 0.5f);
-    uint8_t f[13] = {0xFE, 0x0B,
-                     (uint8_t)(cw_i >> 8),     (uint8_t)cw_i,
-                     (uint8_t)(ccw_i >> 8),    (uint8_t)ccw_i,
-                     (uint8_t)(coarse_i >> 8), (uint8_t)coarse_i, 0, 0, 0, 0, 0};
+// ── 大端打包辅助：15 字节定长帧的 11 字节数据段 ─────────────────────
+static void put_i32(uint8_t *p, int32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+static void put_i16(uint8_t *p, int16_t v) {
+    p[0] = (uint8_t)((uint16_t)v >> 8); p[1] = (uint8_t)v;
+}
+
+// 0x05 状态帧：位姿取 Map（场地系 mm / 0.01°），flags 见头文件。
+void app_send_status(void) {
+    float x_mm = 0.0f, y_mm = 0.0f, h_deg = 0.0f;
+    Map_Pose(&x_mm, &y_mm, &h_deg);
+    uint8_t f[13] = {0xFE, 0x05};
+    put_i32(&f[2], (int32_t)lroundf(x_mm));
+    put_i32(&f[6], (int32_t)lroundf(y_mm));
+    put_i16(&f[10], (int16_t)lroundf(h_deg * 100.0f));
+    const bool radar_pose_ok = mast_state_known() && !mast_is_settling();
+    f[12] = (uint8_t)((Chassis_IsMoving() ? 0x01u : 0u) |
+                      (Map_Calibrated() ? 0x02u : 0u) |
+                      (radar_pose_ok ? 0x04u : 0u));
     link_tx_usb(f, sizeof f);
 }
 
-// ARRIVED 事件帧：0xAA 0x0D 0xFE 0x09 [reason][x_i32][y_i32][yaw_i16 0.01°]
-// 单通道 USB（MaixCAM 调试桥 = 决策核主链路；UART1 已让给 IMU，2026-09-30）。
-void app_on_arrived(uint8_t reason, int32_t x, int32_t y, int16_t yaw_c) {
-    uint8_t f[13] = {0xFE, 0x09, reason,
-                     (uint8_t)(x >> 24), (uint8_t)(x >> 16),
-                     (uint8_t)(x >> 8), (uint8_t)x,
-                     (uint8_t)(y >> 24), (uint8_t)(y >> 16),
-                     (uint8_t)(y >> 8), (uint8_t)y,
-                     (uint8_t)(yaw_c >> 8), (uint8_t)yaw_c};
+// 0x09 ARRIVED：动作正常完成时由命令任务调用（被 STOP 打断不调用）。
+void app_on_arrived(uint8_t reason, int32_t x_mm, int32_t y_mm, int16_t heading_cdeg) {
+    uint8_t f[13] = {0xFE, 0x09, reason};
+    put_i32(&f[3], x_mm);
+    put_i32(&f[7], y_mm);
+    put_i16(&f[11], heading_cdeg);
     link_tx_usb(f, sizeof f);
 }
 
-// ACTION_RESULT 事件帧：0xAA 0x0D 0xFE 0x29 [action][result][9×rsv]
-// 操纵域动作完成/失败上报（0x20 MANIP_ACTION 的对应事件），单通道同 0x09。
-// result 码定义见 arm/task/task.h（arm_task_result_t）。
-// ⚠ payload 必须凑满 13 字节：桥侧 split_reports_ex() 按**硬编码 15 字节定长**
-//   切帧（2 字节头 + 13 字节 payload，见 app/protocol.py 的 REPORT_LEN），不足
-//   长度的帧匹配不上白名单、会被当文字日志丢进 junk（症状：固件日志里明明
-//   "→ OK"，但 snapshot["action_result"] 永远是 None）。留白给后续扩展。
-void app_send_action_result(uint8_t action, uint8_t result) {
-    uint8_t f[13] = {0xFE, 0x29, action, result, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    link_tx_usb(f, sizeof f);
-}
-
-void app_send_batch_progress(uint8_t slot, uint8_t ring) {
-    uint8_t f[13] = {0xFE, 0x32, slot, ring, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    link_tx_usb(f, sizeof f);
-}
-
-// ── BOOT 事件上报（0xAA 0x0D 0xFE 0x0A [reason][seq_i32]）────────
-// 主动通知上位机"ESP32 已启动/复位，坐标系与标定全部丢失"。此前复位
-// 静默，上位机继续按旧坐标发命令导致跑飞撞墙（实测 2026-08-16：复位后
-// calib=False 车反方向全速跑 1m+）。此后坐标系由启动默认标定重建
-// （MAP_DEFAULT_CALIB_EN=1：上电 3s 后自动标定启停区1，见 map_tick），
-// 自动标定前发来的命令仍会被"未标定拒绝"安全网挡下。
-// reason: 0=正常上电 1=软件重启 2=看门狗 3=掉电复位 4=其他
-// 帧结构与 0x05/0x09 一致（15 字节），server.py 解析后置 boot 标志。
+// ── 0x0A BOOT：[reason][seq_i32] ────────────────────────────────────
+// reason：0=正常上电 1=软件重启 2=看门狗 3=掉电复位 4=其他
 void app_send_boot_report(void) {
-    uint8_t boot_f[15] = {0xAA, 0x0D, 0xFE, 0x0A, 0x00};
+    uint8_t reason = 4;
     const esp_reset_reason_t rr = esp_reset_reason();
-    uint8_t reason = 4;  // 其他
     if (rr == ESP_RST_POWERON) reason = 0;
     else if (rr == ESP_RST_SW) reason = 1;
     else if (rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT) reason = 2;
-    else if (rr == ESP_RST_POWERON) reason = 3;
-    boot_f[4] = reason;
+    else if (rr == ESP_RST_BROWNOUT) reason = 3;
+
     static uint32_t boot_seq = 0;
     const uint32_t seq = ++boot_seq;
-    boot_f[5] = (uint8_t)(seq >> 24); boot_f[6] = (uint8_t)(seq >> 16);
-    boot_f[7] = (uint8_t)(seq >> 8);  boot_f[8] = (uint8_t)seq;
-    memset(&boot_f[9], 0, 6);
-    usb_tx_frame(boot_f, sizeof boot_f);   // 协议帧走 core0 usbtx 单写者队列
-    LOG.printf("[B] BOOT reason=%u seq=%lu (坐标系丢失，3s 后自动标定默认发车点)\n",
-                  (unsigned)reason, (unsigned long)seq);
-    app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值，别让页面显示旧值
+    uint8_t f[13] = {0xFE, 0x0A, reason};
+    put_i32(&f[3], (int32_t)seq);
+    link_tx_usb(f, sizeof f);
+    Serial.printf("[B] BOOT reason=%u seq=%lu\n", (unsigned)reason, (unsigned long)seq);
+    app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值
+}
+
+// ── 0x0B 陀螺标度真值：单值新布局（旧 cw/ccw/coarse 三参数废弃）──────
+void app_send_gyro_scale_report(void) {
+    const int16_t scale_i = (int16_t)lroundf(Imu_GetScale() * 10000.0f);
+    uint8_t f[13] = {0xFE, 0x0B};
+    put_i16(&f[2], scale_i);
+    // f[4..12] 保持 0：桥按 15B 定长切帧，9 字节预留。
+    link_tx_usb(f, sizeof f);
+}
+
+// ── 0x3B 站点精定位结果 ─────────────────────────────────────────────
+void app_send_align_report(uint8_t code, uint8_t iters,
+                                   int16_t du_c, int16_t dv_c,
+                                   int16_t df0_dmm, int16_t dr0_dmm) {
+    uint8_t f[13] = {0xFE, 0x3B, code, iters};
+    put_i16(&f[4], du_c);
+    put_i16(&f[6], dv_c);
+    put_i16(&f[8], df0_dmm);
+    put_i16(&f[10], dr0_dmm);
+    f[12] = 0;
+    link_tx_usb(f, sizeof f);
 }

@@ -24,7 +24,7 @@ static bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out)
     if (!zdt_read_system_state(st->addr)) return false;
     const uint32_t t0 = millis();
     while (!st->telem_valid && (millis() - t0) < 60) {
-        zdt_pump_rx();   // 阻塞等 0x43 应答：必须自己泵事件环（见 can.h 的 drain 契约）
+        // 底盘重写后 CAN 回调由 RX 任务直接派发（无事件环、无需泵），这里只让出 CPU。
         delay(1);
     }
     if (rpm_out) *rpm_out = st->telem_rpm;
@@ -32,14 +32,11 @@ static bool arm_read_telem(arm_axis_t axis, uint16_t *rpm_out, uint16_t *ma_out)
     return st->telem_valid;
 }
 
-// 阻塞 ms 但持续泵 CAN RX 事件环：等 0x36 位置回读期间若不泵，st->pos 会冻结，
-// 行程上限（|pos-pos_start|）和电流判据一起失效。分片 1ms，等待上限这些值都很小。
+// 阻塞 ms 等待回读：CAN 回调由 RX 任务在该等待期间照常派发（st->pos 不会冻结），
+// 这里只是分片延时，等待上限这些值都很小。
 static void wait_pump_rx(uint16_t ms) {
     const uint32_t t0 = millis();
-    while ((millis() - t0) < ms) {
-        zdt_pump_rx();
-        delay(1);
-    }
+    while ((millis() - t0) < ms) delay(1);
 }
 
 // 置零：0x0A 0x6D = "把当前位置角度清零"，**不产生任何运动**（手册 5.2.3）。
@@ -254,8 +251,7 @@ bool device_calibrate(arm_calib_result_t *out) {
     if (rot_cmd) {
         const uint32_t t_rot = millis();
         while (servo_busy(SERVO_ARM_ROTATE) && (millis() - t_rot) < ARM_CAL_ROT_WAIT_MS) {
-            zdt_pump_rx();          // 长等待也顺带派发 CAN 事件（堵转/过流状态不丢）
-            delay(10);
+            delay(10);              // CAN 事件由 RX 任务照常派发（堵转/过流状态不丢）
         }
         rot_wait_ms = millis() - t_rot;
         if (rot_wait_ms >= ARM_CAL_ROT_WAIT_MS) res.rot_ok = 2;

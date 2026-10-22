@@ -3,13 +3,18 @@
 #include <Arduino.h>
 #include "link/usb_tx.h"
 
-#include "mecanum.h"  // mecanum_handle_zdt_event（0x36 → 里程计积分）
-#include "manip/arm/arm.h"  // arm_handle_zdt_event（臂域事件入口）
+#include "chassis/StepMotor.h"  // 0x36 位置应答 → 四轮绝对位置缓存
+#include "manip/arm/arm.h"      // arm_handle_zdt_event（臂域事件入口）
 
+// ── ZDT 事件路由（注册给 zdt_set_event_callback）──────────────────────────
+// 职责：把电机事件分发给需要它的模块，其余保持串口诊断。
+// 0x36 位置应答 → StepMotor 位置缓存（里程计任务轮询取用）；臂域事件 → arm；
+// ACK/REACHED 等高频正常事件不打印（打印风暴），只保留错误与状态诊断。
+// 本函数不做任何安全判定/状态机，也不参与运动决策。
 void app_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
-    mecanum_handle_zdt_event(event);  // 里程计：0x36 位置应答积分
-    arm_handle_zdt_event(event);      // 臂机构：事件路由（位置跟踪/故障锁存）
+    StepMotor_OnZdtEvent(event);   // 内部只认 0x36 + 四轮地址，其余忽略
+    arm_handle_zdt_event(event);   // 臂机构：事件路由（位置跟踪/故障锁存）
     switch (event->type) {
     case ZDT_EVENT_ACK:
 #ifdef ZDT_EVENT_VERBOSE
@@ -38,13 +43,7 @@ void app_zdt_event(const zdt_event_t *event) {
         }
         break;
     case ZDT_EVENT_MOTOR_STATUS: {
-        // 【只在变化时打印】本事件是**周期轮询的应答**：arm_tick 每 200ms 对臂两轴
-        // 各请求一次 ⇒ 常驻 10 行/s。实测 92s 日志窗口 1200 行里 913 行是这条，
-        // 恒定不变的"STATUS=0x01 使能=1"反复刷屏，把真正要看的东西挤出去
-        // （2026-10-09：查 [S] GRIP 那行差点被淹掉，误判成"固件没执行"）。
-        // 状态位的变化才是信息量所在，按地址缓存上次值，只在变化时打印。
-        // ⚠ 故障判据不在这里：arm_handle_zdt_event() 自己看 flags 并锁存 st->fail，
-        //   与本打印无关（关掉这行不影响任何安全逻辑）。
+        // 状态位只在变化时打印：本事件是周期轮询应答，恒定值刷屏会挤掉真正要看的信息。
         static uint8_t s_last[32];
         static bool s_seen[32] = {false};
         const uint8_t a = event->addr;
@@ -64,7 +63,7 @@ void app_zdt_event(const zdt_event_t *event) {
         break;
     }
     case ZDT_EVENT_CONFIGURATION: {
-        // 诊断：打印方向有效电平，定位"3号电机方向反"根因
+        // 诊断：打印方向有效电平（定位轮方向/地址配置问题的最快入口）
         const zdt_emm_configuration_t *cfg = &event->value.configuration;
         LOG.printf("[Z] A%u CFG dir_active=%u addr=%u micro=%u can_baud=%u\n",
                       event->addr, cfg->dir_active_level, cfg->address,
@@ -72,7 +71,7 @@ void app_zdt_event(const zdt_event_t *event) {
         break;
     }
     default:
-        // 静默：0x36 位置应答等高频正常事件（每 100ms×4）打印会成风暴。
+        // 静默：0x36 位置应答等高频正常事件打印会成风暴。
         // 需要事件级日志时开 ZDT_EVENT_VERBOSE 宏重编。
 #ifdef ZDT_EVENT_VERBOSE
         LOG.printf("[Z] A%u EVENT=%d func=0x%02X\n",

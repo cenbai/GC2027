@@ -258,21 +258,12 @@
         <div class="toolbar" style="margin-top:8px">
         <div class="row" style="font-size:12px;color:#aeb3b8">
           走 0x12 改的是 ESP32 运行时值（只存 RAM，复位回固件宏值）；高亮的"固件当前"是 0x0B 回读的真值，不是本地缓存。
+          标度 = 物理转角 / 陀螺积分角，单值（不区分方向）。
         </div>
-        <div class="row"><span style="width:52px">CW</span>
-          <button type="button" data-gs="cw:-0.0005" title="顺时针标度 −0.0005">−</button>
-          <input id="gsCw" type="number" step="0.0001" value="0.9904" aria-label="顺时针标度 CW" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
-          <button type="button" data-gs="cw:0.0005" title="顺时针标度 +0.0005">+</button>
-        </div>
-        <div class="row"><span style="width:52px">CCW</span>
-          <button type="button" data-gs="ccw:-0.0002" title="逆时针标度 −0.0002">−</button>
-          <input id="gsCcw" type="number" step="0.0001" value="0.9600" aria-label="逆时针标度 CCW" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
-          <button type="button" data-gs="ccw:0.0002" title="逆时针标度 +0.0002">+</button>
-        </div>
-        <div class="row"><span style="width:52px">量程</span>
-          <button type="button" data-gs="coarse:-0.01" title="全局量程补偿 −0.01">−</button>
-          <input id="gsCoarse" type="number" step="0.01" value="2.62" aria-label="全局量程补偿 coarse" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
-          <button type="button" data-gs="coarse:0.01" title="全局量程补偿 +0.01">+</button>
+        <div class="row"><span style="width:52px">标度</span>
+          <button type="button" data-gs="-0.0005" title="标度 −0.0005">−</button>
+          <input id="gsScale" type="number" step="0.0001" value="0.9904" aria-label="陀螺标度" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+          <button type="button" data-gs="0.0005" title="标度 +0.0005">+</button>
         </div>
         <div class="row">
           <span style="width:52px">发车区</span>
@@ -292,7 +283,7 @@
         </div>
         <div class="row">
           <button id="gsApply" type="button">应用标度</button>
-          <button id="gsFill" type="button" title="把固件此刻回读的真值填进上面三个框">填入固件当前值</button>
+          <button id="gsFill" type="button" title="把固件此刻回读的真值填进标度框">填入固件当前值</button>
         </div>
         <div class="row" id="gsMsg" style="color:#aeb3b8">--</div>
         <div class="row" style="font-size:12px;color:#aeb3b8">
@@ -300,7 +291,7 @@
         </div>
         <div class="row">实测误差
           <input id="gsErr" type="number" step="0.5" value="0" aria-label="实测误差 度" style="width:78px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit"> °
-          <button id="gsRec" type="button" title="记录当前 CW 与这次实测误差">记录</button>
+          <button id="gsRec" type="button" title="记录当前标度与这次实测误差">记录</button>
           <button id="gsClr" type="button">清空</button>
         </div>
         <div id="gsHist" style="font-size:12px;color:#d7dade"></div>
@@ -859,6 +850,7 @@ const REASON_ZH = {
   TASK_NODE_BLOCKED: "必达任务点被封",
   NO_PATH: "无可行路径",
   CORRIDOR_BLOCKED: "走廊复核不通过（这条折线会撞）",
+  ARC_CORRIDOR_BLOCKED: "圆弧切角复核不通过（拐角内切圆弧会撞静态块/障碍）",
   SENSOR_DEGRADED: "感知不可信（雷达/标定不满足）",
 };
 function reasonZh(r) { return r ? (REASON_ZH[r] || String(r)) : "无"; }
@@ -1040,11 +1032,18 @@ function showWire(obj) {
   document.getElementById("wirePreview").textContent = obj ? JSON.stringify(obj, null, 2) : "--";
 }
 // 将要下发的 JSON：**模拟与真实共用这一份构造**（保证逐字节一致）
+// 连续路径：planner 的 legs 原样整包下发（/run 走 0x0C 逐腿通路）；
+// 找不到 legs（老计划/单测直调）时退回旧逐 step 通路。
 function previewBody(p, zoneId) {
-  return { zone: zoneId, steps: p.steps, reset: true, plan_id: p.plan_id };
+  const b = { zone: zoneId, reset: true, plan_id: p.plan_id };
+  const legs = (p && p.legs) || [];
+  if (legs.length) b.legs = legs; else b.steps = p.steps;
+  return b;
 }
 function planMoveSpeed(p) {
-  const mv = (p.steps || []).find((s) => s && s.move);
+  const findMove = (arr) => (arr || []).find((s) => s && s.move);
+  let mv = findMove(p.steps);
+  if (!mv) for (const L of (p.legs || [])) { mv = findMove(L.steps); if (mv) break; }
   return (mv && mv.speed) ? mv.speed : ROUTE_SPEED;
 }
 function applyPlanToMap(p) {
@@ -1159,7 +1158,9 @@ function renderRunState(rs) {
   const planZone = (curPlan && curPlan.inputs) ? curPlan.inputs.zone : null;
   const zoneMismatch = (planZone != null && rs.zone.id != null && planZone !== rs.zone.id);
   const frozenOk = rs.frozenMs <= 2000;
-  const planOk = !!(curPlan && curPlan.feasible && (curPlan.steps || []).length);
+  // 计划有路径即可发车：连续路径看 legs，旧计划看 steps（二者都由 /plan 给出）
+  const planOk = !!(curPlan && curPlan.feasible &&
+    ((curPlan.steps || []).length || (curPlan.legs || []).length));
   const planAgeS = (performance.now() - curPlanAt) / 1000;
   const planFresh = planOk && planAgeS <= 3;      // GET /plan 每 1s 刷新；3s 没成功就不发车
   const canReal = rs.executable && !dispatching && frozenOk && planFresh && !zoneMismatch;
@@ -1442,7 +1443,8 @@ async function dispatchReal() {
   if (!rs.executable) { setPlanMsg("闸门未过，不发请求：" + (rs.blockers[0] || "")); return; }
   if (rs.radar.nearEmergency) { setPlanMsg("近距障碍（≤" + EMERGENCY_MM + "mm），不发请求"); return; }
   if (performance.now() - lastOkMs > 2000) { setPlanMsg("状态快照冻结，不发请求"); return; }
-  if (!curPlan || !curPlan.feasible || !(curPlan.steps || []).length) {
+  if (!curPlan || !curPlan.feasible ||
+      !((curPlan.steps || []).length || (curPlan.legs || []).length)) {
     setPlanMsg("没有可行计划，不发请求"); return;
   }
   if (performance.now() - curPlanAt > 3000) {
@@ -1454,10 +1456,14 @@ async function dispatchReal() {
       "不符：不发请求（等 /plan 追上真实状态）");
     return;
   }
+  const planLegs = (curPlan.legs || []).length;
+  const planShape = planLegs
+    ? "连续路径 " + planLegs + " 腿（0x0C 逐腿下发，腿内不停车、拐角圆弧）"
+    : "逐 step " + curPlan.steps.length + " 步";
   const tip = "真实运行：POST /run 驱动实车\n" +
     "发车区 " + rs.zone.id + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
       (rs.zone.confidence === "medium" ? "，偏差偏大，建议先摆正" : "") + "）\n" +
-    "步数 " + curPlan.steps.length + " · 平移速度 " + planMoveSpeed(curPlan) +
+    planShape + " · 平移速度 " + planMoveSpeed(curPlan) +
       " mm/s · reset:true（入口带航向重置到启停区中心）\n" +
     "plan_id " + curPlan.plan_id + "\n" +
     "运行中没有自动刹停，任何时刻可点「急停」。确认车已摆正、周围无人？";
@@ -1473,7 +1479,11 @@ async function dispatchReal() {
     let result = null;
     try { result = await r.json(); } catch (e) { result = null; }
     if (result && result.ok) {
-      setPlanMsg("真实运行完成：" + (result.steps || []).length + " 步，用时 " + result.elapsed_s + "s");
+      // 响应字段兼容：连续路径回 legs_done/legs（mode="continuous"），旧通路回 steps[]
+      const done = (result.mode === "continuous")
+        ? ((result.legs_done || 0) + " 腿")
+        : (((result.steps || []).length) + " 步");
+      setPlanMsg("真实运行完成：" + done + "，用时 " + result.elapsed_s + "s");
     } else if (result && result.rejected_by) {
       setPlanMsg("桥已拒绝（" + (result.error || ("HTTP " + r.status)) +
         "）——没有下发任何命令，重取计划后再试");
@@ -1891,7 +1901,7 @@ canvas.addEventListener("click", (event) => {
 const GS = { live: null, hist: [] };
 try {
   const saved = JSON.parse(localStorage.getItem("gsHist") || "[]");
-  if (Array.isArray(saved)) GS.hist = saved.filter((h) => typeof h.cw === "number");
+  if (Array.isArray(saved)) GS.hist = saved.filter((h) => typeof h.scale === "number");
 } catch (error) { GS.hist = []; }
 
 function gsRenderLive() {
@@ -1901,23 +1911,22 @@ function gsRenderLive() {
     el.className = "badge warn";
     return;
   }
-  el.textContent = "固件当前 " + GS.live.cw.toFixed(4) + " / " + GS.live.ccw.toFixed(4)
-    + " / " + GS.live.coarse.toFixed(3);
+  el.textContent = "固件当前 " + GS.live.scale.toFixed(4);
   el.className = "badge ok";
 }
 
 function gsSuggest() {
   for (let i = GS.hist.length - 1; i > 0; i--) {
     const b = GS.hist[i], a = GS.hist[i - 1];
-    if (a.err === 0) return a.cw;
-    if (a.err * b.err < 0) return a.cw + (0 - a.err) * (b.cw - a.cw) / (b.err - a.err);
+    if (a.err === 0) return a.scale;
+    if (a.err * b.err < 0) return a.scale + (0 - a.err) * (b.scale - a.scale) / (b.err - a.err);
   }
   return null;
 }
 
 function gsRenderHist() {
   document.getElementById("gsHist").innerHTML = GS.hist.map((h) =>
-    "<div>CW " + h.cw.toFixed(4) + " → " + (h.err > 0 ? "超转 " : "欠转 ")
+    "<div>标度 " + h.scale.toFixed(4) + " → " + (h.err > 0 ? "超转 " : "欠转 ")
     + Math.abs(h.err).toFixed(1) + "°</div>").join("");
   const s = gsSuggest();
   const el = document.getElementById("gsSuggest");
@@ -1926,39 +1935,32 @@ function gsRenderHist() {
       ? "再记一条：两个已知点才能内插"
       : "最近两条同号（还没夹住根）：需要一个反号读数";
   } else {
-    el.textContent = "二分内插建议 CW = " + s.toFixed(4) + "（点这里填入）";
+    el.textContent = "二分内插建议标度 = " + s.toFixed(4) + "（点这里填入）";
   }
   localStorage.setItem("gsHist", JSON.stringify(GS.hist));
 }
 
 document.querySelectorAll("[data-gs]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const [key, step] = btn.dataset.gs.split(":");
-    const box = { cw: "gsCw", ccw: "gsCcw", coarse: "gsCoarse" }[key];
-    const input = document.getElementById(box);
-    input.value = (Number(input.value) + Number(step)).toFixed(key === "coarse" ? 3 : 4);
+    const step = Number(btn.dataset.gs);
+    const input = document.getElementById("gsScale");
+    input.value = (Number(input.value) + step).toFixed(4);
   });
 });
 
 document.getElementById("gsFill").addEventListener("click", () => {
   if (!GS.live) return;
-  document.getElementById("gsCw").value = GS.live.cw.toFixed(4);
-  document.getElementById("gsCcw").value = GS.live.ccw.toFixed(4);
-  document.getElementById("gsCoarse").value = GS.live.coarse.toFixed(3);
+  document.getElementById("gsScale").value = GS.live.scale.toFixed(4);
 });
 
 document.getElementById("gsSuggest").addEventListener("click", () => {
   const s = gsSuggest();
-  if (s !== null) document.getElementById("gsCw").value = s.toFixed(4);
+  if (s !== null) document.getElementById("gsScale").value = s.toFixed(4);
 });
 
 document.getElementById("gsApply").addEventListener("click", async () => {
   const msg = document.getElementById("gsMsg");
-  const body = {
-    cw: Number(document.getElementById("gsCw").value),
-    ccw: Number(document.getElementById("gsCcw").value),
-    coarse: Number(document.getElementById("gsCoarse").value),
-  };
+  const body = { scale: Number(document.getElementById("gsScale").value) };
   try {
     const response = await fetch(API + "/gyro_scale", {
       method: "POST",
@@ -1968,8 +1970,7 @@ document.getElementById("gsApply").addEventListener("click", async () => {
     const result = await response.json();
     if (result.ok) {
       const a = result.applied || {};
-      msg.textContent = "已应用（固件回读）：cw=" + (a.cw ?? "?") + " ccw=" + (a.ccw ?? "?")
-        + " coarse=" + (a.coarse ?? "?");
+      msg.textContent = "已应用（固件回读）：scale=" + (a.scale ?? "?");
     } else {
       msg.textContent = "失败：" + (result.error || ("HTTP " + response.status));
     }
@@ -2070,8 +2071,8 @@ document.getElementById("gsLapCcw").addEventListener("click", () => gsLap("ccw")
 document.getElementById("gsRec").addEventListener("click", () => {
   const err = Number(document.getElementById("gsErr").value);
   if (!Number.isFinite(err)) return;
-  const cw = GS.live ? GS.live.cw : Number(document.getElementById("gsCw").value);
-  GS.hist.push({ cw, err });
+  const scale = GS.live ? GS.live.scale : Number(document.getElementById("gsScale").value);
+  GS.hist.push({ scale, err });
   if (GS.hist.length > 8) GS.hist.shift();
   gsRenderHist();
 });

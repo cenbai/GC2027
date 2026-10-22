@@ -8,17 +8,17 @@
 
 | 路径 | 内容 |
 |---|---|
-| `firmware/esp32-chassis/` | 底盘固件（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`）。[src/main.cpp](firmware/esp32-chassis/src/main.cpp) 命令分发、[src/map.cpp](firmware/esp32-chassis/src/map.cpp) 地图与坐标系、`src/nav/` NAV 速度闭环、[src/mecanum.cpp](firmware/esp32-chassis/src/mecanum.cpp) 里程计/运动学、[src/imu.cpp](firmware/esp32-chassis/src/imu.cpp) + [src/imu_iwt603.cpp](firmware/esp32-chassis/src/imu_iwt603.cpp) 航向、[src/can.cpp](firmware/esp32-chassis/src/can.cpp) + [src/zdt_motor.cpp](firmware/esp32-chassis/src/zdt_motor.cpp) 电机、[src/radar_obst.cpp](firmware/esp32-chassis/src/radar_obst.cpp) 雷达、`src/manip/` 取放域（`arm/` 机械臂含 `task/chain` 三环链式取放，见[模块说明](firmware/esp32-chassis/src/manip/arm/AGENTS.md)；`mast` 雷达收放）、`src/exec/` 双执行域互锁 + 急停、[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 串口/CAN 引脚总览（引脚宏见「架构红线」）、[src/chassis_config.h](firmware/esp32-chassis/src/chassis_config.h) + `src/config/*.h` 全部参数宏 |
-| `firmware/maixcam-chassis/` | 底盘相机调试桥（标准 MaixCAM app；HTTP `:8080` ↔ ESP32 串口，桥内 esptool 烧录）+ [web/index.html](firmware/maixcam-chassis/web/index.html) 地图 UI（`?host=IP:8080`）+ 维护态回归测试。说明见 [README](firmware/maixcam-chassis/README.md) |
-| `firmware/maixcam-detect/` | 臂端相机视觉 app（色环/物料/圆环识别）：输出**像素观测**（环心/框 + 质量标志；臂系 mm 字段当前为 0），像素偏差由 ESP32 本地换算与闭环（A3） |
+| `firmware/esp32-chassis/` | 底盘固件（PlatformIO / ESP32-S3，env `esp32-s3-devkitc-1`，唯一 env）。组合根 [src/main.cpp](firmware/esp32-chassis/src/main.cpp)（初始化 + 命令队列/分发 + 阻塞动作调用，**不含控制逻辑**）；底盘运动域 [src/chassis/](firmware/esp32-chassis/src/chassis/)（[Chassis](firmware/esp32-chassis/src/chassis/Chassis.h) 运动原语/2ms 控制任务、[Chassis_Path](firmware/esp32-chassis/src/chassis/Chassis_Path.h) 连续路径编译（点位→时间参数化）、[est/Chassis_KF](firmware/esp32-chassis/src/est/Chassis_KF.h) 位姿误差估计（KF 基础设施；未接线未调参）、[Chassis_PID](firmware/esp32-chassis/src/chassis/Chassis_PID.h)、[Mecanum](firmware/esp32-chassis/src/chassis/Mecanum.h) 逆解/里程计、[StepMotor](firmware/esp32-chassis/src/chassis/StepMotor.h) 四轮同步刷新、[Imu](firmware/esp32-chassis/src/chassis/Imu.h) 纯陀螺航向、[Map](firmware/esp32-chassis/src/chassis/Map.h) 场地系位姿/标定、[Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h) 参数唯一来源）；通信 [src/link/](firmware/esp32-chassis/src/link/)；上报 [src/app/](firmware/esp32-chassis/src/app/)；驱动 [src/can.cpp](firmware/esp32-chassis/src/can.cpp) + [src/zdt_motor.cpp](firmware/esp32-chassis/src/zdt_motor.cpp)；感知 [src/radar_obst.cpp](firmware/esp32-chassis/src/radar_obst.cpp)；机械臂/雷达收放 `src/manip/`（见[模块说明](firmware/esp32-chassis/src/manip/arm/AGENTS.md)）；引脚总览 [src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) |
+| `firmware/maixcam-chassis/` | 底盘相机调试桥（标准 MaixCAM app；HTTP `:8080` ↔ ESP32 串口，桥内 esptool 烧录）+ [web/index.html](firmware/maixcam-chassis/web/index.html) 地图 UI；说明见 [README](firmware/maixcam-chassis/README.md) |
+| `firmware/maixcam-detect/` | 臂端相机视觉 app（色环/物料/圆环识别）：输出**像素观测**（环心/框 + 质量标志），像素偏差由 ESP32 本地换算与闭环（A3） |
 | `firmware/maixcam-streaming/` | MaixCAM 图传 app |
 | `firmware/桌面圆环检测/` | PC 桌面圆环检测工具（Windows 一键脚本） |
-| `docs/` | 现行案设计文档（中文）。`docs/new/` = 规划案/历史提案 |
+| `docs/` | 现行案设计文档（中文）。**底盘架构与编码规范唯一来源：[docs/底盘固件架构与编码规范.md](docs/底盘固件架构与编码规范.md)**；`docs/new/` = 规划案/历史提案 |
 | `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn` 且地址硬编码（待迁移） |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`、`maixcam-esp-flash`、`zdt-motor`、`can-nalyst-ii` |
 | `temp/` | 临时脚本/截图（git 忽略，勿入库） |
 
-各子目录的 `AGENTS.md`（如 arm 模块）只写该模块专有内容；项目级约束以本文件为准。
+各子目录的 `AGENTS.md`（如 arm 模块）只写该模块专有内容；项目级约束以本文件为准，**底盘运动域以[架构与编码规范](docs/底盘固件架构与编码规范.md)为准**。
 
 ## 命令
 
@@ -27,14 +27,12 @@
 (cd firmware/esp32-chassis && pio run)
 (cd firmware/esp32-chassis && pio run -t upload --upload-port <port>)   # 直连 ESP 原生 USB；硬件变更，需授权
 
+# 主机回归（无硬件；g++ 编真实底盘源码 + Arduino/FreeRTOS 桩）
+(cd firmware/esp32-chassis && python tests/host/run.py)
+
 # 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）
 python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 check
 python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 flash --project firmware/esp32-chassis
-
-# Python 回归（无硬件；退出码 0 = 通过，脚本内已处理 sys.path）
-(cd firmware/maixcam-chassis && python tests/test_planner.py)   # 其余 tests/test_*.py 同理
-(cd firmware/maixcam-detect && python tools/test_arm_protocol.py)
-(cd firmware/maixcam-streaming && python -m unittest app.tests.test_viewer_contract)
 
 # 部署 / 调试（MaixCAM 在线）
 (cd firmware/maixcam-chassis && python deploy.py --host 192.168.100.104)         # 部署并启动 app
@@ -45,6 +43,9 @@ curl --noproxy '*' http://192.168.100.104:8080/status   # 位置/航向/标定�
 curl --noproxy '*' -X POST http://192.168.100.104:8080/run -H 'Content-Type: application/json' \
   -d '{"zone":1,"steps":[{"turn":90},{"move":[2250,450]}]}'
 
+# 站点精定位闭环（0x16；结果看 GET /status.station_align）
+curl --noproxy '*' -X POST http://192.168.100.104:8080/align_station -d '{"op":0}'
+
 # 链式取放的环→槽映射（1..3 的排列；默认占位 1/2/3）
 curl --noproxy '*' -X POST http://192.168.100.104:8080/chain_map -H 'Content-Type: application/json' \
   -d '{"ring_for_slot":[1,2,3]}'
@@ -54,27 +55,26 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"x":2250,"y":150,"heading_deg":180}' http://192.168.100.104:8080/calibrate
 ```
 
-- 移动/转向试验统一走 `POST /run {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列：锚定基准会随时间漂移，绝对航向命令会整体偏且遥测看不出来。
+- 移动/转向试验统一走 `POST /run {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列。
 - 构建/回归通过 ≠ 物理验收；实机动作（移动/转向/标定/烧录/重启）需明确授权。
-- `tests/host/` 主机回归只在 `main` 分支（需 `git switch main`）：`(cd firmware/esp32-chassis && python tests/host/run.py --cxx g++)`；当前分支无此目录。
-- MaixCAM 设备：SSH `root/root`，地址随热点漂移。`deploy.py` 与 [script/square_lap.py](script/square_lap.py) 用 `--host`/`MAIXCAM_IP`；`script/rotate_*.py` 地址硬编码；SSH/烧录技能用 `MAIXCAM_HOST`。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行；主机侧跑 Python 回归（C++ host 回归仅 `main` 分支）。
+- MaixCAM 设备：SSH `root/root`，地址随热点漂移。`deploy.py` 与 [script/square_lap.py](script/square_lap.py) 用 `--host`/`MAIXCAM_IP`；`script/rotate_*.py` 地址硬编码；SSH/烧录技能用 `MAIXCAM_HOST`。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
 
 ## 架构红线
 
-- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`192.168.100.104`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)；`GOTO_STATION` 落地前即实际执行通路，web「真实运行」= `GET /plan` → `POST /run`），**未落地**扫码/任务码识别与按任务码推进的完整任务状态机（当前只有示例任务码显示与二维码板静态几何）；**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`192.168.100.105`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志；臂系 mm 字段当前为 0），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
-- **ESP32-S3 = 唯一运动执行者**：底盘 PID/里程计、SCARA+Z+夹爪、IMU、传感器、本地取放子状态。互锁以 [src/exec/exec.cpp](firmware/esp32-chassis/src/exec/exec.cpp) 为准：运动许可 `exec_nav_allowed()`（臂域空闲）；操纵许可 `exec_manip_allowed()`（nav 与臂域均空闲，NAV_SETTLING 也算忙）。`arm_is_busy()` 覆盖轴在动/转臂、扫描、对中、定位、取放序列。`0x02 STOP` 停轮 + 停臂 + 冻结序列 + 中止定位/扫描/对中，不发 ARRIVED/ACTION_RESULT。轴未确认停止属于 busy：禁止新运动、`0x25` 臂校准与置零。`0x06` 地图标定不查忙门，但会重置 odom/航向基准，轴未停稳时不要发。**台架底盘锁 `CHASSIS_MOVE_LOCK=1`（[src/config/safety.h](firmware/esp32-chassis/src/config/safety.h)）默认开启，未经授权不得解除。**
-- **地图唯一维护者 = ESP32 [src/map.cpp](firmware/esp32-chassis/src/map.cpp)**：坐标系基准、odom→场地系换算、位置/航向推算、标定重播种、状态帧。相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→臂系偏差→场地系修正的换算与重播种全部在 ESP32 本地完成（A3）。
-- **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 `src/link/arm_link.*`，消息层在 `src/link/arm_cam.*`）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。
-- **任务执行通路**：设计约定（公理 A2.1）任务执行只走 `GOTO_STATION(station_id, action)`，场地坐标不出现在任务序列。固件尚未落地该命令；**过渡期实际通路 = 桥 `planner.py` 生成坐标 steps → `POST /run`**（web「真实运行」），带坐标 `MOVE_TO`/`TURN_TO` 同时是长期调试接口（共用同一底层执行）。命令分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) 为准。
+- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`192.168.100.104`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)）；**未落地**扫码/任务码识别与按任务码推进的完整任务状态机。**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`192.168.100.105`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
+- **ESP32-S3 = 唯一运动执行者，执行模型 = 「命令任务 + 独立控制拍 + 同步刷新」**（[规范](docs/底盘固件架构与编码规范.md) §四）：`loop()` 是命令任务——一次一条、串行执行阻塞动作（MOVE_TO/TURN_TO/STATION_ALIGN/整条腿 PATH_LEG 等），串行本身就是互斥，**不设命令互斥锁/执行域互锁/状态机**；2ms 控制任务（航向 PID + 麦轮逆解）与 10ms 四轮帧刷新任务独立于命令任务，阻塞动作期间照常运行；**航向环只在动作驱动期间出力**（动作设置点置位、`Chassis_Stop` 清除，空闲四轮零速不跑 PID——等价参考队把 PID 写在动作 while 内，不是时间窗门限）。`0x02 STOP` 由 USB RX 任务置中断标志（≤2ms 停下阻塞动作），命令任务再停轮/停臂/冻结序列。**禁止**再引入：底盘运动总锁、未标定拒绝、执行域互锁、单槽命令队列、到位稳定窗/复核、停滞/进度/配额判据、心跳/停止重发/空闲自愈/看门狗、边界保护。
+- **地图唯一维护者 = ESP32 [src/chassis/Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)**：坐标系基准、车体系位移→场地系积分、标定重播种、`/status` 位姿。**位姿只用于规划输入与上报，不进入底盘控制环**（动作按"方向+距离+航向"执行）；相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→底盘位移的换算与闭环全部在 ESP32（A3）。
+- **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 [src/link/arm_link.*](firmware/esp32-chassis/src/link/arm_link.h)，消息层在 [src/link/arm_cam.*](firmware/esp32-chassis/src/link/arm_cam.h)）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。
+- **任务执行通路**：设计约定（公理 A2.1）任务执行只走 `GOTO_STATION(station_id, action)`，场地坐标不出现在任务序列。固件尚未落地该命令；**过渡期实际通路 = 桥 `planner.py` 生成坐标 steps → `POST /run`**（web「真实运行」），带坐标 `MOVE_TO`/`TURN_TO` 同时是长期调试接口。**连续站间运动 = `0x0C PATH_LEG`**（一条腿一帧：点位序列→固件 `Chassis_Path` 编译成 直线+相切圆弧+起步转向 的时间参数化计划，腿内不停车、航向=路径切线；腿末停稳后回 ARRIVED）。桥 `/run` 带 `body.legs` 时逐腿下发，无 legs 仍走逐 step 旧通路。**旧点位执行器（0x0C-0x0F BEGIN/POINT/COMMIT、/run_path、/path）与 KF（0x15/0x3C）已删除，不要复活**；连续运动只经 `0x0C PATH_LEG`。命令分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) 为准。
 
 ## 定位、协议与标定红线
 
-- **坐标系与常量**：场地 2400×2400mm、车道宽 400mm、车体限 300×300×400mm；x 右正、y 下正，原点左上，中心 (1200,1200)；启停区1 (2250,150)、启停区2 (2250,2250)。航向单位 **0.01°**，目标四态 0/90/180/270°；`MAP_HEADING_DEG=180`（上电车头朝西）。**复位默认播种启停区1**：车在启停区2 时 `/status` 报 `x=2250 y=150 calibrated=true` 是假绿，复位/搬车后必须显式重播种并读 `/status` 核对 `heading_deg`。
-- **航向 = 纯陀螺 Z 轴积分**（开机不重置）；**禁用磁力计融合**（车体固有磁场实测不可用）；odom 为**世界系累积**。标度宏只是初值，`POST /gyro_scale` 只存 RAM，真值以 `/status.gyro_scale` 为准；调标度一次一变量，并用 `map_turn_scale_selfcheck()`（[src/nav/nav.cpp](firmware/esp32-chassis/src/nav/nav.cpp)，编码器弧长 ÷ 陀螺转角 ≈ `MECANUM_TURN_RADIUS_MM`=216mm）正交验证。**cw/ccw 不要做非对称逐样本标度**：会把振动整流成航向漂。
-- **执行链 = NAV 速度闭环**（`src/nav/`；`NAV_POS_KP=1.2`、`NAV_YAW_KP=3.0`，20Hz；位置死区 5mm、航向死区 0.2°、到位稳定 200ms；不设累计耗时失败门）。不再提供 ZDT 位置模式，勿新增或切回。
-- **协议帧**：`0xAA [len] 0xFE [cmd] ...`。移动段帧格式见[跑图方案](docs/跑图方案.md) §三，上报帧分散在 `src/app/chassis_events.*`（0x09/0x0A/0x0B/0x29；0x32 已定义但无调用）、[src/map.cpp](firmware/esp32-chassis/src/map.cpp)（0x05）、[src/radar_obst.cpp](firmware/esp32-chassis/src/radar_obst.cpp)（0x2C/0x2D）、[src/main.cpp](firmware/esp32-chassis/src/main.cpp)（0x30/0x31/0x39）；臂端链路见 [src/link/arm_link.h](firmware/esp32-chassis/src/link/arm_link.h)；协议索引见[软件系统设计](docs/软件系统设计.md) §六。关键命令：`0x02` STOP、`0x06` CALIBRATE、`0x07`/`0x08` 坐标移动/转向、`0x20` MANIP_ACTION（action 7 = 三环链式取放）、`0x25` ARM_CALIBRATE、`0x26` ARM_MOVE_MM（臂唯一运动入口）、`0x2B` 台架旁路（软限位+护栏+几何安全；默认关、RAM 复位恢复；仅台架、需授权，实机禁用）、`0x2E`/`0x38` 对中/扫描（回 `0x31`/`0x39`）、`0x2F` 臂端相机开关（A5，默认 STANDBY）、`0x37` ARM_RELEASE（维护态松轴：需支撑与授权，松轴后不得移动）、`0x3A` CHAIN_MAP（环→槽运行时映射，1..3 排列）、`0x33` 三槽批任务（桥端 `/onboard_batch` 入口在，但固件无 `case 0x33`，ACK=0 → 桥返回 403；不要声称可用）。完整命令表与分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) 为准。
-- **标定红线（勿混）**：`0x06` 两参数 = 只标位置 + 重置显示基准，**不重定义「当前朝向=哪个场地方向」**；带航向三参数 = 把车当前朝向定义为 θ。搬车/ESP32 复位后只发两参数 → 固定航向偏差。**运动前必须读 `/status` 的 `heading_deg`，与期望差 ≤1°（死区 0.2°，实测残差 ±0.25~0.34°），超差重发带 `heading_deg` 的 `/calibrate`。`0x02 STOP` 后先读 `/status` 核对位姿与标定，再重发剩余步骤。**
-- **安全网**：未标定（`/status.calibrated=false`）时 `MOVE_TO`/`TURN_TO` 一律拒绝，桥返回 403 + 明确错误，不得静默放行。
+- **坐标系与常量**：场地 2400×2400mm、车道宽 400mm、车体限 300×300×400mm；x 右正、y 下正，原点左上，中心 (1200,1200)；启停区1 (2250,150)、启停区2 (2250,2250)。航向单位 **0.01°**，目标四态 0/90/180/270°；航向 = 车头方向场地视觉角（0=东/90=南/180=西/270=北）；上电播种启停区1/朝西（`MAP_BOOT_*`，见 [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h)）。**复位/搬车后必须显式重播种并读 `/status` 核对 `heading_deg`**。
+- **航向 = 纯陀螺 Z 轴积分**（开机不重置；开机静止采零偏），**禁用磁力计融合**（车体固有磁场实测不可用）。标度宏/0x12 只是初值，真值以 `/status.gyro_scale`（0x0B 单值回读）为准；**标度只能用"车外角度实测"验证**（旧 odom 闭环/转向残差与陀螺同源，证明不了标度）。**不要做方向相关非对称标度**：会把振动整流成航向漂。**航向链路生命周期（唯一规则，见[规范](docs/底盘固件架构与编码规范.md) §五）**：IMU yaw 只在开机归零；Map 航向基准只在开机与 0x06 带航向（整机 odom 重置）写；航向目标只在开机/动作命令/0x06 带航向写，**动作结束、停车、0x11/0x12 不得用实测航向重定义目标**（参考队 `Need_Value` 只累加命令增量）；控制拍只在动作驱动期间跑航向环，空闲零速不跑 PID。
+- **执行链 = 阻塞动作**（[src/chassis/Chassis.cpp](firmware/esp32-chassis/src/chassis/Chassis.cpp)）：平移 = 世界系方向 + 距离 + 2ms 正弦速度剖面（参考队 MoveOnce）＋ 航向 PID 保持（**目标不重取实测**）；相对转在航向目标上累加（参考 `Need_Value += Δ`）；转向 = 绝对航向 PID 到死区（YAW_DEADBAND_DEG）连续两拍；站点精定位 = 像素 J 反解 → 走一步 → 再测（0x16/0x3B，验收 1cm）。**不提供 ZDT 位置模式**，勿新增或切回。
+- **协议帧**：`0xAA [len] <payload>`，payload[0]=0xFE。**上报帧全部 15 字节定长**（`0xAA 0x0D 0xFE <cmd> + 11B`，桥按 15B 硬切，短帧会被丢进 junk）。命令：0x01 MOVE（车体系相对 mm）、0x02 STOP、0x03 ENABLE、0x04 TURN（相对整度 int32）、0x06 CALIBRATE（2/3 参数）、0x07 MOVE_TO、0x08 TURN_TO（0.01°）、0x0C PATH_LEG（连续路径一条腿：`[n][speed_u16][(x_i16,y_i16)]×n`，起点=当前 Map 位姿，腿末 ARRIVED(0)）、0x11 IMU 校准、0x12 陀螺标度（单值 i16×10000）、0x13 雷达占空比、0x16 STATION_ALIGN（op0 启动/op1 [param][f32] 调 J/tol/speed/op2 中止）、0x17 STATION_HEADING（[target_heading_cdeg]；前置 0x20 action=8；KF heading 量测 + 航向基准一次订正 + TURN_TO）、0x20 MANIP_ACTION（action 8 = LOCATE_RINGS 三环批量定位，纯定位不取放）、0x21/0x2A 舵机、0x23 物料盘、0x24 雷达收放、0x25 ARM_CALIBRATE、0x26 ARM_MOVE_MM、0x27 ARM_POS、0x2B 软限位旁路（仅台架，需授权）、0x2E/0x38 对中/扫描、0x2F 臂端相机开关、0x37 ARM_RELEASE（维护态）、0x3A CHAIN_MAP、0x3C ARM_MOVE_MM_POS（位置模式到绝对 mm，仅台架 A/B 测量）、0x3D ARM_FAULT_CLEAR（清轴故障锁存，不查底盘忙门）。上报：0x05 状态、0x09 ARRIVED、0x0A BOOT、0x0B 陀螺标度、0x28 ARM_POS、0x29 ACTION_RESULT、0x2C/0x2D 雷达、0x30 臂校准、0x31 对中、0x39 扫描、0x3B 站点精定位结果（0x09 ARRIVED reason：0=平移/连续腿完成，1=转向完成，2=无法执行/传感器无数据，桥按失败中止）。完整命令表与分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) + 桥 [protocol.py](firmware/maixcam-chassis/app/protocol.py) 为准。
+- **标定红线（勿混）**：`0x06` 两参数 = 只锚位置（航向基准不动），**不重定义「当前朝向=哪个场地方向」**；带航向三参数 = 把车当前朝向定义为 θ。搬车/ESP32 复位后只发两参数 → 固定航向偏差。**运动前必须读 `/status` 的 `heading_deg`，与期望差 ≤1°（死区 0.2°，实测残差 ±0.25~0.34°），超差重发带 `heading_deg` 的 `/calibrate`。**
+- **0x02 STOP 后先读 `/status` 核对位姿与标定，再重发剩余步骤。**
 
 ## 实机纪律（最高优先级）
 
@@ -89,17 +89,18 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 
 | 改哪里 | 先读 |
 |---|---|
-| 软件行为 / 协议 / 状态机 | [软件系统设计](docs/软件系统设计.md)（分层/状态机/协议索引）、[跑图方案](docs/跑图方案.md) |
+| 底盘运动/执行/控制 | [docs/底盘固件架构与编码规范.md](docs/底盘固件架构与编码规范.md)（唯一规范）→ [src/chassis/](firmware/esp32-chassis/src/chassis/) 对应模块头文件 → 参考队源码 `temp/reference/zpclyn__GongXun2025/控制代码/CarBody/`（Chassis.c/StepMotor.c/Mecanum.c）与 `temp/reference/yuanxiexie531-glitch__gcs-gold-medal/yyb_stm32/can_ZDT/yyb_move.c` |
+| 软件行为 / 协议 / 任务序列 | [软件系统设计](docs/软件系统设计.md)、[跑图方案](docs/跑图方案.md)、[src/main.cpp](firmware/esp32-chassis/src/main.cpp)、桥 [protocol.py](firmware/maixcam-chassis/app/protocol.py) |
 | 机械 / 电气假设 | [GC2027PCB-v260921引脚分配表](docs/GC2027PCB-v260921引脚分配表.md)、[命题 PDF](docs/2027年第十届中国大学生工创大赛智能+工程创新赛道命题.pdf) |
-| 航向 / 定位 / 里程计 | [src/imu.cpp](firmware/esp32-chassis/src/imu.cpp)、[src/imu_backend.h](firmware/esp32-chassis/src/imu_backend.h) + [src/imu_iwt603.cpp](firmware/esp32-chassis/src/imu_iwt603.cpp)、[src/mecanum.cpp](firmware/esp32-chassis/src/mecanum.cpp)、[src/map.cpp](firmware/esp32-chassis/src/map.cpp)、`src/nav/` |
-| 导航参数 / 常量 | [src/chassis_config.h](firmware/esp32-chassis/src/chassis_config.h)、[src/config/nav.h](firmware/esp32-chassis/src/config/nav.h)、[src/config/mech.h](firmware/esp32-chassis/src/config/mech.h)、[src/config/safety.h](firmware/esp32-chassis/src/config/safety.h) |
+| 航向 / 定位 / 标定 | [src/chassis/Imu.cpp](firmware/esp32-chassis/src/chassis/Imu.cpp)、[Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)、[Mecanum.cpp](firmware/esp32-chassis/src/chassis/Mecanum.cpp)、[config/lidar.h](firmware/esp32-chassis/src/config/lidar.h)（雷达外参） |
+| 导航参数 / 物理常数 | [src/chassis/Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h)（唯一来源；其他文件只引用） |
 | 机械臂设计前置约束 | [机械臂模块设计](docs/机械臂模块设计.md) §一（A0–A5，冲突以其为准） |
 | 机械臂模块 / 取放 | [arm 模块 AGENTS](firmware/esp32-chassis/src/manip/arm/AGENTS.md)、[机械臂模块设计](docs/机械臂模块设计.md)（§五 模块、§七 协议、§八 链式流程、§九 验证状态） |
+| 位姿误差估计 / KF | [规范](docs/底盘固件架构与编码规范.md) §十三 + [Chassis_KF.h](firmware/esp32-chassis/src/est/Chassis_KF.h) + [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h) 的 `KF_*` 占位参数（标定方法在 §十三 表内） |
+| 连续运动 / 拐角 / 路径协议 | [规范](docs/底盘固件架构与编码规范.md) §十二 + [Chassis_Path.h](firmware/esp32-chassis/src/chassis/Chassis_Path.h) + [protocol.py](firmware/maixcam-chassis/app/protocol.py) 的 `pack_path_leg`；圆弧半径常量 `PATH_CORNER_R_MM`（固件）与 `CORNER_R_MM`（桥 params.py）必须同值改 |
 | 移动指令选型 | [跑图方案](docs/跑图方案.md) §三：设计约定任务执行走 `GOTO_STATION`（待落地）；当前过渡期实际通路 = 桥 planner 生成坐标 steps → `POST /run`；`MOVE_TO`/`TURN_TO` 亦为长期调试接口 |
-| 桥 / 调试台 | [firmware/maixcam-chassis/README.md](firmware/maixcam-chassis/README.md)、`firmware/maixcam-chassis/app/`、[firmware/maixcam-chassis/web/index.html](firmware/maixcam-chassis/web/index.html) |
-| 电机 / CAN 协议 | 技能 `zdt-motor`、`can-nalyst-ii` |
-
-表中 `src/...` 均指 `firmware/esp32-chassis/src/...`。
+| 桥 / 调试台 | [firmware/maixcam-chassis/README.md](firmware/maixcam-chassis/README.md)、`firmware/maixcam-chassis/app/`、[web/index.html](firmware/maixcam-chassis/web/index.html) |
+| 电机 / CAN 协议 | 技能 `zdt-motor`、`can-nalyst-ii`；驱动 [src/zdt_motor.h](firmware/esp32-chassis/src/zdt_motor.h) |
 
 ## 文档约定
 
@@ -114,16 +115,20 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 
 ## 已知问题（FIXME/XXX，勿当新 bug 反复排查）
 
-以下均为已知问题，标签口径见「文档约定」。
-
-- **A3 残留速度（丢停止帧 → 永久巡航）**：ZDT 速度模式保持最后速度；三层防护 L1 心跳 `ZDT_HEARTBEAT_MS=500`、L2 停止帧重发、L3 空闲编码器自愈。出现「软件说停了但车/航向在动」先看 `[M]`/`[Z] A3` 日志，别当陀螺漂移。
-- **IMU 配置别乱写**：写模块配置前先读官方完整帧格式；IWT603 的 WZSTATIC 静默归零已由后端上电置 0，勿恢复默认。
-- **航向标度只能正交验证**：odom、闭环残差、转向偏差全与陀螺同源，证明不了标度；唯一判据是 `map_turn_scale_selfcheck()`，异常先怀疑 IMU 量程/标定。
-- **USB 重枚举**：桥死/大电流时 `ttyACM0↔ttyACM1` 循环出现，重启 MaixCAM 通常恢复，别当固件崩溃。
+- **FIXME** **CAN ERR_PASSIVE 偶发 0x36 丢包 → 里程计降级**：查总线终端电阻。里程计只影响 `/status` 位姿与规划起点，**不影响动作执行**（动作按方向+距离开环）；站点精定位+0x06 重播种是唯一重锚。
+- **XXX** **ZDT 速度模式保持最后速度**：新架构用 10ms 周期刷新（四轮带 Sync 帧 + 广播同步）使丢一帧的影响 ≤10ms；**不要**再加心跳/停止重发/空闲自愈。出现「软件说停了但车在动」先看 `[Z]`/CAN 与 `[M]` 日志。
+- **FIXME** **IMU 配置别乱写**：写模块配置前先读官方完整帧格式；IWT603 的 WZSTATIC 静默归零已由后端上电置 0，勿恢复默认。
+- **FIXME** **航向标度只能正交验证**：odom、闭环残差、转向偏差全与陀螺同源，证明不了标度；唯一判据是车外角度实测（转台/墙）。异常先怀疑 IMU 量程/标定。
+- **FIXME** **USB 重枚举**：桥死/大电流时 `ttyACM0↔ttyACM1` 循环出现，重启 MaixCAM 通常恢复，别当固件崩溃。
+- **FIXME** **臂与底盘不能并发**：命令任务串行执行，`arm_tick()` 只在 loop 空闲时跑；桥/脚本必须等上一个动作的完成事件（`0x09`/`0x29`）再下发下一个，**不要在臂运动期间下发底盘移动命令**。固件不再有执行域互锁——并发误用会让臂的 20ms 速度闭环暂停、心跳超时停机。这是使用规范，不是固件保护；不要为此加回互锁。
+- **XXX** **阻塞底盘动作期间臂心跳会超时**（`ARM_HEARTBEAT_MS=500`）：臂本来静止，驱动器心跳停机无功能影响，下一条臂命令恢复；实机若发现停机后臂命令异常，方案是把 arm 反馈拆独立任务，**不要**改回加安全网。
+- **FIXME** **KF 参数全是占位值**：`Chassis_Config.h` 的 `KF_*` 是初值占位，**未实机标定**；标定前不得把 `Chassis_KF_PlanBound` 的 3σ 当设计/验收判据。KF 目前未接入控制修正（连续路径仍纯前馈）——接线与调参是下一阶段，别在本轮擅自改数值或加"KF 未收敛停车"类判据。
+- **FIXME** **圆弧半径是跨端常量**：固件 [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h) `PATH_CORNER_R_MM` 与桥 [params.py](firmware/maixcam-chassis/app/params.py) `CORNER_R_MM` 必须同值；planner 用它在走廊复核里按"拐角内切圆弧"判撞，不一致会出现"规划按折线安全、实走切角撞"。
+- **XXX** **旧点位执行器协议与 KF 已删除**（旧 0x0C-0x0F BEGIN/POINT/COMMIT、0x15/0x3C、`/run_path`、`/kf_param`）：旧脚本/文档引用一律视为过期，不要复活；0x0C 现为 `PATH_LEG`（连续路径一条腿），见上。
 
 ## 提交与推送
 
-- 改固件后跑 `(cd firmware/esp32-chassis && pio run)`；改桥/相机后跑对应 `tests/test_*.py`；只报告实际跑过的命令。
+- 改固件后跑 `(cd firmware/esp32-chassis && pio run)` 与 `(cd firmware/esp32-chassis && python tests/host/run.py)`；只报告实际跑过的命令。
 - 提交前 `git status` 干净、`git log --oneline origin/arm_next..HEAD` 确认待推送内容；**push 前与用户确认**。
 - commit message 用中文写「做了什么 + 为什么」，不复述代码。
 - 不提交 `temp/`、构建产物（`.pio/`）、凭据/token。

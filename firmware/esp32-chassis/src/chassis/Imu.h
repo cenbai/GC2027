@@ -1,0 +1,31 @@
+#ifndef CHASSIS_IMU_H
+#define CHASSIS_IMU_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+// ══ 航向：IWT603 纯陀螺 Z 轴积分（参考 zpclyn HWT101 方案）══════════
+// 规则：开机静止采零偏（IMU_BIAS_MS 窗口均值，无静止判据/无重试循环）→ 陀螺角速度
+// 投影到重力垂直轴 → 扣零偏后积分成航向（rad）。上电时车必须静止是使用规范。
+// 物理逆时针为正（右手 +Z）；与场地视觉航向的关系：heading = 航向基准 - 本角度（Map 负责换算）。
+// 禁用磁力计融合（车体固有磁场不可用）。航向开机起连续累积、永不重置；
+// 绝对航向目标由 Chassis_TurnTo 闭环吸收残差，不靠重锚。
+//
+// 航向链路生命周期（全固件唯一规则；与 Chassis.h / Map.h 同一条）：
+//   · yaw 零位只在 Imu_Init（开机）建立；运行时不重置、不重采零位；
+//     0x11/0x12 只改零偏/标度模型，不属于重锚；
+//   · "场地朝向↔yaw"的映射只在开机与 0x06 带航向（整机 odom 重置）覆写；
+//   · 控制目标与航向环归 Chassis：目标只由命令/开机/odom 重置写，航向环只在动作
+//     期间出力（空闲不跑 PID）——用结构（动作边界）保证，不用时间窗/门限。
+// 运行时标度 0x12 只存 RAM；0x0B 回读真值。
+
+bool  Imu_Init(void);        // 初始化设备并启动采样/积分任务（含开机零偏窗口）
+float Imu_YawRad(void);      // 纯陀螺积分（rad，逆时针为正，连续无回绕）
+float Imu_RateDps(void);     // 垂直轴角速度（deg/s，零偏已扣；航向环 D 项用）
+bool  Imu_Ok(void);          // 已收到过有效样本
+uint32_t Imu_LastSampleMs(void); // 最近一次有效陀螺样本的 millis（航向环的传感器故障判据）
+bool  Imu_CalibrateGyro(void); // 0x11：IMU 官方零偏校准（车必须完全静止）
+void  Imu_SetScale(float scale); // 0x12：陀螺标度（单一全局量）
+float Imu_GetScale(void);
+
+#endif // CHASSIS_IMU_H

@@ -1,0 +1,117 @@
+#ifndef CHASSIS_CHASSIS_CONFIG_H
+#define CHASSIS_CHASSIS_CONFIG_H
+
+// ══ 底盘全部物理/控制常数：唯一来源 ═══════════════════════════════════
+// 单位写进名字：_MM / _MM_S / _DEG / _DPS / _MS / _RPM / _PX。
+// 纪律：一次一变量；改完必须实机验证并在 docs/实测/ 留记录；运行时调参走协议 RAM。
+// 坐标系/角度约定见 docs/底盘固件架构与编码规范.md §五。
+
+// ── 机械几何（实测 2026-09）────────────────────────────────
+#define WHEEL_DIAMETER_MM   100.0f
+#define WHEEL_TRACK_MM      227.0f   // 左右轮中心距
+#define WHEEL_BASE_MM       185.0f   // 前后轮中心距
+#define TURN_RADIUS_MM      216.0f   // 原地转向等效半径（90° 命令实测 61° 反解，2026-09-30）
+#define WHEEL_MAX_RPM       3000.0f  // ZDT X42S 物理上限（速度模式命令限幅用）
+
+// ── 速度标定：命令与里程计同源（卷尺 A/B 定标 2026-10-05 / 2026-10-01）──
+#define MOVE_GAIN_F         0.9790f  // 前进方向：实际位移/编码器读数
+#define MOVE_GAIN_L         0.9627f  // 横向（车体左）
+
+// ── ZDT 驱动器参数 ────────────────────────────────────────
+#define MOTOR_ACCEL         200      // ZDT 加减速档（手册 §5.3.7；200 ≈ 1870mm/s²）
+#define ENCODER_COUNTS_PER_REV 65536.0f  // ZDT 0x36 位置计数（16 位细分整圈）
+
+// ── IMU 安装/采样 ─────────────────────────────────────────
+#define IMU_VERT_SIGN       (+1.0f)  // 垂直轴投影符号（实机 8.6 教训：显式定符号，勿自动猜）
+
+// ── 节拍 ──────────────────────────────────────────────────
+#define CTRL_PERIOD_MS      2        // 控制任务周期（参考 zpclyn 2ms 一拍）
+#define MOTOR_REFRESH_MS    10       // 四轮帧刷新周期（参考 TIM6 1.5ms×6 槽 ≈ 9ms）
+#define ODOM_PERIOD_MS      20       // 编码器轮询/位姿积分周期
+#define STATUS_PERIOD_MS    100      // 0x05 状态帧周期
+#define ENCODER_READ_PERIOD_MS 20    // 0x36 位置轮询周期
+
+// ── 航向环（参考 zpclyn Chassis_PID：Kp4/Ki0/Kd3，死区 0.5°，限幅 200）──
+#define YAW_KP              4.0f     // deg/s per deg
+#define YAW_KI              0.0f
+#define YAW_KD              3.0f
+#define YAW_DEADBAND_DEG    0.5f
+#define YAW_MAX_DPS         180.0f   // ω 限幅（deg/s）
+#define YAW_SETTLE_TICKS    2        // 误差连续进带拍数（参考"连续两拍误差为 0"）
+
+// ── 动作时间参数（参考 zpclyn MoveOnce/GuiWei）──────────────
+#define MOVE_RAMP_MS        200      // 加/减速时长（正弦剖面）
+#define MOVE_SETTLE_MS      100      // 动作末端归位（参考 GuiWei 50 拍×2ms）
+#define MOVE_DEFAULT_MM_S   300      // 协议速度缺省
+#define MOVE_MIN_MM_S       20
+
+// ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
+#define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
+#define ALIGN_FRAME_TIMEOUT_MS 2500  // 精定位测量窗内无新视觉帧（相机/链路故障）
+
+// ── 站点精定位（0x16；参考 zpclyn Chassis_SeHuanOrientate 的"测→动→再测"）──
+// J = 车体系 px/mm：Δe(px) = J·(Δf, Δr)ᵀ，f=车头前，r=车体右。
+// 实机标定 2026-10-20（臂 ψ=180°、伸缩 80mm、升降 100mm 观测位姿）。
+#define ALIGN_J0            2.054f   // ∂u/∂f
+#define ALIGN_J1            0.094f   // ∂u/∂r
+#define ALIGN_J2            0.079f   // ∂v/∂f
+#define ALIGN_J3            1.832f   // ∂v/∂r
+#define ALIGN_REF_U_PX      133.0f   // 环心参考像素 u
+#define ALIGN_REF_V_PX      174.0f   // 环心参考像素 v
+#define ALIGN_TOL_MM        8.0f     // 收手量（验收 1cm，留 2mm 余量）
+#define ALIGN_SPEED_MM_S    80       // 修正移动限速
+#define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）
+
+// ── 连续路径（0x0C PATH_LEG；参考队时间参数化 + 圆角）──────
+// 腿 = 规划器给的一条 legs；腿内不停车，只在站点停。拐角用相切圆弧直接拐。
+// ⚠ PATH_CORNER_R_MM 是固件执行器与桥 planner 走廊复核的共同常量（同一数值）。
+#define PATH_CORNER_R_MM        80.0f   // 拐角圆弧半径（R≤直段一半；桥复核按同值内切）
+#define PATH_LAT_ACC_MM_S2      800.0f  // 拐角横向加速度上限：v_corner ≤ sqrt(a_lat·R)
+#define PATH_W_MAX_DPS          60.0f   // 拐角航向角速度上限：v_corner ≤ ω·R（R=80 时 v_corner≤84mm/s）
+                                        // 实机 2026-10-21：同一 150mm L 腿，ω=120→41mm/14°、107→34mm/4.3°、
+                                        // 72→17mm/0.4°、57→12mm/0.5°、43→8mm/0.2°；电机 1870mm/s² 跟不上
+                                        // 120°/s 圆弧的轮速突变（452mm/s，约 0.24s），降到 60°/s 匹配。
+#define PATH_ACC_MM_S2          800.0f  // 直线段加速度
+#define PATH_DEC_MM_S2          800.0f  // 直线段减速度
+#define PATH_TURN_DPS           90.0f   // 起步原地转向角速度（腿起点若航向不对，先原地转）
+#define PATH_TURN_SETTLE_MS     300     // 起步转向后的原地保持时间（纯前馈计划窗）
+#define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不起步转向（直接沿线走）
+#define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认腿速
+#define PATH_COLLINEAR_DEG      0.5f    // 转角小于该值视为共线：不插圆弧、航向不转折
+
+// ── 位姿误差估计（EKF；**占位初值，待实机实测标定**）───────────
+// 已接估计层（Map 同步预测 + 站点视觉量测）；未接控制修正、未整定。
+// 标定方法与"如何从实测反推这些值"见 docs/底盘固件架构与编码规范.md §十三；
+// 标定前这些数不得当作设计判据。
+#define KF_Q_ODOM_MM2_PER_MM   0.0004f  // 轮式位移噪声密度（≈2% 打滑/比例 1σ 的方差/mm）
+#define KF_Q_HEADING_DEG2_PER_S 0.01f   // 航向随机游走密度（deg²/s）
+#define KF_Q_SCALE             0.01f    // 航向标度误差 1σ（1%）
+#define KF_Q_BIAS_DPS2_PER_S   1.0e-4f  // 陀螺零偏随机游走（deg²/s²·s）
+#define KF_R_STATION_XY_MM2    25.0f    // 站点视觉位置观测方差（5mm 1σ 占位）
+#define KF_R_STATION_HEAD_DEG2 0.25f    // 站点视觉航向观测方差（0.5° 1σ 占位）
+#define KF_P0_XY_MM2           100.0f   // 重锚后位置方差（10mm 1σ 占位）
+#define KF_P0_HEADING_DEG2     1.0f     // 重锚后航向方差（1° 1σ 占位）
+#define KF_P0_BIAS_DPS2        0.01f    // 重锚后零偏方差
+
+// ── 站点三环航向订正（0x17；三环位姿由 arm 模块 action=8 纯定位提供）─────
+// 三环线在臂系的方向角 → 航向误差；参考角在首次测量时建立（吸收臂系安装角与初始摆位）。
+// 量测质量判据来自 arm 三环实测：环心距 150mm；修正后共线残差 3.65mm、间距 146.7/145.0。
+#define STATION_HEADING_SIGN              (+1.0f)  // 线角→航向误差符号（臂系镜像/转臂正方向；首跑实测定符号）
+#define STATION_HEADING_PITCH_TOL_MM      30.0f    // 相邻环心距允许偏差（相对 ARM_RING_PITCH_MM）
+                                                   // 实机两站三环：140.0/155.6、145.2/156.0、148.9/147.5
+                                                   // （臂位姿映射的纵向比例残差，不影响两端点定线；只作识别合理性）
+#define STATION_HEADING_COLLINEAR_TOL_MM  10.0f    // 中点偏离两端点连线的允许值（实测 1.0~7.9mm；3.65mm 为臂模块最佳值）
+
+// ── 航向/IMU ──────────────────────────────────────────────
+#define IMU_GYRO_SCALE      1.0f     // 陀螺标度初值（0x12 运行时改，0x0B 回读真值）
+#define IMU_BIAS_MS         1500     // 开机零偏采样窗口（上电必须静止：使用规范，非运行时判据）
+#define IMU_RATE_PERIOD_MS  2        // IMU 采样/积分任务周期
+
+// ── 地图 ──────────────────────────────────────────────────
+#define MAP_BOOT_X_MM       2250.0f  // 上电默认播种启停区1（docs：复位默认位姿）
+#define MAP_BOOT_Y_MM       150.0f
+#define MAP_BOOT_HEADING_DEG 180.0f  // 上电车头朝西
+#define MAP_FIELD_MIN_MM    0.0f     // 场地系范围（仅用于雷达/障碍换算判别，不做运动拦截）
+#define MAP_FIELD_MAX_MM    2400.0f
+
+#endif // CHASSIS_CHASSIS_CONFIG_H

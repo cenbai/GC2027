@@ -71,6 +71,12 @@ class Bridge:
         self.arm_vis = None      # 视觉伺服对中状态（固件 0x31；0x2E 启动后轮询即得）
         self.arm_scan = None     # 连续扫描状态（固件 0x39；0x38 启动/读状态即得）
         self.action_result = None  # 原子动作结果（固件 0x29；事件，非同步 ACK）
+        self.station_align = None  # 站点精定位闭环结果（固件 0x3B；0x16 启动后即得）
+        # 站点精定位历史（0x3B 逐条追加，有界）：跨轮次误差辨识/收敛判据的样本源。
+        # 存在桥里而不是只留最后一帧：重复跑 N 趟时不用外部脚本一直轮询才攒得到样本。
+        # ESP32 复位不清空——这是日志不是状态，复位不该丢已有样本（坐标基准另行 /status 看）。
+        self.align_history = []
+        self.ALIGN_HISTORY_MAX = 400
         # 定位计时（POST /locate_start）。只记"谁在什么时候触发了生产定位入口"
         # 与桥收到的 [T] 固件日志（time.monotonic 基准），用于算 T_loc；
         # 桥不参与任何控制/判据，也不因此发第二条命令。
@@ -316,6 +322,14 @@ class Bridge:
                 self.arm_vis = dict(r); self.arm_vis["at"] = now
             elif r["kind"] == "arm_scan":
                 self.arm_scan = dict(r); self.arm_scan["at"] = now
+            elif r["kind"] == "station_align":
+                # 站点精定位闭环结果（0x3B）：code=0 才算进了精度带；
+                # 其它 code 是如实上报的失败/边界，调用方按 note 判，不要当成功。
+                # df0/dr0 = 首次修正量（车体系 mm）= 这一程走偏量，跨轮次样本就是它。
+                self.station_align = dict(r); self.station_align["at"] = now
+                self.align_history.append(dict(r, at=now))
+                if len(self.align_history) > self.ALIGN_HISTORY_MAX:
+                    del self.align_history[:len(self.align_history) - self.ALIGN_HISTORY_MAX]
             elif r["kind"] == "batch_progress":
                 # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
                 if self._batch_pending:
@@ -341,10 +355,8 @@ class Bridge:
                                    moving=r["moving"], calibrated=r["calibrated"],
                                    radar_pose_ok=r.get("radar_pose_ok", False))
             elif r["kind"] == "gyro_scale":
-                self.gyro_scale = {"cw": r["cw"], "ccw": r["ccw"],
-                                   "coarse": r["coarse"], "at": now}
-                self.log("陀螺标度（固件真值）cw=%.4f ccw=%.4f coarse=%.4f"
-                         % (r["cw"], r["ccw"], r["coarse"]))
+                self.gyro_scale = {"scale": r["scale"], "at": now}
+                self.log("陀螺标度（固件真值）scale=%.4f" % r["scale"])
             elif r["kind"] == "obstacle":
                 # idx==0 起新的一批；同时立刻发布（显示要即时，不依赖统计帧到达）
                 if r["idx"] == 0 or self.radar is None:
@@ -392,6 +404,7 @@ class Bridge:
                 self.arm_vis = None                 # 复位后状态机回 IDLE
                 self.arm_scan = None                # 复位后扫描状态机回 IDLE
                 self.action_result = None           # 复位后序列状态无意义
+                self.station_align = None           # 复位后精定位状态机回 IDLE
                 self.locate = None                  # 复位后定位计时会话作废
                 self.locate_log = []
                 self.batch_progress = []
@@ -482,6 +495,11 @@ class Bridge:
                     self.log("命令 %s 被 ESP32 拒绝（ACK=0）" % name)
             return True, status is not None, status
 
+    def link_open(self):
+        """串口链路当前是否在线（断链检测用；不代表 ESP32 在线）。"""
+        with self._lock:
+            return bool(self.link.get("open"))
+
     def last_arrived(self):
         """最近一次 ARRIVED 事件的副本（标定序列用它判"是否出现新的到位"）。"""
         with self._lock:
@@ -565,6 +583,8 @@ class Bridge:
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
         snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
+        snap["station_align"] = dict(self.station_align) if self.station_align else None
+        #   站点精定位闭环结果（/align_station；0x16 启动后由 0x3B 事件写入）
         # 定位计时口径（POST /locate_start 触发；[T] 行由固件 getring 打印）：
         #   locate.t0/mono0   = 桥触发那一刻（host 时基，命令写出前）
         #   locate_log[]      = [T] 行 + 桥本地到达的单调时刻（算 T_loc 用）

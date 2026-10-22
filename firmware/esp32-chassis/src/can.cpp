@@ -5,7 +5,6 @@
 #include "freertos/task.h"
 
 #include <Arduino.h>
-#include "link/usb_tx.h"
 #include <string.h>
 
 static bool g_can_ok = false;
@@ -13,16 +12,8 @@ static bool g_rx_task_started = false;
 static bool g_recovered_since_tx = false; // 恢复完成才解除发送快失败
 static can_rx_cb_t g_rx_cb = NULL;
 static uint32_t g_tx_no_ack_cnt = 0;  // 诊断：TX_FAILED(无 ACK) 累计次数
-
-// ── RX 事件环（can_rx 任务只入环，loop 的 can_rx_drain 派发）──────────
-// 256 槽 = 可用 255 帧（head==tail 为空）；实测 CAN 负载约 90~100 帧/s（四轮
-// 0x36@20Hz + 臂轮询 + 巡检），可兜 ~2.5s 积压；正常每拍只取几帧。
-#define CAN_RX_RING_SIZE  256u     // 4KB .bss（sizeof(can_rx_evt_t)=16）
-#define CAN_RX_DRAIN_MAX  128u     // 单拍派发上限：块状恢复时不长时间独占 loop
-static can_rx_evt_t s_rx_ring[CAN_RX_RING_SIZE];
-static uint16_t s_rx_head = 0, s_rx_tail = 0;
-static volatile uint32_t s_rx_drop = 0;
-static portMUX_TYPE s_rx_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t g_last_errpass_log_ms = 0;  // ERR_PASS 日志限流（详见告警任务注释）
+static uint32_t g_last_busoff_log_ms = 0;   // BUS_OFF 日志限流
 
 static twai_timing_config_t timing_for_baud(int baud_kbps) {
     twai_timing_config_t t = {0};
@@ -59,36 +50,38 @@ static void can_alert_task(void *pv) {
             g_tx_no_ack_cnt++;
         }
         if (alerts & TWAI_ALERT_ERR_PASS) {
-            LOG.printf("[C!] ERR_PASSIVE no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+            // 告警是"进入错误被动"的事件；总线恢复前可能连续/反复触发。rawlog 与桥
+            // 读线程按行转发，每 25ms 一行会把诊断日志和生活日志一起冲掉（实测 30s
+            // 内 1188/1200 行都是它）。这里限流为 2s 一行，保留错误计数以判断趋势。
+            const uint32_t now = millis();
+            if (now - g_last_errpass_log_ms >= 2000u) {
+                g_last_errpass_log_ms = now;
+                twai_status_info_t info;
+                if (twai_get_status_info(&info) == ESP_OK) {
+                    Serial.printf("[C!] ERR_PASSIVE tx_err=%u rx_err=%u no_ack=%lu\n",
+                                  (unsigned)info.tx_error_counter,
+                                  (unsigned)info.rx_error_counter,
+                                  (unsigned long)g_tx_no_ack_cnt);
+                } else {
+                    Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n",
+                                  (unsigned long)g_tx_no_ack_cnt);
+                }
+            }
         }
         if (alerts & TWAI_ALERT_BUS_OFF) {
+            const uint32_t now = millis();
+            if (now - g_last_busoff_log_ms < 1000u) continue;
+            g_last_busoff_log_ms = now;
             twai_status_info_t info;
             if (twai_get_status_info(&info) == ESP_OK) {
-                LOG.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
+                Serial.printf("[C!] BUS_OFF tx=%u rx=%u no_ack=%lu\n",
                        (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
                        (unsigned long)g_tx_no_ack_cnt);
             } else {
-                LOG.printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
+                Serial.printf("[C!] BUS_OFF no_ack=%lu\n", (unsigned long)g_tx_no_ack_cnt);
             }
         }
     }
-}
-
-// 只做"收帧→入环"：临界区极短，RX 任务保持低占用（状态更新在 loop 里）。
-static void can_rx_push(const twai_message_t *m) {
-    portENTER_CRITICAL(&s_rx_mux);
-    const uint16_t next = (uint16_t)((s_rx_head + 1u) & (CAN_RX_RING_SIZE - 1u));
-    if (next == s_rx_tail) {                    // 满：丢最旧
-        s_rx_tail = (uint16_t)((s_rx_tail + 1u) & (CAN_RX_RING_SIZE - 1u));
-        s_rx_drop++;
-    }
-    can_rx_evt_t *e = &s_rx_ring[s_rx_head];
-    e->can_id = m->identifier;
-    e->len = (uint8_t)(m->data_length_code > 8 ? 8 : m->data_length_code);
-    e->extended = (m->extd != 0);
-    memcpy(e->data, m->data, e->len);
-    s_rx_head = next;
-    portEXIT_CRITICAL(&s_rx_mux);
 }
 
 bool can_init(int tx_pin, int rx_pin, int baud_kbps) {
@@ -150,15 +143,15 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     } else {
         if (++s_tx_fail_streak >= CAN_TX_DOWN_STREAK) s_bus_down = true;
         // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
-        // 打印经 LOG（USB 发送队列，非阻塞），不在 CAN 发送路径上直接写 USB。
+        // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
         twai_status_info_t info;
         if (twai_get_status_info(&info) == ESP_OK) {
-            LOG.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
+            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
                    (unsigned long)can_id, (int)err, (int)info.state,
                    (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
                    s_bus_down ? " (bus-down fastpath)" : "");
         } else {
-            LOG.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
+            Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
                    (unsigned long)can_id, (int)err);
         }
     }
@@ -168,41 +161,6 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
 void can_set_rx_callback(can_rx_cb_t cb) {
     g_rx_cb = cb;
 }
-
-// 只在 loop 线程内顺序调用（loop 顶部 / setup 末尾 / zdt_pump_rx），不可并发、
-// 回调里不得再调 drain；回调注册必须先于 can_start_rx_task（main.cpp 已保证）；
-// 未注册时不排空队列（注释见 can.h）。
-uint32_t can_rx_drain(void) {
-    if (g_rx_cb == NULL) return 0;
-    uint32_t n = 0;
-    while (n < CAN_RX_DRAIN_MAX) {
-        can_rx_evt_t e;
-        bool got = false;
-        portENTER_CRITICAL(&s_rx_mux);
-        if (s_rx_tail != s_rx_head) {
-            e = s_rx_ring[s_rx_tail];
-            s_rx_tail = (uint16_t)((s_rx_tail + 1u) & (CAN_RX_RING_SIZE - 1u));
-            got = true;
-        }
-        portEXIT_CRITICAL(&s_rx_mux);
-        if (!got) break;
-        g_rx_cb(e.can_id, e.data, e.len, e.extended);
-        n++;
-    }
-    // 溢出告警（1s 限流）：正常恒 0；持续出现说明 loop 被长时间占用或总线洪水。
-    static uint32_t last_drop = 0, last_log_ms = 0;
-    const uint32_t drop = s_rx_drop;
-    if (drop != last_drop && millis() - last_log_ms >= 1000) {
-        last_log_ms = millis();
-        LOG.printf("[C!] CAN RX 事件环满，丢最旧 %lu 帧（累计 %lu）\n",
-                   (unsigned long)(drop - last_drop), (unsigned long)drop);
-        last_drop = drop;
-    }
-    return n;
-}
-
-// 诊断读：volatile 32 位对齐读，不加锁（允许看到滞后值）。
-uint32_t can_rx_drop_count(void) { return s_rx_drop; }
 
 static void can_rx_task(void *pv) {
     (void)pv;
@@ -216,8 +174,10 @@ static void can_rx_task(void *pv) {
 
         if (twai_receive(&msg, pdMS_TO_TICKS(500)) != ESP_OK) continue;
         if (msg.data_length_code > 8) continue;
-        // 只入环；派发在 loop 的 can_rx_drain()（单写者更新 odom/臂跟踪）
-        can_rx_push(&msg);
+
+        if (g_rx_cb != NULL) {
+            g_rx_cb(msg.identifier, msg.data, msg.data_length_code, msg.extd != 0);
+        }
     }
 }
 

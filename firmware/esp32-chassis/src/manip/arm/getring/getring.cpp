@@ -85,6 +85,9 @@ static uint8_t        s_ring_n;
 // 伸缩读数 → 真实平面半径：**实现已收敛到 ring_geom.h**（与 scan/align 共用一处）。
 // 这里不再保留本地副本，避免出现第二套口径。
 
+// 对外唯一换算（arm 门面用）：同上式，不得在模块外复制。
+float getring_ring_radius_mm(float retract_mm) { return ring_radius_mm(retract_mm); }
+
 static void ring_table_clear(void) {
     memset(s_rings, 0, sizeof(s_rings));
     s_ring_n = 0;

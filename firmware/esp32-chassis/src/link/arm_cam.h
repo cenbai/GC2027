@@ -89,7 +89,14 @@ bool arm_cam_vision_ready(uint32_t ttl_ms);
 
 // 取最近一帧（拷贝）。返回 false = 还没收到过。
 bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms);
-// 顺序消费8帧有界队列；latest仍供只读快照。
+
+// 取最近一帧的"最大有效环"：flags 含 VALID 且不含 IS_BALL 的项中 w_px*h_px 最大者。
+// 为什么按面积取：同一帧里可能有真环、误检小框与环内物料球；观测位姿下真环外接框面积
+// 比误检大一个数量级。VALID 是相机侧质量门，本模块不重复判。
+// 返回 false = 还没收到过帧 / 最近一帧无有效环（此时不改写 out）。
+// age_ms = 最近一帧帧龄（可 NULL）。帧龄是否可接受由调用方按自己的窗口判定。
+bool arm_cam_best_ring(arm_cam_item_t *out, uint32_t *age_ms);
+// 取最新一帧并出队（实现只消费最新帧，积压旧帧被丢弃；latest 仍供只读快照）。
 bool arm_cam_pop(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms, uint32_t *frame_id);
 void arm_cam_clear_queue(void);
 

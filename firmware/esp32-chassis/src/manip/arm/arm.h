@@ -61,6 +61,12 @@ bool arm_locate_start(const void *request);      // getring_request_t（内部�
 void arm_locate_abort(void);
 bool arm_locate_busy(void);
 bool arm_locate_take_result(arm_ring_pose_result_t *out);
+// 三环批量定位（0x20 action=8）结束后，按定位顺序读已验证环的臂系平面坐标：
+//   idx 0..2（0=环3 1=环2 2=环1，按定位先后，不是视觉环号）；原点=升降轴、
+//   x=转臂命令角 0° 方向、y 随之；半径换算在 getring 内（唯一口径）。
+//   ring_no 只作核对（视觉环号会误读）。返回 false = 越界/该条未验证。
+bool    arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no);
+uint8_t arm_locate_ring_count(void);
 
 // ── 抓取/放置任务（task 子系统，0x20 协议路径）─────────────────────
 bool arm_action_start(uint8_t action, uint8_t param);

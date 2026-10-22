@@ -8,6 +8,7 @@
 #include "manip/arm/arm.h"
 
 #include <Arduino.h>
+#include <math.h>
 #include "link/usb_tx.h"
 #include <string.h>
 
@@ -18,7 +19,6 @@
 #include "manip/arm/task/task.h"
 #include "manip/arm/task/chain.h"      // 链式取放（环→槽映射入口）
 #include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
-#include "nav/nav.h"
 
 static bool s_inited = false;
 
@@ -86,7 +86,9 @@ bool arm_calibrate(arm_calib_result_t *out) {
     arm_calib_result_t local = {};
     arm_calib_result_t *result = out ? out : &local;
     *result = {};
-    if (arm_is_busy() || nav_is_busy()) return false;
+    // 命令任务串行执行（底盘架构），臂校准与其他命令天然不并发；
+    // 旧 nav_is_busy() 判据随 nav 模块删除一起撤掉（nav 模块已被 chassis/ 取代）。
+    if (arm_is_busy()) return false;
     const bool ok = ctrl_calibrate(result);
     if (s_calib_cb) s_calib_cb(ok, result);
     return ok;
@@ -119,6 +121,20 @@ bool arm_locate_busy(void) { return getring_busy(); }
 bool arm_locate_take_result(arm_ring_pose_result_t *out) {
     return getring_take_result(out);
 }
+
+// 三环定位结果 → 臂系平面坐标（供底盘 0x17 航向订正读取）。
+// 位姿来自 action=8 实际交付的三条已验证结果（环3→环2→环1），不读 getring 环表：
+// 链式流程会给同一环重复入表，环表顺序不是交付顺序。
+bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no) {
+    arm_pose_t pose;
+    if (!arm_task_locate_ring_get(idx, &pose, ring_no)) return false;
+    const float rad = getring_ring_radius_mm(pose.retract_mm);
+    const float psi = pose.rotate_cmd_deg * (float)M_PI / 180.0f;
+    if (x_mm) *x_mm = rad * cosf(psi);
+    if (y_mm) *y_mm = rad * sinf(psi);
+    return true;
+}
+uint8_t arm_locate_ring_count(void) { return arm_task_locate_ring_count(); }
 
 // ── 抓取/放置任务（task）─────────────────────────────────────────
 bool arm_action_start(uint8_t action, uint8_t param) {

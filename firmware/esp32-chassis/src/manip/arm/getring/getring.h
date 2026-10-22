@@ -69,6 +69,9 @@ typedef struct {
 
 uint8_t getring_ring_count(void);                        // 本轮已定位环数（0..GETRING_RING_SLOTS）
 bool getring_ring_get(uint8_t idx, getring_ring_t *out); // 只读访问，idx 从 0 起；false=越界/空
+// 伸缩读数 → 真实平面半径（mm，相对升降轴）。三环定位/几何递推的唯一换算，
+// 模块外要环心平面坐标时经 arm 门面来取，不得自己复制这条公式（口径单一来源）。
+float getring_ring_radius_mm(float retract_mm);
 
 bool getring_init(void);
 void getring_tick(void);
