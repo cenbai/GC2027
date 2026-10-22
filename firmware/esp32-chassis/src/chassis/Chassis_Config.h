@@ -83,15 +83,21 @@
 // 已接估计层（Map 同步预测 + 站点视觉量测）；未接控制修正、未整定。
 // 标定方法与"如何从实测反推这些值"见 docs/底盘固件架构与编码规范.md §十三；
 // 标定前这些数不得当作设计判据。
-#define KF_Q_ODOM_MM2_PER_MM   0.0004f  // 轮式位移噪声密度（≈2% 打滑/比例 1σ 的方差/mm）
-#define KF_Q_HEADING_DEG2_PER_S 0.01f   // 航向随机游走密度（deg²/s）
-#define KF_Q_SCALE             0.01f    // 航向标度误差 1σ（1%）
-#define KF_Q_BIAS_DPS2_PER_S   1.0e-4f  // 陀螺零偏随机游走（deg²/s²·s）
-#define KF_R_STATION_XY_MM2    25.0f    // 站点视觉位置观测方差（5mm 1σ 占位）
-#define KF_R_STATION_HEAD_DEG2 0.25f    // 站点视觉航向观测方差（0.5° 1σ 占位）
-#define KF_P0_XY_MM2           100.0f   // 重锚后位置方差（10mm 1σ 占位）
-#define KF_P0_HEADING_DEG2     1.0f     // 重锚后航向方差（1° 1σ 占位）
-#define KF_P0_BIAS_DPS2        0.01f    // 重锚后零偏方差
+// ── KF 噪声参数（2026-10-22 实机标定；依据 docs/实测/2026-10-22-转向误差标定.md）──
+// 方法：原地转圈（4×90° 绝对 TURN_TO）×15 样本/批，三环臂定位给物理真值，
+//       陀螺/轮速航向走 0x3D，点集误差走 0x3E，每批由 temp/kf_calibrate.py 换算。
+// 标定路径：先修陀螺标度（IMU_GYRO_SCALE，属性系统性误差），再按残余散差定这些方差——
+// 反过来（用放大 q 去盖系统性漂移）只会让滤波既迟钝又不一致。
+#define KF_Q_ODOM_MM2_PER_MM   0.0004f  // 轮式位移噪声密度（占位：纯自转下轮式 odom 看不见滑移，
+                                        // 实测每圈物理位移漂移 7.5±4.6mm，不是本项能表达的）
+#define KF_Q_HEADING_DEG2_PER_S 0.01f   // 航向随机游走：可识别区间 [0.0011, 0.021]，取中值维持
+#define KF_Q_SCALE             0.0007f  // 标度残余 1σ：标度修正后 k=1.00026±0.00073（n=15）
+#define KF_Q_BIAS_DPS2_PER_S   5.0e-7f  // 零偏随机游走：残余零偏 0.00833 dps，q=(db)²/dt
+#define KF_R_STATION_XY_MM2    3.2f     // 三环拟合 rmse² 均值 3.24mm²（0x16 真值待 0x3B du/dv 复核）
+#define KF_R_STATION_HEAD_DEG2 0.87f    // 取可识别上界（下界 0.11=rmse 几何代理；不可分离）
+#define KF_P0_XY_MM2           25.0f    // 不可识别（无重播种样本）：维持 25mm²，上界由 ALIGN_TOL_MM=8mm 约束
+#define KF_P0_HEADING_DEG2     1.0f     // 取上界 ≈ 维持（臂量测⊕滑移 0.87 + 转向死区 0.30²）
+#define KF_P0_BIAS_DPS2        1.0e-4f  // 开机零偏清零后残余 0.00833 dps ⇒ 方差 6.94e-05
 
 // ── 站点三环航向订正（0x17；三环位姿由 arm 模块 action=8 纯定位提供）─────
 // 三环线在臂系的方向角 → 航向误差；参考角在首次测量时建立（吸收臂系安装角与初始摆位）。
@@ -103,7 +109,10 @@
 #define STATION_HEADING_COLLINEAR_TOL_MM  10.0f    // 中点偏离两端点连线的允许值（实测 1.0~7.9mm；3.65mm 为臂模块最佳值）
 
 // ── 航向/IMU ──────────────────────────────────────────────
-#define IMU_GYRO_SCALE      1.0f     // 陀螺标度初值（0x12 运行时改，0x0B 回读真值）
+#define IMU_GYRO_SCALE      1.0018f  // 陀螺标度：2026-10-22 三环真值实测 k=1.00183±0.00066
+                                     // （n=15，物理每圈 360.601°/IMU 读数 −359.94°；读数低 0.183%
+                                     //  ⇒ 每圈系统性少报 0.66°，15 圈累积 9.9°。见 docs/实测/
+                                     //  2026-10-22-转向误差标定.md）。0x12 运行时可改，0x0B 回读真值。
 #define IMU_BIAS_MS         1500     // 开机零偏采样窗口（上电必须静止：使用规范，非运行时判据）
 #define IMU_RATE_PERIOD_MS  2        // IMU 采样/积分任务周期
 
