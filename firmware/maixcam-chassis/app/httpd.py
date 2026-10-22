@@ -732,7 +732,10 @@ def make_server(bridge, panel, flash=None):
                 # ACK 只代表命令已受理；完成看 0x09 ARRIVED(reason=1)，失败 reason=2。
                 try:
                     hd = float(body["heading_deg"])
-                    payload = protocol.pack_station_heading(int(round(hd * 100.0)))
+                    ref = body.get("ref_psi_deg")
+                    payload = protocol.pack_station_heading(
+                        int(round(hd * 100.0)),
+                        None if ref is None else int(round(float(ref) * 100.0)))
                 except Exception as exc:
                     self._json({"ok": False,
                                 "error": 'bad body: {"heading_deg": 0..359.99}：%s' % exc}, 400)

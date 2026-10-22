@@ -174,6 +174,20 @@ NISEG = [
     ("ALIGN",), ("CALIB", 1200, 2050, 0.0),
 ]
 
+# 重锚的绝对航向验收：
+#   ① 故意把车转偏 12°（地图航向此时是真值，TURN_TO 是绝对动作）；
+#   ② 跑完整重锚事务——0x17 用**标定过的参考线角**测绝对偏移并把它纠回，0x16 纠位置，0x06 落定；
+#   ③ 再定位量一次：dpsi_arm 是臂三环给的真值，应 ≈ 0（不看 IMU 自报）。
+# 参考点集必须来自"车在标称位姿"的那次 0x18 op=0（标定 psi 时顺带建的），所以本序列不重建参考。
+ANCHOVER = [
+    ("TURN", 12.0),
+    ("STOW",), ("LOCATE",), ("STOW",),
+    ("HEADING", 0.0),
+    ("ALIGN",),
+    ("CALIB", 1200, 2050, 0.0),
+    ("LOCATE",), ("TURNMEAS",),
+]
+
 # 样本段单独成条：prep（LOCATE→STOW→HEADING→ALIGN→CALIB_POS→LOCATE→TURNREF）已经跑过、
 # 参考点集已在固件 RAM 里时，用它接续；被 CAN 抖动打断后不必从头再做一遍起步事务。
 TURN_LOOP = [
@@ -182,7 +196,7 @@ TURN_LOOP = [
 
 SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE,
              "turn_err": TURN_ERR, "turn_loop": TURN_LOOP, "anchor": ANCHOR,
-             "niseg": NISEG}
+             "niseg": NISEG, "anchover": ANCHOVER}
 
 
 
@@ -594,6 +608,13 @@ class Routine:
                     obs.append({"turn_ref": {"yaw_imu_deg": att.get("yaw_imu_deg"),
                                              "yaw_enc_deg": att.get("yaw_enc_deg")}})
                     self._set(observations=list(obs))
+                elif op == "TURNMEAS":
+                    tm = _turn_meas(bridge, 1)          # 0x18 op=1：单次量测（臂三环真值）
+                    obs.append({"turnmeas": tm})
+                    self._set(observations=list(obs))
+                    bridge.log("[TURN] dpsi_arm=%.2f dx=%.1f dy=%.1f rmse=%.1f"
+                               % (tm.get("dpsi_deg") or 0.0, tm.get("dx_mm") or 0.0,
+                                  tm.get("dy_mm") or 0.0, tm.get("rmse_mm") or 0.0))
                 elif op == "TURNERR":
                     _, n_ind, n_cum, base_hd = step
                     samples = _turn_error_loop(bridge, n_ind, n_cum, float(base_hd))

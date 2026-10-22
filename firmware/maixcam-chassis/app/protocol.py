@@ -379,7 +379,7 @@ def pack_station_align(op, param_id=None, value=None):
     return struct.pack(">BBB", STREAM, CMD_STATION_ALIGN, op)
 
 
-def pack_station_heading(target_heading_cdeg):
+def pack_station_heading(target_heading_cdeg, ref_psi_cdeg=None):
     """0x17 STATION_HEADING：站点三环线航向订正（一次，不迭代）。
 
     前置：0x20 MANIP_ACTION(8) 三环批量定位已完成（三环已验证位姿在固件环表里）。
@@ -387,7 +387,11 @@ def pack_station_heading(target_heading_cdeg):
     用测得的真实航向重写 odom 航向基准 → TURN_TO(target) 物理转正。
     完成回 0x09 ARRIVED(reason=1)；环不足/量测不合格/线退化/被 STOP 回 reason=2。
     """
-    return struct.pack(">BBh", STREAM, CMD_STATION_HEADING, int(target_heading_cdeg))
+    if ref_psi_cdeg is None:
+        return struct.pack(">BBh", STREAM, CMD_STATION_HEADING, int(target_heading_cdeg))
+    # len==6：顺便把参考线角标定为 ref_psi_cdeg（车按站点摆正时测得的 psi，见固件 0x17）
+    return struct.pack(">BBhh", STREAM, CMD_STATION_HEADING,
+                       int(target_heading_cdeg), int(ref_psi_cdeg))
 
 
 def pack_station_turnmeas(op):

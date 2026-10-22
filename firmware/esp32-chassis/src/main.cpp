@@ -313,8 +313,17 @@ static void handle_command(const cmd_item_t *cmd) {
         // 流程：读三环臂系坐标 → 线角/质量校验 → 航向误差 → KF heading 更新 →
         //       用测得的真实航向重写 odom 基准 → 物理转到站点目标航向。
         // 只做一次（不迭代）；环不足/量测不合格/线退化就如实回 ARRIVED(2)，不订正。
-        if (len != 4) { link_ack(0); break; }
+        // len==4：[target]；len==6：[target][ref_psi_cdeg] = 顺便把参考线角标定为该值（RAM）。
+        // 为什么需要能写：参考线角是"臂系安装常数 + 站点朝向"的一次性基准，只能在车按站点
+        // 摆正时测一次；写进 RAM 后每次重锚都做绝对订正（宏里是初值，复位回宏值）。
+        if (len != 4 && len != 6) { link_ack(0); break; }
         const float target_deg = (float)link_read_i16(&d[2]) / 100.0f;
+        if (len == 6) {
+            Station_Heading_SetRef(&s_station_heading,
+                                   (float)link_read_i16(&d[4]) / 100.0f);
+            Serial.printf("[ST] 参考线角标定 = %.2f°（RAM）\n",
+                          (double)s_station_heading.ref_psi_deg);
+        }
         link_ack(1);
         float px[3], py[3];
         const uint8_t n = read_ring_points(px, py);
