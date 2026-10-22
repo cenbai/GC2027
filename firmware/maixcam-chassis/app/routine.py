@@ -134,6 +134,41 @@ TURN_ERR = [
     ("TURNERR", 10, 5, 0.0),       # 10 个独立样本 + 5 个累积样本，基准航向 0°
 ]
 
+# 站点重锚（重播种）：把车重新钉到站点标称位姿。
+# 顺序：三环定位 → 收臂 → 0x17 用三环线定航向真值并转到 0° → 0x16 用像素定位置真值
+#（_align_station 自带标准观测位姿）→ 0x06 三参数把"此刻位姿"锚到站点标称位姿。
+# 为什么 0x06 用三参数：这是唯一的"整机 odom 重置"事件，同时消费 0x16 的站点位姿量测
+#（KF 先更新、再重锚）。0x17 已把航向真值写进基准，所以这里的 heading=0 是订正后的值，不是猜。
+ANCHOR = [
+    ("STOW",),
+    ("LOCATE",),
+    ("STOW",),
+    ("HEADING", 0.0),
+    ("ALIGN",),
+    ("CALIB", 1200, 2050, 0.0),
+]
+
+# 腿长扫描（收敛位置通道的 P0 / q_odom / R_station）：
+#   每条腿 = 往返平移（净位移 0 ⇒ 系统标度误差抵消，留下的就是随机游走项 q·L）；
+#   腿末 0x16 把车拉回像素参考位（同时给 R_station 的 du/dv 样本）；
+#   随后的 0x06 三参数消费"站点位姿量测"⇒ 固件打印 [KF] station meas 的 ν 与 NIS；
+#   0x17 连做两次 ⇒ 第二次的 ν 是**同一物理位姿的重复量测**（R_station_head 的样本源）。
+# 腿长取 400/800/1200/400（往返里程 800/1600/2400/800mm）：σ²=P0+q·L 随 L 线性 ⇒ 可分离。
+NISEG = [
+    ("CALIB", 1200, 2050, 0.0),                 # 起点锚定（同时消费上一段量测）
+    ("MOVE", 1200, 1650, 150), ("MOVE", 1200, 2050, 150),   # 腿1 往返 400mm
+    ("ALIGN",), ("CALIB", 1200, 2050, 0.0),
+    ("LOCATE",), ("HEADING", 0.0), ("HEADING", 0.0),
+    ("MOVE", 1200, 1250, 150), ("MOVE", 1200, 2050, 150),   # 腿2 往返 800mm
+    ("ALIGN",), ("CALIB", 1200, 2050, 0.0),
+    ("LOCATE",), ("HEADING", 0.0), ("HEADING", 0.0),
+    ("MOVE", 1200, 850, 150), ("MOVE", 1200, 2050, 150),    # 腿3 往返 1200mm
+    ("ALIGN",), ("CALIB", 1200, 2050, 0.0),
+    ("LOCATE",), ("HEADING", 0.0), ("HEADING", 0.0),
+    ("MOVE", 1200, 1650, 150), ("MOVE", 1200, 2050, 150),   # 腿4 往返 400mm（重复看散布）
+    ("ALIGN",), ("CALIB", 1200, 2050, 0.0),
+]
+
 # 样本段单独成条：prep（LOCATE→STOW→HEADING→ALIGN→CALIB_POS→LOCATE→TURNREF）已经跑过、
 # 参考点集已在固件 RAM 里时，用它接续；被 CAN 抖动打断后不必从头再做一遍起步事务。
 TURN_LOOP = [
@@ -141,7 +176,8 @@ TURN_LOOP = [
 ]
 
 SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE,
-             "turn_err": TURN_ERR, "turn_loop": TURN_LOOP}
+             "turn_err": TURN_ERR, "turn_loop": TURN_LOOP, "anchor": ANCHOR,
+             "niseg": NISEG}
 
 
 

@@ -88,12 +88,15 @@
 //       陀螺/轮速航向走 0x3D，点集误差走 0x3E，每批由 temp/kf_calibrate.py 换算。
 // 标定路径：先修陀螺标度（IMU_GYRO_SCALE，属性系统性误差），再按残余散差定这些方差——
 // 反过来（用放大 q 去盖系统性漂移）只会让滤波既迟钝又不一致。
-#define KF_Q_ODOM_MM2_PER_MM   0.0004f  // 轮式位移噪声密度（占位：纯自转下轮式 odom 看不见滑移，
-                                        // 实测每圈物理位移漂移 7.5±4.6mm，不是本项能表达的）
+#define KF_Q_ODOM_MM2_PER_MM   0.8f     // 轮式位移噪声密度（mm²/mm）：变腿长实测
+                                        // 站间往返 |ν|²/2 = 0.25 / 600 / 2480 mm² @ L=800/1600/2400mm
+                                        //（过原点最小二乘 q=0.77，单点散布 ±3 倍；n=3，θ(锚定) 已扣）
+                                        // 旧占位 0.0004 比实测小 1900 倍（NIS 161 的直接原因）
 #define KF_Q_HEADING_DEG2_PER_S 0.01f   // 航向随机游走：可识别区间 [0.0011, 0.021]，取中值维持
 #define KF_Q_SCALE             0.0007f  // 标度残余 1σ：标度修正后 k=1.00026±0.00073（n=15）
 #define KF_Q_BIAS_DPS2_PER_S   5.0e-7f  // 零偏随机游走：残余零偏 0.00833 dps，q=(db)²/dt
-#define KF_R_STATION_XY_MM2    3.2f     // 三环拟合 rmse² 均值 3.24mm²（0x16 真值待 0x3B du/dv 复核）
+#define KF_R_STATION_XY_MM2    1.7f     // 0x16 落地残差 |J⁻¹(du,dv)|：2026-10-20 批 22 次 0.7~4.6mm
+                                        //（sd 1.3mm ⇒ 1.7mm²）；2026-10-22 批 3 次 0.69/1.37/2.59mm 同量级
 #define KF_R_STATION_HEAD_DEG2 0.87f    // 取可识别上界（下界 0.11=rmse 几何代理；不可分离）
 #define KF_P0_XY_MM2           25.0f    // 不可识别（无重播种样本）：维持 25mm²，上界由 ALIGN_TOL_MM=8mm 约束
 #define KF_P0_HEADING_DEG2     1.0f     // 取上界 ≈ 维持（臂量测⊕滑移 0.87 + 转向死区 0.30²）
