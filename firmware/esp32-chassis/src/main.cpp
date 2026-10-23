@@ -354,16 +354,20 @@ static void handle_command(const cmd_item_t *cmd) {
         }
         const float e_deg = Station_Heading_Error(&s_station_heading, psi);
         const float h_true = Chassis_Wrap180(target_deg + e_deg);
-        Map_NoteStationHeading(h_true);          // KF heading 量测（先更新、后重锚）
-        // 只订正航向基准、保留位置与"站点位姿量测挂起"——位置量测留给随后的
-        // 0x06 带航向重播种（站点事务终点），否则会用 odom 位置冒充站点标称位姿。
-        Map_SetHeadingVision(h_true);
-        Serial.printf("[ST] psi=%.2f ref=%.2f(valid=%d) e=%.2f h_true=%.2f target=%.2f\n",
+        Map_NoteStationHeading(h_true);          // 0x17 的唯一职责：KF 航向量测
+        // 量测结果上报（复用 0x3E：dpsi:=e、dx/dy:=环心距、rmse:=共线残差；flags bit1 = 0x17 来源）。
+        // **不写航向基准、不动车**：基准唯一写点是 0x06 带航向（整机 odom 重置），物理纠偏
+        // 由桥在声明之后发 0x08 TURN_TO —— 见 docs/KF航向量测口径决策.md 方案 A。
+        app_send_turnmeas_report((int16_t)lroundf(e_deg * 100.0f),
+                                 (int16_t)lroundf(p32 * 10.0f),
+                                 (int16_t)lroundf(p21 * 10.0f),
+                                 (int16_t)lroundf(coll * 10.0f),
+                                 0x03);   // bit0=量测有效 bit1=来源 0x17
+        Serial.printf("[ST] psi=%.2f ref=%.2f(valid=%d) e=%.2f h_true=%.2f target=%.2f（纯量测）\n",
                       (double)psi, (double)s_station_heading.ref_psi_deg,
                       s_station_heading.ref_valid ? 1 : 0, (double)e_deg,
                       (double)h_true, (double)target_deg);
-        if (Chassis_TurnTo(target_deg)) send_arrived(1);
-        else send_arrived(2);
+        send_arrived(0);   // 量测完成（reason=0）：不动车、不改基准
         break;
     }
 

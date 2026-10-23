@@ -497,22 +497,38 @@ def _turn_error_loop(bridge, n_indep, n_cum, base_deg):
 
 
 def _heading(bridge, target_deg, timeout_s=60.0):
-    """0x17 站点三环航向订正：读三环线 → 订正 odom 航向 → 物理转到 target。
+    """0x17 站点三环**航向量测**（纯量测）→ 0x06 三参数声明基准 → 0x08 绝对纠偏。
 
-    完成回 ARRIVED(reason=1)；失败回 reason=2（环不足/量测不合格/线退化/被 STOP）。
+    口径（docs/KF航向量测口径决策.md 方案 A）：0x17 只量测并上报 e（0x3E，flags bit1=来源 0x17），
+    不写航向基准、不动车；航向基准的唯一写点是 0x06 带航向（整机 odom 重置）——旧实现让 0x17
+    自己用同一个 h_true 硬置基准（量测双吃 + P/NIS 自证），已废。物理纠偏是本函数随后发的 TURN_TO。
+
+    0x06 的 (x,y) 取**当前地图位姿**：语义是"只声明航向、位置不动"（不是宣称站点标称位姿，
+    位置真值由 0x16/站点事务建立）。完成回 ARRIVED(reason=0)；失败回 reason=2。
     """
     since = (bridge.last_arrived() or {}).get("at", 0.0)
+    bridge.turnmeas = None                      # 防止读到上一次 0x18 的旧量测
     _send(bridge, "STATION_HEADING(%.1f)" % float(target_deg),
           protocol.pack_station_heading(int(round(float(target_deg) * 100.0))))
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         a = bridge.last_arrived()
         if a and float(a.get("at", 0.0)) > since:
-            if int(a.get("reason", -1)) == 1:
-                return a
-            raise RoutineError("航向订正未完成：ARRIVED reason=%s" % a.get("reason"))
+            if int(a.get("reason", -1)) != 0:
+                raise RoutineError("航向量测未完成：ARRIVED reason=%s（应 0）" % a.get("reason"))
+            break
         time.sleep(0.05)
-    raise RoutineError("航向订正等 ARRIVED 超时 %.0fs" % timeout_s)
+    else:
+        raise RoutineError("航向量测等 ARRIVED 超时 %.0fs" % timeout_s)
+    tm = bridge.turnmeas
+    if not tm:
+        raise RoutineError("0x17 未回报航向量测（0x3E）")
+    e_deg = float(tm.get("dpsi_deg") or 0.0)    # 0x17 复用 0x3E：dpsi := 航向误差 e
+    h_true = float(target_deg) + e_deg
+    snap = bridge.snapshot() or {}
+    _calib(bridge, float(snap.get("x", 0.0)), float(snap.get("y", 0.0)), h_true)  # 声明（唯一基准写点）
+    _turn_to(bridge, float(target_deg))                                           # 纠偏
+    return {"h_true_deg": h_true, "e_deg": e_deg, "arrived": a}
 
 
 class Routine:
