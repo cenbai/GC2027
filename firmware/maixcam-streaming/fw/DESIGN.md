@@ -2,7 +2,8 @@
 
 ## 部署边界
 
-Streaming 运行在第二台 MaixCAM（`192.168.43.29`），负责相机、YOLO、JPEG、
+Streaming 运行在一台独立的 MaixCAM 上（按设备名定位，默认 `maixcam-stream.local`，
+可用 `MAIXCAM_STREAM_HOST` / `--host` 指定），负责相机、YOLO、JPEG、
 WebSocket 和浏览器 overlay。它不向 ESP 提供滚球反馈，也不控制电机。
 
 `fw` 仍是零领域知识的通道、组件和定频运行时。当前应用组装在

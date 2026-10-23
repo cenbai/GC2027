@@ -24,6 +24,7 @@
 """
 import argparse
 import asyncio
+import os
 import statistics
 import threading
 import time
@@ -40,10 +41,14 @@ from tk_viewer import TkViewer
 
 _tk_viewer = None  # 窗口模式下由 __main__ 初始化
 
+# 图传相机地址：环境变量优先，默认走设备名（系统 mDNS 解析），IP 漂了也不用改。
+# 连的是图传 app，不是底盘/臂端那两块相机。
+DEFAULT_HOST = (os.environ.get("MAIXCAM_STREAM_HOST", "maixcam-stream") + ".local")
+
 
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="192.168.43.35")
+    ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--seconds", type=float, default=15.0,
                     help="采集时长；0 = 一直跑到按 q")
@@ -123,7 +128,7 @@ def _run_asyncio(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="192.168.43.35")
+    ap.add_argument("--host", default=DEFAULT_HOST)
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--seconds", type=float, default=15.0,
                     help="采集时长；0 = 一直跑到按 q")

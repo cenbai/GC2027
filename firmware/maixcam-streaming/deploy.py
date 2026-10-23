@@ -13,9 +13,14 @@ fork 前释放 camera/display 资源，使 app 获得完整权限。
   python deploy.py app/cam_ws_stream.py      # 推送指定文件
   python deploy.py app/cam_ws_stream.py --run # 推送指定文件 + 启动
   python deploy.py --keep                    # 推送 + 启动 + 保持运行
-  python deploy.py --host 192.168.43.35      # 指定目标 IP
+  python deploy.py --host <IP>               # 指定目标（默认按环境变量/设备名解析）
   python deploy.py --stop                    # 停止 app + 清除 auto_start + 恢复桌面
   python deploy.py --stop --run              # 停止 -> 推送 -> 启动
+
+目标设备解析：--host > MAIXCAM_HOST / MAIXCAM_IP > 设备名 MAIXCAM_STREAM_HOST（默认
+maixcam-stream.local）。图传是独立相机、没有底盘/臂端那样的固定角色，所以默认值只能
+靠环境变量或 --host。查当前在线的相机：
+  python ../../.agents/skills/maixcam-ssh/scripts/maixcam_ssh.py discover
 """
 import os, sys, paramiko, time, socket
 
@@ -24,7 +29,10 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 from app import params as app_params
 
-HOST = '192.168.43.35'
+# 图传是独立相机，没有固定角色名；优先环境变量/--host，默认退到设备名（系统 mDNS）
+HOST = (os.environ.get('MAIXCAM_HOST')
+        or os.environ.get('MAIXCAM_IP')
+        or os.environ.get('MAIXCAM_STREAM_HOST', 'maixcam-stream') + '.local')
 USER = 'root'
 PWD  = 'root'
 REMOTE = '/maixapp/apps/streaming'

@@ -13,15 +13,21 @@ app 是标准 MaixCAM 应用（/maixapp/apps/chassis_bridge），由 launcher �
     python deploy.py --keep               # 推送后启动，不跟日志
     python deploy.py --shot               # 拉一张当前屏幕截图到 temp/bridge_ui.png
     python deploy.py --shot out.png       # 指定本地输出路径
-    python deploy.py --host 192.168.43.8  # 指定设备 IP（默认自动探测）
+    python deploy.py --host 192.168.100.101  # 指定设备 IP（一般不用给，默认自动发现）
 
 环境变量：MAIXCAM_IP 覆盖默认目标 IP（优先级低于 --host）。
 
-目标 IP 不再写死：未指定时按候选列表探测 SSH 端口，命中即用（换网段不用改代码）。
+目标 IP 不写死，按下面顺序解析（换网段/换 DHCP 地址都不用改代码）：
+    1) --host
+    2) 环境变量 MAIXCAM_IP
+    3) mDNS 自动发现底盘相机（maixcam-ssh 技能 discover --role chassis，与 MaixVision 同机制）
+    4) 设备名 maixcam-714d.local（系统 mDNS 解析）
+    5) 历史候选地址兜底（USB RNDIS / 旧热点网段）
 """
 
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.request
@@ -30,8 +36,14 @@ import paramiko
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
-# 探测顺序：仓库文档里的底盘 MaixCAM 地址 → 现场 DHCP 地址 → USB RNDIS 固定地址
-HOST_CANDIDATES = ("192.168.43.28", "192.168.43.8", "192.168.43.29", "10.42.0.1")
+# 设备名（avahi 主机名，出厂 maixcam-xxxx，设备上固定不变；只有 IP 会漂）
+CHASSIS_NAME = os.environ.get("MAIXCAM_CHASSIS_HOST", "maixcam-714d")
+# 历史地址兜底（mDNS 全不可用时的最后退路）：旧热点网段 + USB RNDIS 固定地址
+HOST_CANDIDATES = (CHASSIS_NAME + ".local", "10.42.0.1",
+                   "192.168.43.28", "192.168.43.8", "192.168.43.29")
+# 发现逻辑在技能脚本里（与 MaixVision 同机制，纯标准库）：maixcam-ssh 的 discover 子命令
+DISCOVER = os.path.join(ROOT, "..", "..", ".agents", "skills", "maixcam-ssh",
+                        "scripts", "maixcam_ssh.py")
 USER = "root"
 PWD = "root"
 APP_ID = "chassis_bridge"
@@ -73,16 +85,41 @@ def _exec(ssh, cmd, timeout=8):
         return ""
 
 
+def mdns_discover():
+    """调 maixcam-ssh 技能的 discover 子命令，拿底盘相机当前 IP（纯标准库 mDNS）。
+
+    与 MaixVision 的发现机制相同（_ssh._tcp.local PTR + A）。拿不到就返回 None，
+    交给后面的设备名/候选地址兜底，不在这里判失败。
+    """
+    path = os.path.abspath(DISCOVER)
+    if not os.path.isfile(path):
+        return None
+    try:
+        out = subprocess.run([sys.executable, path, "discover", "--role", "chassis",
+                              "--wait", "3"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    ip = (out.stdout or "").strip().splitlines()[-1] if out.stdout.strip() else ""
+    if out.returncode == 0 and ip:
+        log("[发现] mDNS 命中底盘相机 %s" % ip)
+        return ip
+    return None
+
+
 def resolve_host(explicit=None):
-    """--host > MAIXCAM_IP > 候选列表探测（SSH 22 端口）。"""
+    """--host > MAIXCAM_IP > mDNS 自动发现 > 设备名/候选地址探测（SSH 22 端口）。"""
     if explicit:
         return explicit
     env = os.environ.get("MAIXCAM_IP")
     if env:
         return env
+    found = mdns_discover()
+    if found:
+        return found
     for host in HOST_CANDIDATES:
         s = socket.socket()
-        s.settimeout(0.6)
+        s.settimeout(1.0)
         try:
             s.connect((host, 22))
             log("[探测] 命中 %s" % host)
@@ -91,7 +128,8 @@ def resolve_host(explicit=None):
             continue
         finally:
             s.close()
-    log("错误：候选地址都连不上（%s）；用 --host 指定或设 MAIXCAM_IP" % ", ".join(HOST_CANDIDATES))
+    log("错误：mDNS 没发现、候选地址也连不上（%s）；用 --host 指定或设 MAIXCAM_IP"
+        % ", ".join(HOST_CANDIDATES))
     sys.exit(1)
 
 
@@ -247,11 +285,16 @@ def follow_log(ssh):
         log("")
 
 
+# 直连 opener：系统代理（Clash 等）只对纯 IP 放行，对 .local 主机名会把请求转给代理
+# 得到 502，导致按设备名访问桥失败。
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def fetch_shot(host, ssh, local_path):
     """让 app 把当前帧落盘（GET /screenshot），再用 SFTP 拉回来。"""
     url = "http://%s:%d/screenshot" % (host, 8080)
     try:
-        with urllib.request.urlopen(url, timeout=6) as resp:
+        with _OPENER.open(url, timeout=6) as resp:
             import json
             data = json.loads(resp.read().decode())
     except Exception as exc:

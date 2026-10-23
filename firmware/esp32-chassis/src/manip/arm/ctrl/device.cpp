@@ -1,16 +1,19 @@
-// ── device：器件层实现（状态、初始化/巡检、事件路由、舵机与物料盘）──────
-// 从旧 arm.cpp 迁入，行为不变，仅按新语义重命名：
-//   旧 arm_move(axis, counts)     → 本层 device_servo_begin（内部）
-//   旧 arm_get_pos/arm_get_pos_mm → device_axis_counts / device_axis_mm
-//   旧 arm_rot_set_deg            → device_rotate_to_deg
-// 单位换算（mm ↔ 编码器计数）只在本文件族出现。
-//
-// 事件流：CAN RX → zdt_handle_can_rx → app_zdt_event → device_handle_zdt_event。
+// ── device：器件层核心（状态、初始化/巡检、事件路由、预检、只读快照）────────
+// 职责：本文件放"器件状态 + 下发预检 + 器件只读面"；运动闭环在 device_axis.cpp /
+//       device_motion.cpp，校准在 device_home.cpp，末端（夹爪/物料盘/舵机直控）在
+//       device_effector.cpp。
+// 单位：对外只有 mm / 度；counts、命令脉冲、rpm、脉宽一律在本层内部（换算在
+//       device_internal.h 的 inline 函数里，全文件族唯一）。
+// 依赖：zdt_motor（CAN 协议）、servo 驱动、safe_geometry（同层私有几何地图）、
+//       config/manip.h（参数唯一来源）。
+// 禁止：从这里反向依赖 ctrl/getring/task；禁止在预检里写"运行时安全网"。
 
 #include "manip/arm/ctrl/device_internal.h"
 
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
+#include <stdio.h>   // snprintf：只用于日志摘要
 #include <string.h>
 
 #include "manip/arm/ctrl/safe_geometry.h"   // 几何安全地图（ctrl 私有，同层可含）
@@ -19,58 +22,102 @@
 #include "devices/servo/servo.h"         // 四路舵机驱动
 #include "chassis/StepMotor.h"           // 维护态恢复：重新使能四轮（广播失能会一起关掉）
 
-// ── 台架实测：软限位全旁路（RAM 开关；复位即恢复默认=安全）────────────
+// ── 台架实测：软限位全旁路（RAM 开关；复位即恢复默认）────────────────
 // 用途：人工把机构开到机械极限做实测。只解除"软件限位"类判据；
-// 未校准/维护态/离线/停止未确认等真实故障前置不受影响（轴故障锁存不属前置，
-// 它不是当前器件状态，见 dev_check_base 注释）。
+// 未校准/维护态/离线等真实前置不受影响。
 static bool s_limit_bypass = false;
 
 bool device_set_soft_limit_bypass(bool on) {
     s_limit_bypass = on;
-    Serial.printf("[A!] 软限位旁路(台架实测)=%s（RAM 开关，复位恢复默认；"
-                  "行程/转臂上限/时序护栏/几何地图 %s）\n",
-                  on ? "ON" : "OFF", on ? "全部旁路" : "全部恢复");
+    LOG.printf("[A!] 软限位旁路(台架实测)=%s（RAM 开关，复位恢复默认；"
+               "行程/转臂上限/时序约束/几何地图 %s）\n",
+               on ? "ON" : "OFF", on ? "全部旁路" : "全部恢复");
     return true;
 }
 
 bool device_soft_limit_bypassed(void) { return s_limit_bypass; }
 
-// ── 下发预检：器件安全 + 几何地图（台并成一次判完）────────────────────
-// 语义与理由见 device.h 声明处注释。本段只判不发，与下面真正的下发路径共用同一批
-// 器件快照与软限位常量，因此"预检说能发"与"下发不拒绝"不会互相矛盾。
-//
-// ⚠⚠ 深度/半径语义（读本段比较式前必读）：
-//   · 升降 lower_mm：零点在**上端定位块**，数值增大 = 下降 = 离开零点。
-//     ⇒ 判越界写 mm > 上限；"更深/更低" = 数值更大，禁用"高度/上面"表述。
-//   · 伸缩 retract_mm：零点在**伸长端机械限位**，数值增大 = 缩回 = 离开零点。
-//     ⇒ 地图包络是**上限**：retract_mm > Rm(ψ) 即末端进入底盘投影区。
+// ── 轴状态与全局标志 ────────────────────────────────────────────
+arm_axis_state_t s_ax[ARM_AXIS_COUNT] = {
+    { ARM_ZDT_ADDR_LIFT,   "LIFT", ARM_LIFT_MIN_PULSES,   ARM_LIFT_MAX_PULSES,
+      0, 0, true, 0, false, 0, 0, false, 0 },
+    { ARM_ZDT_ADDR_EXTEND, "EXT",  ARM_EXTEND_MIN_PULSES, ARM_EXTEND_MAX_PULSES,
+      0, 0, true, 0, false, 0, 0, false, 0 },
+};
+
+bool s_calibrated = false;
+bool s_released = false;
+volatile bool s_soft_home_abort = false;
+volatile bool s_calibrating = false;
+
+static arm_axis_state_t *device_axis_of(zdt_addr_t addr) {
+    for (int i = 0; i < ARM_AXIS_COUNT; i++) {
+        if (s_ax[i].addr == addr) return &s_ax[i];
+    }
+    return NULL;
+}
+
+// ── 控制拍摘要的日志出口（控制拍写、命令任务打印）────────────────────
+void device_flush_reports(void) {
+    for (int i = 0; i < ARM_AXIS_COUNT; i++) {
+        device_axis_report_t r;
+        DEVICE_LOCK();
+        if (!s_report[i].pending) { DEVICE_UNLOCK(); continue; }
+        r = s_report[i];
+        s_report[i].pending = false;
+        DEVICE_UNLOCK();
+
+        char telem[40];
+        if (r.telem_valid) {
+            snprintf(telem, sizeof(telem), "%urpm/龄%lums", (unsigned)r.telem_rpm,
+                     (unsigned long)r.telem_age_ms);
+        } else {
+            snprintf(telem, sizeof(telem), "无");
+        }
+        if (r.abnormal) {
+            LOG.printf("[A!] %s 速度闭环停车：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
+                       "目标=%ld 残差=%ld %lums 反馈龄=%lums）\n",
+                       s_ax[i].name, r.why ? r.why : "-", (long)r.pos_start, (long)r.pos,
+                       (long)r.pos_lo, (long)r.pos_hi, (long)r.target, (long)r.err,
+                       (unsigned long)r.elapsed_ms, (unsigned long)r.feedback_age_ms);
+        } else {
+            const unsigned long tick_avg_ms =
+                r.tick_n != 0 ? (r.elapsed_ms / (unsigned long)r.tick_n) : 0UL;
+            LOG.printf("[A] %s 到位 %ld（残差 %ld counts，%lums，拍 %lu 均 %lums，实测转速 %s）\n",
+                       s_ax[i].name, (long)r.pos, (long)r.err, (unsigned long)r.elapsed_ms,
+                       (unsigned long)r.tick_n, tick_avg_ms, telem);
+        }
+    }
+}
+
+// ── 下发预检：器件安全 + 单轴范围 + 时序 + 几何地图（只判不发）────────
+// ⚠ 深度/半径语义（读比较式前必读）：
+//   · 升降 lower_mm：零点在上端定位块，数值增大 = 下降 = 离开零点。
+//   · 伸缩 retract_mm：零点在伸长端机械限位，数值增大 = 缩回 = 离开零点；
+//     地图包络是**上限**：retract_mm > Rm(ψ) 即末端进入底盘投影区。
 //   · 转臂 rotate_cmd_deg 是命令角（该路无位置反馈）。
 static bool dev_check_base(const arm_state_t *s, arm_safe_error_t *e) {
     if (!s) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!s->calibrated) { if (e) *e = ARM_SAFE_NOT_CALIBRATED; return false; }
     if (s->released) { if (e) *e = ARM_SAFE_RELEASED; return false; }
-    if (s->stop_pending) { if (e) *e = ARM_SAFE_STOP_PENDING; return false; }
-    // ⚠ 这里**不判** lower_fault/retract_fault：故障锁存是**历史事件**，不是"当前器件
-    // 状态"。把它当准入门 ⇒ 一次失败永久禁两轴，且没有任何恢复路径（实测 2026-10-22
-    // 12:20:07 批次 B：EXT 从 38.2mm 收到 80.2mm 途中，在 ψ=218.6°、深度 144.69mm 处
-    // 910ms 只走 6 counts 被旧"无进展"判据停车并锁存，随后桥 0x26(dir=0,mm=45)
-    // 一路 ACK=0，两轴全部拒绝，只有 0x25 重新校准能解）。
-    // 规范 §一.2/§十一 把"互锁门/自造安全网"列入删除清单；过载保护归驱动器状态位
-    // （0x08/0x80，见 device_handle_zdt_event → s_motor_fault）。锁存本身仍如实上报
-    // （arm_state_t.lower_fault/retract_fault）并由新运动命令清除（device_servo_begin）。
-    if (!s->lower_present || !s->retract_present) { if (e) *e = ARM_SAFE_AXIS_OFFLINE; return false; }
+    if (!s->lower_present || !s->retract_present) {
+        if (e) *e = ARM_SAFE_AXIS_OFFLINE;
+        return false;
+    }
     return true;
 }
 
 bool device_check_lower(float lower_mm, arm_safe_error_t *e) {
+    device_flush_reports();
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
-    // 上界由"软限位计数 ÷ 标定比"换算，避免公共层出现 counts；NaN 一并挡掉。
-    // 范围判据属"软限位"，台架实测可旁路（device_set_soft_limit_bypass）。
+    // 上界由"软限位计数 ÷ counts/mm"换算，公共层不出现 counts；NaN 一并挡掉。
+    // 范围判据属"软限位"，台架实测可旁路。
     if (!isfinite(lower_mm) ||
-        (!s_limit_bypass && (lower_mm < 0.0f ||
-                             lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM))) {
+        (!s_limit_bypass &&
+         (lower_mm < 0.0f ||
+          lower_mm > (float)ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM))) {
         if (e) *e = ARM_SAFE_LOWER_RANGE;
         return false;
     }
@@ -78,12 +125,14 @@ bool device_check_lower(float lower_mm, arm_safe_error_t *e) {
 }
 
 bool device_check_retract(float retract_mm, arm_safe_error_t *e) {
+    device_flush_reports();
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
     if (!isfinite(retract_mm) ||
-        (!s_limit_bypass && (retract_mm < 0.0f ||
-                             retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM))) {
+        (!s_limit_bypass &&
+         (retract_mm < 0.0f ||
+          retract_mm > (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM))) {
         if (e) *e = ARM_SAFE_RETRACT_RANGE;
         return false;
     }
@@ -91,13 +140,15 @@ bool device_check_retract(float retract_mm, arm_safe_error_t *e) {
 }
 
 bool device_check_rotate(float rotate_cmd_deg, arm_safe_error_t *e) {
+    device_flush_reports();
     arm_state_t st = {};
     if (!device_get_state(&st)) { if (e) *e = ARM_SAFE_BUSY; return false; }
     if (!dev_check_base(&st, e)) return false;
     // 上端用"软件上限"而不是映射量程：量程是 deg_to_duty 的脉宽标度，改它等于改标度。
+    // 写成 !(deg <= cap) 而非 deg > cap：顺带把 NaN 挡掉。
     if (!isfinite(rotate_cmd_deg) ||
-        (!s_limit_bypass && (rotate_cmd_deg < ARM_ROT_MIN_DEG ||
-                             rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG))) {
+        (!s_limit_bypass &&
+         (rotate_cmd_deg < ARM_ROT_MIN_DEG || !(rotate_cmd_deg <= ARM_ROT_SOFT_MAX_DEG)))) {
         if (e) *e = ARM_SAFE_ROTATE_RANGE;
         return false;
     }
@@ -111,20 +162,21 @@ bool device_check_pose(const arm_pose_t *pose, arm_safe_error_t *e) {
     if (!device_check_retract(pose->retract_mm, e)) return false;
     if (!device_check_rotate(pose->rotate_cmd_deg, e)) return false;
 
-    // ②/③ 属"软件限位"（时序护栏 + 几何地图），台架实测可整段旁路。
+    // ②/③ 属"软件限位"（时序约束 + 几何地图），台架实测可整段旁路。
     if (!s_limit_bypass) {
         arm_state_t st = {};
         device_get_state(&st);
         // ② 组合时序：转臂没到安全角之前不能深下降（"目标合法"不代表"路径安全"）。
         //    转臂仍在走、命令角无效、或当前命令角未越过护栏角，都算"未就位"。
-        if (pose->lower_mm > ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM &&
+        const float psi_guard_mm = ARM_LIFT_PSI_GUARD_COUNTS / ARM_LIFT_COUNTS_PER_MM;
+        if (pose->lower_mm > psi_guard_mm &&
             (pose->rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG || st.rotate_busy ||
              !st.rotate_command_valid ||
              st.commanded_pose.rotate_cmd_deg < ARM_LIFT_PSI_GUARD_DEG)) {
             if (e) *e = ARM_SAFE_MECHANICAL_GUARD;
             return false;
         }
-        // ③ 几何安全地图（safe，纯几何）：实测包络表 + 深度分档（72 / 170）。
+        // ③ 几何安全地图（safe，纯几何）：实测包络表 + 深度分档（72 / 170mm）。
         arm_geo_result_t why = ARM_GEO_OK;
         if (!safe_geometry_check_pose(pose->lower_mm, pose->retract_mm,
                                       pose->rotate_cmd_deg, &why)) {
@@ -143,119 +195,78 @@ static_assert((int)ARM_SERVO_TRAY    == (int)SERVO_TRAY,        "servo id 2 mism
 static_assert((int)ARM_SERVO_GRIPPER == (int)SERVO_GRIPPER,     "servo id 3 mismatch");
 static_assert((int)ARM_SERVO_COUNT   == (int)SERVO_COUNT,       "servo count mismatch");
 
-arm_axis_state_t s_ax[ARM_AXIS_COUNT] = {
-    { ARM_ZDT_ADDR_LIFT,   "LIFT", ARM_LIFT_MIN_PULSES,   ARM_LIFT_MAX_PULSES,
-      0, 0, false, false, true, 0, 0, 0, 0, false, 0 },
-    { ARM_ZDT_ADDR_EXTEND, "EXT",  ARM_EXTEND_MIN_PULSES, ARM_EXTEND_MAX_PULSES,
-      0, 0, false, false, true, 0, 0, 0, 0, false, 0 },
-};
-
-bool s_calibrated = false;
-bool s_released = false;
-volatile bool s_soft_home_abort = false;
-
-// 物料盘槽位角表：槽号是业务语义，角度是本层实现细节。
-static const float s_tray_deg[ARM_TRAY_SLOT_COUNT] = {
-    TRAY_SLOT1_DEG, TRAY_SLOT2_DEG, TRAY_SLOT3_DEG,
-};
-
-static const char *axis_name(arm_axis_t axis) {
-    if (axis < 0 || axis >= ARM_AXIS_COUNT) return "?";
-    return s_ax[axis].name;
-}
-
-arm_axis_state_t *device_axis_of(zdt_addr_t addr) {
-    for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-        if (s_ax[i].addr == addr) return &s_ax[i];
-    }
-    return NULL;
-}
-
-// ── 单位换算（mm ↔ 编码器计数）────────────────────────────────────
-// 对外是 mm，对内是编码器计数（65536/圈，= 0x36 回读单位）。
-// 不引入"命令脉冲"（3200/圈）：那是 0xFD 位置命令的单位，两者差 20.48 倍。
-static inline int32_t lower_counts(float mm) {
-    return (int32_t)lroundf(mm * ARM_LIFT_COUNTS_PER_MM);
-}
-static inline int32_t retract_counts(float mm) {
-    return (int32_t)lroundf(mm * ARM_EXTEND_COUNTS_PER_MM);
-}
-
+// ── 初始化：电机心跳保护写入（器件配置，一次性）+ 状态自检 ─────────────
+// 心跳保护时间写在电机寄存器里（掉电保持）：速度模式下固件卡死时电机不会自己停，
+// 这层无命令超时停机是唯一的电气兜底，之后任何被寻址的 CAN 帧都算喂狗。
 bool device_init(void) {
     bool ok = true;
-    // L1 心跳保护写入（存储，掉电保持）：臂用 ARM_HEARTBEAT_MS（位置模式到位后
-    // 长时间无命令，轮式 500ms 心跳会误急停）。写完回读核对（[Z] HEARTBEAT 打印）。
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         if (!zdt_set_heartbeat_timeout(s_ax[i].addr, ARM_HEARTBEAT_MS, true)) {
-            Serial.printf("[A] %s A%u 心跳保护写入失败\n",
-                          s_ax[i].name, (unsigned)s_ax[i].addr);
+            LOG.printf("[A] %s A%u 心跳保护写入失败\n",
+                       s_ax[i].name, (unsigned)s_ax[i].addr);
             ok = false;
         }
     }
-    delay(50);
+    delay(ARM_INIT_SETTLE_MS);
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         zdt_read_position(s_ax[i].addr);
         zdt_read_motor_status(s_ax[i].addr);
-        zdt_read_heartbeat_timeout(s_ax[i].addr);
     }
+    delay(ARM_INIT_SETTLE_MS);
     return ok;
 }
 
-// 位置/状态周期回读：喂心跳（读命令也算喂狗）+ 位置跟踪 + 离线判定。
+// ── 控制拍巡检：位置/状态回读（喂心跳 + 位置跟踪 + 离线判定）──────────
 // 到位判定不在这里：速度闭环自己按死区收敛（见 device_axis.cpp）。
+// 校准期间跳过：校准流程自己同步读位置，控制拍再插一轮回读只会打乱它的采样节拍。
 void device_tick(void) {
+    if (s_calibrating) return;
     static uint32_t last_poll_ms = 0;
-    static uint32_t last_hb_ms = 0;
     const uint32_t now = millis();
     if (now - last_poll_ms < ARM_POLL_MS) return;
     last_poll_ms = now;
 
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
         arm_axis_state_t *st = &s_ax[i];
-        // 停止未 ACK 期间**仍要读位置**：位置回读是"停止是否已生效"的独立证据
-        // （见 device_axis.cpp service_pending_stops 的判据②）。读命令很轻，
-        // 20ms 一拍的停止补发不会被它挤掉。
         zdt_read_position(st->addr);
         zdt_read_motor_status(st->addr);
 
         // 离线判定（响应级）：>ARM_OFFLINE_MS 无任何应答即判离线。
         // 不能用 TX 成败——总线在、电机不在时 TX 照样成功。
-        if (st->present && now - st->last_resp_ms > ARM_OFFLINE_MS) {
+        bool went_offline = false;
+        DEVICE_LOCK();
+        if (st->present && device_feedback_age_ms(now, st->last_resp_ms) > ARM_OFFLINE_MS) {
             st->present = false;
-            Serial.printf("[A!] %s A%u 离线（>%ums 无应答）\n",
-                          st->name, (unsigned)st->addr, (unsigned)ARM_OFFLINE_MS);
+            went_offline = true;
         }
-    }
-
-    // 心跳保护时间周期回读：确认 L1 兜底一直在位。
-    if (now - last_hb_ms >= ARM_HB_READBACK_MS) {
-        last_hb_ms = now;
-        for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-            zdt_read_heartbeat_timeout(s_ax[i].addr);
+        DEVICE_UNLOCK();
+        if (went_offline) {
+            LOG.printf("[A!] %s A%u 离线（>%ums 无应答）\n",
+                       st->name, (unsigned)st->addr, (unsigned)ARM_OFFLINE_MS);
         }
     }
 }
 
+// ── CAN 事件路由（CAN RX 任务上下文）────────────────────────────
 void device_handle_zdt_event(const zdt_event_t *event) {
     if (event == NULL) return;
     arm_axis_state_t *st = device_axis_of(event->addr);
     if (st == NULL) return;   // 非臂地址（轮 1-4 等）：忽略
 
-    st->last_resp_ms = millis();
+    const uint32_t now = millis();
+    DEVICE_LOCK();
+    st->last_resp_ms = now;
     st->present = true;
+    DEVICE_UNLOCK();
 
     const int index = (int)(st - s_ax);
-    if (event->type == ZDT_EVENT_ACK && event->function == 0xFE) {
-        s_stop_ack[index].fetch_add(1);
-        return;
-    }
     switch (event->type) {
     case ZDT_EVENT_SYSTEM_STATE: {
         // 0x3A 系统状态：一次带回"实时转速 + 相电流"，正是软接触回零的判据量。
         const zdt_emm_system_state_t *s = &event->value.system_state;
         st->telem_ma  = s->phase_ma;
         st->telem_rpm = (uint16_t)(s->actual_rpm < 0 ? -s->actual_rpm : s->actual_rpm);
-        st->telem_ms  = millis();
+        st->telem_ms  = now;
         st->telem_valid = true;
         break;
     }
@@ -263,14 +274,14 @@ void device_handle_zdt_event(const zdt_event_t *event) {
         if (event->function == 0x35) {          // 实时转速（备用来源）
             const int16_t v = event->value.i16;
             st->telem_rpm = (uint16_t)(v < 0 ? -v : v);
-            st->telem_ms = millis();
+            st->telem_ms = now;
             st->telem_valid = true;
         }
         break;
     case ZDT_EVENT_U16:
         if (event->function == 0x33 || event->function == 0x34) {   // 相电流（备用来源）
             st->telem_ma = event->value.u16;
-            st->telem_ms = millis();
+            st->telem_ms = now;
             st->telem_valid = true;
         }
         break;
@@ -278,51 +289,68 @@ void device_handle_zdt_event(const zdt_event_t *event) {
         if (event->function == 0x36) {          // 位置回读：更新位置跟踪
             const zdt_signed_u32_t v = event->value.signed_u32;
             st->pos = v.negative ? -(int32_t)v.magnitude : (int32_t)v.magnitude;
-            device_servo_note_pos(st);          // 速度闭环的新鲜度基准
+            device_servo_note_pos(st);          // 闭环反馈新鲜度
         }
-        break;
-    case ZDT_EVENT_REACHED:
-        // 位置模式遗留：本工程从不配置周期上报，该事件不会来。
-        // 速度模式下到位由闭环自己判（进死区），这里不改 moving。
         break;
     case ZDT_EVENT_MOTOR_STATUS: {
+        // 电机自身保护位：0x08 堵转保护 / 0x80 过流过温。只置"末端动作需中止"标志，
+        // 由控制拍结束本条动作并如实打印（不锁存、不影响后续命令）。
+        // 位定义：bit3(0x08)=堵转保护，bit7(0x80)=过流过温（ZDT 0x3A 电机状态字）。
         const uint8_t f = event->value.flags;
-        if (st->moving && (f & 0x08 || f & 0x80)) {  // 堵转保护 / 过流过温
-            s_motor_fault[index].store(true);        // 主循环停轴，RX 回调不阻塞发送/打印
-        }
+        if (s_srv[index].active && (f & 0x88) != 0) s_motor_fault[index].store(true);
         break;
     }
+    case ZDT_EVENT_REACHED:
+        // 位置模式遗留事件：本工程不配置周期上报，该事件不会来。
+        // 到位由闭环自己判（进死区 + 零速保持）。
+        break;
     default:
         break;
     }
 }
 
-// ── 绝对目标（mm）────────────────────────────────────────────────
-bool device_lower_to_mm(float mm) {
-    return device_servo_begin(ARM_AXIS_LIFT, lower_counts(mm), ARM_MOVE_RPM);
-}
-bool device_retract_to_mm(float mm) {
-    return device_servo_begin(ARM_AXIS_EXTEND, retract_counts(mm), ARM_MOVE_RPM);
+// ── 语义档位 → 零速保持拍数（唯一换算点；档位口径在 manip/arm/arm_settle.h）──
+// 未知档位一律按满拍：宁可贵 80ms，也不能把"要不要停稳证据"判轻。
+static uint8_t device_hold_ticks_for(arm_settle_t settle) {
+    return (settle == ARM_SETTLE_TRANSIT) ? ARM_SERVO_HOLD_TICKS_TRANSIT
+                                          : ARM_SERVO_HOLD_TICKS;
 }
 
-// 转臂舵机唯一入口：维护态与未校准一律拒绝（上电后该路舵机的第一个信号
-// 只能是完整校准的回 0 信号）。软件上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG。
+// ── 绝对目标（mm）────────────────────────────────────────────────
+bool device_lower_to_mm(float mm, arm_settle_t settle) {
+    return device_servo_begin(ARM_AXIS_LIFT, device_mm_to_counts(ARM_AXIS_LIFT, mm),
+                              ARM_MOVE_RPM, device_hold_ticks_for(settle));
+}
+bool device_retract_to_mm(float mm, arm_settle_t settle) {
+    return device_servo_begin(ARM_AXIS_EXTEND, device_mm_to_counts(ARM_AXIS_EXTEND, mm),
+                              ARM_MOVE_RPM, device_hold_ticks_for(settle));
+}
+// 位置模式入口：mm → 编码器计数 → （device_axis 内部）→ 0xFD 命令脉冲。
+bool device_lower_to_mm_pos(float mm, uint16_t rpm, arm_settle_t settle) {
+    return device_servo_begin_pos(ARM_AXIS_LIFT, device_mm_to_counts(ARM_AXIS_LIFT, mm),
+                                  rpm, device_hold_ticks_for(settle));
+}
+bool device_retract_to_mm_pos(float mm, uint16_t rpm, arm_settle_t settle) {
+    return device_servo_begin_pos(ARM_AXIS_EXTEND, device_mm_to_counts(ARM_AXIS_EXTEND, mm),
+                                  rpm, device_hold_ticks_for(settle));
+}
+
+// ── 转臂舵机唯一入口 ────────────────────────────────────────────
+// 维护态与未校准一律拒绝（上电后该路舵机的第一个信号只能是完整校准的回 0 信号）。
+// 软件上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG。拒绝而非钳位：钳位会让上层把
+// want 记成命令角，与实际位姿分叉。
 bool device_rotate_to_deg(float deg) {
     if (s_released) {
-        Serial.println("[A!] 转臂命令被拒：维护态失能中（先恢复 + 校准）");
+        LOG.println("[A!] 转臂命令被拒：维护态失能中（先恢复 + 校准）");
         return false;
     }
     if (!s_calibrated) {
-        Serial.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是校准的回 0");
+        LOG.println("[A!] 臂端舵机拒绝信号：未校准；第一个信号必须是校准的回 0");
         return false;
     }
-    // 写成 !(deg <= cap) 而非 deg > cap：顺带把 NaN 一起挡掉（NaN 比较全为假，
-    // 会一路穿过 servo_set_deg 的 min/max 检查后被 lroundf 送给 LEDC）。
-    // 拒绝而非钳位：钳位会让视觉状态机把 want 记成命令角，与实际位姿分叉。
-    if (!(deg <= ARM_ROT_SOFT_MAX_DEG)) {
-        Serial.printf("[A!] 转臂命令 %.2f° 超软件上限 %.1f°，拒绝"
-                      "（上限在 config/manip.h ARM_ROT_SOFT_MAX_DEG）\n",
-                      (double)deg, (double)ARM_ROT_SOFT_MAX_DEG);
+    if (!(deg <= ARM_ROT_SOFT_MAX_DEG)) {   // NaN 一并挡掉
+        LOG.printf("[A!] 转臂命令 %.2f° 超软件上限 %.1f°，拒绝（上限在 config/manip.h）\n",
+                   (double)deg, (double)ARM_ROT_SOFT_MAX_DEG);
         return false;
     }
     return servo_set_deg(SERVO_ARM_ROTATE, deg);
@@ -332,66 +360,30 @@ bool device_rotate_busy(void) { return servo_busy(SERVO_ARM_ROTATE); }
 float device_rotate_command_deg(void) { return servo_get_deg(SERVO_ARM_ROTATE); }
 float device_rotate_quantized_deg(float deg) { return servo_quantized_deg(SERVO_ARM_ROTATE, deg); }
 
-// ── 末端与物料盘 ────────────────────────────────────────────────
-// 夹爪角度语义以宏为准：SERVO_GRIPPER_OPEN_DEG=90°（张开安全位）、
-// SERVO_GRIPPER_CLOSE_DEG=10°（闭合夹取）；上电必须去张开侧，去闭合会持续堵转。
-bool device_gripper_set_deg(float deg) { return servo_set_deg(SERVO_GRIPPER, deg); }
-bool device_gripper_open(void)  { return device_gripper_set_deg(SERVO_GRIPPER_OPEN_DEG); }
-bool device_gripper_close(void) { return device_gripper_set_deg(SERVO_GRIPPER_CLOSE_DEG); }
-
-float device_tray_slot_deg(uint8_t slot) {
-    if (slot < 1 || slot > ARM_TRAY_SLOT_COUNT) return -1.0f;
-    return s_tray_deg[slot - 1];
-}
-
-bool device_tray_select(uint8_t slot) {
-    const float deg = device_tray_slot_deg(slot);
-    return deg >= 0.0f && servo_set_deg(SERVO_TRAY, deg);
-}
-
-// 舵机直控：只认本 arm 域的三路（转臂/物料盘/夹爪）；雷达收放归 mast 子系统。
-// 转臂必须走 device_rotate_to_deg（校准闸门 + 软件上限），不得绕过。
-bool device_servo_set_deg(uint8_t servo_id, float deg) {
-    switch (servo_id) {
-    case ARM_SERVO_ROTATE:  return device_rotate_to_deg(deg);
-    case ARM_SERVO_GRIPPER: return device_gripper_set_deg(deg);
-    case ARM_SERVO_TRAY:    return device_tray_set_deg(deg);
-    default:                return false;
-    }
-}
-
-bool device_servo_busy(uint8_t servo_id) {
-    return servo_id < ARM_SERVO_COUNT && servo_busy((servo_id_t)servo_id);
-}
-
-// 直接给命令角：与 device_tray_select 的区别只是"不经槽号表"。
-// 序列模板里的槽位角本来就是这批已标定的角度，走这条避免再建一份槽号映射。
-bool device_tray_set_deg(float deg) { return servo_set_deg(SERVO_TRAY, deg); }
-
 // ── 维护态失能/恢复（人工摆位）──────────────────────────────────
-// 失能用 CAN 广播（地址 0 = 所有节点）发 0xF3 0xAB 0x00：本车 5/6 两轴与四轮一起松轴。
-// 为什么必须真失能：ZDT 使能状态下即使停转也锁轴，人工扳不动；且固件 500ms 心跳
-// 会持续喂狗。失能期间任何运动/舵机命令一律拒绝。
+// 失能用 CAN 广播（地址 0 = 所有节点）发 0xF3 0xAB 0x00：臂两轴与四轮一起松轴。
+// 为什么必须真失能：ZDT 使能状态下即使停转也锁轴，人工扳不动。失能期间任何运动/
+// 舵机命令一律拒绝；恢复后必须重新完整校准（零点已不可信）。
 bool device_is_released(void) { return s_released; }
 
 bool device_set_released(bool released) {
     if (released) {
-        s_calibrated = false;  // 人工搬动后原点不再可信，恢复后必须重新完整校准
+        s_calibrated = false;  // 人工搬动后原点不再可信
         device_stop_all();
         const uint8_t off[] = { 0xAB, 0x00, 0x00 };
         const bool can_ok = zdt_send_command(0, 0xF3, off, sizeof(off));
         const bool sv_ok = servo_release(true);
         s_released = can_ok && sv_ok;
-        Serial.printf("[A] 维护态失能：ZDT 广播松轴=%s，舵机松轴=%s（人工可自由摆位）\n",
-                      can_ok ? "ok" : "FAIL", sv_ok ? "ok" : "FAIL");
+        LOG.printf("[A] 维护态失能：ZDT 广播松轴=%s，舵机松轴=%s（人工可自由摆位）\n",
+                   can_ok ? "ok" : "FAIL", sv_ok ? "ok" : "FAIL");
         return s_released;
     }
     s_released = false;
     StepMotor_Enable(true);                 // 广播失能连带关了四轮，这里补回
     const bool wheels = StepMotor_IsEnabled();
     servo_release(false);
-    Serial.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需完整校准才可信\n",
-                  wheels ? "ok" : "FAIL");
+    LOG.printf("[A] 维护态恢复：四轮使能=%s；臂两轴仍需完整校准才可信\n",
+               wheels ? "ok" : "FAIL");
     return wheels;
 }
 
@@ -400,7 +392,12 @@ bool device_axis_present(uint8_t axis) {
     return axis < ARM_AXIS_COUNT && s_ax[axis].present;
 }
 bool device_axis_busy(uint8_t axis) {
-    return axis < ARM_AXIS_COUNT && (s_srv[axis].active || s_stop[axis].pending);
+    if (axis >= ARM_AXIS_COUNT) return false;
+    bool busy;
+    DEVICE_LOCK();
+    busy = s_srv[axis].active;
+    DEVICE_UNLOCK();
+    return busy;
 }
 bool device_axis_failed(uint8_t axis) {
     return axis < ARM_AXIS_COUNT && s_ax[axis].fail;
@@ -408,64 +405,62 @@ bool device_axis_failed(uint8_t axis) {
 int32_t device_axis_counts(uint8_t axis) {
     return axis < ARM_AXIS_COUNT ? s_ax[axis].pos : 0;
 }
-int32_t device_axis_target(uint8_t axis) {
-    return axis < ARM_AXIS_COUNT ? s_ax[axis].target : 0;
-}
 float device_axis_mm(uint8_t axis) {
     if (axis >= ARM_AXIS_COUNT) return 0.0f;
-    const float per_mm = (axis == ARM_AXIS_LIFT) ? ARM_LIFT_COUNTS_PER_MM
-                                                 : ARM_EXTEND_COUNTS_PER_MM;
-    return (float)s_ax[axis].pos / per_mm;
+    return device_counts_to_mm((arm_axis_t)axis, s_ax[axis].pos);
 }
 
 bool device_is_calibrated(void) { return s_calibrated; }
 
 bool device_is_present(void) {
+    bool present = true;
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-        if (!s_ax[i].present) return false;
+        if (!s_ax[i].present) present = false;
     }
-    return true;
+    return present;
 }
 
 bool device_is_busy(void) {
+    device_flush_reports();
+    if (device_rotate_busy()) return true;
+    bool busy = false;
+    DEVICE_LOCK();
     for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-        if (s_srv[i].active || s_stop[i].pending) return true;
+        if (s_srv[i].active) busy = true;
     }
-    return device_rotate_busy();
+    DEVICE_UNLOCK();
+    return busy;
 }
 
 // 状态快照：commanded 取"最近目标"，measured 取"最近回读"；
 // 转臂两处都只能是命令角（该路无位置反馈）。
 bool device_get_state(arm_state_t *out) {
+    device_flush_reports();
     arm_state_t st = {};
-    st.commanded_pose.lower_mm        = (float)s_ax[ARM_AXIS_LIFT].target / ARM_LIFT_COUNTS_PER_MM;
-    st.commanded_pose.retract_mm      = (float)s_ax[ARM_AXIS_EXTEND].target / ARM_EXTEND_COUNTS_PER_MM;
-    st.commanded_pose.rotate_cmd_deg  = device_rotate_command_deg();
+    const float rotate_deg = device_rotate_command_deg();
+    const bool rotate_busy_now = device_rotate_busy();
 
-    st.measured_pose.lower_mm         = device_axis_mm(ARM_AXIS_LIFT);
-    st.measured_pose.retract_mm       = device_axis_mm(ARM_AXIS_EXTEND);
-    st.measured_pose.rotate_cmd_deg   = device_rotate_command_deg();
+    DEVICE_LOCK();
+    st.commanded_pose.lower_mm       = device_counts_to_mm(ARM_AXIS_LIFT, s_ax[ARM_AXIS_LIFT].target);
+    st.commanded_pose.retract_mm     = device_counts_to_mm(ARM_AXIS_EXTEND, s_ax[ARM_AXIS_EXTEND].target);
+    st.measured_pose.lower_mm        = device_counts_to_mm(ARM_AXIS_LIFT, s_ax[ARM_AXIS_LIFT].pos);
+    st.measured_pose.retract_mm      = device_counts_to_mm(ARM_AXIS_EXTEND, s_ax[ARM_AXIS_EXTEND].pos);
+    st.lower_feedback_valid          = s_ax[ARM_AXIS_LIFT].present;
+    st.retract_feedback_valid        = s_ax[ARM_AXIS_EXTEND].present;
+    st.lower_busy                    = s_srv[ARM_AXIS_LIFT].active;
+    st.retract_busy                  = s_srv[ARM_AXIS_EXTEND].active;
+    st.lower_present                 = s_ax[ARM_AXIS_LIFT].present;
+    st.retract_present               = s_ax[ARM_AXIS_EXTEND].present;
+    st.calibrated                    = s_calibrated;
+    st.released                      = s_released;
+    DEVICE_UNLOCK();
 
-    st.lower_feedback_valid   = s_ax[ARM_AXIS_LIFT].present;
-    st.retract_feedback_valid = s_ax[ARM_AXIS_EXTEND].present;
+    st.commanded_pose.rotate_cmd_deg = rotate_deg;
+    st.measured_pose.rotate_cmd_deg  = rotate_deg;
     // 舵机从未出过命令时命令角为 -1（未知）⇒ 视为无有效命令角。
-    st.rotate_command_valid   = st.commanded_pose.rotate_cmd_deg >= 0.0f;
-    st.rotate_busy            = device_rotate_busy();
-    st.lower_busy             = device_axis_busy(ARM_AXIS_LIFT);
-    st.retract_busy           = device_axis_busy(ARM_AXIS_EXTEND);
-    st.lower_present          = s_ax[ARM_AXIS_LIFT].present;
-    st.retract_present        = s_ax[ARM_AXIS_EXTEND].present;
-    st.lower_fault            = s_ax[ARM_AXIS_LIFT].fail;
-    st.retract_fault          = s_ax[ARM_AXIS_EXTEND].fail;
-    st.calibrated             = s_calibrated;
-    st.released               = s_released;
-    for (int i = 0; i < ARM_AXIS_COUNT; i++) {
-        if (s_stop[i].pending) st.stop_pending = true;
-    }
+    st.rotate_command_valid          = rotate_deg >= 0.0f;
+    st.rotate_busy                   = rotate_busy_now;
+
     if (out) *out = st;
     return true;
-}
-
-const char *device_axis_name(uint8_t axis) {
-    return axis_name((arm_axis_t)axis);
 }

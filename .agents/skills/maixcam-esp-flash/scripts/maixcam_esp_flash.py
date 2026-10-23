@@ -29,7 +29,34 @@ from pathlib import Path
 
 import paramiko
 
-DEFAULT_HOST = os.environ.get("MAIXCAM_HOST", "192.168.43.8")
+def _discover_chassis():
+    """mDNS 自动发现底盘相机当前 IP（与 MaixVision 同机制），拿不到返回 None。
+
+    复用 maixcam-ssh 技能的 discover 子命令，发现逻辑只有那一处实现。
+    """
+    # 本文件：<repo>/.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py
+    path = (Path(__file__).resolve().parents[2]
+            / "maixcam-ssh" / "scripts" / "maixcam_ssh.py")
+    if not path.is_file():
+        return None
+    try:
+        out = subprocess.run([sys.executable, str(path), "discover",
+                              "--role", "chassis", "--wait", "3"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = (out.stdout or "").strip().splitlines()
+    return lines[-1] if out.returncode == 0 and lines else None
+
+
+def default_host():
+    """桥/烧录都在底盘相机上：MAIXCAM_HOST > 角色 mDNS 自动发现 > 设备名（系统 mDNS）。
+
+    延迟到真正要连设备时才解析——否则连 --help 都要等一轮 mDNS。
+    """
+    return (os.environ.get("MAIXCAM_HOST")
+            or _discover_chassis()
+            or os.environ.get("MAIXCAM_CHASSIS_HOST", "maixcam-714d") + ".local")
 DEFAULT_USER = os.environ.get("MAIXCAM_USER", "root")
 DEFAULT_PASS = os.environ.get("MAIXCAM_PASS", "root")
 DEFAULT_HTTP_PORT = int(os.environ.get("MAIXCAM_HTTP_PORT", "8080"))
@@ -50,12 +77,16 @@ def http_url(args, path):
     return f"http://{args.host}:{args.http_port}{path}"
 
 
+# 直连 opener：系统代理（Clash 等）只对纯 IP 放行，对 .local 主机名会转给代理得到 502
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(args, path, timeout=10, data=None, headers=None):
     """返回 (status_code, json_obj)；HTTP 错误码也返回 body（接口错误信息在里面）。"""
     req = urllib.request.Request(http_url(args, path), data=data,
                                  headers=headers or {}, method="POST" if data is not None else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         try:
@@ -295,6 +326,7 @@ def do_flash(args):
 def main():
     parser = make_parser()
     args = parser.parse_args()
+    args.host = args.host or default_host()
     if args.command == "check":
         check(args)
     elif args.command == "log":
@@ -345,8 +377,9 @@ def log(args):
 def make_parser():
     parser = argparse.ArgumentParser(
         description="Build and flash ESP32-S3 through the MaixCAM chassis bridge")
-    parser.add_argument("--host", default=DEFAULT_HOST,
-                        help=f"MaixCAM host (default: {DEFAULT_HOST})")
+    parser.add_argument("--host",
+                        help="MaixCAM host（默认自动解析：MAIXCAM_HOST > mDNS 发现底盘相机 "
+                             "> maixcam-714d.local）")
     parser.add_argument("--user", default=DEFAULT_USER, help=f"SSH user (default: {DEFAULT_USER})")
     parser.add_argument("--password", default=DEFAULT_PASS, help="SSH password")
     parser.add_argument("--http-port", type=int, default=DEFAULT_HTTP_PORT,

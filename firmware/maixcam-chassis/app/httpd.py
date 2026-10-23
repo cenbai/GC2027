@@ -445,6 +445,29 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝脉宽命令（越界/旧固件不支持 0x2A？）")
                 return
 
+            if self.path.startswith("/arm_move_mm_pos"):
+                # 0x3C ARM_MOVE_MM_POS：位置模式到绝对 mm（axis 0=升降 1=伸缩）。
+                # **阶段 0 A/B 测量专用，不是生产入口。** 与 /arm_move_mm 共用同一批
+                # 固件安全判据，差别只在逼近方式（电机内部梯形规划 vs 本层每拍重算）。
+                # ⚠ 本分支必须在 /arm_move_mm 之前：路由用 startswith，
+                #   "/arm_move_mm" 是 "/arm_move_mm_pos" 的前缀，放反会被前者吃掉。
+                try:
+                    axis = int(body["axis"])
+                    mm = float(body["mm"])
+                    rpm = int(body.get("rpm", 120))
+                    payload = protocol.pack_arm_move_mm_pos(axis, mm, rpm)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1,"mm":0..6553.5,"rpm":0..65535}：%s' % exc},
+                                400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_MOVE_MM_POS(axis=%d,mm=%.1f,rpm=%d)" % (axis, mm, rpm), payload)
+                self._reply_cmd("arm_move_mm_pos", written, acked, status,
+                                {"axis": axis, "mm": mm, "rpm": rpm},
+                                "ESP32 拒绝位置模式动作（越软限位/轴离线或运动中/互锁：nav 忙）")
+                return
+
             if self.path.startswith("/arm_move_mm"):
                 # 0x26 ARM_MOVE_MM：臂唯一运动入口（dir 0=上升 1=降低 2=伸长 3=收回，mm）。
                 # mm→计数、软限位、转速全在固件 arm 模块内；上位机不接触计数与方向符号。
@@ -684,11 +707,33 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝（旧固件不支持 0x37？）")
                 return
 
+            if self.path.startswith("/arm_fault_clear"):
+                # 0x3B ARM_FAULT_CLEAR：清臂轴故障锁存。
+                # 为什么需要这条：0x26 的"新命令清锁存"过去被 dev_check_base 挡死，
+                # 一次瞬态 CAN BUS_OFF 之后只能靠顶硬限位重新校准（0x25）或复位解锁，
+                # 两者都是机械损伤风险动作。清后该轴进入恢复网（见固件日志）。
+                # ⚠ 不查 manip 互锁：清锁存不是运动命令；运动许可仍由固件逐条判据把关。
+                try:
+                    force = int(body.get("force", 0))
+                    payload = protocol.pack_arm_fault_clear(force)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"force":0|1}（1=强制清硬类故障）：%s' % exc},
+                                400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_FAULT_CLEAR(%d)" % force, payload)
+                self._reply_cmd("arm_fault_clear", written, acked, status,
+                                {"force": force},
+                                "ESP32 拒绝清故障（旧固件不支持 0x3B？/有轴未停/轴离线）")
+                return
+
             if self.path.startswith("/arm_limits"):
                 # 0x2B ARM_LIMITS：台架实测软限位全旁路（RAM，ESP32 复位恢复默认）。
                 # 用途：人工把机构开到机械极限做实测；恢复只需 {"bypass":0} 或让 ESP32 复位。
+                # 默认 0=安全默认，必须显式 bypass=1 才旁路（危险方向不做默认值）。
                 try:
-                    bypass = int(body.get("bypass", 1))
+                    bypass = int(body.get("bypass", 0))
                     payload = protocol.pack_arm_limits(bypass)
                 except Exception as exc:
                     self._json({"ok": False,

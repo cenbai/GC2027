@@ -1,37 +1,54 @@
-// ── ctrl：准入判定 → 器件下发 → 状态跟踪 ────────────────────────────
-// 本层刻意保持"薄"：不做阶段编排、不做视觉解释、不做单位换算。
-// 单位换算的唯一落点在 device，视觉换算的唯一落点在 align。
+// ── ctrl：准入判定 → 器件下发 → 几何查询（薄层，不含控制律）───────────────
+// 职责：① 位姿/单轴/相对/连续速度等运动入口；② 几何安全查询（对外唯一判据入口）；
+//       ③ 末端与只读遥测的转发；④ 创建并驱动独立控制拍任务。
+// 单位：全部对外 mm / 度 / mm/s；counts 与 rpm 只在本层之下出现。
+// 依赖：device（器件边界，私有头）、safe_geometry（几何地图，私有头）。
+//       本头不 include 它们，外部只能经 ctrl.h。
+// 禁止：本层不做阶段编排（align/task/chain 的职责）、不做视觉换算、不维护控制状态机；
+//       不为任何"运行时兜底"新增状态（安全由结构与判据位置保证）。
 
 #include "manip/arm/ctrl/ctrl.h"
 
+#include <Arduino.h>
+#include "link/usb_tx.h"
+
 #include "manip/arm/ctrl/device.h"
-#include "manip/arm/ctrl/device_internal.h"   // 闭环推进（device_servo_tick）
+#include "manip/arm/ctrl/device_internal.h"   // 控制拍入口（device_tick/device_servo_tick）
 #include "manip/arm/ctrl/safe_geometry.h"     // 几何地图（本层私有，不外露）
 #include "chassis_config.h"                   // GRIPPER_MIN/MAX_DEG 等参数范围宏
-// ⚠ 依赖边界（树状，不得越层）：本目录内的 safe_geometry 是**私有**实现细节，
-//   只允许 ctrl/ 内部包含；外部模块一律只能经 ctrl.h。ctrl 对外只有 ctrl.h 一个面。
 
-
-static ctrl_status_t s = {};
-
-bool ctrl_init(void) {
-    s.state = CTRL_IDLE;
-    s.error = ARM_SAFE_OK;
-    return device_init();
-}
-
-void ctrl_tick(void) {
-    // 顺序：先器件巡检（内部按 ARM_POLL_MS 节流：位置/状态回读喂心跳 + 离线判定），
-    // 再推闭环（内部按 20ms 节流：含停止补发）。两者都幂等，可被下层重复调用。
+// ── 控制拍：独立 FreeRTOS 任务 ─────────────────────────────────────
+// 为什么独立：命令任务会阻塞执行动作（等视觉帧、等整条取放序列），20ms 轴闭环
+// 不能跟着停。任务结构照底盘 2ms 控制任务（xTaskCreatePinnedToCore + vTaskDelayUntil）。
+// 一拍 = 器件巡检（按 ARM_POLL_MS 内部节流）+ 轴闭环推进（按 ARM_SERVO_TICK_MS
+// 内部节流并下发待发帧）。两个内部函数都幂等，重复调用无害。
+void ctrl_control_step(void) {
     device_tick();
     device_servo_tick();
-    if (s.state == CTRL_MOVING) {
-        arm_state_t st;
-        device_get_state(&st);
-        // 到位判据是"三轴都不再忙"。busy 含"停止未 ACK"：轴未确认停止前不算到位，
-        // 否则会出现"软件说到位了、其实还在动"的假到位。
-        if (!st.lower_busy && !st.retract_busy && !st.rotate_busy) s.state = CTRL_HOLDING;
+}
+
+static void ctrl_control_task(void *arg) {
+    (void)arg;
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;) {
+        ctrl_control_step();
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(ARM_CTRL_TASK_PERIOD_MS));
     }
+}
+
+static bool s_task_started = false;
+
+bool ctrl_init(void) {
+    // 器件初始化先于控制拍任务：心跳保护写入/首轮回读期间不能有第二个上下文读总线。
+    const bool hw_ok = device_init();
+    if (!s_task_started) {
+        s_task_started =
+            xTaskCreatePinnedToCore(ctrl_control_task, "arm_ctrl", ARM_CTRL_TASK_STACK_BYTES,
+                                    NULL, ARM_CTRL_TASK_PRIORITY, NULL,
+                                    ARM_CTRL_TASK_CORE) == pdPASS;
+        if (!s_task_started) LOG.println("[A!] 控制拍任务创建失败（闭环不会推进）");
+    }
+    return hw_ok && s_task_started;
 }
 
 void ctrl_handle_zdt_event(const zdt_event_t *event) {
@@ -39,7 +56,7 @@ void ctrl_handle_zdt_event(const zdt_event_t *event) {
 }
 
 // ── 几何安全查询：ctrl 对外唯一的安全判据入口（内部走私有 safe_geometry）──
-// 语义见 ctrl.h 声明处。返回原因文本便于上层如实打印，不静默放行。
+// 返回原因文本便于上层如实打印，不静默放行。
 bool ctrl_geometry_ok(float lower_mm, float retract_mm, float rotate_cmd_deg,
                       const char **reason) {
     arm_geo_result_t why = ARM_GEO_OK;
@@ -74,114 +91,51 @@ bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
     return true;
 }
 
+// ── 绝对目标位姿：一次提交三轴（全有或全无）──────────────────────
 bool ctrl_pose_start(const arm_pose_t *pose) {
     if (!pose) return false;
-
-    // 准入判定：整条位姿一次判完。任一维不通过就完全不发命令，
+    // 准入判定：整条位姿一次判完；任一维不通过就完全不发命令，
     // 避免"升降已下发、伸缩被拒"这种半条命令把机构留在未知构型。
-    arm_state_t st;
-    device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    (void)st;
-    // 下发预检（device 层）：器件安全 + 单轴范围 + 组合时序 + 几何安全地图一次判完。
-    if (!device_check_pose(pose, &err)) {
-        s.error = err;
-        s.state = CTRL_FAILED;
+    if (!device_check_pose(pose, &err)) return false;
+
+    // 三轴下发顺序：升降 → 伸缩 → 转臂。器件层各自还会做边界强判（校准/行程/离线），
+    // 与上面的准入判定互补，不是重复。
+    if (!(device_lower_to_mm(pose->lower_mm) &&
+          device_retract_to_mm(pose->retract_mm) &&
+          device_rotate_to_deg(pose->rotate_cmd_deg))) {
+        // 任一维下发失败：把已接受的那一维停掉，不留半条命令在跑。
+        device_stop_all();
         return false;
     }
-
-    // 三轴下发顺序：升降 → 伸缩 → 转臂。器件层各自还会做校准/行程/离线的边界强判
-    // （那是机械安全的最终落点，与上面的准入判定互补，不是重复）。
-    const bool ok = device_lower_to_mm(pose->lower_mm)
-                 && device_retract_to_mm(pose->retract_mm)
-                 && device_rotate_to_deg(pose->rotate_cmd_deg);
-    if (!ok) device_stop_all();  // 任何下发失败都不得留下半条继续运行的目标
-    if (ok) {
-        s.target_pose = *pose;
-        s.state = CTRL_MOVING;
-        s.error = ARM_SAFE_OK;
-    } else {
-        s.state = CTRL_FAILED;
-    }
-    return ok;
-}
-
-bool ctrl_pose_busy(void) {
-    return s.state == CTRL_MOVING || s.state == CTRL_STOPPING;
-}
-
-bool ctrl_pose_get_status(ctrl_status_t *out) {
-    device_get_state(&s.arm_state);
-    if (out) *out = s;
     return true;
 }
 
-// ── 单轴绝对目标 ────────────────────────────────────────────────
-// 语义：**只动这一根轴**，其余轴一概不下发。这是分阶段控制器（扫描逐度转臂、
-// 对中先摆构型再修）需要的能力：三轴各自闭环、互不打断，已经在下发中的轴
-// 不会被"顺手重发"顶掉（器件层对进行中的闭环会拒绝新命令，重发即失败）。
-// 需要"三轴作为一次意图一起提交"用 ctrl_pose_start。
-bool ctrl_lower_to_mm(float lower_mm) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!device_check_lower(lower_mm, &err)) {
-        s.error = err;
-        s.state = CTRL_FAILED;
-        return false;
-    }
-    const bool ok = device_lower_to_mm(lower_mm);
-    if (ok) {
-        s.target_pose.lower_mm = lower_mm;
-        s.state = CTRL_MOVING;
-        s.error = ARM_SAFE_OK;
-    } else {
-        s.state = CTRL_FAILED;
-    }
-    return ok;
-}
+bool ctrl_pose_busy(void) { return device_is_busy(); }
 
-bool ctrl_retract_to_mm(float retract_mm) {
-    arm_state_t st;
-    device_get_state(&st);
-    arm_safe_error_t err = ARM_SAFE_OK;
-    if (!device_check_retract(retract_mm, &err)) {
-        s.error = err;
-        s.state = CTRL_FAILED;
-        return false;
-    }
-    const bool ok = device_retract_to_mm(retract_mm);
-    if (ok) {
-        s.target_pose.retract_mm = retract_mm;
-        s.state = CTRL_MOVING;
-        s.error = ARM_SAFE_OK;
-    } else {
-        s.state = CTRL_FAILED;
-    }
-    return ok;
+// ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
+// 语义：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉
+// （器件层对进行中的闭环会拒绝新命令）。准入与拒绝原因由 device 在内部判并打印。
+bool ctrl_lower_to_mm(float lower_mm, arm_settle_t settle) {
+    return device_lower_to_mm(lower_mm, settle);
 }
-
+bool ctrl_retract_to_mm(float retract_mm, arm_settle_t settle) {
+    return device_retract_to_mm(retract_mm, settle);
+}
+bool ctrl_lower_to_mm_pos(float lower_mm, uint16_t rpm, arm_settle_t settle) {
+    return device_lower_to_mm_pos(lower_mm, rpm, settle);
+}
+bool ctrl_retract_to_mm_pos(float retract_mm, uint16_t rpm, arm_settle_t settle) {
+    return device_retract_to_mm_pos(retract_mm, rpm, settle);
+}
 bool ctrl_rotate_to_deg(float rotate_cmd_deg) {
-    arm_state_t st;
-    device_get_state(&st);
     arm_safe_error_t err = ARM_SAFE_OK;
-    if (!device_check_rotate(rotate_cmd_deg, &err)) {
-        s.error = err;
-        s.state = CTRL_FAILED;
-        return false;
-    }
-    const bool ok = device_rotate_to_deg(rotate_cmd_deg);
-    if (ok) {
-        s.target_pose.rotate_cmd_deg = rotate_cmd_deg;
-        s.state = CTRL_MOVING;
-        s.error = ARM_SAFE_OK;
-    } else {
-        s.state = CTRL_FAILED;
-    }
-    return ok;
+    if (!device_check_rotate(rotate_cmd_deg, &err)) return false;
+    return device_rotate_to_deg(rotate_cmd_deg);
 }
 
-// ── 相对动作 ────────────────────────────────────────────────────
+// ── 相对动作：基准取【实测位置】────────────────────────────────────
+// 连续相对动作必须逐步累积真实位移，否则一次失败会让后续动作叠在错误基准上。
 bool ctrl_lower_by_mm(float delta_mm) {
     arm_state_t st;
     device_get_state(&st);
@@ -203,12 +157,10 @@ bool ctrl_extend_by_mm(float delta_mm) {
     return ctrl_retract_to_mm(st.measured_pose.retract_mm - delta_mm);
 }
 
-// ── 连续速度 ────────────────────────────────────────────────────
+// ── 连续速度（视觉闭环专用）─────────────────────────────────────
 bool ctrl_lower_velocity(float mm_s)   { return device_lower_velocity(mm_s); }
 bool ctrl_retract_velocity(float mm_s) { return device_retract_velocity(mm_s); }
 bool ctrl_velocity_active(uint8_t axis) {
-    // 连续速度模式没有目标位置，轴是否"在动"要用闭环的 vel_mode 判，
-    // 不能用 busy（busy 含目标位置闭环与停止未 ACK）。视觉闭环收尾判据用它。
     return axis < ARM_AXIS_COUNT ? device_axis_velocity_active(axis) : false;
 }
 void ctrl_release_lower_velocity(void)   { device_release_lower_velocity(); }
@@ -236,9 +188,6 @@ bool ctrl_tray_set_deg(float deg) { return device_tray_set_deg(deg); }
 float ctrl_tray_slot_deg(uint8_t slot) { return device_tray_slot_deg(slot); }
 
 bool ctrl_servo_busy(uint8_t servo_id) { return device_servo_busy(servo_id); }
-
-// 舵机直控（0x21 调试通道）：经 device 按 arm_servo_id_t 分派，
-// 转臂那一路必然过校准闸门与软件上限（与 ctrl_rotate_to_deg 同一条路径）。
 bool ctrl_servo_set_deg(uint8_t servo_id, float deg) {
     return device_servo_set_deg(servo_id, deg);
 }
@@ -259,22 +208,24 @@ bool    ctrl_axis_failed(uint8_t axis)  { return device_axis_failed(axis); }
 bool ctrl_calibrate(arm_calib_result_t *out) { return device_calibrate(out); }
 bool ctrl_set_released(bool released)        { return device_set_released(released); }
 bool ctrl_is_released(void)                  { return device_is_released(); }
-// 台架实测：软限位全旁路（透传 device；RAM 开关，复位恢复默认）。
 bool ctrl_set_soft_limit_bypass(bool on)     { return device_set_soft_limit_bypass(on); }
 bool ctrl_soft_limit_bypassed(void)          { return device_soft_limit_bypassed(); }
 bool ctrl_is_calibrated(void)                { return device_is_calibrated(); }
 bool ctrl_is_present(void)                   { return device_is_present(); }
 bool ctrl_is_busy(void)                      { return device_is_busy(); }
-bool ctrl_is_faulted(void) {
-    return device_axis_failed(ARM_AXIS_LIFT) || device_axis_failed(ARM_AXIS_EXTEND);
-}
 bool ctrl_get_arm_state(arm_state_t *out)    { return device_get_state(out); }
 
+// ── 中止请求（0x02 STOP 语义；可由 USB RX 任务上下文直接调用）──────────
+// 完整校准是同步阻塞（最长 ~90s），只有这个标志能让它在 1 个采样周期内退出；
+// 设计为"只置位、不做事"：不改闭环状态、不发帧，收尾由命令任务负责。
+void ctrl_request_abort(void) {
+    s_soft_home_abort = true;
+}
+
+// 停止：置两轴待发停止帧（控制拍下发，每轴一帧，不补发、不等待确认），
+// 同时置校准中止标志（STOP 语义一致：校准期间 0x02 也要能停下）。
+// 返回 true = 停止意图已接受；真正的下发与失败由控制拍负责并打印。
 bool ctrl_stop(void) {
-    s.state = CTRL_STOPPING;
-    const bool ok = device_stop_all();
-    // 停止是安全动作：即使 stop_all 报告失败也切到 HOLDING/FAILED，
-    // 由"停止未 ACK ⇒ busy"继续兜住，不让上层误以为还能发新运动。
-    s.state = ok ? CTRL_HOLDING : CTRL_FAILED;
-    return ok;
+    s_soft_home_abort = true;
+    return device_stop_all();
 }

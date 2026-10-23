@@ -32,7 +32,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 │ 退出    │ 底盘调试桥 v2.0.0            ← 顶栏（按钮只占左侧）
 ├────────┴─────────────────────────────────────────────┤
 │ 串口      /dev/ttyACM0 @115200  ●已连接                │
-│ HTTP      192.168.43.8:8080  ●监听中  请求 12          │
+│ HTTP      192.168.x.x:8080  ●监听中  请求 12           │
 │ ESP32     状态帧 345  最后 0.2s前                      │
 │ ...       （标定/坐标/航向/最近到位/BOOT/命令统计）      │
 │ 最近事件  ...                                          │
@@ -130,8 +130,8 @@ python ../../.agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py \
 ### 部署
 
 ```bash
-python deploy.py                 # 推送 + 注册桌面应用 + 启动（设备 IP 自动探测）
-python deploy.py --host 192.168.43.8
+python deploy.py                 # 推送 + 注册桌面应用 + 启动（设备自动发现）
+python deploy.py --host <IP>
 python deploy.py --run           # 启动后前台实时跟日志（Ctrl+C 只停跟日志）
 python deploy.py --keep          # 启动后不跟日志
 python deploy.py --stop          # 停 app + 清 auto_start + 恢复桌面
@@ -139,7 +139,7 @@ python deploy.py --full          # 先清空设备端 app 目录再全量推送
 python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui.png
 ```
 
-设备 IP 解析顺序：`--host` > 环境变量 `MAIXCAM_IP` > 候选列表探测（SSH 22 端口命中即用）。
+目标设备解析顺序：`--host` > 环境变量 `MAIXCAM_IP` > mDNS 自动发现底盘相机（[maixcam-ssh 技能](../../.agents/skills/maixcam-ssh/SKILL.md) 的 `discover --role chassis`，与 MaixVision 同机制）> 设备名 `maixcam-714d.local` > 历史候选地址探测（SSH 22 端口命中即用）。设备名固定在设备上，IP 随 DHCP 漂移，所以仓库里默认用名字而不是 IP。
 
 ## 设备端布局与自启动
 

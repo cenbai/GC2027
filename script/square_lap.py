@@ -2,7 +2,7 @@
 """口字形单圈 —— 走标定接口 POST /run（启停区必须显式传入）。
 
 用法：
-    python script/square_lap.py <启停区> [--side 400] [--host 192.168.43.8] [--dry]
+    python script/square_lap.py <启停区> [--side 400] [--host maixcam-714d.local] [--dry]
       <启停区>  必填：1 或 2 —— 小车【当前所在】的启停区（决定 /run 入口重置的坐标基准）
       --side    方框边长 mm（默认 400）
       --dry     只做路径自检（边界/闭合），不发送任何命令
@@ -29,13 +29,19 @@ import time
 import urllib.error
 import urllib.request
 
+# 桥地址默认走设备名（maixcam-xxxx.local）。系统代理（如 Clash）只对纯 IP 放行，
+# 对 .local 主机名不放行，会把请求转给代理得到 502 —— 所以本文件一律直连。
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 FIELD = 2400.0          # 场地尺寸（mm）
 MARGIN = 50.0           # 落点距场地边界的最小余量（mm）
 ZONES = {1: (2250, 150), 2: (2250, 2250)}   # 启停区中心（docs/06 §2.2）
 HEADING0 = 180.0        # 发车朝向：车头朝西（MAP_HEADING_DEG）
 POS_TOL_MM = 40.0       # 闭合判据：位置（历史实测 12~26mm）
 YAW_TOL_DEG = 0.5       # 闭合判据：航向
-DEFAULT_HOST = os.environ.get("MAIXCAM_IP", "192.168.43.8")
+# 桥地址默认值：MAIXCAM_IP 环境变量优先，否则用设备名（系统 mDNS 解析，IP 漂了也不影响）
+DEFAULT_HOST = os.environ.get("MAIXCAM_IP",
+                              os.environ.get("MAIXCAM_CHASSIS_HOST", "maixcam-714d") + ".local")
 
 API = ""
 
@@ -95,14 +101,14 @@ def http_post(path, body, timeout=300):
     req = urllib.request.Request(API + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return r.status, json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode())
 
 
 def http_get(path, timeout=8):
-    return json.loads(urllib.request.urlopen(API + path, timeout=timeout).read().decode())
+    return json.loads(_OPENER.open(API + path, timeout=timeout).read().decode())
 
 
 def main():
@@ -111,7 +117,8 @@ def main():
     ap.add_argument("zone", type=int, help="小车当前所在启停区：1 或 2（必填）")
     ap.add_argument("--side", type=int, default=400,
                     help="方框边长 mm（默认 400；全场地口字形约 2100）")
-    ap.add_argument("--host", default=DEFAULT_HOST, help="桥地址（默认 %s）" % DEFAULT_HOST)
+    ap.add_argument("--host", default=DEFAULT_HOST,
+                    help="桥地址（默认 %s；设备名走 mDNS，IP 变了不用改）" % DEFAULT_HOST)
     ap.add_argument("--dry", action="store_true", help="只自检，不发命令")
     a = ap.parse_args()
     API = "http://%s:8080" % a.host

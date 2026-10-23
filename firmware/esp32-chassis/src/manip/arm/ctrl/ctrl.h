@@ -1,70 +1,52 @@
 #ifndef MANIP_ARM_CTRL_H
 #define MANIP_ARM_CTRL_H
 
-// ── ctrl：臂域【唯一】运动控制入口 ────────────────────────────────
-// 依赖方向固定：调用方 → ctrl → safe（准入判定） → device（器件边界强判+下发）。
-//
-// 本层不解释视觉语义：它只认 arm_pose_t（mm/度），不认像素、bearing 或环号。
-//    视觉观测到可执行位姿的换算只在 align 里做一次，避免同一目标出现两套坐标口径。
+// ── ctrl：臂域【唯一】运动控制入口 ────────────────────────────────────
+// 职责：① 准入判定（器件预检 + 几何安全）→ 下发到 device；② 对外只暴露机构语义
+//       （mm / 度 / mm/s），不解释视觉语义（不认像素、bearing、环号）；
+//       ③ 提供几何安全查询与器件层只读遥测。
+// 单位：位姿 mm / 度（转臂是命令角，无位置反馈）；速度 mm/s；时间 ms。
+// 依赖：device（器件边界）与 safe_geometry（几何地图，ctrl 私有）——两者都只允许
+//       ctrl/ 内部实现 include，模块外一律经本头。
+// 禁止：本层不编排"先动谁再动谁"（那是 align/task/chain 的职责）、不做单位换算
+//       （换算唯一落点在 device）、不维护控制状态机。
 //
 // 安全的两层结构（都不是"各处分散自维护的门"）：
-//   ① safe：**准入判定**——整条位姿一次性判完再下发，杜绝"半条命令"把机构
-//      留在未知构型（部分轴已动、部分轴被拒）。同时给出可上报的拒绝原因。
-//   ② device：**器件边界强判**——校准/行程/离线/停止未确认在真正下发前强制生效，
-//      任何路径（含未来新增的入口）都绕不过去。这是机械安全的结构性落点：
-//      安全由"所有下发必然经过同一处"保证，而不是靠每个调用点自己记得检查。
+//   ① safe：准入判定——整条位姿一次性判完再下发，杜绝"半条命令"把机构留在未知构型；
+//   ② device：器件边界强判——校准/维护态/离线/行程/几何在真正下发前强制生效，
+//      任何路径（含未来新增入口）都绕不过去。安全由"所有下发必然经过同一处"保证。
+//
+// 控制拍：20ms 轴闭环 + 器件巡检由 ctrl_init 创建的独立 FreeRTOS 任务推进
+// （ctrl_control_step 即该任务的一拍；命令任务阻塞执行动作期间它照常运行）。
 
 #include <stdbool.h>
 #include <stdint.h>
 #include "zdt_motor.h"
 #include "manip/arm/arm_types.h"
+#include "manip/arm/arm_settle.h"   // 零速保持语义档位（arm 公共口径）
 // ⚠ 对外只有本头：本层**不** include ctrl/device.h 的有效接口面（只在 .cpp 内使用），
-//   以免外部经 ctrl.h 间接拿到器件层；拒绝原因码定义在 arm_types.h（跨层共享结论码）。
+//   以免外部经 ctrl.h 间接拿到器件层；拒绝原因码定义在 arm_types.h（诊断口径）。
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// 控制层状态：只描述"本层有没有在动"，不复制器件状态。
-// 器件状态一律通过 arm_state_t 快照查询（device_get_state）。
-typedef enum {
-    CTRL_IDLE = 0,   // 无目标，轴停止
-    CTRL_MOVING,     // 已下发目标，至少一根轴仍未确认停止
-    CTRL_HOLDING,    // 目标已到（或已停车），保持位姿
-    CTRL_STOPPING,   // 正在执行停止（等待停止 ACK）
-    CTRL_FAILED,     // 上一条命令被拒绝或下发失败，error 里有原因
-} ctrl_state_t;
-
-typedef struct {
-    ctrl_state_t     state;
-    arm_pose_t       target_pose;   // 最近一次成功下发的目标位姿
-    arm_state_t      arm_state;     // 最近一次刷新的机构状态快照
-    arm_safe_error_t error;         // 最近一次安全拒绝原因
-} ctrl_status_t;
-
+// 初始化：器件层初始化（心跳保护写入 + 首轮状态回读）+ 创建独立控制拍任务。
+// 返回 false = 器件初始化或任务创建失败（日志可见）；臂运动入口随后会被器件层拒绝。
 bool ctrl_init(void);
-void ctrl_tick(void);
-// CAN 事件入口：转给器件层做位置跟踪/故障锁存（顶层 arm_handle_zdt_event 调用）。
+// CAN 事件入口（CAN RX 任务上下文）：转给器件层更新位置/遥测缓存与在线标志。
 void ctrl_handle_zdt_event(const zdt_event_t *event);
 
-// ── 末端与物料盘（任务动作入口；槽位表等器件细节仍在 device）──────────
-// 语义：夹爪 0..GRIPPER_MAX_DEG；物料盘槽号 1..ARM_TRAY_SLOT_COUNT。
-// 参数合法性由本层判（越界拒绝、不下发）；器件安全由 device 在下发前强制。
-bool ctrl_gripper_open(void);
-bool ctrl_gripper_close(void);
-bool ctrl_gripper_set_deg(float deg);
-bool ctrl_tray_select(uint8_t slot);
-bool ctrl_tray_set_deg(float deg);          // 直接给槽位角（序列模板里的中间角）
-float ctrl_tray_slot_deg(uint8_t slot);     // 槽号→角（越界 -1）
+// ── 控制拍 ──────────────────────────────────────────────────────
+// 一拍 = 器件巡检（内部按 ARM_POLL_MS 节流）+ 轴闭环推进（内部按 ARM_SERVO_TICK_MS
+// 节流并下发待发帧）。幂等、无副作用（除预期的状态/遥测刷新），可被任务与主机
+// 回归驱动重复调用；独立任务每 ARM_CTRL_TASK_PERIOD_MS 调一次。
+void ctrl_control_step(void);
 
-// ── 几何安全查询（**ctrl 对外唯一的安全判据入口**）───────────────────
-// 为什么在这里：几何地图是 ctrl 私有的实现细节（safe_geometry.*）。外部模块
-// （scan 预检、task 落点校验）不得直接 include 它，只能经本入口询问，否则依赖图
-// 会从树变成网、层次归属不可判定（历史问题）。
-//
+// ── 几何安全查询（ctrl 对外唯一的安全判据入口）───────────────────────
 // 语义（⚠ 深度按"下降深度"读，数值越大＝越低/越深，禁用"高度/上面"表述）：
 //   lower_mm   升降下降深度（零点在上端定位块，增大 = 下降）
-//   retract_mm 伸缩收回读数（零点在伸长端限位，增大 = 缩回）
+//   retract_mm 伸缩收回读数（零点在伸长端限位，增大 = 回缩）
 //   rotate_cmd_deg 转臂命令角（该路无位置反馈）
 // 返回 true = 该构型在地图内。false 时 *reason 给出可打印的原因文本（可为 NULL）。
 bool ctrl_geometry_ok(float lower_mm, float retract_mm, float rotate_cmd_deg,
@@ -76,16 +58,28 @@ bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
                             float psi_lo, float psi_hi, const char **reason);
 
 // ── 绝对目标位姿：一次提交三轴（全有或全无）─────────────────────
-// lower_mm / retract_mm / rotate_cmd_deg 都是【绝对目标】，三轴各自闭环。
-// 本层不做"先动谁再动谁"的阶段编排（那是 align/task 的职责）。
+// 三轴各自闭环；本层不做阶段编排。任一维预检不通过则三轴都不下发。
 bool ctrl_pose_start(const arm_pose_t *pose);
+// 三轴任一仍在动（等价 ctrl_is_busy；保留给按"位姿动作"语义调用的旧调用方）。
 bool ctrl_pose_busy(void);
-bool ctrl_pose_get_status(ctrl_status_t *out);
 
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
-// 供分阶段控制器使用：三轴各自闭环、互不打断。
-bool ctrl_lower_to_mm(float lower_mm);
-bool ctrl_retract_to_mm(float retract_mm);
+// 供分阶段控制器使用：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉
+// （器件层对进行中的闭环会拒绝新命令）。
+//
+// settle 参数 = **这一动的终端位姿要不要"停稳证据"**（档位定义见 arm_settle.h）：
+//   ARM_SETTLE_CONTACT（默认）= 满拍 ARM_SERVO_HOLD_TICKS：终端位姿参与接触、
+//       决定爪指与物料的相对几何，或下一步立刻夹/放；
+//   ARM_SETTLE_TRANSIT = 短拍 ARM_SERVO_HOLD_TICKS_TRANSIT：纯过渡步。
+// 它只决定"多快报到位"，不放松任何判据（软限位、ψ-guard、几何地图照旧）。
+bool ctrl_lower_to_mm(float lower_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool ctrl_retract_to_mm(float retract_mm, arm_settle_t settle = ARM_SETTLE_CONTACT);
+// 位置模式（0xFD）单轴到绝对 mm：LIFT 的生产路径（chain 的 LIFT 步走它），
+// 与速度模式共用同一份预检与到位判据。
+bool ctrl_lower_to_mm_pos(float lower_mm, uint16_t rpm,
+                          arm_settle_t settle = ARM_SETTLE_CONTACT);
+bool ctrl_retract_to_mm_pos(float retract_mm, uint16_t rpm,
+                            arm_settle_t settle = ARM_SETTLE_CONTACT);
 bool ctrl_rotate_to_deg(float rotate_cmd_deg);
 
 // ── 相对动作（语义即机构动作，正数就是该方向）────────────────────
@@ -97,8 +91,8 @@ bool ctrl_retract_by_mm(float delta_mm);   // 回缩
 bool ctrl_extend_by_mm(float delta_mm);    // 伸出
 
 // ── 连续速度（视觉闭环专用；对齐/扫描的逐拍修正）────────────────
-// 没有目标位置：速度由调用方每拍按误差重算，器件层用命令新鲜度 TTL 兜底。
-// 退出必须调 release_*，不要指望 TTL。
+// 没有目标位置：速度由调用方每拍按误差重算。退出必须显式 release_*——
+// 本层不设"命令停更自动停车"，release 在速度模式生效时必定让该轴收到零速帧。
 bool ctrl_lower_velocity(float mm_s);
 bool ctrl_retract_velocity(float mm_s);
 bool ctrl_velocity_active(uint8_t axis);   // 该轴当前是否在连续速度模式
@@ -106,9 +100,15 @@ void ctrl_release_lower_velocity(void);
 void ctrl_release_retract_velocity(void);
 void ctrl_release_velocities(void);        // 两轴一起退出（收尾/中止统一走它）
 
-// ── 末端与物料盘：不属于本层（已迁至 manip/arm/task/effector.h）────────
-// ctrl 只管轴位姿（mm/度）；夹爪开合与物料盘选槽是任务动作，语义层级更高。
-// 本层仍持有舵机直控入口 ctrl_servo_set_deg（见下），那是调试通道而非任务动作。
+// ── 末端与物料盘（任务动作入口；槽位表等器件细节仍在 device）──────────
+// 语义：夹爪 0..GRIPPER_MAX_DEG；物料盘槽号 1..ARM_TRAY_SLOT_COUNT。
+// 参数合法性由本层判（越界拒绝、不下发）；器件安全由 device 在下发前强制。
+bool ctrl_gripper_open(void);
+bool ctrl_gripper_close(void);
+bool ctrl_gripper_set_deg(float deg);
+bool ctrl_tray_select(uint8_t slot);
+bool ctrl_tray_set_deg(float deg);          // 直接给槽位角（序列模板里的中间角）
+float ctrl_tray_slot_deg(uint8_t slot);     // 槽号→角（越界 -1）
 
 // 舵机到位查询：无位置反馈，按"命令已下发 + 斜坡走完预估"给出；id 越界返回 false。
 bool ctrl_servo_busy(uint8_t servo_id);
@@ -126,9 +126,14 @@ int32_t ctrl_axis_counts(uint8_t axis);
 float   ctrl_axis_mm(uint8_t axis);
 bool    ctrl_axis_present(uint8_t axis);
 bool    ctrl_axis_busy(uint8_t axis);
+// 上一条单轴动作是否异常收尾（动作结果位，不是故障锁存；新动作开始/停止时清零）。
+// 编排层用它区分"正常到位"与"异常终止"，不得据此拒绝新命令。
 bool    ctrl_axis_failed(uint8_t axis);
 
 // ── 校准、维护态与总状态 ────────────────────────────────────────
+// 完整校准（唯一校准入口）：同步阻塞（最长约 90s），完成后两轴停在各自零点；
+// 返回 true = 流程已执行（成败看结果结构体），false = 前提不满足（维护态/离线/忙）。
+// 校准期间控制拍跳过巡检/闭环；0x02 STOP 经 ctrl_request_abort 在 1 个采样周期内打断。
 bool ctrl_calibrate(arm_calib_result_t *out);
 bool ctrl_set_released(bool released);
 bool ctrl_is_released(void);
@@ -137,12 +142,17 @@ bool ctrl_set_soft_limit_bypass(bool on);
 bool ctrl_soft_limit_bypassed(void);
 bool ctrl_is_calibrated(void);
 bool ctrl_is_present(void);      // 两轴都在线
-bool ctrl_is_busy(void);         // 任一轴未停（含停止未 ACK）
-bool ctrl_is_faulted(void);
+bool ctrl_is_busy(void);         // 任一轴闭环进行中或转臂在走
 bool ctrl_get_arm_state(arm_state_t *out);
 
-// 停止：发两轴停止并进入 STOPPING/HOLDING。成功与否如实返回。
+// 停止：置两轴停止帧（每轴一帧 FE；不补发、不等待确认），并置校准中止标志。
+// 返回 true = 停止意图已接受；真正的下发与失败由控制拍负责并打印。
 bool ctrl_stop(void);
+
+// 中止请求（USB RX 任务上下文可调用，0x02 STOP 用它打断阻塞中的完整校准）。
+// 置位后软接触回零在 1 个采样周期（ARM_CAL_POLL_MS）内退出循环 → 校准如实回
+// reason=ABORTED 并返回；不发运动帧、不改变任何闭环状态（收尾交给调用方）。
+void ctrl_request_abort(void);
 
 #ifdef __cplusplus
 }

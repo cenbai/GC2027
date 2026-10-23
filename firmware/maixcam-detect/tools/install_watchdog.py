@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """安装/卸载臂端相机进程监督（可重复执行）。
 
-用法（在 firmware/maixcam-detect 下）:
-  python tools/install_watchdog.py --host 192.168.100.105          # 安装 + 启动
-  python tools/install_watchdog.py --host 192.168.100.105 --status
-  python tools/install_watchdog.py --host 192.168.100.105 --uninstall
+用法（在 firmware/maixcam-detect 下；默认按设备名连臂端相机，IP 漂了不用改）:
+  python tools/install_watchdog.py                 # 安装 + 启动
+  python tools/install_watchdog.py --status
+  python tools/install_watchdog.py --uninstall
+  python tools/install_watchdog.py --host <IP>     # 临时指定地址
 
 ⚠ deploy.py --full 会 rm -rf 整个 app 目录，之后必须重新跑本脚本。
 """
@@ -94,7 +95,8 @@ def uninstall(host):
 
 
 def main():
-    host = "192.168.100.105"
+    host = os.environ.get("MAIXCAM_IP",
+                          os.environ.get("MAIXCAM_ARM_HOST", "maixcam-a248") + ".local")
     args = sys.argv[1:]
     i = 0
     while i < len(args):

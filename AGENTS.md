@@ -14,7 +14,7 @@
 | `firmware/maixcam-streaming/` | MaixCAM 图传 app |
 | `firmware/桌面圆环检测/` | PC 桌面圆环检测工具（Windows 一键脚本） |
 | `docs/` | 现行案设计文档（中文）。**底盘架构与编码规范唯一来源：[docs/底盘固件架构与编码规范.md](docs/底盘固件架构与编码规范.md)**；`docs/new/` = 规划案/历史提案 |
-| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn` 且地址硬编码（待迁移） |
+| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn`；桥地址均默认按设备名解析 |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`、`maixcam-esp-flash`、`zdt-motor`、`can-nalyst-ii` |
 | `temp/` | 临时脚本/截图（git 忽略，勿入库） |
 
@@ -30,38 +30,42 @@
 # 主机回归（无硬件；g++ 编真实底盘源码 + Arduino/FreeRTOS 桩）
 (cd firmware/esp32-chassis && python tests/host/run.py)
 
-# 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）
-python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 check
-python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py --host 192.168.100.104 flash --project firmware/esp32-chassis
+# MaixCAM 发现（IP 常变，脚本默认自动发现；要人工查看时用这条）
+python .agents/skills/maixcam-ssh/scripts/maixcam_ssh.py discover --check   # 设备名 / 当前 IP / 角色
 
-# 部署 / 调试（MaixCAM 在线）
-(cd firmware/maixcam-chassis && python deploy.py --host 192.168.100.104)         # 部署并启动 app
-(cd firmware/maixcam-chassis && python deploy.py --host 192.168.100.104 --shot)  # 拉屏幕截图
-curl --noproxy '*' http://192.168.100.104:8080/status   # 位置/航向/标定唯一可信来源
+# 烧录（走 MaixCAM 桥；需授权；桥让出串口后烧录，不停桥）
+python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py check
+python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py flash --project firmware/esp32-chassis
+
+# 部署 / 调试（MaixCAM 在线；默认按角色 mDNS 解析底盘相机，不用给 --host）
+(cd firmware/maixcam-chassis && python deploy.py)         # 部署并启动 app
+(cd firmware/maixcam-chassis && python deploy.py --shot)  # 拉屏幕截图
+curl --noproxy '*' http://maixcam-714d.local:8080/status   # 位置/航向/标定唯一可信来源（必须 --noproxy，见下）
 
 # 标定序列（入口带航向重置；zone=1|2，steps 为 turn/move）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/run -H 'Content-Type: application/json' \
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/run -H 'Content-Type: application/json' \
   -d '{"zone":1,"steps":[{"turn":90},{"move":[2250,450]}]}'
 
 # 站点精定位闭环（0x16；结果看 GET /status.station_align）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/align_station -d '{"op":0}'
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/align_station -d '{"op":0}'
 
 # 链式取放的环→槽映射（1..3 的排列；默认占位 1/2/3）
-curl --noproxy '*' -X POST http://192.168.100.104:8080/chain_map -H 'Content-Type: application/json' \
+curl --noproxy '*' -X POST http://maixcam-714d.local:8080/chain_map -H 'Content-Type: application/json' \
   -d '{"ring_for_slot":[1,2,3]}'
 
 # 复位/搬车后重播种（带航向；例：启停区1、车头朝西 180°）
 curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
-  -d '{"x":2250,"y":150,"heading_deg":180}' http://192.168.100.104:8080/calibrate
+  -d '{"x":2250,"y":150,"heading_deg":180}' http://maixcam-714d.local:8080/calibrate
 ```
 
 - 移动/转向试验统一走 `POST /run {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列。
 - 构建/回归通过 ≠ 物理验收；实机动作（移动/转向/标定/烧录/重启）需明确授权。
-- MaixCAM 设备：SSH `root/root`，地址随热点漂移。`deploy.py` 与 [script/square_lap.py](script/square_lap.py) 用 `--host`/`MAIXCAM_IP`；`script/rotate_*.py` 地址硬编码；SSH/烧录技能用 `MAIXCAM_HOST`。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
+- 访问设备名（`.local`）的 HTTP **必须绕开系统代理**（`curl --noproxy '*'`；Python 用 `build_opener(ProxyHandler({}))`，仓库脚本已内置）：代理的绕过规则只对纯 IP 生效，`.local` 会被转给代理得到 502。实测依据见 [docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md](docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md)。
+- MaixCAM 设备：SSH `root/root`。**别写死 IP**——设备名固定、IP 随 DHCP 漂：底盘相机 `maixcam-714d.local`、臂端相机 `maixcam-a248.local`；要当前 IP 跑 [maixcam-ssh 技能](.agents/skills/maixcam-ssh/SKILL.md) 的 `discover`（mDNS，与 MaixVision 同机制）。`deploy.py`/烧录技能/[script/](script/) 下各脚本默认自动解析目标（`--host`/`MAIXCAM_IP`/`MAIXCAM_HOST` 可覆盖）。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
 
 ## 架构红线
 
-- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`192.168.100.104`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)）；**未落地**扫码/任务码识别与按任务码推进的完整任务状态机。**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`192.168.100.105`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
+- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`maixcam-714d.local`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**桥内航点图/路径规划与 `/run` 序列下发（[app/planner.py](firmware/maixcam-chassis/app/planner.py) + [app/sequence.py](firmware/maixcam-chassis/app/sequence.py)）；**未落地**扫码/任务码识别与按任务码推进的完整任务状态机。**不持有/推算实时位姿、不做里程计→场地系换算**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`maixcam-a248.local`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
 - **ESP32-S3 = 唯一运动执行者，执行模型 = 「命令任务 + 独立控制拍 + 同步刷新」**（[规范](docs/底盘固件架构与编码规范.md) §四）：`loop()` 是命令任务——一次一条、串行执行阻塞动作（MOVE_TO/TURN_TO/STATION_ALIGN/整条腿 PATH_LEG 等），串行本身就是互斥，**不设命令互斥锁/执行域互锁/状态机**；2ms 控制任务（航向 PID + 麦轮逆解）与 10ms 四轮帧刷新任务独立于命令任务，阻塞动作期间照常运行；**航向环只在动作驱动期间出力**（动作设置点置位、`Chassis_Stop` 清除，空闲四轮零速不跑 PID——等价参考队把 PID 写在动作 while 内，不是时间窗门限）。`0x02 STOP` 由 USB RX 任务置中断标志（≤2ms 停下阻塞动作），命令任务再停轮/停臂/冻结序列。**禁止**再引入：底盘运动总锁、未标定拒绝、执行域互锁、单槽命令队列、到位稳定窗/复核、停滞/进度/配额判据、心跳/停止重发/空闲自愈/看门狗、边界保护。
 - **地图唯一维护者 = ESP32 [src/chassis/Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)**：坐标系基准、车体系位移→场地系积分、标定重播种、`/status` 位姿。**位姿只用于规划输入与上报，不进入底盘控制环**（动作按"方向+距离+航向"执行）；相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→底盘位移的换算与闭环全部在 ESP32（A3）。
 - **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 [src/link/arm_link.*](firmware/esp32-chassis/src/link/arm_link.h)，消息层在 [src/link/arm_cam.*](firmware/esp32-chassis/src/link/arm_cam.h)）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。
@@ -72,7 +76,7 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 - **坐标系与常量**：场地 2400×2400mm、车道宽 400mm、车体限 300×300×400mm；x 右正、y 下正，原点左上，中心 (1200,1200)；启停区1 (2250,150)、启停区2 (2250,2250)。航向单位 **0.01°**，目标四态 0/90/180/270°；航向 = 车头方向场地视觉角（0=东/90=南/180=西/270=北）；上电播种启停区1/朝西（`MAP_BOOT_*`，见 [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h)）。**复位/搬车后必须显式重播种并读 `/status` 核对 `heading_deg`**。
 - **航向 = 纯陀螺 Z 轴积分**（开机不重置；零偏 = 开机窗/重采窗给初值，窗必须通过"有效窗"判据（样本数 + 窗内极差）才结算，之后**在线微调**持续逼近传感器真零点），**禁用磁力计融合**（车体固有磁场实测不可用）。零偏不是常量：冻结一次窗均值 ⇒ 静止 yaw 恒速膨胀（2026-10-20 bcac049 删掉在线归零后的实测回归，见 [实测记录](docs/实测/2026-10-23-静止yaw膨胀修复.md) 与 [Imu.h](firmware/esp32-chassis/src/chassis/Imu.h)）。标度宏/0x12 只是初值，真值以 `/status.gyro_scale`（0x0B 单值回读）为准；**标度只能用"车外角度实测"验证**（旧 odom 闭环/转向残差与陀螺同源，证明不了标度）。**不要做方向相关非对称标度**：会把振动整流成航向漂。**航向链路生命周期（唯一规则，见[规范](docs/底盘固件架构与编码规范.md) §五）**：IMU yaw 只在开机归零；Map 航向基准只在开机与 0x06 带航向（整机 odom 重置）写；航向目标只在开机/动作命令/0x06 带航向写，**动作结束、停车、0x11/0x12 不得用实测航向重定义目标**（参考队 `Need_Value` 只累加命令增量）；控制拍只在动作驱动期间跑航向环，空闲零速不跑 PID。
 - **执行链 = 阻塞动作**（[src/chassis/Chassis.cpp](firmware/esp32-chassis/src/chassis/Chassis.cpp)）：平移 = 世界系方向 + 距离 + 2ms 正弦速度剖面（参考队 MoveOnce）＋ 航向 PID 保持（**目标不重取实测**）；相对转在航向目标上累加（参考 `Need_Value += Δ`）；转向 = 绝对航向 PID 到死区（YAW_DEADBAND_DEG）连续两拍；站点精定位 = 像素 J 反解 → 走一步 → 再测（0x16/0x3B，验收 1cm）。**不提供 ZDT 位置模式**，勿新增或切回。
-- **协议帧**：`0xAA [len] <payload>`，payload[0]=0xFE。**上报帧全部 15 字节定长**（`0xAA 0x0D 0xFE <cmd> + 11B`，桥按 15B 硬切，短帧会被丢进 junk）。命令：0x01 MOVE（车体系相对 mm）、0x02 STOP、0x03 ENABLE、0x04 TURN（相对整度 int32）、0x06 CALIBRATE（2/3 参数）、0x07 MOVE_TO、0x08 TURN_TO（0.01°）、0x0C PATH_LEG（连续路径一条腿：`[n][speed_u16][(x_i16,y_i16)]×n`，起点=当前 Map 位姿，腿末 ARRIVED(0)）、0x11 IMU 校准、0x12 陀螺标度（单值 i16×10000）、0x13 雷达占空比、0x16 STATION_ALIGN（op0 启动/op1 [param][f32] 调 J/tol/speed/op2 中止）、0x17 STATION_HEADING（[target_heading_cdeg]；前置 0x20 action=8；**纯航向量测**：按标定过的参考线角测绝对误差 → KF heading 量测 + 结果复用 0x3E（dpsi:=e、dx/dy:=环心距、rmse:=共线残差、flags bit1=来源 0x17）→ ARRIVED(0)，**不写航向基准、不动车**；可选 len==6 追加 [ref_psi_cdeg] 把参考线角写入 RAM。声明唯一走 0x06 带航向，物理纠偏走 0x08 TURN_TO，见 [决策文档](docs/KF航向量测口径决策.md)）、0x18 STATION_TURNMEAS（[op] 0=建参考点集 1=量测；只量测不动车；结果 0x3E）、0x20 MANIP_ACTION（action 8 = LOCATE_RINGS 三环批量定位，纯定位不取放）、0x21/0x2A 舵机、0x23 物料盘、0x24 雷达收放、0x25 ARM_CALIBRATE、0x26 ARM_MOVE_MM、0x27 ARM_POS、0x2B 软限位旁路（仅台架，需授权）、0x2E/0x38 对中/扫描、0x2F 臂端相机开关、0x37 ARM_RELEASE（维护态）、0x3A CHAIN_MAP。上报：0x05 状态、0x09 ARRIVED、0x0A BOOT、0x0B 陀螺标度、0x28 ARM_POS、0x29 ACTION_RESULT、0x2C/0x2D 雷达、0x30 臂校准、0x31 对中、0x39 扫描、0x3B 站点精定位结果、0x3D 姿态原始观测（IMU 航向/轮速航向/角速率）、0x3E 三环点集误差（0x18 op=1 结果；KF_* 标定的真值通道）（0x09 ARRIVED reason：0=平移/连续腿完成，1=转向完成，2=无法执行/传感器无数据，桥按失败中止）。完整命令表与分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) + 桥 [protocol.py](firmware/maixcam-chassis/app/protocol.py) 为准。
+- **协议帧**：`0xAA [len] <payload>`，payload[0]=0xFE。**上报帧全部 15 字节定长**（`0xAA 0x0D 0xFE <cmd> + 11B`，桥按 15B 硬切，短帧会被丢进 junk）。命令：0x01 MOVE（车体系相对 mm）、0x02 STOP、0x03 ENABLE、0x04 TURN（相对整度 int32）、0x06 CALIBRATE（2/3 参数）、0x07 MOVE_TO、0x08 TURN_TO（0.01°）、0x0C PATH_LEG（连续路径一条腿：`[n][speed_u16][(x_i16,y_i16)]×n`，起点=当前 Map 位姿，腿末 ARRIVED(0)）、0x11 IMU 校准、0x12 陀螺标度（单值 i16×10000）、0x13 雷达占空比、0x16 STATION_ALIGN（op0 启动/op1 [param][f32] 调 J/tol/speed/op2 中止）、0x17 STATION_HEADING（[target_heading_cdeg]；前置 0x20 action=8；**纯航向量测**：按标定过的参考线角测绝对误差 → KF heading 量测 + 结果复用 0x3E（dpsi:=e、dx/dy:=环心距、rmse:=共线残差、flags bit1=来源 0x17）→ ARRIVED(0)，**不写航向基准、不动车**；可选 len==6 追加 [ref_psi_cdeg] 把参考线角写入 RAM。声明唯一走 0x06 带航向，物理纠偏走 0x08 TURN_TO，见 [决策文档](docs/KF航向量测口径决策.md)）、0x18 STATION_TURNMEAS（[op] 0=建参考点集 1=量测；只量测不动车；结果 0x3E）、0x20 MANIP_ACTION（action 8 = LOCATE_RINGS 三环批量定位，纯定位不取放）、0x21/0x2A 舵机、0x23 物料盘、0x24 雷达收放、0x25 ARM_CALIBRATE、0x26 ARM_MOVE_MM、0x27 ARM_POS、0x2B 软限位旁路（仅台架，需授权）、0x2E/0x38 对中/扫描、0x2F 臂端相机开关、0x37 ARM_RELEASE（维护态）、0x3A CHAIN_MAP、0x3C ARM_MOVE_MM_POS（位置模式到绝对 mm，仅台架 A/B 测量）、0x3D ARM_FAULT_CLEAR（兼容应答：臂模块无故障锁存，固定 ACK=1）。上报：0x05 状态、0x09 ARRIVED、0x0A BOOT、0x0B 陀螺标度、0x28 ARM_POS、0x29 ACTION_RESULT、0x2C/0x2D 雷达、0x30 臂校准、0x31 对中、0x39 扫描、0x3B 站点精定位结果、0x3D 姿态原始观测（IMU 航向/轮速航向/角速率；与命令 0x3D 同字节、方向不同，勿混）、0x3E 三环点集误差（0x18 op=1 结果；KF_* 标定的真值通道）（0x09 ARRIVED reason：0=平移/连续腿完成，1=转向完成，2=无法执行/传感器无数据，桥按失败中止）。完整命令表与分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) + 桥 [protocol.py](firmware/maixcam-chassis/app/protocol.py) 为准。
 - **标定红线（勿混）**：`0x06` 两参数 = 只锚位置（航向基准不动），**不重定义「当前朝向=哪个场地方向」**；带航向三参数 = 把车当前朝向定义为 θ。搬车/ESP32 复位后只发两参数 → 固定航向偏差。**运动前必须读 `/status` 的 `heading_deg`，与期望差 ≤1°（死区 0.2°，实测残差 ±0.25~0.34°），超差重发带 `heading_deg` 的 `/calibrate`。**
 - **0x02 STOP 后先读 `/status` 核对位姿与标定，再重发剩余步骤。**
 

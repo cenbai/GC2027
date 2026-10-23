@@ -113,6 +113,32 @@
 #ifndef RADAR_OBST_PERIOD_MS
 #define RADAR_OBST_PERIOD_MS 200
 #endif
+
+// ── 执行位置：聚类在 core0 后台任务（双核主线的第一块下放）──────────────
+// 为什么下放：稳态 loop 名义工作 ~88µs/圈，而雷达聚类实测 2.8~3.4ms/次（5Hz）
+// ——它是 core1 实时路径上唯一 >1ms 的稳态尖峰（对 20Hz 控制拍是 6% 周期抖动）。
+// 聚类不参与运动闭环（结果只上报），搬到 core0 后 core1 只剩"读结果快照 + 编码
+// 发帧"，实测应为几十 µs。点云消费游标（x3_lidar_take_scan 单消费者）随之整块
+// 搬到 core0：生产者（解析任务）与消费者同核，反而消除了原三缓冲的跨核读；
+// core1 主循环只读 seqlock 发布的结果快照（见 radar_obst.cpp）。
+// ⚠ 原始点云导出（RADAR_OBST_RAWDUMP_EN）需要逐点打印，只能在 loop 单写者里跑，
+// 打开时本开关自动失效（radar_obst.cpp 顶部）。
+#ifndef RADAR_TASK_EN
+#define RADAR_TASK_EN 1
+#endif
+#ifndef RADAR_TASK_CORE
+#define RADAR_TASK_CORE 0        // 后台核：core1 是实时运动域（loop + CAN RX + ISR）
+                                 // ⚠ radar_obst.cpp 用 static_assert 硬约束 ==0（改 1 直接编译失败）
+#endif
+#ifndef RADAR_TASK_PRIO
+#define RADAR_TASK_PRIO 3        // 低于 x3 解析(5)；与实时域不同核，不抢控制拍
+#endif
+#ifndef RADAR_TASK_STACK
+#define RADAR_TASK_STACK 4096    // qsort 递归 + 聚类局部变量，与 x3 解析任务同量级
+#endif
+#ifndef RADAR_TASK_POLL_MS
+#define RADAR_TASK_POLL_MS 20    // 轮询取圈；聚类仍按 RADAR_OBST_PERIOD_MS 节流
+#endif
 // ── 原始点云导出（仅排障，默认关）─────────────────────────────
 // 打开后每次聚类打印一整圈原始点：[ROD] 头（位姿/雷达位姿/β0）+ 每点一行 [ROP]。
 // 用途：假簇定位。只看聚类后的"框"无法判断簇是怎么连起来的，必须看原始点。

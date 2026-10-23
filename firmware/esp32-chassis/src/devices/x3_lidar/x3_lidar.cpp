@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "link/usb_tx.h"
 #include <math.h>
 #include "driver/uart.h"
 #include "esp_timer.h"
@@ -173,11 +174,11 @@ bool x3_lidar_init(void) {
     pwm_install();
     x3_lidar_set_duty(X3_DUTY_DEFAULT);
 
-    Serial.printf("[X3] UART%d RX=%d @%d, 环缓=%d, 任务 core%d/prio%d\n",
+    LOG.printf("[X3] UART%d RX=%d @%d, 环缓=%d, 任务 core%d/prio%d\n",
                   X3_UART_NUM, X3_RX_PIN, X3_BAUD, X3_RX_RING, X3_TASK_CORE, X3_TASK_PRIO);
-    if (s_pwm_ok) Serial.printf("[X3] M_CTR=GPIO%d LEDC %dHz/%dbit duty=%d%%\n",
+    if (s_pwm_ok) LOG.printf("[X3] M_CTR=GPIO%d LEDC %dHz/%dbit duty=%d%%\n",
                                 X3_MCTR_PIN, s_pwm_hz, s_pwm_bits, (int)s_duty);
-    else          Serial.printf("[X3] !! LEDC 配置失败：M_CTR 无输出（雷达将按悬空默认 ~6Hz 运行）\n");
+    else          LOG.printf("[X3] !! LEDC 配置失败：M_CTR 无输出（雷达将按悬空默认 ~6Hz 运行）\n");
 
     s_inited = true;
     return true;
