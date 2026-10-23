@@ -70,6 +70,10 @@ void getring_predict_ring1(void) {
         if (s_gr_rings[i].ring_no == 3) r3 = &s_gr_rings[i];
         else if (s_gr_rings[i].ring_no == 2) r2 = &s_gr_rings[i];
     }
+    // 环号优先（视觉环号只作核对/择优）；ring_no==0 = 相机端未做环号分类，属正常配置，
+    // 不是误读。搜索阶段固定按"环3 → 环2 → 环1"的顺序入表 ⇒ 按入表顺序补缺即可。
+    if (!r3 && s_gr_ring_n > 0) r3 = &s_gr_rings[0];
+    if (!r2 && s_gr_ring_n > 1) r2 = &s_gr_rings[1];
     if (!r3 || !r2) return;
     arm_ring_pose_result_t a = {}, b = {};
     a.pose = r3->pose; b.pose = r2->pose;

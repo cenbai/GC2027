@@ -4,9 +4,10 @@
 // ── getring 域：半径↔读数换算 + （临时）参数唯一常量点 ──────────────────
 // 职责：① 环心平面半径 R 与伸缩收回读数 d 的唯一换算（getring/scan/align 三方共用：
 //          scan 选目标、align 判验收、getring 做几何递推与扫弧反算都取这一份）；
-//        ② 本域**新增参数**的唯一临时定义点。
+//        ② 本域**新增参数**的唯一临时定义点；
+//        ③ 观测框可信性判据的唯一来源（scan 选框与 sweep 环2 候选共用，判据只此一份）。
 // 单位：R、d、间距为 mm；像素增益为 px/mm 或 px/°；角度一律"度"，弧度只在换算内部出现。
-// 依赖：<math.h> + config/manip.h（经 chassis_config.h）。
+// 依赖：<math.h> + config/manip.h（经 chassis_config.h）+ link/arm_cam.h（观测框类型）。
 // 禁止：本头不定义可变状态、不 include 器件层头或任何 .cpp。
 //
 // ⚠ XXX 参数收口：②段的常量属于臂域参数，最终必须迁入 config/manip.h（唯一来源）。
@@ -18,6 +19,7 @@
 
 #include <math.h>
 #include "chassis_config.h"
+#include "link/arm_cam.h"
 
 // ── ① 半径 ↔ 伸缩读数换算（本域唯一口径）────────────────────────────────
 // 收回读数（mm）→ 真实平面半径（mm）
@@ -235,14 +237,46 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #define ALIGN_ACQ_LOG_N 12
 #endif
 
-// ── scan 选框常量 ───────────────────────────────────────────────────────
-// 是否接受"无环号"候选：环号只作择优倾向，不作入口闸门。
+// ── scan / sweep 选框与退回常量 ─────────────────────────────────────────
+// 观测框日志节流（scan 丢框/退回日志、sweep 无环号退回日志共用同一窗口，ms）。
+#ifndef SCAN_LOG_THROTTLE_MS
+#define SCAN_LOG_THROTTLE_MS 1000U
+#endif
+// 是否接受"无环号"候选（scan 选框 + sweep 环2 命中）：环号只作**择优倾向**，不作闸门。
 // 为什么允许：相机端可关闭第二级环号分类以换帧率；此时所有框 ring_no 恒为 0，
-//   若仍把环号当闸门，scan 选框永远为空，而取帧段没有失败门会无限等。
-// 为什么安全：可信性判据（形状/裁切/最小尺寸，scan_box_trustworthy）一个字没放宽，
+//   若仍把环号当闸门，scan 选框永远为空、sweep 永远看不到环2（取帧段/扫弧都会卡）。
+// 为什么安全：可信性判据（getring_box_trustworthy）与几何/半径带判据一个字没放宽，
 //   环号只是"有没有读数"的元信息；有带环号候选时，选择结果与只认环号时完全一致。
-// 0 = 关闭退路（只认带环号的候选，旧行为）。
+// 怎么回退：置 0 ⇒ scan 只认带环号候选、sweep 只认 ring_no==2（只认环号的旧行为）。
 #ifndef SCAN_ACCEPT_UNNUMBERED
 #define SCAN_ACCEPT_UNNUMBERED 1
 #endif
+#ifndef SWEEP_ACCEPT_UNNUMBERED
+#define SWEEP_ACCEPT_UNNUMBERED 1
+#endif
+
+// ── 观测框可信性判据（唯一来源：scan 选框 / sweep 环2 候选共用）──────────
+// 框宽高比是否合格（与 align 侧 shape_ok() 同一判据、同一宏，不另立口径）。
+// 裁切框最典型的露馅方式就是宽高比超标：贴着画面边被切掉一条边，剩下那条边变短
+// ⇒ 长短比升高；完整环接近 1.0。
+static inline bool getring_box_shape_ok(uint16_t w, uint16_t h) {
+    if (w == 0 || h == 0) return false;
+    return (float)(w > h ? w : h) <= (float)(w < h ? w : h) * ARM_VIS_BOX_ASPECT_MAX;
+}
+
+// 该框是否可信地完整（未被画面裁切）。判据是"有没有被切掉一块"的证据，
+// 而不是"离边近不近"：正确对中的解天然贴边（参考点 cx=129.65 偏左，框宽 254 时
+// 左距只剩 2.15px），按"贴边即拒"会杀掉正常轮次（align 侧 edge_sides() 同理不按贴边拒）。
+//   ① 形状不合格（宽高比超标）⇒ 一定被切过，拒绝；
+//   ② 尺寸小于首选环下限（ARM_VIS_ACQUIRE_MIN_PX）⇒ 碎片残框，拒绝；
+//   ③ 同侧两条边同时贴边（左右都贴或上下都贴）⇒ 自相矛盾，无法判向，拒绝。
+static inline bool getring_box_trustworthy(const arm_cam_item_t &it) {
+    if (!getring_box_shape_ok(it.w_px, it.h_px)) return false;
+    if (it.w_px < ARM_VIS_ACQUIRE_MIN_PX || it.h_px < ARM_VIS_ACQUIRE_MIN_PX) return false;
+    const uint8_t edge = it.flags & ARM_CAM_IF_EDGE_MASK;
+    const uint8_t lr = ARM_CAM_IF_EDGE_LEFT | ARM_CAM_IF_EDGE_RIGHT;
+    const uint8_t tb = ARM_CAM_IF_EDGE_TOP | ARM_CAM_IF_EDGE_BOTTOM;
+    if ((edge & lr) == lr || (edge & tb) == tb) return false;
+    return true;
+}
 #endif

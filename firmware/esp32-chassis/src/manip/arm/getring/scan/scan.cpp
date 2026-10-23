@@ -30,8 +30,7 @@
 #define SCAN_FRAME_SETTLE_MS 200
 // 状态机节流：20ms = 50Hz，与控制拍同量级；每拍只做一次状态推进。
 #define SCAN_TICK_MS          20
-// 丢框日志节流：框签名变化或满 1s 才打一条（视觉 30fps，逐帧打印会刷屏）。
-#define SCAN_LOG_THROTTLE_MS 1000U
+// 丢框/退回日志节流窗见 ring_geom.h 的 SCAN_LOG_THROTTLE_MS（scan 与 sweep 共用）。
 
 typedef struct {
     uint8_t  state;         // scan_state_t
@@ -131,36 +130,15 @@ bool scan_get_status(scan_status_t *out) {
 
 bool scan_pop_hint(arm_ring_hint_t *out) { (void)out; return false; }
 
-// 框宽高比是否合格（与 align 侧 shape_ok() 同一判据、同一宏，不另立口径）。
-// 裁切框最典型的露馅方式就是宽高比超标：贴着画面边被切掉一条边，剩下那条边变短
-// ⇒ 长短比升高；完整环接近 1.0。
-static bool scan_shape_ok(uint16_t w, uint16_t h) {
-    if (w == 0 || h == 0) return false;
-    return (float)(w > h ? w : h) <= (float)(w < h ? w : h) * ARM_VIS_BOX_ASPECT_MAX;
-}
-
-// 该框是否可信地完整（未被画面裁切）。判据是"有没有被切掉一块"的证据，
-// 而不是"离边近不近"：正确对中的解天然贴边（参考点 cx=129.65 偏左，框宽 254 时
-// 左距只剩 2.15px），按"贴边即拒"会杀掉正常轮次（align 侧 edge_sides() 同理不按贴边拒）。
-//   ① 形状不合格（宽高比超标）⇒ 一定被切过，拒绝；
-//   ② 尺寸小于首选环下限（ARM_VIS_ACQUIRE_MIN_PX）⇒ 碎片残框，拒绝；
-//   ③ 同侧两条边同时贴边（左右都贴或上下都贴）⇒ 自相矛盾，无法判向，拒绝。
-static bool scan_box_trustworthy(const arm_cam_item_t &it) {
-    if (!scan_shape_ok(it.w_px, it.h_px)) return false;
-    if (it.w_px < ARM_VIS_ACQUIRE_MIN_PX || it.h_px < ARM_VIS_ACQUIRE_MIN_PX) return false;
-    const uint8_t edge = it.flags & ARM_CAM_IF_EDGE_MASK;
-    const uint8_t lr = ARM_CAM_IF_EDGE_LEFT | ARM_CAM_IF_EDGE_RIGHT;
-    const uint8_t tb = ARM_CAM_IF_EDGE_TOP | ARM_CAM_IF_EDGE_BOTTOM;
-    if ((edge & lr) == lr || (edge & tb) == tb) return false;
-    return true;
-}
+// 观测框可信性判据（形状/裁切/最小尺寸）的唯一来源见 ring_geom.h 的
+// getring_box_trustworthy()：scan 选框与 sweep 环2 候选共用同一份判据。
 
 // 选框：环类、可信完整；**带环号的候选优先（优先是倾向，不是闸门）**：
 // 先只在"已读出环号"的候选里按现有逻辑择优；整帧一个带环号的候选都没有时，
 // 才退回"无环号"候选按同一套逻辑（半径接近度/面积）择优。
 // 为什么允许无环号：相机端可关闭第二级环号分类以换帧率；此时所有框 ring_no 恒为 0，
 //   若仍把环号当闸门，选框永远为空，而 scan 的取帧段没有失败门会无限等。
-// 为什么安全：可信性判据（scan_box_trustworthy 的形状/裁切/最小尺寸）一个字没放宽，
+// 为什么安全：可信性判据（getring_box_trustworthy 的形状/裁切/最小尺寸）一个字没放宽，
 //   环号只是"有没有读数"的元信息；有带环号候选时，选择结果与只认环号时完全一致。
 // 为什么按半径：scan 入口姿态下画面里常同时有两个 ~150px 的环框，面积只差 0.3%
 // （按面积择优等于抛硬币）；环3 与环2 的半径差约 50mm，能可靠分开。
@@ -184,7 +162,7 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
         if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
         if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
         if (it.ring_no == 0) continue;                 // 无环号 ⇒ 留到退路里再考虑
-        if (!scan_box_trustworthy(it)) {
+        if (!getring_box_trustworthy(it)) {
             // 日志节流：整帧若只有不可信框，调用方会逐帧重试，逐帧打印会刷屏。
             ++dropped;
             const uint32_t sig = ((uint32_t)it.w_px << 24) ^ ((uint32_t)it.h_px << 16) ^
@@ -222,7 +200,7 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
             if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
             if (it.ring_no != 0) continue;
-            if (!scan_box_trustworthy(it)) continue;   // 判据与有环号候选完全相同，不放宽
+            if (!getring_box_trustworthy(it)) continue;   // 判据与有环号候选完全相同，不放宽
             ++unnum;
             const uint32_t area = (uint32_t)it.w_px * it.h_px;
             if (area > best_area) { best_area = area; best = &it; }

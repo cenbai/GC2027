@@ -4,8 +4,9 @@
 //       全部站扫完即结束。
 // 单位：mm（半径/伸缩读数）、度（转臂命令角）；弧参数 t∈[0,1]（0=外端，1=内端）。
 // 依赖：getring_internal.h、ctrl.h（唯一运动入口）、link/arm_cam.h（观测）。
-// 禁止：不做半径/环号校验（不在扫弧里否决候选）；不套安全地图（工作深度口径不同）；
-//       不设次数/超时门——扫完仍无环2 时由上层决定如实失败。
+// 禁止：不做环号校验、不按半径带否决候选（无环号帧只按观测半径带**择优**，带外就是
+//       不命中、继续扫下一站）；不套安全地图（工作深度口径不同）；不设次数/超时门——
+//       扫完仍无环2 时由上层决定如实失败。
 #include <Arduino.h>
 #include "link/usb_tx.h"
 #include <math.h>
@@ -14,6 +15,8 @@
 #include "link/arm_cam.h"
 #include "manip/arm/ctrl/ctrl.h"
 #include "manip/arm/getring/getring_internal.h"
+
+static uint32_t s_sweep_unnum_ms;   // 无环号退回判据的日志节流（与 scan 共用同一节流窗）
 
 static float getring_clampf_local(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -200,13 +203,68 @@ void getring_sweep_step(void) {
         char rings[32];
         int rl = 0;
         bool hit2 = false;
+        // 本帧有没有"带环号"的候选：有 ⇒ 只按环号判环2（与只认环号时逐字一致）；
+        // 没有 ⇒ 相机端未做环号分类（正常配置），走下面的观测半径带退回判据。
+        bool have_numbered = false;
         for (uint8_t i = 0; i < m; ++i) {
             if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
             if (items[i].ring_no != 0 && rl < (int)sizeof(rings) - 2)
                 rings[rl++] = (char)('0' + (items[i].ring_no % 10));
+            if (items[i].ring_no != 0) have_numbered = true;
             if (items[i].ring_no == 2) hit2 = true;
         }
         rings[rl] = 0;
+        // ── 退回：本帧没有任何带环号的候选 ⇒ 用"可信框 + 观测半径落在环2 期望带"择优 ──
+        // 期望 R2 取**本环实测环3 − 环间距**（现场推导，不用标称绝对值）；带宽复用
+        // ARM_ALIGN_RADIUS_BAND_MM（与 align 最终验收同口径，不新增第二个带宽常量）。
+        // 带内取面积最大者；带外就是不命中、继续扫下一站（不否决、不失败）。
+        const arm_cam_item_t *unnum_box = NULL;
+#if SWEEP_ACCEPT_UNNUMBERED
+        if (!have_numbered) {
+            const float r2_exp = ring_radius_mm(s_gr_sweep.ring3.pose.retract_mm) - ARM_RING_SPACING_MM;
+            uint32_t unnum_best_area = 0;
+            uint8_t unnum_n = 0;
+            float sel_r = 0.0f, sel_dr = 0.0f;        // 命中候选（带内面积最大）的观测R/ΔR
+            float near_r = 0.0f, near_dr = 1.0e9f;    // 带外时最近候选，供现场看 ΔR 分布
+            for (uint8_t i = 0; i < m; ++i) {
+                const arm_cam_item_t &it = items[i];
+                if (!(it.flags & ARM_CAM_IF_VALID)) continue;
+                if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环（与 scan 候选同口径）
+                if (!getring_box_trustworthy(it)) continue;    // 可信判据唯一来源：ring_geom.h
+                const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
+                const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
+                const float r_est = ring_radius_observed_mm(cur_d, dv, w_sel);
+                if (r_est <= 0.0f) continue;
+                ++unnum_n;
+                const float dr = fabsf(r_est - r2_exp);
+                if (dr < near_dr) { near_dr = dr; near_r = r_est; }
+                if (dr <= ARM_ALIGN_RADIUS_BAND_MM) {
+                    const uint32_t area = (uint32_t)it.w_px * it.h_px;
+                    if (unnum_box == NULL || area > unnum_best_area) {
+                        unnum_box = &it; unnum_best_area = area;
+                        sel_r = r_est; sel_dr = dr;
+                    }
+                }
+            }
+            // 限流日志：现场据此看退回判据的 ΔR 分布（候选数/观测R/期望R/ΔR/是否命中）。
+            if (unnum_n > 0) {
+                const uint32_t now = millis();
+                if (now - s_sweep_unnum_ms > SCAN_LOG_THROTTLE_MS) {
+                    s_sweep_unnum_ms = now;
+                    const bool hit = (unnum_box != NULL);
+                    LOG.printf("[GR] 扫弧 弧%u 站%u：本帧无环号候选（相机侧可能关掉了环号分类），"
+                                  "按半径带择优 候选=%u 观测R=%.1f 期望R=%.1f ΔR=%.1f %s\n",
+                                  (unsigned)s_gr_sweep.arc_i, (unsigned)s_gr_sweep.step,
+                                  (unsigned)unnum_n, (double)(hit ? sel_r : near_r),
+                                  (double)r2_exp, (double)(hit ? sel_dr : near_dr),
+                                  hit ? "命中环2" : "带外");
+                }
+            }
+            if (unnum_box) hit2 = true;
+        }
+#else
+        (void)unnum_box;
+#endif
         if (hit2) {
             if (s_gr_sweep.hits < 255) ++s_gr_sweep.hits;
             LOG.printf("[GR] 扫弧 弧%u 站%u：看到环2（d=%.1fmm）\n",
@@ -227,13 +285,18 @@ void getring_sweep_step(void) {
             // 常贴在画面边缘，直接交给 align 会因"贴边"一路纵向回收到伸缩软限位才失败；
             // 居中后候选在画面中心附近，精修窗才拿得到可信的 u/v。
             const arm_cam_item_t *hit_box = NULL;
-            uint8_t best_area = 0;
-            for (uint8_t i = 0; i < m; ++i) {
-                if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
-                if (items[i].ring_no != 2) continue;
-                if (items[i].w_px == 0 || items[i].h_px == 0) continue;
-                const uint32_t area = (uint32_t)items[i].w_px * items[i].h_px;
-                if (area > best_area) { best_area = area; hit_box = &items[i]; }
+            if (have_numbered) {
+                // 有环号候选：只捞 ring_no==2（与只认环号时逐字一致）。
+                uint8_t best_area = 0;
+                for (uint8_t i = 0; i < m; ++i) {
+                    if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
+                    if (items[i].ring_no != 2) continue;
+                    if (items[i].w_px == 0 || items[i].h_px == 0) continue;
+                    const uint32_t area = (uint32_t)items[i].w_px * items[i].h_px;
+                    if (area > best_area) { best_area = area; hit_box = &items[i]; }
+                }
+            } else {
+                hit_box = unnum_box;   // 退回路径已按"带内面积最大"选好
             }
             if (hit_box) {
                 scan_center_box(hit_box);
