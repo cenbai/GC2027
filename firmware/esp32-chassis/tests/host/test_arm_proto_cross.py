@@ -156,8 +156,8 @@ def main():
     # ── 命令布局：桥 pack_* == 固件实际受理的字节（ACK=1）──
     want = {
         "servo_set": protocol.pack_servo_set(0, 90.0),
-        "tray_set": bytes([protocol.STREAM, 0x23, 1]),
-        "mast_set": bytes([protocol.STREAM, 0x24, 1]),
+        "tray_set": protocol.pack_tray_set(1),
+        "mast_set": protocol.pack_mast_set(1),
         "move_mm": protocol.pack_arm_move_mm(3, 0),
         "arm_pos": protocol.pack_arm_pos(0),
         "servo_us": protocol.pack_servo_us(0, 1500),
@@ -170,7 +170,6 @@ def main():
         "scan_status": protocol.pack_arm_scan(2),
         "chain_map": protocol.pack_chain_map([1, 2, 3]),
         "move_mm_pos": protocol.pack_arm_move_mm_pos(0, 9.1, 100),
-        "fault_clear": protocol.pack_arm_fault_clear(0),
     }
     for name, payload, ack in cmds:
         check(name in want, "未知命令布局 %s" % name)

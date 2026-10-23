@@ -34,8 +34,12 @@ static bool device_servo_send(arm_axis_state_t *st, int32_t signed_rpm) {
 
 // 位置帧（0xFD）：方向由脉冲符号给出，与速度模式"sign→CW/CCW"同一口径。
 static bool device_servo_send_position(arm_axis_state_t *st, int32_t pulses, uint16_t rpm) {
-    return zdt_set_position(st->addr, pulses, rpm, (uint8_t)ARM_SERVO_ACCEL,
-                            ZDT_POSITION_RELATIVE_CURRENT, false);
+    const zdt_position_t position = {
+        .direction = (pulses < 0) ? ZDT_CCW : ZDT_CW,
+        .pulses = (pulses < 0) ? (uint32_t)(-(int64_t)pulses) : (uint32_t)pulses,
+    };
+    return zdt_emm_move(st->addr, position, rpm, (uint8_t)ARM_SERVO_ACCEL,
+                        ZDT_POSITION_RELATIVE_CURRENT, false);
 }
 
 // 位置回读 → 闭环反馈新鲜度（事件路由调用）。

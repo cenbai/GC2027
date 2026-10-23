@@ -207,7 +207,6 @@ int main(void) {
         const uint8_t c_scan_st[] = { 0xFE, 0x38, 2 };
         const uint8_t c_map[]     = { 0xFE, 0x3A, 1, 2, 3 };
         const uint8_t c_posmode[] = { 0xFE, 0x3C, 0, 0x00, 0x5B, 0x00, 0x64 };
-        const uint8_t c_fault[]   = { 0xFE, 0x3D, 0 };
         dump_cmd_layout("servo_set", c_servo, sizeof(c_servo));
         dump_cmd_layout("tray_set", c_tray, sizeof(c_tray));
         dump_cmd_layout("mast_set", c_mast, sizeof(c_mast));
@@ -223,7 +222,6 @@ int main(void) {
         dump_cmd_layout("scan_status", c_scan_st, sizeof(c_scan_st));
         dump_cmd_layout("chain_map", c_map, sizeof(c_map));
         dump_cmd_layout("move_mm_pos", c_posmode, sizeof(c_posmode));
-        dump_cmd_layout("fault_clear", c_fault, sizeof(c_fault));
     }
 
     return arm_host_finish("arm_frame_dump", g_fail);

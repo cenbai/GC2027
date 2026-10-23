@@ -51,8 +51,6 @@ void  Chassis_SetHeading(float heading_hold_deg);
 // **不覆写航向目标**：停止不是重锚事件。
 void  Chassis_Stop(void);
 bool  Chassis_IsMoving(void);
-// 当前场地系航向（deg，视觉角；= Map 估计值，不是物理真值）。
-float Chassis_Heading(void);
 
 // 角度归一到 (-180, 180]。
 static inline float Chassis_Wrap180(float d) {
@@ -92,7 +90,6 @@ bool Chassis_AlignRing(chassis_align_result_t *out);
 
 // ── STOP 请求（USB RX 任务调用；阻塞动作每拍检查）──────────────
 void Chassis_RequestStop(void);
-bool Chassis_StopRequested(void);
 void Chassis_ClearStopRequest(void);
 
 // ── 0x16 精定位参数运行时修改（RAM；复位回默认）────────────────

@@ -5,7 +5,7 @@
 把"重置"收进接口本身（入口必做），调用方不需要记得做。
 
 两条执行通路（都从同一个入口重置开始）：
-  A) 逐 step —— run_sequence（无 legs 的旧通路，/run 与 script/*.py 兼容）：
+  A) 逐 step —— run_sequence（无 legs 的通路，/run 与 script/*.py 兼容）：
      1) 0x06 带航向 CALIBRATE(启停区中心, heading) —— 航向 + odom 一起重定义；
      2) 回读 /status 校验航向 ≈ 期望（不通过立即中止，不带坏基准跑）；
      3) 逐条执行 steps 里的 turn/move：原样下发，不量化/不改向/不插值/不加动作，

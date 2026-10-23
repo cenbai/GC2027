@@ -16,15 +16,12 @@ static float st_wrap180(float d) {
 void Station_Heading_Init(station_heading_t *st) {
     if (!st) return;
     memset(st, 0, sizeof(*st));
-    // 参考角来自常量化标定值：开机即有效，不存在"首次测量自建立"。
-    st->ref_valid = true;
     st->ref_psi_deg = STATION_HEADING_REF_PSI_DEG;
 }
 
 void Station_Heading_SetRef(station_heading_t *st, float psi_deg) {
     if (!st || !isfinite(psi_deg)) return;
     st->ref_psi_deg = st_wrap180(psi_deg);
-    st->ref_valid = true;
 }
 
 bool Station_Heading_Line(const float x_mm[3], const float y_mm[3],
@@ -55,9 +52,5 @@ bool Station_Heading_Line(const float x_mm[3], const float y_mm[3],
 
 float Station_Heading_Error(station_heading_t *st, float psi_deg) {
     if (!st) return 0.0f;
-    if (!st->ref_valid) {           // 兜底：未 Init 过也用常量，绝不拿实测值当参考
-        st->ref_valid = true;
-        st->ref_psi_deg = STATION_HEADING_REF_PSI_DEG;
-    }
     return st_wrap180(STATION_HEADING_SIGN * (st->ref_psi_deg - psi_deg));
 }

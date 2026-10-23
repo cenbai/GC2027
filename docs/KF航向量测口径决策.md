@@ -5,6 +5,11 @@
 > [2026-10-23 静止 yaw 膨胀修复](实测/2026-10-23-静止yaw膨胀修复.md)、
 > [2026-10-23 零偏漂移根因](实测/2026-10-23-零偏漂移根因.md)。
 > 本文只做**口径决策**，不改固件/桥、不烧录、不调 KF 数值（实现由 Lead 协调）。
+>
+> **落地状态**：方案 A 已落地。现行口径 = `0x17` 只做航向量测（`Chassis_KF_UpdateStation(mask H)` +
+> `0x3E` 上报 + `ARRIVED(0)`，不写基准、不动车）；航向基准唯一写点是 **`0x06` 带航向**（整机 odom 重置）；
+> 物理纠偏是桥在声明之后发的 **`0x08 TURN_TO`**。本文 §一「现状链路」与 §1.2 记录的是决策当时的实现
+> （`Map_SetHeadingVision` + `Chassis_TurnTo`），作为论据保留；**现行实现与协议口径以源码与 §〇 为准**。
 
 ---
 
@@ -25,7 +30,7 @@
 
 ## 一、问题陈述（代码事实）
 
-### 1.1 现状链路
+### 1.1 决策时的链路（方案 A 之前的实现，已由 A 取代）
 
 `0x17` 的处理体（[main.cpp](../firmware/esp32-chassis/src/main.cpp) L317–368）在**同一个事件**里做四件事：
 
@@ -35,8 +40,9 @@
 4. `Map_SetHeadingVision(h_true)` → **重写航向基准** + `Mecanum_ResetOdom()` + **`Chassis_KF_Reset(x, y, h_true)`**（L360）；
    随后 `Chassis_TurnTo(target)`（L365）。
 
-而 [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) `Map_SetHeadingVision`（L326–341）内部写
+而 [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) 的 `Map_SetHeadingVision`（L326–341）内部写
 `s_heading_origin_deg = h_true + yaw_deg`（L333）并调用 `Chassis_KF_Reset`（L337）。
+（方案 A 落地时该函数已随 0x17 的纠偏分支一起删除，源码中不再存在。）
 `Chassis_KF_Reset`（[Chassis_KF.cpp](../firmware/esp32-chassis/src/est/Chassis_KF.cpp) L167–182）把
 `x[2] := h_true`、`P[2][2] := P0_heading`、`P[2][3] := 0`，只保留 `x[3]`/`P[3][3]`（零偏）。
 
@@ -44,7 +50,7 @@
 （[routine.py](../firmware/maixcam-chassis/app/routine.py) L65–77、L138–148），注释明写
 「**0x17 已把航向真值写进基准，所以这里的 heading=0 是订正后的值，不是猜**」。
 
-### 1.2 口径缺陷（三条，均为代码可判定）
+### 1.2 该实现的口径缺陷（三条，均为代码可判定）
 
 - **缺陷 ①：同一物理量测被消费两次，第二次是零不确定度硬赋值。**
   `h_true` 先以 `R = KF_R_STATION_HEAD_DEG2 = 0.29 deg²` 进入 KF（L357），几微秒后又被
@@ -60,6 +66,8 @@
   写 `heading_origin`（[规范](底盘固件架构与编码规范.md) L118–131）；[Map.h](../firmware/esp32-chassis/src/chassis/Map.h) L16–18
   也这么写。但 L31–34 同时声明了 `Map_SetHeadingVision`「只重写航向基准」，实现里确实在写（L333）。
   同一文件内自相矛盾，且违反「口径单一来源」。→ 硬约束下**这个写点必须消失**（不能靠给 §五 增列第三行来合法化）。
+  方案 A 落地时该写点已随之删除：现在 `Map` 的航向基准只有 `Map_Init`（开机）与 `Map_CalibrateHeading`（0x06 带航向）两处，
+  `0x17` 只剩 `Chassis_KF_UpdateStation`（mask H，只 Update）。
 
 ### 1.3 实机证据（引用原数字，不复述结论）
 
@@ -114,12 +122,12 @@
 
 ## 二、候选口径方案
 
-### 方案 A（推荐）：量测与声明彻底分事件——0x17 只量测，声明唯一走 0x06 带航向
+### 方案 A（已采纳并落地）：量测与声明彻底分事件——0x17 只量测，声明唯一走 0x06 带航向
 
 - `0x17` = 航向通道的「0x16」：读三环 → 质量校验 → `Map_NoteStationHeading(h_true)`（KF mask H，只 Update 不 Reset）
   → **报告 `h_true`（或 `e`）与质量**（帧见 §五）→ **不写基准、不 `Mecanum_ResetOdom`、不 `TURN_TO`** → 回完成事件。
-- 删除 `Map_SetHeadingVision`（[Map.h](../firmware/esp32-chassis/src/chassis/Map.h) L31–34、[Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) L325–341）；
-  `Chassis_KF_Reset` 只允许出现在重锚事件里（§十三 接线点 1 原本就只写了 0x06 重锚）。
+- 航向基准不存在第三个写点：`Chassis_KF_Reset` 只出现在重锚事件里（§十三 接线点 1 即 0x06 重锚），
+  `Map*SetHeadingVision` 之类"用视觉量测直接重写基准"的路径不复活。
 - 声明 = `0x06 三参数 (x_site, y_site, h_测)`（**唯一 base 写点**，且顺带消费 0x16 的位置量测 mask X|Y，现有行为不变）。
 - 物理纠偏 = 声明之后 `0x08 TURN_TO(target)`：因为声明已把「当前物理朝向」定义为 `h_测`，
   在正确基准上的绝对转到 target 才落在物理 target 上。
@@ -179,7 +187,7 @@
 
 **推荐方案 A。** 理由按权重排序：
 
-1. **它是唯一同时满足全部硬约束的解**：§五 单写点（删掉 `Map_SetHeadingVision`）、§十三 接线
+1. **它是唯一同时满足全部硬约束的解**：§五 单写点（航向基准只留 0x06 一个写点）、§十三 接线
    （量测走 Update、重锚走 Reset）、口径单一来源（「量测」「声明」各只有一个落点）、不新增任何门限/互锁/监视器、
    KF 不进控制环（纠偏由 `0x08` 用命令值做，不由 KF 状态做）。
 2. **它让验收重新可做**：同一事件的「Update 后再 R=0 硬赋值」消失后，`ν`、`S`、`P` 三个量重新能互相核对；
@@ -205,25 +213,27 @@
 
 ---
 
-## 五、受影响的接口与数据流（实现清单，供 Lead 排批）
+## 五、受影响的接口与数据流（方案 A 的落地形态）
 
 **函数（固件）**
 
-| 位置 | 动作 |
+| 位置 | 现行形态 |
 |---|---|
-| [main.cpp](../firmware/esp32-chassis/src/main.cpp) L317–368（`case 0x17`） | 删除 `Map_SetHeadingVision(...)` 与 `Chassis_TurnTo(target)`；保留质量校验与 `Map_NoteStationHeading(h_true)`；新增量测结果上报；完成后回一个完成事件（见下「上报帧」） |
-| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) L325–341 `Map_SetHeadingVision` | 删除（唯一调用点在 0x17） |
-| [Map.h](../firmware/esp32-chassis/src/chassis/Map.h) L31–34 | 删除声明；L27–29 `Map_NoteStationHeading` 注释改为「只 Update、不写基准/不动位姿」 |
-| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) L288–309 | `Map_NoteStationHeading` 打印补 `K[2]·ν` 与 `P[2][2]` 前后值（口径自洽核对用，只打印不作判据） |
-| [Chassis_KF.h](../firmware/esp32-chassis/src/est/Chassis_KF.h) L106–110、L90–92 | 契约注释写死：**`UpdateStation` 只被量测事件调用；`Reset` 只被重锚/声明事件调用；同一物理量测不得既 Update 又用 Reset 进状态** |
+| [main.cpp](../firmware/esp32-chassis/src/main.cpp) `case 0x17` | 质量校验 + `Map_NoteStationHeading(h_true)` + `0x3E` 上报量测，完成后回 `ARRIVED(0)`；不转车、不写基准 |
+| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) `Map_NoteStationHeading` | 唯一动作 = `Chassis_KF_UpdateStation`（mask H）：只 Update、不写基准、不动位姿 |
+| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) / [Map.h](../firmware/esp32-chassis/src/chassis/Map.h) | 航向基准无第三个写点：只有 `Map_Init`（开机）与 `Map_CalibrateHeading`（0x06 带航向）；`Map_NoteStationHeading` 打印含创新 `ν`/`S` 的 `[KF] station heading` 行（只打印不作判据） |
+| [Chassis_KF.h](../firmware/esp32-chassis/src/est/Chassis_KF.h) | 契约注释写死：**`UpdateStation` 只被量测事件调用；`Reset` 只被重锚/声明事件调用；同一物理量测不得既 Update 又用 Reset 进状态** |
 | [Station_Heading.h](../firmware/esp32-chassis/src/est/Station_Heading.h)/[.cpp](../firmware/esp32-chassis/src/est/Station_Heading.cpp) | 不改（`STATION_HEADING_REF_PSI_DEG` 仍是唯一基准来源） |
-| `main.cpp` 0x06 L202–222 | 不改逻辑；仅文档口径澄清「带航向 = 唯一声明事件，其值可以是量测真值（站点）或操作者断言（搬车）」 |
+| `main.cpp` 0x06 | 逻辑不变：带航向 = 唯一声明事件（整机 odom 重置），其值可以是量测真值（站点）或操作者断言（搬车） |
 
 **命令字 / 事务（桥）**
 
-- `0x17` 字节布局不变（`AA 04 FE 17 [target]` / `AA 06 FE 17 [target][ref_psi]`）。语义变更：
-  **`target` 在 A 下不再被 0x17 使用**（0x17 不转车）⇒ 建议同批把 `target_heading_cdeg` 从 0x17 移除（或保留但明确忽略），
-  避免「两个地方都能建立航向目标」的第二权威。
+- `0x17` 字节布局 = `AA 04 FE 17 [target]` 或 `AA 06 FE 17 [target][ref_psi]`。语义：
+  **`target` = 站点标称航向，是绝对量测换算的输入**——`e = Station_Heading_Error(ref_psi, psi)`、
+  `h_true = Wrap180(target + e)`（[main.cpp](../firmware/esp32-chassis/src/main.cpp) L355–356），
+  量测值与标称值之差就是这次三环量到的航向误差；去掉它这套量测就没有绝对基准。
+  `target` **只参与换算、不建立航向目标**：0x17 不转车，航向目标的唯一写点是动作命令（`0x04`/`0x08`/路径计划）
+  与 `0x06` 带航向。
 - 站点事务（[routine.py](../firmware/maixcam-chassis/app/routine.py) L65–77、L138–148）：
   `LOCATE → 0x17(量测) → ALIGN(0x16) → CALIB(0x06 三参数, heading = h_测) → TURN_TO(target)`。
   `CALIB` 的 heading 参数从常量 `0.0` 改为量测值 —— 这是「声明」变诚实的唯一改动。
@@ -345,7 +355,7 @@
 
 - 不改固件/桥源码、不烧录、不动 [docs/实测/](实测/) 与 [Chassis_Config.h](../firmware/esp32-chassis/src/chassis/Chassis_Config.h)（实现与参数留给 Lead）。
 - 不调任何 `KF_*` 数值，不新增门限/监视器/自愈，不写「KF 未收敛停车」类判据。
-- 不复活旧 `0x15/0x3C`、不新增回传链路、不让 KF 进控制环。
+- 不复活旧 `0x15 KF_PARAM`、不新增回传链路、不让 KF 进控制环（0x3C 现是臂的 `ARM_MOVE_MM_POS`，与 KF 无关）。
 - 未获授权不做实机动作；本文提出的验收判据全部是「待授权后按 §七 采集」。
 
 ## 九、未决项（需 Lead/用户拍板或下一批实验）

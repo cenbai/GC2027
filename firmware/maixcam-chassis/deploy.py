@@ -2,8 +2,8 @@
 """底盘调试桥部署工具 —— 推送 app / 注册自启动 / 启动 / 停 / 拉屏幕截图。
 
 app 是标准 MaixCAM 应用（/maixapp/apps/chassis_bridge），由 launcher 拉起：
-屏幕上有退出按钮和调试信息，HTTP :8080 API 由 app 自己提供（不再有单独的
-/maixapp/web/server.py 后台脚本）。
+屏幕上有退出按钮和调试信息，HTTP :8080 API 由 app 自己提供（没有单独的
+后台脚本，也没有 /maixapp/web 部署目录）。
 
 用法：
     python deploy.py                      # 推送 + 注册 + 启动（默认）
@@ -51,7 +51,6 @@ REMOTE = "/maixapp/apps/" + APP_ID
 AUTO_START = "/maixapp/auto_start.txt"
 LAUNCHER_DAEMON = "/maixapp/apps/launcher/launcher_daemon"
 RUN_LOG = "/maixapp/tmp/last_run.log"
-LEGACY_WEB = "/maixapp/web"          # 旧桥（独立 server.py 后台脚本）已废弃
 SHOT_REMOTE = "/maixapp/tmp/" + "bridge_ui.png"
 SHOT_LOCAL = os.path.join(ROOT, "..", "..", "temp", "bridge_ui.png")
 
@@ -232,13 +231,6 @@ def push(ssh, files, full=False):
     _exec(ssh, "rm -rf %s/__pycache__ %s/app/__pycache__" % (REMOTE, REMOTE), timeout=8)
 
 
-def drop_legacy(ssh):
-    """删掉旧桥的独立后台脚本与它 3MB 的陈旧日志（新 app 自带 HTTP，无引用）。"""
-    if _exec(ssh, "test -d %s && echo YES" % LEGACY_WEB, timeout=5).strip() == "YES":
-        _exec(ssh, "rm -rf %s" % LEGACY_WEB, timeout=15)
-        log("[清理] 已删除旧桥部署目录 %s（含陈旧 server.log）" % LEGACY_WEB)
-
-
 def start_app(ssh, wait_ready=True):
     """通过 launcher_daemon + auto_start.txt 启动 app（launcher 会先释放显示/相机）。"""
     _exec(ssh, ": > %s" % RUN_LOG, timeout=5)
@@ -368,7 +360,6 @@ def main():
         elif not ("--keep" in flags or "--run" in flags):
             stop_app(ssh)          # 默认路径也要先停旧实例，避免两个进程抢 8080/串口
         push(ssh, files, full="--full" in flags)
-        drop_legacy(ssh)
         _exec(ssh, "python /maixapp/apps/gen_app_info.py 2>/dev/null", timeout=15)
         log("[注册] 桌面应用列表已刷新")
 

@@ -1,7 +1,7 @@
 # maixcam-detect — 臂端 MaixCAM 圆环检测
 
 臂端俯视视觉 app：相机读帧 → 检测圆环与环心数字 → 画框上屏。
-环定位与环号检测由 **V4 两级 YOLO 模型**承担，取代原先的霍夫圆 + 环形剖面。
+环定位与环号检测由 **V4 两级 YOLO 模型**承担（检测 ring/ball/num → 裁 num 框分类读环号）。
 
 ```
 camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器读环号(1/2/3)
@@ -18,7 +18,6 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 | `app/smoother.py` | 极简防抖：就近配对 + EMA 位置平滑（无确认帧/无抑制） |
 | `app/detect_stream.py` | DetectOnly 组件：相机 → 检测 → 画框 → 屏幕 |
 | `app/params.py` | 全部可调参数（置信度/双缓冲/配对半径等） |
-| `app/ring_detector_deprecated.py` | 旧霍夫检测，仅留档，主流程不再调用 |
 | `models/` | 两个 cvimodel + .mud（入库，4.6 MB），见 `models/README.md` |
 | `deploy.py` | 部署工具：推代码+模型，launcher 启动，实时日志 |
 | `fw/` | 与 streaming 同源的组件框架（Channel/Component/Runtime） |
@@ -71,7 +70,6 @@ app 装在 `/maixapp/apps/ring-detect/`，
 | 内存 | 128 MB 总量，运行中约 58 MB 可用 |
 
 板端结果与 PC fp32 一致：坐标差 ≤4px、置信度差 ≤0.03；数字 1/2/3 全部读对。
-对照：旧霍夫圆约 60 ms/帧。
 
 ## 五条设备端约定（都是实机踩出来的，改代码前先读）
 

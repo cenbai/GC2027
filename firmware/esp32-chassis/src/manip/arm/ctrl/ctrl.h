@@ -60,8 +60,6 @@ bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
 // ── 绝对目标位姿：一次提交三轴（全有或全无）─────────────────────
 // 三轴各自闭环；本层不做阶段编排。任一维预检不通过则三轴都不下发。
 bool ctrl_pose_start(const arm_pose_t *pose);
-// 三轴任一仍在动（等价 ctrl_is_busy；保留给按"位姿动作"语义调用的旧调用方）。
-bool ctrl_pose_busy(void);
 
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
 // 供分阶段控制器使用：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉

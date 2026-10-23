@@ -26,7 +26,7 @@ cd firmware/esp32-chassis && python tests/host/run.py
 | `test_arm_servo` | 真实 ctrl/device + 假 ZDT | 未校准拒绝且不下发、0x25 校准+0x30 双轴归零、速度闭环残差界（DEAD+STOP_MARGIN）/零速保持拍数/无异常位、软限位拒绝、ψ-guard 拒绝、0x3C 位置模式绝对 mm 到位 |
 | `test_arm_chain` | 真实 `task/chain.cpp`（白盒 include 读 13 步表）+ 假电机/假相机 | 13 步步序/依赖掩码/落稳档位/参数来源；0x3A 映射合法性；0x20 action=7 端到端（3 环定位→取→放）result=0、命令流水结构（15 次位置模式 LIFT/3 次物料盘/9 次夹爪时序）、最终抬离位姿 |
 | `test_arm_stop` | 真实 arm 门面 + 假 ZDT | 0x26 长动作中途置 `arm_request_stop()` ⇒ ≤2ms 量级返回、轴立即停、位置冻结；0x20 冻结不报 0x29；0x25 校准被 STOP 打断以 ABORTED(reason=6) 收尾（不跑满超时） |
-| `arm_frame_dump` + `test_arm_proto_cross.py` | `src/manip/arm/arm_cmd.cpp`（真实组帧）+ `link/link.cpp` → 真实桥 `protocol.py` | 0x28/0x29/0x30/0x31/0x39 真实 15B 帧逐字段回读（含 0x28 flags bit2 动作结果位）、帧流混日志切帧、arm 命令字节布局（16 条，桥 pack_* == 固件实际受理字节，ACK=1） |
+| `arm_frame_dump` + `test_arm_proto_cross.py` | `src/manip/arm/arm_cmd.cpp`（真实组帧）+ `link/link.cpp` → 真实桥 `protocol.py` | 0x28/0x29/0x30/0x31/0x39 真实 15B 帧逐字段回读（含 0x28 flags bit2 动作结果位）、帧流混日志切帧、arm 命令字节布局（15 条，桥 pack_* == 固件实际受理字节，ACK=1） |
 
 ## 桩的约定（`stubs/`）
 
@@ -39,5 +39,5 @@ cd firmware/esp32-chassis && python tests/host/run.py
 ## 说明 / 边界
 
 - 这是**纯逻辑回归**：证明公式、符号约定、协议字节布局内部一致；**不证明**电机极性、IMU 安装符号、相机 u/v、J 矩阵等物理量（需实机上机验证）。
-- `test_proto_cross.py` 会 WARN "桥侧无 pack_move/pack_turn"：固件有 0x01/0x04 分发但桥未实现相对运动 packer（兼容性缺口，非失败项）。
+- `test_proto_cross.py` 断言桥 packer 覆盖 0x01 MOVE / 0x03 ENABLE / 0x04 TURN 的字节布局（固件分发与桥组帧同口径），另查"已撤除端点/命令"在桥源码里无活引用。
 - 新增上报帧类型时，`protocol.py` 的 `split_reports_ex` 硬编码帧头白名单必须同批登记，否则短帧/新帧会被当文字日志丢弃；本回归的 frame_dump 用例是这类改动的守门人。

@@ -28,11 +28,6 @@ void  Map_NoteStationAlign(bool ok);
 // 先更新、后由 0x06 重播种（同一站点事务）；KF 只估计、不参与控制。
 void  Map_NoteStationHeading(float heading_deg);
 
-// 0x17 航向订正专用：只重写航向基准 + 重置 odom，位置保持当前 Map 值；
-// **不消费**站点位姿量测挂起（挂起留给随后的 0x06 带航向重播种 = 站点绝对位姿量测）。
-// 与 0x06 带航向的区别：后者是"站点事务终点"，会消费量测；0x17 只是航向订正中间步。
-void  Map_SetHeadingVision(float heading_deg);
-
 // KF 航向一致性诊断（1 自由度 NEES = ν²/P_θθ，理论期望 1）：只读，不作判据。
 // 返回 NAN 表示 KF 未就绪/P 退化。量测精度标定靠它——不做"NEES 超限停车"这类动作。
 float Map_KF_HeadingNeES(float heading_deg);

@@ -35,7 +35,7 @@ def main():
     try:
         srv = make_server(bridge, panel, flash)
     except Exception as exc:
-        # 8080 被占（例如旧桥还在跑）时不要把整个 app 拖死，界面照常显示并说明原因
+        # 8080 被占（例如同机上另一个服务在跑）时不要把整个 app 拖死，界面照常显示并说明原因
         print("[app] HTTP 监听失败（%d 被占用？）：%r" % (params.HTTP_PORT, exc), flush=True)
         bridge.log("HTTP 端口 %d 监听失败：%r" % (params.HTTP_PORT, exc))
     if srv is not None:

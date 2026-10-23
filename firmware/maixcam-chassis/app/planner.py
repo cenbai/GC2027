@@ -62,7 +62,6 @@ R_OBJ = 25                      # φ50 障碍标称半径（命题文档）
 R_SIGMA = 25                    # 尺寸不可靠（框 10~20mm 与真实不相关）+ 位置残差（实测 8mm）
 R_SAFE = 25                     # 剩余安全余量（标定误差/里程计漂移/转向残差）
 R_OBST = R_OBJ + R_SIGMA + R_SAFE   # = 75mm ← 门槛 = D_edge(50) + HX(150) ≥ 225
-PLANNER_LAT_BUDGET_MM = 0       # D_LAT 横向绕行额度（§4.6，默认关；蟹移失稳风险）
 
 # ── 时效与迟滞（承接 A §5.2）──
 PLAN_TICK_MS = 200              # 规划器采样周期（与雷达批次同频）
@@ -70,7 +69,6 @@ PLAN_FRESH_S = 0.5              # 新鲜窗：> 此值只允许"保守用途"
 PLAN_EXPIRE_S = 1.0             # 过期窗：> 此值视为没有有效障碍信息（见文件头差异 2）
 PLANNER_CLEAR_BATCHES = 0       # 【用户裁决 K6】0 = 障碍不因"消失"被移除（赛时障碍不变）
 PLANNER_MATCH_MM = 150          # 障碍身份门限（与固件 RADAR_OBST_MATCH_MM 同口径）
-PLAN_STABLE_MS = 400            # 同一 plan_id 复用窗（§5.2）
 
 # ── 触发（⚠ 全部为死代码，见下）──────────────────────────────
 # 【用户裁决 K8·2026-10-07：T4/T5/T7/T8 运行期安全网**挂起**，
@@ -101,8 +99,8 @@ CORNER_R_MM = float(params.CORNER_R_MM)
 # ── plan_id ──
 PLAN_ID_QUANT_MM = 25           # 位姿/障碍量化粒度（防每 200ms 抖动换 ID）
 
-# ── 速度（web/index.html:833 现值；见文件头差异 1）──
-ROUTE_SPEED = 1000              # 平移速度 mm/s（2026-09-30 提速 2×，原 500）
+# ── 速度（web/index.html 的 ROUTE_SPEED 必须同值；见文件头差异 1）──
+ROUTE_SPEED = 1000              # 连续路径腿速 mm/s（桥下发，前端只显示）
 DOCK_HEADING = 180              # 上电车头朝西（朝暂存区）的场地系角
 
 # ── reason 枚举（固定 6 个常量字符串 + None，便于测试断言）──
@@ -113,9 +111,6 @@ REASON_NO_PATH = "NO_PATH"
 REASON_CORRIDOR_BLOCKED = "CORRIDOR_BLOCKED"
 REASON_ARC_CORRIDOR_BLOCKED = "ARC_CORRIDOR_BLOCKED"   # 圆弧切角撞静态块/障碍（0x0C）
 REASON_SENSOR_DEGRADED = "SENSOR_DEGRADED"
-REASONS = (REASON_DOCK_BLOCKED, REASON_TASK_NODE_BLOCKED, REASON_NO_PATH,
-           REASON_CORRIDOR_BLOCKED, REASON_ARC_CORRIDOR_BLOCKED,
-           REASON_SENSOR_DEGRADED)
 
 # ══════════════════ 场地静态几何（§3.2；与 web/index.html:778-780 逐值一致）═════════
 _RAW_ZONE = {"x": 1200 - 150, "y": 0, "w": 300, "h": 150}                 # 原料区转盘外接
@@ -148,8 +143,6 @@ def node_xy(key):
     return {"x": GRID_X[int(i)], "y": GRID_Y[int(j)]}
 
 
-# 6 个必达安全点（web/index.html:792）
-SAFE_POINTS = ((0, 2), (2, 4), (4, 0), (4, 4), (2, 0), (4, 2))
 # 任务链（web/index.html:822-823）
 TASK_SEQUENCE = ("4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2")
 TASK_NEED = ("4,2", "2,0", "2,4", "0,2")
@@ -215,13 +208,13 @@ def cso_hits_segment(cso, ax, ay, bx, by, open_far=True):
 
 
 def _ox(o):
-    """取障碍 x（兼容 dict / 二元组两种传入形态）。"""
-    return float(o["x"] if isinstance(o, dict) else o[0])
+    """取障碍 x（障碍一律 dict：{"x","y",...}，见 plan() 的入参口径）。"""
+    return float(o["x"])
 
 
 def _oy(o):
-    """取障碍 y（兼容 dict / 二元组两种传入形态）。"""
-    return float(o["y"] if isinstance(o, dict) else o[1])
+    """取障碍 y（障碍一律 dict：{"x","y",...}，见 plan() 的入参口径）。"""
+    return float(o["y"])
 
 
 # ══════════════════ §3.9 图构建（与现行 GRID/GRID_EDGES 逐位一致）══════════════
@@ -360,8 +353,8 @@ def plan_route(start_key, blocked_nodes, cut_edges, targets=None, return_to=None
       §4.2 的标题写 Dijkstra，但 §4.1 明确"边权全等（425mm），所以 BFS 与 Dijkstra 结果
       一致；实现沿用 BFS（少一个堆，且顺序确定、可复现）"。等权图上改用 heapq 会改变
       **并列时的打破顺序**，从而破坏 M9"与现行 web 规划器逐位一致"的回归判据。
-      ⇒ 等权 BFS 与 Dijkstra 的**最短路长度与总代价完全相同**；只有将来 D_LAT>0 或引入
-      非等权代价（转角代价/拥堵代价）时才需要换成带 heap 的 Dijkstra。
+      ⇒ 等权 BFS 与 Dijkstra 的**最短路长度与总代价完全相同**；只有将来引入横向绕行
+      额度或非等权代价（转角代价/拥堵代价）时才需要换成带 heap 的 Dijkstra。
     """
     if start_key in blocked_nodes:
         return None

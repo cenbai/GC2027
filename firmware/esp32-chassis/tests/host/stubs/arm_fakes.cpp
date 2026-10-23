@@ -199,14 +199,18 @@ bool zdt_stop(zdt_addr_t addr, bool sync) {
     return true;
 }
 
-bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
-                      uint8_t acceleration, zdt_position_mode_t mode, bool sync) {
+bool zdt_emm_move(zdt_addr_t addr, zdt_position_t position, uint16_t rpm,
+                  uint8_t acceleration, zdt_position_mode_t mode, bool sync) {
     flush_pending();
     (void)acceleration; (void)sync;
     const int i = zdt_index(addr);
     if (i < 0) return false;
     integrate(i, host_us);
     FakeAxis &a = s_zdt[i];
+    // 命令方向 → 有符号脉冲：CW = 计数增大（正），CCW = 计数减小（负）。
+    const int32_t pulses = (position.direction == ZDT_CCW)
+                               ? -(int32_t)position.pulses
+                               : (int32_t)position.pulses;
     ++a.pos_frames;
     a.last_pulses = pulses;
     a.last_pos_rpm = rpm;
@@ -572,22 +576,6 @@ bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms) {
         memcpy(out, s_cam_stats.items, s_cam_stats.n_items * sizeof(arm_cam_item_t));
         *n_items = s_cam_stats.n_items;
     }
-    if (age_ms) *age_ms = (uint32_t)(host_us / 1000u) - s_cam_stats.last_vision_ms;
-    return true;
-}
-
-bool arm_cam_best_ring(arm_cam_item_t *out, uint32_t *age_ms) {
-    if (s_cam_stats.n_items == 0) return false;
-    int best = -1;
-    uint32_t best_area = 0;
-    for (uint8_t i = 0; i < s_cam_stats.n_items; ++i) {
-        const arm_cam_item_t &it = s_cam_stats.items[i];
-        if (!(it.flags & ARM_CAM_IF_VALID) || (it.flags & ARM_CAM_IF_IS_BALL)) continue;
-        const uint32_t area = (uint32_t)it.w_px * it.h_px;
-        if (area > best_area) { best_area = area; best = i; }
-    }
-    if (best < 0) return false;
-    if (out) *out = s_cam_stats.items[best];
     if (age_ms) *age_ms = (uint32_t)(host_us / 1000u) - s_cam_stats.last_vision_ms;
     return true;
 }

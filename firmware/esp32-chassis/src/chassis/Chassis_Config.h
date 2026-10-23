@@ -1,25 +1,44 @@
 #ifndef CHASSIS_CHASSIS_CONFIG_H
 #define CHASSIS_CHASSIS_CONFIG_H
 
+#include "zdt_motor.h"   // ZDT_EMM_COUNTS_PER_REV（编码器计数/圈的唯一权威定义）
+
 // ══ 底盘全部物理/控制常数：唯一来源 ═══════════════════════════════════
 // 单位写进名字：_MM / _MM_S / _DEG / _DPS / _MS / _RPM / _PX。
 // 纪律：一次一变量；改完必须实机验证并在 docs/实测/ 留记录；运行时调参走协议 RAM。
 // 坐标系/角度约定见 docs/底盘固件架构与编码规范.md §五。
 
 // ── 机械几何（实测 2026-09）────────────────────────────────
+// 本段与下段可用 build_flags -D 覆盖（platformio.ini 有示例），故逐个 #ifndef 保护。
+#ifndef WHEEL_DIAMETER_MM
 #define WHEEL_DIAMETER_MM   100.0f
+#endif
+#ifndef WHEEL_TRACK_MM
 #define WHEEL_TRACK_MM      227.0f   // 左右轮中心距
+#endif
+#ifndef WHEEL_BASE_MM
 #define WHEEL_BASE_MM       185.0f   // 前后轮中心距
+#endif
+#ifndef TURN_RADIUS_MM
 #define TURN_RADIUS_MM      216.0f   // 原地转向等效半径（90° 命令实测 61° 反解，2026-09-30）
+#endif
+#ifndef WHEEL_MAX_RPM
 #define WHEEL_MAX_RPM       3000.0f  // ZDT X42S 物理上限（速度模式命令限幅用）
+#endif
 
 // ── 速度标定：命令与里程计同源（卷尺 A/B 定标 2026-10-05 / 2026-10-01）──
+#ifndef MOVE_GAIN_F
 #define MOVE_GAIN_F         0.9790f  // 前进方向：实际位移/编码器读数
+#endif
+#ifndef MOVE_GAIN_L
 #define MOVE_GAIN_L         0.9627f  // 横向（车体左）
+#endif
 
 // ── ZDT 驱动器参数 ────────────────────────────────────────
 #define MOTOR_ACCEL         200      // ZDT 加减速档（手册 §5.3.7；200 ≈ 1870mm/s²）
-#define ENCODER_COUNTS_PER_REV 65536.0f  // ZDT 0x36 位置计数（16 位细分整圈）
+// 编码器计数/圈：唯一权威定义在 zdt_motor.h（ZDT_EMM_COUNTS_PER_REV，与 0xFD 命令脉冲
+// ZDT_CMD_PULSE_PER_REV 同源），此处只按底盘里程计的 float 口径引用，不复制数值。
+#define ENCODER_COUNTS_PER_REV ((float)ZDT_EMM_COUNTS_PER_REV)
 
 // ── IMU 安装/采样 ─────────────────────────────────────────
 #define IMU_VERT_SIGN       (+1.0f)  // 垂直轴投影符号（实机 8.6 教训：显式定符号，勿自动猜）
@@ -29,7 +48,6 @@
 #define MOTOR_REFRESH_MS    10       // 四轮帧刷新周期（参考 TIM6 1.5ms×6 槽 ≈ 9ms）
 #define ODOM_PERIOD_MS      20       // 编码器轮询/位姿积分周期
 #define STATUS_PERIOD_MS    100      // 0x05 状态帧周期
-#define ENCODER_READ_PERIOD_MS 20    // 0x36 位置轮询周期
 
 // ── 航向环（参考 zpclyn Chassis_PID：Kp4/Ki0/Kd3，死区 0.5°，限幅 200）──
 #define YAW_KP              4.0f     // deg/s per deg
@@ -43,7 +61,6 @@
 #define MOVE_RAMP_MS        200      // 加/减速时长（正弦剖面）
 #define MOVE_SETTLE_MS      100      // 动作末端归位（参考 GuiWei 50 拍×2ms）
 #define MOVE_DEFAULT_MM_S   300      // 协议速度缺省
-#define MOVE_MIN_MM_S       20
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
@@ -111,8 +128,8 @@
 // 结构性压制零偏污染，不引入任何门限。
 #define KF_P0_HEADING_BOOT_DEG2 10800.0f
 
-// ── 站点三环航向订正（0x17；三环位姿由 arm 模块 action=8 纯定位提供）─────
-// 三环线在臂系的方向角 → 航向误差；参考角在首次测量时建立（吸收臂系安装角与初始摆位）。
+// ── 站点三环航向（0x17；三环位姿由 arm 模块 action=8 纯定位提供）─────────
+// 三环线在臂系的方向角 → 航向误差；参考角是标定常量（吸收臂系安装角与站点摆位）。
 // 量测质量判据来自 arm 三环实测：环心距 150mm；修正后共线残差 3.65mm、间距 146.7/145.0。
 // 线角→航向误差符号。**2026-10-22 实机定符号为 −1**：车被 TURN(12) 转过（地图航向 +11.78，
 // 该值由 IMU 闭环+已标定标度保证）时，三环线实测 psi 从 −91.63 变到 −80.58、ref=−91.32；
@@ -124,10 +141,10 @@
 // 为什么必须是常量而不是"首次测量自建立"：复位后第一次测量若自建立，就等于把**当时的
 // 物理朝向标成 0**——物理航向偏移被原样留存，重锚只纠位置不纠航向（2026-10-22 实机证实）。
 // 标定方法：车按站点摆正（车头朝东、环在车右）→ 复位后跑一次 0x17（此时它会打印
-// [ST] psi=... 且 e=0、不转车）→ 把该 psi 写回本常量。之后每次重锚都做绝对订正。
+// [ST] psi=... 且 e=0、不转车）→ 把该 psi 写回本常量。之后每次量测都给绝对航向误差。
 // 当前值 = 2026-10-22 车按站点摆正后**同一位姿 5 次实测**（−91.309 ×4、−91.389，均值 −91.325，
 // sd 0.036°）——这是标定两次的结果：早期 6 批的 −89~−96 散布是"各自自建立参考"导致的，
-// 不能当基准；本次落定后每次重锚都做绝对订正（0x17 len==6 可在运行时改，RAM，复位回本宏）。
+// 不能当基准；本值落定后每次量测都用它算绝对航向误差（0x17 len==6 可在运行时改，RAM，复位回本宏）。
 #define STATION_HEADING_REF_PSI_DEG       (-91.325f)
 #define STATION_HEADING_PITCH_TOL_MM      30.0f    // 相邻环心距允许偏差（相对 ARM_RING_PITCH_MM）
                                                    // 实机两站三环：140.0/155.6、145.2/156.0、148.9/147.5
@@ -167,11 +184,15 @@
 #define IMU_BIAS_TRACK_STEP_MIN_DPS 1.0e-4f  // 步长小于此视为已收敛（也不刷 KF 零偏代际）
 #define IMU_RATE_PERIOD_MS  2        // IMU 采样/积分任务周期
 
+// ── CAN 总线（TWAI）故障快速失败 ────────────────────────────
+// 总线无电时每个 TX 吃满 50ms 超时会把主循环拖到 ~2Hz：连续失败到这个次数后进
+// bus-down 快速失败（can_send 直接返回 false、不碰 TWAI），每 CAN_TX_PROBE_MS 放行一个探针帧真发。
+#define CAN_TX_DOWN_STREAK  5        // 连续 TX 失败次数阈值
+#define CAN_TX_PROBE_MS     1000     // bus-down 后探针帧放行间隔（ms）
+
 // ── 地图 ──────────────────────────────────────────────────
 #define MAP_BOOT_X_MM       2250.0f  // 上电默认播种启停区1（docs：复位默认位姿）
 #define MAP_BOOT_Y_MM       150.0f
 #define MAP_BOOT_HEADING_DEG 180.0f  // 上电车头朝西
-#define MAP_FIELD_MIN_MM    0.0f     // 场地系范围（仅用于雷达/障碍换算判别，不做运动拦截）
-#define MAP_FIELD_MAX_MM    2400.0f
 
 #endif // CHASSIS_CHASSIS_CONFIG_H

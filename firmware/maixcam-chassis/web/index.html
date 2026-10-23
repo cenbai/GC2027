@@ -410,7 +410,7 @@ let radar = null;
 // 显示侧稳定化：固件每 200ms 上报"本圈真实簇"，但小目标（实测 ~410mm 处的 90mm
 // 障碍每圈只回 2~4 点）会因个别圈打不到而闪断。网页把最近 1.2s 见过的障碍留住，
 // 未出现在当前批次的画成虚线淡色 —— 只影响显示，固件数据保持"当圈真值"不变，
-// 避免避障消费方拿到过期位置（500mm/s 下 200ms 就是 100mm）。
+// 避免避障消费方拿到过期位置（1000mm/s 下 200ms 就是 200mm）。
 let radarTrack = [];
 const RADAR_HOLD_MS = 1200;
 function mergeRadar(obstacles, now) {
@@ -818,8 +818,8 @@ const NODE_NAME = {
   "4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
   "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区",
 };
-// 平移速度 mm/s（2026-09-30 提速 2×，原 500）。**真值一律以桥返回的 steps[].speed 为准**：
-// 前端只显示与预演，不自己定速度（设计 §5.4-B 的 D5）。
+// 平移速度 mm/s（与桥 app/planner.py 的 ROUTE_SPEED 同值）。
+// **真值一律以桥返回的 steps[].speed 为准**：前端只显示与预演，不自己定速度（设计 §5.4-B 的 D5）。
 const ROUTE_SPEED = 1000;
 const TURN_SPEED_SIM = 180; // 预演转向速度 °/s（仅本地动画，不影响实车）
 function turnPlan(from, to) {
@@ -1033,7 +1033,7 @@ function showWire(obj) {
 }
 // 将要下发的 JSON：**模拟与真实共用这一份构造**（保证逐字节一致）
 // 连续路径：planner 的 legs 原样整包下发（/run 走 0x0C 逐腿通路）；
-// 找不到 legs（老计划/单测直调）时退回旧逐 step 通路。
+// 找不到 legs（老计划/单测直调）时退回逐 step 通路。
 function previewBody(p, zoneId) {
   const b = { zone: zoneId, reset: true, plan_id: p.plan_id };
   const legs = (p && p.legs) || [];
@@ -1479,7 +1479,7 @@ async function dispatchReal() {
     let result = null;
     try { result = await r.json(); } catch (e) { result = null; }
     if (result && result.ok) {
-      // 响应字段兼容：连续路径回 legs_done/legs（mode="continuous"），旧通路回 steps[]
+      // 响应字段兼容：连续路径回 legs_done/legs（mode="continuous"），逐 step 通路回 steps[]
       const done = (result.mode === "continuous")
         ? ((result.legs_done || 0) + " 腿")
         : (((result.steps || []).length) + " 步");
@@ -1733,7 +1733,7 @@ async function moveTo(tx, ty, speed) {
 // 方向用 car.rawHeading（固件 0x05 上报的 yaw），不是显示航向 car.heading：
 // MOVE_TO 的目标点是在固件地图系里解释的，平移方向必须和固件自己认的朝向一致；
 // headingOffset 只是网页显示补偿，混进来会让实车走偏一个固定角。
-const FWD_SPEED = 250;   // 点动/直线回归慢速（路径联跑用 ROUTE_SPEED=500）
+const FWD_SPEED = 250;   // 点动/直线回归慢速（路径联跑用 ROUTE_SPEED）
 
 function fwdMsg(text, cls) {
   const el = document.getElementById("fwdMsg");

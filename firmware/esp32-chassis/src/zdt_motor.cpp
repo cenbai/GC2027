@@ -182,14 +182,6 @@ bool zdt_emm_move(zdt_addr_t addr, zdt_position_t position, uint16_t rpm,
     write_u32(&body[4], position.pulses);
     return zdt_send_command(addr, 0xFD, body, sizeof(body));
 }
-bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
-                      uint8_t acceleration, zdt_position_mode_t mode, bool sync) {
-    const zdt_position_t position = {
-        .direction = pulses < 0 ? ZDT_CCW : ZDT_CW,
-        .pulses = pulses < 0 ? (uint32_t)(-(int64_t)pulses) : (uint32_t)pulses,
-    };
-    return zdt_emm_move(addr, position, rpm, acceleration, mode, sync);
-}
 bool zdt_set_fast_position_profile(zdt_addr_t addr,
                                    const zdt_fast_position_profile_t *profile) {
     if (profile == NULL || profile->rpm > 3000 || profile->mode > ZDT_POSITION_RELATIVE_CURRENT) return false;

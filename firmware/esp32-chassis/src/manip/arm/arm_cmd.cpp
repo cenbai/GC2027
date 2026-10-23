@@ -1,5 +1,5 @@
 // ── 机械臂/舵机命令处理（组合根的臂侧子树）─────────────────────────────
-// 职责：0x20/0x21/0x23/0x24/0x25/0x26/0x27/0x2A/0x2B/0x2E/0x2F/0x37/0x38/0x3A/0x3C/0x3D
+// 职责：0x20/0x21/0x23/0x24/0x25/0x26/0x27/0x2A/0x2B/0x2E/0x2F/0x37/0x38/0x3A/0x3C
 //       的分发与 0x28/0x29/0x30/0x31/0x39 上报。
 // 单位：协议边界 0.1mm / 0.01°；模块内一律 mm/度/ms。
 // 依赖：arm.h（唯一门面）、link（帧）、devices/servo（脉宽标定通道）、mast（雷达收放）。
@@ -189,15 +189,6 @@ bool arm_cmd_handle(const uint8_t *d, uint8_t len) {
         }
         link_ack(1);
         arm_wait_axes_idle();
-        return true;
-
-    // 0x3D ARM_FAULT_CLEAR [force] —— 兼容应答：本版本不设故障锁存，无需清除。
-    //   保留该命令只为桥端 /arm_fault_clear 不 404；命令字节用 0x3D（0x3B 已被
-    //   底盘 0x16 站点精定位的上报帧占用）。
-    case 0x3D:
-        if (len != 3) { link_ack(0); return true; }
-        Serial.println("[A] 0x3D：不设故障锁存，无需清除");
-        link_ack(1);
         return true;
 
     case 0x3A: // CHAIN_MAP [环1槽][环2槽][环3槽] —— 链式取放环→槽映射

@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 
-from . import params
+from . import params, protocol
 
 try:
     from maix import app as maix_app
@@ -410,11 +410,14 @@ class Panel:
         rows.append(("航向", "%.2f°" % s["heading_deg"], plain))
         arr = s["last_arrived"]
         if arr:
+            # reason 三态口径以 protocol.ARRIVED_REASON 为唯一来源（2=无法执行）；
+            # 屏幕上只取主词（括号里的细分留给 /status 与事件日志），否则一行放不下。
+            kind = protocol.ARRIVED_REASON.get(arr["reason"], "reason=%d" % arr["reason"])
+            kind = kind.split("（")[0]
             rows.append(("最近到位", "%s (%d,%d) %.2f°  %s"
-                         % ("平移" if arr["reason"] == 0 else
-                            ("转向" if arr["reason"] == 1 else "看门狗"),
-                            arr["x"], arr["y"], arr["yaw_deg"],
-                            _fmt_age(time.time() - arr["at"])), plain))
+                         % (kind, arr["x"], arr["y"], arr["yaw_deg"],
+                            _fmt_age(time.time() - arr["at"])),
+                         plain if arr["reason"] != 2 else warn))
         else:
             rows.append(("最近到位", "无", image.Color(140, 140, 140)))
         boot = s["boot"]

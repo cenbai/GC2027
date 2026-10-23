@@ -13,7 +13,7 @@
   5. test_station   : src/est/Station_Error.cpp（三点刚体拟合：转角/平移符号/退化拒绝）
   6. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
      真实上报帧 → firmware/maixcam-chassis/app/protocol.py 逐字段回读
-  6. arm 域（tests/host/stubs/arm_fakes.cpp 假 ZDT/舵机/相机，不编真驱动）：
+  7. arm 域（tests/host/stubs/arm_fakes.cpp 假 ZDT/舵机/相机，不编真驱动）：
      test_arm_geometry（安全地图/环几何纯函数）、test_arm_units（mm↔counts/rpm/脉冲/角度量化）、
      test_arm_servo（速度闭环/位置模式/准入拒绝）、test_arm_chain（13 步表结构 + 0x20 action=7 端到端）、
      test_arm_stop（0x02 STOP 打断阻塞动作）、arm_frame_dump + test_arm_proto_cross.py
@@ -49,12 +49,12 @@ CXXFLAGS = [
     "-I", os.path.join(SRC, "app"),
 ]
 
-# 连续路径执行（task-6）：Chassis.cpp 引用 Chassis_Path_Build/At/Duration 后必须同链接；
-# 文件尚未落地时先不追加，保证骨架期一条命令仍可跑。
-_chassis_test_sources = ["test_chassis.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]
-_path_src = os.path.join(SRC, "chassis", "Chassis_Path.cpp")
-if os.path.exists(_path_src):
-    _chassis_test_sources.append(_path_src)
+# 连续路径执行：Chassis.cpp 引用 Chassis_Path_Build/At/Duration，必须同链接。
+_chassis_test_sources = [
+    "test_chassis.cpp",
+    os.path.join(SRC, "chassis", "Chassis_PID.cpp"),
+    os.path.join(SRC, "chassis", "Chassis_Path.cpp"),
+]
 
 TARGETS = [
     # (输出名, 源文件列表)

@@ -23,7 +23,6 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | `web/index.html` | 浏览器调试地图（本地打开，`?host=IP:8080` 指定桥地址） |
 | `web/path-planning.html` | 路径规划辅助页 |
 | `deploy.py` | 部署 / 启动 / 停止 / 拉屏幕截图 |
-| `maixcam_vision.py` | 早期视觉决策示例（红色识别 → 串口 FORWARD/STOP），非当前链路，保留备查 |
 
 ## 屏幕界面
 
@@ -54,7 +53,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
-| POST | `/run` | **标定序列（推荐入口）**：`{"zone":1\|2, "steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}], "heading_deg"?:deg, "reset"?:true}`。入口先发一次**带航向 0x06 重置【航向 + odom】**，再逐条原样执行 steps、每条等到位；任一步失败即中止。**`reset:false`**（默认 true）= 不重置、从当前已标定位姿续跑（逐段下发用，见下"标定序列"）。 |
+| POST | `/run` | **标定序列（推荐入口）**：`{"zone":1\|2, "steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}], "heading_deg"?:deg, "reset"?:true}`。入口先发一次**带航向 0x06 重置【航向 + odom】**，再逐条原样执行 steps、每条等到位；任一步失败即中止。**`reset:false`**（默认 true）= 不重置、从当前已标定位姿续跑（逐段下发用，见下"标定序列"）。传 `legs` 时改走**连续路径**（`app/planner.py` 输出的 legs 原样）：`{"zone":1, "legs":[{"label":"二维码","steps":[{"move":[2050,150],"speed":1000},{"turn":90},...]}, ...]}`，逐腿下发一帧 **0x0C PATH_LEG**（腿内不停车、拐角相切圆弧、航向=路径切线），每条腿只等一次 ARRIVED；腿内最后一个 move 之后的 turn（站点收尾转向）由桥补一条 0x08 TURN_TO。 |
 | GET | `/routine` | 桥本机序列状态（只读）：`running/step/total/done/error/observations`；观测只取协议帧（0x3B），不解析文本日志 |
 | POST | `/routine` | `{"name":"round"\|"return"\|"observe"}` 启动一条桥本机序列（一次触发、桥本地逐步推进）：`round`=粗加工区⇄暂存区站点事务全流程，`return`=只回程，`observe`=`LOCATE → ARM(180,80,100) → HEADING 0 → ALIGN`（**故意不 STOW**，复现"从环位直接摆观测位姿"的回归路径） |
 | POST | `/calibrate` | `{"x":mm,"y":mm,"heading_deg":deg}` → 0x06 带航向：位置 + **就地重定义航向零点**。缺 `heading_deg` 时只播位置，响应里会带 `warning`（见下"标定契约"） |
@@ -88,10 +87,12 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 - 侧栏"路径规划 / 运行"面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
   `真实运行`（`POST /run`，带 plan_id 守卫）、`急停`（`POST /stop`）。
 - **执行策略**：连续路径由 planner `legs` 决定（每条腿内不停车、拐角走相切圆弧、车头=路径切线）；
-  旧逐 step 通路仍保留（转向对准行进方向 + 直行到拐角，平移 500mm/s）作为调试/回退。
+  无 legs 时退回逐 step 通路（转向对准行进方向 + 直行到拐角），作为调试/回退。
+- **速度**：planner 的 `ROUTE_SPEED = 1000 mm/s`（与 `web/index.html` 的 `ROUTE_SPEED` 同值）是路径腿速；
+  `/run` 未带 `speed` 时逐 step 通路用 `params.DEFAULT_SPEED_MM_S = 500`。
 - **底盘执行 = `POST /run`**：planner 生成 plan（steps + legs），桥按 `body.legs` 走**连续路径**
   （每条腿一帧 0x0C PATH_LEG，腿内不停车、拐角圆弧、航向=切线，只等一次 ARRIVED），无 legs 时退回
-  逐 step 旧通路。**旧点位执行器已移除**：0x0C-0x0F BEGIN/POINT/COMMIT 与 `/run_path`、`/path` 不再存在。
+  逐 step 通路。点位执行器只有 `0x0C PATH_LEG` 与逐 step `0x07/0x08` 两条通路。
 - 实车位姿实时从 `/status` 叠在蓝色规划线上；预演车是半透明蓝框。
 - **障碍是页面随机模拟的，不是真实感知**：下发前自己确认路线合理、车已摆正、周围无人。
 
@@ -178,7 +179,7 @@ POST /run
 {
   "zone": 1,                                  // 必填：1=启停区1(2250,150)  2=启停区2(2250,2250)
   "heading_deg": 180,                         // 可选：默认 180（车头朝西）。按车的实际摆放传
-  "speed": 250,                               // 可选：move 默认速度
+  "speed": 250,                               // 可选：move 默认速度（缺省用 params.DEFAULT_SPEED_MM_S）
   "steps": [ {"turn": 90}, {"move": [2250, 550]}, {"turn": 180} ]
 }
 ```

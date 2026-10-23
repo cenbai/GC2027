@@ -111,8 +111,6 @@ bool ctrl_pose_start(const arm_pose_t *pose) {
     return true;
 }
 
-bool ctrl_pose_busy(void) { return device_is_busy(); }
-
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
 // 语义：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉
 // （器件层对进行中的闭环会拒绝新命令）。准入与拒绝原因由 device 在内部判并打印。

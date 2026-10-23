@@ -1,7 +1,5 @@
 """设备端 V4 两级圆环检测：YOLO 检测 ring/ball/num + 分类器读环号。
 
-前身是 ring_detector_deprecated.py（霍夫圆 + 环形剖面），已被本模块取代。
-
 两级结构：
   1. 检测器（yolov8n, 320x320, 3 类 ring/ball/num）—— 环定位 + 物料 + 数字框
   2. 分类器（yolov8n-cls, 64x64, 3 类 1/2/3）—— 把 num 框裁出来读成环号

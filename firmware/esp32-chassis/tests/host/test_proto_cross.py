@@ -174,7 +174,10 @@ def main():
     # ── 命令字节布局：桥 pack_* vs 固件 main.cpp 的 len 口径 ────────────────
     # 期望值 = firmware/esp32-chassis/src/main.cpp 中每个 case 的 len（含 FE、cmd 共 2B）。
     pack_cases = [
+        ("0x01 MOVE(rel)", protocol.pack_move(120, -30, 400),     12, 0x01),
         ("0x02 STOP",    protocol.pack_stop(),                    2, 0x02),
+        ("0x03 ENABLE",  protocol.pack_enable(),                   3, 0x03),
+        ("0x04 TURN(rel)", protocol.pack_turn(-90),                6, 0x04),
         ("0x06 CAL(2)",  protocol.pack_calibrate(10, 20),         10, 0x06),
         ("0x06 CAL(3)",  protocol.pack_calibrate(10, 20, 18000),  14, 0x06),
         ("0x07 MOVE_TO", protocol.pack_move_to(100, 200, 300),    12, 0x07),
@@ -187,8 +190,8 @@ def main():
         ("0x16 ALIGN2",  protocol.pack_station_align(2),          3, 0x16),
         ("0x20 ACTION",  protocol.pack_manip_action(7, 2),        4, 0x20),
         ("0x21 SERVO",   protocol.pack_servo_set(0, 90.0),        5, 0x21),
-        ("0x23 TRAY",    bytes([protocol.STREAM, 0x23, 1]),       3, 0x23),
-        ("0x24 MAST",    bytes([protocol.STREAM, 0x24, 1]),       3, 0x24),
+        ("0x23 TRAY",    protocol.pack_tray_set(1),               3, 0x23),
+        ("0x24 MAST",    protocol.pack_mast_set(1),               3, 0x24),
         ("0x25 ARM_CAL", protocol.pack_arm_calibrate(),           2, 0x25),
         ("0x26 ARM_MM",  protocol.pack_arm_move_mm(1, 50),        5, 0x26),
         ("0x27 ARM_POS", protocol.pack_arm_pos(0),                3, 0x27),
@@ -201,6 +204,7 @@ def main():
         ("0x37 RELEASE", protocol.pack_arm_release(1),            3, 0x37),
         ("0x38 SCAN0",   protocol.pack_arm_scan(0, 9000, 23000, 50, 1), 11, 0x38),
         ("0x3A CHAIN",   protocol.pack_chain_map([2, 1, 3]),      5, 0x3A),
+        ("0x3C MM_POS",  protocol.pack_arm_move_mm_pos(0, 9.1, 100), 7, 0x3C),
         ("0x0C PATH(1pt)", protocol.pack_path_leg([(100, 200)], 600), 9, 0x0C),
         ("0x0C PATH(3pt)", protocol.pack_path_leg([(100, 200), (300, 400), (500, 600)], 1000), 17, 0x0C),
         ("0x0C PATH(14pt)", protocol.pack_path_leg([(100 + i * 10, 200) for i in range(14)], 0), 61, 0x0C),
@@ -236,13 +240,26 @@ def main():
         except ValueError:
             pass
 
-    # 0x01 MOVE（车体系相对）/0x04 TURN（相对角）固件侧有分发，但桥侧无 packer：
-    # 只有 /move、/turn 走 MOVE_TO/TURN_TO（绝对坐标）。属兼容性缺口，这里只告警。
-    if not hasattr(protocol, "pack_move") or not hasattr(protocol, "pack_turn"):
-        print("WARN 桥侧无 pack_move/pack_turn：0x01/0x04 无法从唯一上位机链路下发"
-              "（固件 main.cpp 仍有 case 0x01/0x04）")
+    # ── 0x01 MOVE / 0x04 TURN 逐字节布局（与 main.cpp case 0x01/0x04 的解析偏移对齐）──
+    # 固件解析：0x01 d[2..5]=dx_i32、d[6..9]=dy_i32、d[10..11]=speed_u16（len=12）；
+    #           0x04 d[2..5]=delta_deg_i32（len=6）。
+    mv = protocol.pack_move(1234, -567, 900)
+    check(len(mv) == 12, "0x01 MOVE 帧长 %d != 12" % len(mv))
+    check(struct.unpack(">ii", mv[2:10]) == (1234, -567), "0x01 MOVE dx/dy=%r" % mv[2:10])
+    check(struct.unpack(">H", mv[10:12])[0] == 900, "0x01 MOVE speed=%r" % mv[10:12])
+    turn = protocol.pack_turn(-90)
+    check(len(turn) == 6 and struct.unpack(">i", turn[2:6])[0] == -90,
+          "0x04 TURN 帧布局=%s" % turn.hex())
+    # 结构性拒绝：speed 越 u16 必须报错（不得静默截断）
+    for bad_args, why in (((0, 0, 70000), "speed 越 u16"),):
+        try:
+            protocol.pack_move(*bad_args)
+            check(False, "pack_move 未拒绝 %s" % why)
+        except ValueError:
+            pass
 
-    # 已删除命令不得复活：0x0C-0x0F / 0x15 / 0x3C 在桥源码里不能有活引用
+    # 撤除的命令/端点不得复活（0x0D-0x0F、0x15、/run_path、/path、/kf_param、
+    # 0x3D 兼容壳、0x33/0x32 三槽批任务、桥端 /arm_move_mm_pos 路由）：桥源码里不能有活引用
     bridge_src = ""
     for fn in ("protocol.py", "httpd.py", "sequence.py", "routine.py", "bridge.py", "planner.py"):
         p = os.path.join(APP, fn)
@@ -253,6 +270,12 @@ def main():
         r'startswith\("/run_path', r'startswith\("/path"', r'def\s+\w*run_path',
         r'CMD_PATH\s*=', r'pack_path\s*\(', r'station_kf',
         r'startswith\("/kf_param', r'CMD_KF\s*=', r'pack_kf\s*\(',
+        # 0x3D 兼容壳 / 0x33+0x32 三槽批任务：整链撤除，不得复活
+        # （0x3C 只删桥路由与 /arm_move_mm_pos 端点；协议常量与 packer 保留）
+        r'CMD_ARM_FAULT_CLEAR', r'pack_arm_fault_clear', r'startswith\("/arm_fault_clear',
+        r'CMD_ONBOARD_BATCH', r'pack_onboard_batch', r'RPT_BATCH_PROGRESS',
+        r'startswith\("/arm_move_mm_pos',
+        r'def\s+split_reports\s*\(',
     )
     for pat in active_patterns:
         check(re.search(pat, bridge_src) is None, "桥源码仍有已删除命令的活引用：%r" % pat)

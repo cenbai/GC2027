@@ -65,8 +65,6 @@ SEQ_RESET_TOL_DEG = 1.0         # 重置后航向回读容差（超过即中止�
 # 引用，不要在这里重复定义（两套门限会让"雷达过期"判定在桥内自相矛盾）。
 # 例外：CORNER_R_MM 是**桥与固件共享的物理常量**，权威定义在本文件（planner 反向引用）。
 PLAN_TICK_MS = 200              # 规划节流（与雷达批次同频）
-PLAN_BATCH_MAX_GAP_S = 1.0      # 完整批次最大间隔：超时则 complete 视为失效
-PLAN_FRESH_GUARD = True         # 真实运行前校验障碍时效（关掉仅供排障）
 
 # ── 连续路径拐角圆弧（0x0C PATH_LEG 的腿内拐角）───────────────────────
 # 与 firmware/esp32-chassis/src/chassis/Chassis_Config.h 的 PATH_CORNER_R_MM
@@ -147,8 +145,7 @@ BTN_BORDER = 2
 TOP_BAR_H = 47                  # 顶栏高度：按钮只占顶栏左侧
 TITLE_X = BTN_X + BTN_W + 14    # 标题左边界 = 按钮右边界 + 14px
 TITLE_Y = 12
-BODY_X = 12                     # 调试信息左边界（在顶栏之下）
-LABEL_X = 12
+LABEL_X = 12                    # 调试信息左边界（在顶栏之下）
 LABEL_MIN_W = 116               # 标签列最小宽度（按实际文字测量后取大）
 BODY_TOP_GAP = 8
 LINE_H = 21

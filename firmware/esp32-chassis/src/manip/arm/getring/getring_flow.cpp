@@ -1,5 +1,5 @@
 // ── getring 流程推进：发现 → 交 align → 扫弧/预测续接 → 逐环交付 ─────────
-// 职责：定位流程的状态机与节拍（每次 arm_tick 推进一步）：起入口扫描、把观测交给
+// 职责：定位流程的状态机与节拍（每次 getring_tick 推进一步）：起入口扫描、把观测交给
 //       align、处理对齐结果（入表/交付/恢复/扫弧续接）、环1 预测移动与对中。
 // 单位：mm / 度 / px / ms；运动只下发 mm 与度，像素只在"交给 align"时透传观测。
 // 依赖：getring_internal.h、scan.h、align.h、ctrl.h、link/arm_cam.h。

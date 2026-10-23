@@ -1,7 +1,7 @@
 // ── 维特智能 IWT603 IMU —— WIT 私有协议层（UART 传输 + 帧解析 + 寄存器命令）──
 // 资料来源与坑记录见 temp/wit_iwt603/PROTOCOL_NOTES.md（WZSTATIC 静默归零、
 // 命令帧间隔等）。本层只做"硬件面"：UART 收发、0x55 帧解析、寄存器读写命令序列。
-// 零偏采样/安装方向/垂直轴投影/航向积分等"策略面"在 src/imu.cpp（唯一策略层）。
+// 零偏采样/安装方向/垂直轴投影/航向积分等"策略面"在 chassis/Imu.cpp（唯一策略层）。
 //
 // 接线：模块 TX → ESP32 RX（IWT603_RX_PIN=GPIO15），模块 RX ← ESP32 TX
 // （IWT603_TX_PIN=GPIO16），VCC=5V，共地。Molex 6P 注意 TX/RX 交叉。

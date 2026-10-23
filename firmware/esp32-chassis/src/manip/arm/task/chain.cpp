@@ -322,8 +322,10 @@ static bool issue_step(const chain_step_t *st) {
     switch ((chain_step_type_t)st->type) {
     case CHAIN_STEP_LIFT:
 #if ARM_CHAIN_LIFT_POS_MODE
-        // 位置模式：目标交给电机内部梯形规划（LIFT 生产路径）。预检/软限位/ψ-guard
-        // 与速度模式共用同一份，到位判据同为零速保持 ⇒ 单变量切换。
+        // 位置模式（命令 0x3C ARM_MOVE_MM_POS 走同一个下发函数 ctrl_lower_to_mm_pos）：
+        // 目标交给电机内部梯形规划（LIFT 生产路径）。预检/软限位/ψ-guard 与速度模式
+        // （命令 0x26 ARM_MOVE_MM 走 ctrl_lower_to_mm）共用同一份，到位判据同为零速
+        // 保持 ⇒ 单变量切换。
         if (!ctrl_lower_to_mm_pos(st->pos_mm, 0, (arm_settle_t)st->settle)) {
             LOG.printf("[C!] 升降 →%.2fmm 位置模式命令被拒（越限/护栏/故障）\n",
                        (double)st->pos_mm);

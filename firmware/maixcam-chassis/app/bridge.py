@@ -11,7 +11,7 @@
   _ser_lock  串口句柄读写
   _ack_lock  最近一条 ACK
   _cmd_lock  一次只允许一条命令在飞 —— 否则并发 /move + /turn 会互相抢 ACK，
-             把别人的应答当成自己的结果（旧桥的 ack_req 定义了却没用，属此类隐患）
+             把别人的应答当成自己的结果
 
 维护态（烧录）：hold_port() 关句柄并置 _maintenance，reader 停止抢读与重开；
 release_port() 放开，reader 在下一秒自动重连（ESP 复位重枚举换号也能跟上）。
@@ -93,8 +93,6 @@ class Bridge:
         # 混排，都带桥本地到达/发生时刻（time.monotonic，抗校时跳变）。
         # 跨环保留（不清空）：三环总耗时 = 末条 LOC_END − 首条 [TL] LOCATE_START。
         self.locate_log = []
-        self.batch_progress = []  # 本次0x33已完成的槽/环事件（仅指令序列完成）
-        self._batch_pending = False  # 写出0x33后先等ACK/事件，不丢弃旧证据
         self.arrived = None
         self.cmds = {"sent": 0, "acked": 0, "timeouts": 0, "rejected": 0,
                      "last": None, "last_ts": 0.0}
@@ -310,7 +308,7 @@ class Bridge:
 
         必须在**场地系基准变化**时调用，否则旧坐标下的障碍会永久留在规划集里
         ——2026-10-06 实机 R7：跨标定/跨时攒出 11 条假障碍 ⇒ 整场 TASK_NODE_BLOCKED，
-        车直接无法发车。planner 未部署（旧桥）时静默跳过，不影响主链路。
+        车直接无法发车。planner 导入失败时静默跳过，不影响主链路。
         """
         try:
             from . import planner
@@ -349,13 +347,6 @@ class Bridge:
                 self.turn_history.append(dict(r, at=now))
                 if len(self.turn_history) > self.TURN_HISTORY_MAX:
                     del self.turn_history[:len(self.turn_history) - self.TURN_HISTORY_MAX]
-            elif r["kind"] == "batch_progress":
-                # ACK丢失时第一批事件即本批开始：此时才丢弃上一批证据。
-                if self._batch_pending:
-                    self._batch_pending = False
-                    self.batch_progress = []
-                    self.action_result = None
-                self.batch_progress.append({"slot": r["slot"], "ring": r["ring"], "at": now})
             elif r["kind"] == "action_result":
                 # 原子动作结果（0x29）：action=MANIP_ACTION 段，result 见固件
                 # manip_result_t（0=OK 1=TIMEOUT 2=ARM_ERR 3=BAD_PARAM 4=INTERNAL）。
@@ -428,8 +419,6 @@ class Bridge:
                 self.attitude = None                # 复位后 IMU 航向已归零：旧姿态无参照
                 self.locate = None                  # 复位后定位计时会话作废
                 self.locate_log = []
-                self.batch_progress = []
-                self._batch_pending = False
                 self._radar_batch = []
                 self._radar_batch_seq = 0
                 Bridge._reset_planner_planset("ESP32 BOOT")
@@ -448,10 +437,6 @@ class Bridge:
         """写命令并等 ACK。返回 (written, acked, status)；status 1=执行 0=拒绝。"""
         timeout = params.CMD_TIMEOUT_S if timeout is None else timeout
         is_stop = len(payload) >= 2 and payload[1] == protocol.CMD_STOP
-        is_batch = len(payload) >= 2 and payload[1] == protocol.CMD_ONBOARD_BATCH
-        if is_batch:
-            with self._lock:
-                self._batch_pending = True
         if is_stop:
             with self._lock:
                 self._sequence_epoch += 1
@@ -579,7 +564,6 @@ class Bridge:
             action_result = dict(self.action_result) if self.action_result else None
             locate = dict(self.locate) if self.locate else None
             locate_log = [dict(v) for v in self.locate_log]
-            batch_progress = [dict(v) for v in self.batch_progress]
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
@@ -619,7 +603,6 @@ class Bridge:
                                       if locate_log else None)
         snap["locate"] = locate
         snap["locate_log"] = locate_log
-        snap["batch_progress"] = batch_progress
         snap["events"] = events
         snap["raw"] = {"lines": raw, "bytes": raw_bytes}
         snap["uptime_s"] = now - self.started_at

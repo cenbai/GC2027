@@ -4,6 +4,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "chassis/Chassis_Config.h"   // CAN_TX_DOWN_STREAK / CAN_TX_PROBE_MS
+
 #include <Arduino.h>
 #include <string.h>
 
@@ -115,14 +117,12 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
 
     // 总线无电/挂起时，每个 TX 都要吃满 50ms 超时——电机使能+心跳+臂轮询一轮
     // 下来主循环被拖到 ~2Hz（2026-09-30 无电实测），IMU 零偏窗口 2s 采不满 100
-    // 样本永远完不成。对策：连续失败 N 次进 bus-down 快速失败（直接返回 false
-    // 不碰 TWAI），每 1s 放行一个探针帧真发，成功即恢复正常路径。
+    // 样本永远完不成。对策：连续失败 CAN_TX_DOWN_STREAK 次进 bus-down 快速失败
+    // （直接返回 false 不碰 TWAI），每 CAN_TX_PROBE_MS 放行一个探针帧真发，成功即恢复。
     // 总线活着时行为不变：任一成功清零计数，永远不会进快速失败。
     static uint8_t  s_tx_fail_streak = 0;
     static bool     s_bus_down = false;
     static uint32_t s_probe_ms = 0;
-    #define CAN_TX_DOWN_STREAK 5
-    #define CAN_TX_PROBE_MS    1000
 
     if(g_recovered_since_tx) {
         g_recovered_since_tx=false;s_bus_down=false;s_tx_fail_streak=0;
@@ -143,7 +143,7 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     } else {
         if (++s_tx_fail_streak >= CAN_TX_DOWN_STREAK) s_bus_down = true;
         // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
-        // 注意：本文件是 C，不能用 Serial；stdout 已被 Arduino 重定向到 USB-CDC。
+        // 只在 TX 失败路径打印（成功路径静默），不会形成打印风暴。
         twai_status_info_t info;
         if (twai_get_status_info(&info) == ESP_OK) {
             Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",

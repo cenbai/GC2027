@@ -186,28 +186,6 @@ bool arm_cam_vision_ready(uint32_t ttl_ms) {
     return (uint32_t)(millis() - s_st.last_vision_ms) <= ttl_ms;
 }
 
-// 帧内"最大有效环"下标（VALID 且非 IS_BALL 中面积最大）；-1 = 无。
-static int best_ring_index(const arm_cam_item_t *items, uint8_t n) {
-    int best = -1;
-    uint32_t best_area = 0;
-    for (uint8_t i = 0; i < n; ++i) {
-        const arm_cam_item_t *it = &items[i];
-        if (!(it->flags & ARM_CAM_IF_VALID) || (it->flags & ARM_CAM_IF_IS_BALL)) continue;
-        const uint32_t area = (uint32_t)it->w_px * (uint32_t)it->h_px;
-        if (area >= best_area) { best_area = area; best = (int)i; }
-    }
-    return best;
-}
-
-bool arm_cam_best_ring(arm_cam_item_t *out, uint32_t *age_ms) {
-    if (s_st.last_vision_ms == 0) return false;
-    const int best = best_ring_index(s_st.items, s_st.n_items);
-    if (best < 0) return false;
-    if (out != NULL) *out = s_st.items[best];
-    if (age_ms != NULL) *age_ms = (uint32_t)(millis() - s_st.last_vision_ms);
-    return true;
-}
-
 bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms) {
     if (s_st.last_vision_ms == 0) return false;
     if (out != NULL && n_items != NULL) {

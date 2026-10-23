@@ -331,7 +331,7 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
     </section>
 
     <section class="card">
-      <h2>⑦ 取放动作与批任务<span class="tag">0x20 / 0x33 → 0x29</span></h2>
+      <h2>⑦ 取放动作<span class="tag">0x20 → 0x29</span></h2>
       <div class="body">
         <div class="hint">原子动作由固件本地闭环。<b>这里的 ok 只代表命令写入且固件给了 ACK</b>，
           真正的完成/失败是 <code>0x29 ACTION_RESULT</code> 事件（下表「最近结果」）。</div>
@@ -350,16 +350,6 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
           <button id="btnManip" class="primary">执行 0x20</button>
         </div>
         <div class="row"><span class="hint">最近动作结果</span><span class="badge" id="manipResult">—</span></div>
-        <div class="sep"></div>
-        <div class="row">
-          <label>三槽批任务（槽→环映射必须是 1/2/3 的排列）</label>
-          <select id="b1"><option value="1">槽1→环1</option><option value="2">槽1→环2</option><option value="3">槽1→环3</option></select>
-          <select id="b2"><option value="1">槽2→环1</option><option value="2">槽2→环2</option><option value="3">槽2→环3</option></select>
-          <select id="b3"><option value="1">槽3→环1</option><option value="2">槽3→环2</option><option value="3">槽3→环3</option></select>
-          <button id="btnBatch" class="primary">下发 0x33</button>
-        </div>
-        <div class="row"><span class="hint">逐件进度</span></div>
-        <div class="chips" id="batchProg"><span class="hint">暂无</span></div>
       </div>
     </section>
 
@@ -480,13 +470,13 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
       <ul>
         <li>本页只调用底盘桥（MaixCAM <code>:8080</code>）的既有 HTTP 接口，<b>不直接碰串口/CAN</b>；桥再转成 0xAA 帧下发 ESP32。</li>
         <li>臂相关：<code>/arm_calibrate</code> 0x25、<code>/arm_move_mm</code> 0x26、<code>/arm_pos</code> 0x27→0x28、<code>/arm_release</code> 0x37、
-          <code>/arm_scan</code> 0x38→0x39、<code>/arm_visual_center</code> 0x2E→0x31、<code>/arm_cam</code> 0x2F、<code>/servo</code> 0x21、<code>/servo_us</code> 0x2A、<code>/manip</code> 0x20、<code>/onboard_batch</code> 0x33。</li>
+          <code>/arm_scan</code> 0x38→0x39、<code>/arm_visual_center</code> 0x2E→0x31、<code>/arm_cam</code> 0x2F、<code>/servo</code> 0x21、<code>/servo_us</code> 0x2A、<code>/manip</code> 0x20、<code>/chain_map</code> 0x3A。</li>
         <li>运动/标定：<code>/calibrate</code> 0x06、<code>/move</code> 0x07、<code>/turn</code> 0x08、<code>/stop</code> 0x02、<code>/imu_calib</code> 0x11、
           <code>/run</code>（标定序列）、<code>/gyro_scale</code> 0x12（单值 scale）、<code>/radar_duty</code> 0x13。</li>
         <li><code>/arm_visual_center</code> 与 <code>/arm_scan</code> 的 <b>0x31 / 0x39 是查询型上报</b>：固件只在收到 sub=2 时才回一帧
           （不主动周期上报），所以本页在对中/扫描活跃时会自动按 2s 周期询问；不活跃时不发，避免占用单核 MaixCAM。</li>
         <li>命令串行：桥一次只发一条命令、等完成事件（0x09/0x29）再发下一条；固件命令任务串行执行，<b>不设执行域互锁</b>。禁止在臂运动期间下发底盘移动命令（并发会让臂闭环暂停、心跳停机）。</li>
-        <li><b>实测纪律</b>：结论只认实测。看到 ACK=0 先查串口日志（右侧）判断是软限位、轴离线、正忙还是互锁，不要靠猜。</li>
+        <li><b>实测纪律</b>：结论只认实测。看到 ACK=0 先查串口日志（右侧）判断是软限位、轴离线、正忙还是未校准，不要靠猜。</li>
         <li>「臂失能」「脉宽直控」「完整校准」「取放动作」会真实改变机构状态，页面会二次确认。</li>
       </ul>
     </details>
@@ -714,7 +704,6 @@ function render(s) {
     lastActionResultAt = s.action_result.at;
     renderActionResult(s.action_result);
   }
-  renderBatch(s.batch_progress || []);
   renderEvents(s.events || []);
 }
 
@@ -807,15 +796,6 @@ function renderActionResult(a) {
   b.textContent = (MANIP_ACT[a.action] || ("动作" + a.action)) + " → " + (MANIP_RES[a.result] || ("result=" + a.result));
   note("0x29 动作结果：" + (MANIP_ACT[a.action] || a.action) + " result=" + a.result + " " + (MANIP_RES[a.result] || ""), ok ? "okv" : "errv");
   toast("动作结果：" + (MANIP_RES[a.result] || a.result), ok ? "ok" : "err");
-}
-
-function renderBatch(list) {
-  var box = q("batchProg");
-  box.textContent = "";
-  if (!list.length) { box.appendChild(mk("span", "hint", "暂无")); return; }
-  for (var i = 0; i < list.length; i++) {
-    box.appendChild(mk("span", "chip done", "槽" + list[i].slot + " ← 环" + list[i].ring));
-  }
 }
 
 function renderEvents(list) {
@@ -1050,14 +1030,6 @@ q("btnManip").addEventListener("click", function () {
   var a = intOf("mAct", 1), p = intOf("mParam", 0);
   if (!confirmRun("执行取放原子动作 0x20：action=" + a + "（" + (MANIP_ACT[a] || "?") + "） param=" + p + "。确认机构行程内无人无遮挡？")) return;
   cmd("取放动作 0x20 action=" + a + " param=" + p, "/manip", { action: a, param: p });
-});
-q("btnBatch").addEventListener("click", function () {
-  var m = [intOf("b1", 1), intOf("b2", 2), intOf("b3", 3)];
-  var seen = {}, uniq = true;
-  for (var i = 0; i < 3; i++) { if (seen[m[i]]) uniq = false; seen[m[i]] = 1; }
-  if (!uniq) { toast("槽→环映射必须是 1/2/3 的排列（不得重复）", "warn"); return; }
-  if (!confirmRun("下发三槽批任务 0x33，映射 " + m.join("/") + "（槽1/2/3 分别对应的环号）。ESP32 会本地逐件执行，确认开始？")) return;
-  cmd("三槽批任务 0x33 " + m.join("/"), "/onboard_batch", { ring_for_slot: m });
 });
 
 /* ⑧ 底盘位姿 */

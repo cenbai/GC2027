@@ -32,7 +32,7 @@ static arm_calib_cb_t s_calib_cb = NULL;
 void arm_set_calib_cb(arm_calib_cb_t cb) { s_calib_cb = cb; }
 
 // 停止中断标志：USB RX 任务收到 0x02 时置位，阻塞等待循环消费。
-// 这是打断阻塞动作的唯一通道（与底盘 Chassis_StopRequested 同构）。
+// 这是打断阻塞动作的唯一通道；同一标志也打断软接触回零（见下方 arm_request_stop）。
 static volatile bool s_stop_req = false;
 // 同时打断软接触回零（完整校准是最长的阻塞动作，90s 量级；它自己的轮询周期内退出）。
 void arm_request_stop(void)       { s_stop_req = true; ctrl_request_abort(); }

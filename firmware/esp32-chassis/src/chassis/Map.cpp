@@ -325,20 +325,3 @@ float Map_KF_HeadingNeES(float heading_deg) {
     return nu * nu / p;
 }
 
-// ── 0x17 航向订正（中间步）：只重写航向基准，位置保持，站点量测挂起保留 ──
-void Map_SetHeadingVision(float heading_deg) {
-    const float yaw_deg = Imu_YawRad() * DEG_PER_RAD;
-    Mecanum_ResetOdom();
-    float x = 0.0f, y = 0.0f;
-    taskENTER_CRITICAL(&s_mux);
-    x = s_x_mm;
-    y = s_y_mm;
-    s_heading_origin_deg = heading_deg + yaw_deg;
-    s_calibrated = true;
-    taskEXIT_CRITICAL(&s_mux);
-    taskENTER_CRITICAL(&s_mux);
-    if (s_kf_ready) Chassis_KF_Reset(&s_kf, x, y, heading_deg);
-    taskEXIT_CRITICAL(&s_mux);
-    Serial.printf("[M] Map set heading(vision) %.2f deg（位置保持 %.1f,%.1f）\n",
-                  (double)heading_deg, (double)x, (double)y);
-}

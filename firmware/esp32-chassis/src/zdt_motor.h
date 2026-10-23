@@ -214,9 +214,6 @@ bool zdt_set_speed(zdt_addr_t addr, zdt_direction_t direction,
 bool zdt_emm_move(zdt_addr_t addr, zdt_position_t position,
                   uint16_t rpm, uint8_t acceleration,
                   zdt_position_mode_t mode, bool sync);
-// 兼容旧调用方：脉冲范围受 int32_t 限制；新代码应使用 zdt_emm_move。
-bool zdt_set_position(zdt_addr_t addr, int32_t pulses, uint16_t rpm,
-                      uint8_t acceleration, zdt_position_mode_t mode, bool sync);
 bool zdt_set_fast_position_profile(zdt_addr_t addr,
                                    const zdt_fast_position_profile_t *profile);
 bool zdt_fast_position(zdt_addr_t addr, int32_t pulses);
@@ -278,7 +275,7 @@ bool zdt_set_position_window(zdt_addr_t addr, uint16_t tenths_deg, bool save);
 bool zdt_set_protection_thresholds(zdt_addr_t addr,
                                    const zdt_protection_thresholds_t *thresholds, bool save);
 // 心跳保护时间（ms=0 关闭）；读取用 zdt_read_heartbeat_timeout()。
-// 回读触发 ZDT_EVENT_U32 + function==0x16（见 main.cpp 的 [Z] HEARTBEAT 打印）。
+// 回读触发 ZDT_EVENT_U32 + function==0x16（见 app/zdt_events.cpp 的 [Z] HEARTBEAT 打印）。
 bool zdt_set_heartbeat_timeout(zdt_addr_t addr, uint32_t timeout_ms, bool save);
 bool zdt_set_integral_limit(zdt_addr_t addr, uint32_t limit, bool save);
 bool zdt_set_home_retreat(zdt_addr_t addr, uint16_t tenths_deg, bool save);

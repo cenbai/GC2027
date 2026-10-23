@@ -35,7 +35,7 @@ extern "C" {
 #define ARM_CAM_IF_EDGE_RIGHT   0x20
 #define ARM_CAM_IF_EDGE_TOP     0x40
 #define ARM_CAM_IF_EDGE_BOTTOM  0x80
-#define ARM_CAM_IF_EDGE_MASK    0xF0   // 位4..7提供触边方向，兼容仅bit3的帧
+#define ARM_CAM_IF_EDGE_MASK    0xF0   // 触边方向掩码（相机侧把方向编码在 bit4..7；bit3 是近边预警，不属于方向）
 
 typedef struct {
     int16_t dx_0p1mm;   // 臂系 x 偏差（0.1mm）
@@ -90,12 +90,6 @@ bool arm_cam_vision_ready(uint32_t ttl_ms);
 // 取最近一帧（拷贝）。返回 false = 还没收到过。
 bool arm_cam_latest(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms);
 
-// 取最近一帧的"最大有效环"：flags 含 VALID 且不含 IS_BALL 的项中 w_px*h_px 最大者。
-// 为什么按面积取：同一帧里可能有真环、误检小框与环内物料球；观测位姿下真环外接框面积
-// 比误检大一个数量级。VALID 是相机侧质量门，本模块不重复判。
-// 返回 false = 还没收到过帧 / 最近一帧无有效环（此时不改写 out）。
-// age_ms = 最近一帧帧龄（可 NULL）。帧龄是否可接受由调用方按自己的窗口判定。
-bool arm_cam_best_ring(arm_cam_item_t *out, uint32_t *age_ms);
 // 取最新一帧并出队（实现只消费最新帧，积压旧帧被丢弃；latest 仍供只读快照）。
 bool arm_cam_pop(arm_cam_item_t *out, uint8_t *n_items, uint32_t *age_ms, uint32_t *frame_id);
 void arm_cam_clear_queue(void);

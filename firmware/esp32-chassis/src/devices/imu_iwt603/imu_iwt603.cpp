@@ -1,4 +1,6 @@
 // IWT603 WIT 私有协议层实现，接口见 imu_iwt603.h。
+// 采样由命令任务（loop 上下文）单线程驱动：iwt603_pump 被 Imu_Update 周期调用，
+// 无跨核并发，解析状态机与读回暂存都不加锁。
 // 2026-09-30 bringup 实测定案（temp/iwt603_bringup，见 temp/wit_iwt603/PROTOCOL_NOTES.md
 // 第六/七节）：默认波特率实为 115200；WZSTATIC=0/RRATE/RSW 写入生效；
 // 命令帧间必须 ≥50ms 间隔（IWT_CMD_GAP_MS，勿回退）。
@@ -6,13 +8,6 @@
 #include <Arduino.h>
 #include "link/usb_tx.h"
 #include "imu_iwt603.h"
-
-#include "config/imu.h"   // IMU_PUMP_EN：core0 泵任务与读回等待可能并发调用本层
-
-#if IMU_PUMP_EN
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#endif
 
 #define IWT_FRAME_LEN 11  // 0x55 TYPE + 8 data + SUM
 
@@ -28,11 +23,8 @@ static uint16_t s_readback[4];
 static volatile bool s_readback_ready = false;
 static uint32_t s_gyro_frame_cnt = 0;   // 收到的 0x52 帧数（pump 增量检测用）
 
-// UART 解析是单实例状态机：core0 泵任务、core1 的寄存器读回等待都会调 pump，
-// 必须串行化（写入命令不碰解析状态，不需要加锁）。仅 IMU_PUMP_EN=1 时存在跨核并发。
-#if IMU_PUMP_EN
-static SemaphoreHandle_t s_pump_mux = NULL;
-#endif
+// UART 解析是单实例状态机：所有 pump 调用都在命令任务（单核单线程）上下文，
+// 天然串行，不需要互斥量。
 
 // 命令发送（定义在文件后部，begin 的波特率升级序列先用）
 static void cmd_unlock(void);
@@ -94,10 +86,6 @@ static bool wait_first_frame(uint32_t timeout_ms)
 
 bool iwt603_begin(void)
 {
-#if IMU_PUMP_EN
-    // 先于任何 pump 调用创建（begin→wait_first_frame 就会 pump；泵任务在 init 之后才建）。
-    if (s_pump_mux == NULL) s_pump_mux = xSemaphoreCreateMutex();
-#endif
     memset(&d, 0, sizeof d);
     rx_reset();
     s_readback_ready = false;
@@ -141,11 +129,6 @@ bool iwt603_begin(void)
 
 bool iwt603_pump(void)
 {
-#if IMU_PUMP_EN
-    // 正常由 begin 创建；兜底路径（begin 之前的单线程调用）也不允许无锁并发。
-    if (s_pump_mux == NULL) s_pump_mux = xSemaphoreCreateMutex();
-    if (s_pump_mux != NULL && xSemaphoreTake(s_pump_mux, portMAX_DELAY) != pdTRUE) return false;
-#endif
     const uint32_t gyro_before = s_gyro_frame_cnt;
     while (iwt_uart->available()) {
         const uint8_t b = (uint8_t)iwt_uart->read();
@@ -154,9 +137,6 @@ bool iwt603_pump(void)
         if (rx_n >= IWT_FRAME_LEN) { rx_frame(); rx_reset(); }
     }
     const bool got_gyro = s_gyro_frame_cnt != gyro_before;   // 本次调用收到了新陀螺帧
-#if IMU_PUMP_EN
-    if (s_pump_mux != NULL) xSemaphoreGive(s_pump_mux);
-#endif
     return got_gyro;
 }
 
@@ -218,8 +198,8 @@ bool iwt603_write_regs(const uint8_t *pairs, uint8_t pair_count)
     return true;
 }
 
-// 仅 init 期调用（此时泵任务尚未创建，单线程）；运行期不做寄存器读回。
-// 若将来加运行期读回，s_readback_ready 的置位/清位握手也要纳入 s_pump_mux。
+// 仅 init 期调用（单线程，与 pump 串行调用）；运行期不做寄存器读回。
+// 若将来加运行期读回，s_readback_ready 的置位/清位握手必须与 pump 保持同一线程上下文。
 bool iwt603_read_reg(uint8_t addr, uint16_t *out4, uint32_t timeout_ms)
 {
     if (!iwt_uart || !out4) return false;

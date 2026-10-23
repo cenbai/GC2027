@@ -67,18 +67,15 @@ CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式�
 CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态 3 带目标角启动
 CMD_ARM_SCAN = 0x38           # 连续扫描（发现器）：0 启动 1 中止 2 读状态（答 0x39）
 CMD_ARM_RELEASE = 0x37    # 维护态失能/恢复：[state] 1=ZDT广播松轴+舵机脉宽0 0=恢复
-CMD_ARM_FAULT_CLEAR = 0x3D  # 兼容应答：臂模块不设故障锁存，固件固定回 ACK=1（只为桥端不 404）
-                          # （0x3D 同时是底盘姿态上报帧 RPT_ATTITUDE：两者上下行方向不同、
-                          #   帧长不同（命令/ACK 4B vs 上报 15B）能区分；0x3B 已被
-                          #   RPT_STATION_ALIGN 占用）
-CMD_ARM_MOVE_MM_POS = 0x3C  # 位置模式到绝对 mm（阶段 0 A/B 测量专用，不是生产入口）
 CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全网全在固件内闭环）
-CMD_ONBOARD_BATCH = 0x33  # [槽1目标环][槽2目标环][槽3目标环]
+CMD_TRAY_SET = 0x23       # 物料盘到槽位：[slot] 1..3
+CMD_MAST_SET = 0x24       # 雷达收放：[up|down] 0=放 1=收
+CMD_CHAIN_MAP = 0x3A      # 链式取放的环→槽映射 [环1槽][环2槽][环3槽]
+CMD_ARM_MOVE_MM_POS = 0x3C    # 位置模式到臂系绝对 mm；桥内链式 LIFT 步走此命令
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
 RPT_ACTION_RESULT = 0x29  # 上行：0xFE 0x29 [action][result]（原子动作完成/失败事件）
 RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应答，13 字节）
-RPT_BATCH_PROGRESS = 0x32  # [slot][ring] 单件放置步表完成
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
 RPT_ATTITUDE = 0x3D    # 姿态原始观测：yaw_imu_mrad_i32 / yaw_enc_mrad_i32 / rate_cdps_i16 / flags
@@ -131,6 +128,40 @@ def pack_move_to(tx, ty, speed):
 def pack_turn_to(heading_c):
     """0x08 TURN_TO：场地系绝对航向（0.01°，固件四点量化）。"""
     return struct.pack(">BBi", STREAM, CMD_TURN_TO, int(heading_c))
+
+
+def pack_move(dx_mm, dy_mm, speed_mm_s):
+    """0x01 MOVE：车体系相对平移 [dx_i32][dy_i32][speed_u16]，mm。
+
+    相对量由固件按**当前 Map 航向**分解成场地系位移后执行；与 0x07 MOVE_TO
+    （场地系绝对点位）是两条独立通路。完成回 0x09 ARRIVED(reason=0)，
+    几何退化/IMU 停更回 reason=2。
+    """
+    dx, dy, speed = int(dx_mm), int(dy_mm), int(speed_mm_s)
+    if not (-2147483648 <= dx <= 2147483647 and -2147483648 <= dy <= 2147483647):
+        raise ValueError("dx/dy 超出 i32 可表示范围（车体系 mm）")
+    if not 0 <= speed <= 65535:
+        raise ValueError("speed 超出 u16 可表示范围（0~65535 mm/s）")
+    return struct.pack(">BBiiH", STREAM, CMD_MOVE, dx, dy, speed)
+
+
+def pack_enable(on=True):
+    """0x03 ENABLE：四轮使能 [1]。
+
+    固件只受理 [1]（使能即进入运行态并重采一次软件零偏）；失能不是命令语义，
+    要松轴走 0x37 ARM_RELEASE，要停车走 0x02 STOP。
+    """
+    if not on:
+        raise ValueError("0x03 ENABLE 只有使能形态（固件只受理 d[2]==1）")
+    return struct.pack(">BBB", STREAM, CMD_ENABLE, 1)
+
+
+def pack_turn(delta_deg):
+    """0x04 TURN：相对转角（整度，i32）——在固件航向目标上累加，不取实测。
+
+    与 0x08 TURN_TO（场地系绝对航向 0.01°）不同。完成回 0x09 ARRIVED(reason=1)。
+    """
+    return struct.pack(">BBi", STREAM, CMD_TURN, int(delta_deg))
 
 
 # 0x0C 单帧点位数上限：固件 CHASSIS_PATH_MAX_WP=14、LINK_MAX_PAYLOAD=64（len=5+4n≤61）。
@@ -291,6 +322,8 @@ def pack_arm_visual_center(sub, psi_target_cdeg=None, d_counts=None):
          3=带参启动：payload 追加目标转臂命令角（0.01°），见 docs/机械臂连续扫描设计.md
            （扫描只负责“发现”，发现后按当前臂角把对中叫起来精定位——没有这个参数，
             固件每次都先拉回示教角，会抓错环）。
+         4=带参启动 + 指定伸出距离：payload 追加目标转臂命令角（0.01°）与 d_counts（i32），
+           让对中在环被看见的那个半径上就地起来（只带角会把 d 拉回示教值，环可能不在视野）。
     语义/状态机/判据全文 docs/机械臂视觉伺服对中设计.md；
     控制律与增益全部在固件里（B01 实测），桥只做转发，不参与任何计算。
     """
@@ -308,12 +341,11 @@ def pack_arm_visual_center(sub, psi_target_cdeg=None, d_counts=None):
         return struct.pack(">BBBhi", STREAM, CMD_ARM_VISUAL_CENTER, 4,
                            int(psi_target_cdeg), int(d_counts or 0))
     if sub not in (0, 1, 2):
-        raise ValueError("sub 只能是 0/1/2/4")
+        raise ValueError("sub 只能是 0/1/2/3/4")
     return struct.pack(">BBB", STREAM, CMD_ARM_VISUAL_CENTER, sub)
 
 
-def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direction=None,
-                  d_counts=None, seed_psi_cdeg=None):
+def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direction=None):
     """0x38 ARM_SCAN：连续扫描（发现器，只做“发现”，不做任何 u/v 收敛）。
 
     sub=0 启动：payload 追加 [psi_lo 0.01°][psi_hi 0.01°][step 0.1°][dir i8][rsv]。
@@ -334,31 +366,9 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
                            int(psi_lo_cdeg), int(psi_hi_cdeg),
                            int(step_ddeg), int(direction), 0)
 
-    if sub == 3:
-        # 一趟走完（边扫边对中）：payload 恰 16 字节
-        #   FE | CMD | 03 | lo_i16 | hi_i16 | step_u16 | dir_i8 | d_scan_i32 | seed_psi_i16
-        # d_scan = 入口角对中得到的伸出距离（扫描半径），<=0 等价普通扫描；
-        # seed_psi = 入口角已经对过的环的方位角（0.01°），避免重复对中；不传 = -1（无）。
-        if None in (psi_lo_cdeg, psi_hi_cdeg, step_ddeg, direction):
-            raise ValueError("sub=3 需要 psi_lo_cdeg/psi_hi_cdeg/step_ddeg/direction")
-        seed = -1 if seed_psi_cdeg is None else int(seed_psi_cdeg)
-        return struct.pack(">BBBhhHbih", STREAM, CMD_ARM_SCAN, 3,
-                           int(psi_lo_cdeg), int(psi_hi_cdeg),
-                           int(step_ddeg), int(direction), int(d_counts or 0), seed)
-
     if sub not in (1, 2):
         raise ValueError("sub 只能是 0/1/2")
     return struct.pack(">BBB", STREAM, CMD_ARM_SCAN, sub)
-
-
-def pack_arm_fault_clear(force=0):
-    """0x3D ARM_FAULT_CLEAR [force]：兼容应答——臂模块不设故障锁存，固件固定回 ACK=1。
-
-    force 字段仍按协议下发（0/1），固件不解释；保留该命令只为旧调用方不 404
-    （固件 arm_cmd.cpp 的 0x3D 分支只打日志并回 ACK=1）。轴级异常只终止本条动作、
-    不跨命令锁存，因此不存在“要人工清的那把锁”。
-    """
-    return struct.pack(">BBB", STREAM, CMD_ARM_FAULT_CLEAR, 1 if force else 0)
 
 
 def pack_arm_move_mm(dir_id, mm):
@@ -373,11 +383,11 @@ def pack_arm_move_mm(dir_id, mm):
 
 
 def pack_arm_move_mm_pos(axis, mm, rpm):
-    """0x3C ARM_MOVE_MM_POS [axis][mm_x10_u16][rpm_u16]：位置模式到绝对 mm。
+    """0x3C ARM_MOVE_MM_POS [axis][mm_x10_u16][rpm_u16]：位置模式到臂系绝对 mm。
 
-    **阶段 0 A/B 测量专用，不是生产入口。** 与 0x26 共用同一套安全判据
-    （校准/离线/停止未确认/在动/软限位/ψ-guard/故障锁存/恢复网），
-    差别只在逼近方式：本层每拍重算梯形速度 vs 电机内部梯形规划器。
+    准入判据与 0x26 arm_move_mm 完全相同，差别只在逼近方式：本层每拍重算梯形速度
+    vs 电机内部梯形规划器。只受理绝对位置——相对量会让两种模式各读一次实测位置当
+    基准，基准抖动就混进对比。
     axis 0=升降 1=伸缩；mm 单位 0.1mm（u16）。
     """
     axis = int(axis)
@@ -390,6 +400,8 @@ def pack_arm_move_mm_pos(axis, mm, rpm):
     if not 0 <= rpm <= 65535:
         raise ValueError("rpm 需 0..65535")
     return struct.pack(">BBBHH", STREAM, CMD_ARM_MOVE_MM_POS, axis, mm_x10, rpm)
+
+
 def pack_station_align(op, param_id=None, value=None):
     """0x16 STATION_ALIGN：站点精定位闭环（视觉环心 → 底盘位移）。
 
@@ -457,16 +469,17 @@ def pack_manip_action(action, param=0):
     return struct.pack(">BBBB", STREAM, CMD_MANIP_ACTION, action, param)
 
 
-def pack_onboard_batch(ring_for_slot):
-    """每槽对应环号1..3，必须互不重复；ESP32本地逐件执行。"""
-    if not isinstance(ring_for_slot, (list, tuple)) or len(ring_for_slot) != 3:
-        raise ValueError("ring_for_slot必须是三个环号的数组")
-    if any(type(v) is not int or v not in (1, 2, 3) for v in ring_for_slot) or set(ring_for_slot) != {1, 2, 3}:
-        raise ValueError("槽1/2/3对应的环号必须是1/2/3的排列")
-    return bytes((STREAM, CMD_ONBOARD_BATCH, *ring_for_slot))
+def pack_tray_set(slot):
+    """0x23 TRAY_SET [slot]：物料盘转到槽位 1..3（取料前置）。"""
+    slot = int(slot)
+    if slot not in (1, 2, 3):
+        raise ValueError("slot 只能是 1/2/3")
+    return struct.pack(">BBB", STREAM, CMD_TRAY_SET, slot)
 
 
-CMD_CHAIN_MAP = 0x3A   # 链式取放的环→槽映射 [环1槽][环2槽][环3槽]
+def pack_mast_set(up):
+    """0x24 MAST_SET [up|down]：雷达收放 0=放（工作位）1=收（收藏位）。"""
+    return struct.pack(">BBB", STREAM, CMD_MAST_SET, 1 if up else 0)
 
 
 def pack_chain_map(ring_for_slot):
@@ -544,7 +557,7 @@ def split_reports_ex(buf):
     tags = [bytes([HEAD, 0x0D, STREAM, c])
             for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                       RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT, RPT_BATCH_PROGRESS,
+                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT,
                       RPT_ARM_SCAN, RPT_STATION_ALIGN, RPT_ATTITUDE, RPT_TURNMEAS)]
     while True:
         i = -1
@@ -564,12 +577,6 @@ def split_reports_ex(buf):
             return frames, buf, junk
         frames.append(buf[:REPORT_LEN])
         buf = buf[REPORT_LEN:]
-
-
-def split_reports(buf):
-    """兼容旧签名：只取 (frames, 剩余缓冲)。"""
-    frames, rest, _junk = split_reports_ex(buf)
-    return frames, rest
 
 
 def parse_report(frame):
@@ -621,8 +628,6 @@ def parse_report(frame):
                 "dpsi_deg": dpsi_cdeg / 100.0,
                 "dx_mm": dx_dmm / 10.0, "dy_mm": dy_dmm / 10.0,
                 "rmse_mm": rmse_dmm / 10.0}
-    if cmd == RPT_BATCH_PROGRESS:
-        return {"kind": "batch_progress", "slot": frame[4], "ring": frame[5]}
     if cmd == RPT_ACTION_RESULT:
         # payload(4) = FE 29 action result（见 app/chassis_events.cpp）
         return {"kind": "action_result", "action": frame[4], "result": frame[5]}

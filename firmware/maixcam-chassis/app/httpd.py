@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """HTTP API：浏览器调试台 / 脚本调用的入口（跑在独立线程里）。
 
-接口（与旧桥保持一致，index.html 与 script/*.py 无需改）：
+接口（调用方口径以本表为准：index.html 与 script/*.py 按此发请求）：
   GET  /status                      → 位置/航向/标定/连接 + 桥自诊断
   GET  /ping                        → {"ok": true}
   GET  /                            → 接口清单
@@ -33,9 +33,8 @@
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
-底盘执行面只有 POST /run（逐 step 或连续路径 body.legs）与 /move /turn 单动作
-调试接口：旧路径执行器（0x0D-0x0F、/run_path、/path）与 KF（0x15/0x3C、/kf_param）
-已移除；0x0C 现为 PATH_LEG（连续路径的一条腿），只经 /run 的 body.legs 下发。
+底盘执行面 = POST /run（逐 step 或连续路径 body.legs）+ /move /turn 单动作调试接口；
+连续运动只经 0x0C PATH_LEG（一条腿一帧），点位执行器只有这一条通路。
 """
 
 import json
@@ -302,7 +301,7 @@ def make_server(bridge, panel, flash=None):
                 #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
                 #     0x0C PATH_LEG（腿内不停车、拐角圆弧、航向=切线），每条腿只等一次
                 #     ARRIVED；腿末 trailing turn 由桥补 TURN_TO。
-                #   · 无 legs → 旧逐 step 通路（turn/move 原样逐条下发、每条等 ARRIVED），
+                #   · 无 legs → 逐 step 通路（turn/move 原样逐条下发、每条等 ARRIVED），
                 #     兼容 script/*.py 与不带 legs 的裸 steps 调用。
                 # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
                 # 调用方请给足超时；中途可用 POST /stop 打断（序列会因上下文失效而中止）。
@@ -445,29 +444,6 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝脉宽命令（越界/旧固件不支持 0x2A？）")
                 return
 
-            if self.path.startswith("/arm_move_mm_pos"):
-                # 0x3C ARM_MOVE_MM_POS：位置模式到绝对 mm（axis 0=升降 1=伸缩）。
-                # **阶段 0 A/B 测量专用，不是生产入口。** 与 /arm_move_mm 共用同一批
-                # 固件安全判据，差别只在逼近方式（电机内部梯形规划 vs 本层每拍重算）。
-                # ⚠ 本分支必须在 /arm_move_mm 之前：路由用 startswith，
-                #   "/arm_move_mm" 是 "/arm_move_mm_pos" 的前缀，放反会被前者吃掉。
-                try:
-                    axis = int(body["axis"])
-                    mm = float(body["mm"])
-                    rpm = int(body.get("rpm", 120))
-                    payload = protocol.pack_arm_move_mm_pos(axis, mm, rpm)
-                except Exception as exc:
-                    self._json({"ok": False,
-                                "error": 'bad body: {"axis":0|1,"mm":0..6553.5,"rpm":0..65535}：%s' % exc},
-                                400)
-                    return
-                written, acked, status = bridge.send(
-                    "ARM_MOVE_MM_POS(axis=%d,mm=%.1f,rpm=%d)" % (axis, mm, rpm), payload)
-                self._reply_cmd("arm_move_mm_pos", written, acked, status,
-                                {"axis": axis, "mm": mm, "rpm": rpm},
-                                "ESP32 拒绝位置模式动作（越软限位/轴离线或运动中/互锁：nav 忙）")
-                return
-
             if self.path.startswith("/arm_move_mm"):
                 # 0x26 ARM_MOVE_MM：臂唯一运动入口（dir 0=上升 1=降低 2=伸长 3=收回，mm）。
                 # mm→计数、软限位、转速全在固件 arm 模块内；上位机不接触计数与方向符号。
@@ -483,7 +459,7 @@ def make_server(bridge, panel, flash=None):
                     "ARM_MOVE_MM(dir=%d,mm=%d)" % (dir_id, mm), payload)
                 self._reply_cmd("arm_move_mm", written, acked, status,
                                 {"dir": dir_id, "mm": mm},
-                                "ESP32 拒绝 mm 动作（越软限位/轴离线或运动中/互锁：nav 忙）")
+                                "ESP32 拒绝 mm 动作（前置判据不满足：越软限位/轴离线/在动/未校准）")
                 return
 
             if self.path.startswith("/arm_calibrate"):
@@ -495,7 +471,7 @@ def make_server(bridge, panel, flash=None):
                     timeout=params.ARM_CALIB_TIMEOUT_S)
                 self._reply_cmd("arm_calibrate", written, acked, status,
                                 bridge.arm_calib,
-                                "ESP32 拒绝完整校准（轴离线/有轴在动/互锁：nav 忙）")
+                                "ESP32 拒绝完整校准（前置判据不满足：轴离线/有轴在动/维护态）")
                 return
 
             if self.path.startswith("/arm_scan"):
@@ -509,12 +485,12 @@ def make_server(bridge, panel, flash=None):
                         hi = float(body["psi_hi"])
                         step = float(body.get("step_deg", 10.0))
                         direction = int(body.get("dir", 1))
-                        # 新设计扫描只有"发现"一条路径（单向递增）。旧 sub=3"一趟走完
-                        # （边扫边对中）已删除：那条路径每发现一个环就地付一次完整对中，
-                        # 是扫描耗时失控的结构性来源。带 "d"/"seed_psi" 的请求如实拒绝。
+                        # 扫描只有"发现"一条路径（单向递增），不对中、不带半径/种子角：
+                        # 每发现一个环就地付一次完整对中会让扫描耗时失控。带 "d"/"seed_psi"
+                        # 的请求按结构性错误拒绝（对中另有 /arm_visual_center）。
                         if body.get("d") is not None or body.get("seed_psi") is not None:
                             self._json({"ok": False,
-                                        "error": "sub=3 边扫边对中已删除：请用 sub=0 扫描，"
+                                        "error": "扫描只接受 sub=0/1/2（发现器）：请用 sub=0 扫描，"
                                                  "再按需调用 /arm_visual_center 逐个定位"}, 400)
                             return
                         payload = protocol.pack_arm_scan(
@@ -573,26 +549,6 @@ def make_server(bridge, panel, flash=None):
                                 "arm_vis": bridge.snapshot().get("arm_vis"),
                                 "note": "0x31：state/reason/n_rings/iters/u_err/v_err/"
                                         "w_px/ring_no；状态名为固件语义"})
-                return
-
-            if self.path == "/onboard_batch":
-                try:
-                    mapping = body["ring_for_slot"]
-                    payload = protocol.pack_onboard_batch(mapping)
-                except (KeyError, TypeError, ValueError) as exc:
-                    self._json({"ok": False, "error": "需要ring_for_slot:[环号1,环号2,环号3]，按槽1/2/3排列：%s" % exc}, 400)
-                    return
-                # 先看ACK；只有被受理(ACK=1)才清旧进度。被拒/串口不可用时保留上一批证据，
-                # 由桥在"新批首个进度事件"到达时再清（防ACK丢失后误读旧槽位）。
-                written, acked, status = bridge.send("ONBOARD_BATCH(%s)" % mapping, payload)
-                if status == 1:
-                    with bridge._lock:
-                        bridge.batch_progress = []
-                        bridge.action_result = None
-                        bridge._batch_pending = False
-                self._reply_cmd("onboard_batch", written, acked, status,
-                                {"ring_for_slot": mapping, "note": "仅已受理，查/status.batch_progress及action_result"},
-                                "ESP32拒绝三槽任务（参数/正忙/未校准）")
                 return
 
             if self.path.startswith("/chain_map"):
@@ -692,7 +648,7 @@ def make_server(bridge, panel, flash=None):
 
             if self.path.startswith("/arm_release"):
                 # 0x37 ARM_RELEASE：维护态失能/恢复。用途是让人手直接搬动机构，
-                # 故意不受 nav/manip 互锁限制（与 0x02 STOP 同级的出口）。
+                # 故意不受运动前置判据限制（与 0x02 STOP 同级的出口）。
                 try:
                     state = int(body.get("state", 1))
                     payload = protocol.pack_arm_release(state)
@@ -705,26 +661,6 @@ def make_server(bridge, panel, flash=None):
                     "ARM_RELEASE(%d)" % state, payload)
                 self._reply_cmd("arm_release", written, acked, status, {"state": state},
                                 "ESP32 拒绝（旧固件不支持 0x37？）")
-                return
-
-            if self.path.startswith("/arm_fault_clear"):
-                # 0x3D ARM_FAULT_CLEAR：兼容应答——臂模块不设故障锁存，固件固定回 ACK=1。
-                # 保留端点只为旧调用方不 404；0x3D 同时是底盘姿态上报帧 RPT_ATTITUDE，
-                # 上下行方向不同（命令/ACK vs 15B 上报），不冲突。
-                # ⚠ 不查 manip 互锁：它本来就不是运动命令。
-                try:
-                    force = int(body.get("force", 0))
-                    payload = protocol.pack_arm_fault_clear(force)
-                except Exception as exc:
-                    self._json({"ok": False,
-                                "error": 'bad body: {"force":0|1}（1=强制清硬类故障）：%s' % exc},
-                                400)
-                    return
-                written, acked, status = bridge.send(
-                    "ARM_FAULT_CLEAR(%d)" % force, payload)
-                self._reply_cmd("arm_fault_clear", written, acked, status,
-                                {"force": force},
-                                "ESP32 未回 ACK（旧固件无此命令？）")
                 return
 
             if self.path.startswith("/arm_limits"):
@@ -929,8 +865,7 @@ def make_server(bridge, panel, flash=None):
 
             self._json({"error": "not found"}, 404)
 
-        # /status 是 5Hz 轮询接口，逐条打印会把串口日志刷爆（旧桥 server.log
-        # 就是这么涨到 3MB 的）。只记非常规请求与错误。
+        # /status 是 5Hz 轮询接口，逐条打印会把串口日志刷爆。只记非常规请求与错误。
         def log_message(self, fmt, *args):
             msg = fmt % args
             if '"GET /status' in msg or '"GET /ping' in msg:

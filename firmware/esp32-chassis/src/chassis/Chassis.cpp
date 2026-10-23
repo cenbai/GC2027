@@ -148,11 +148,9 @@ void Chassis_Stop(void) {
 }
 
 bool  Chassis_IsMoving(void) { return s_moving; }
-float Chassis_Heading(void) { return Map_HeadingDeg(); }
 
 // ── STOP 请求 ─────────────────────────────────────────────────────
 void Chassis_RequestStop(void)     { s_stop_req = true; }
-bool Chassis_StopRequested(void)   { return s_stop_req; }
 void Chassis_ClearStopRequest(void) { s_stop_req = false; }
 
 // ══ 阻塞动作的公共节拍 ═══════════════════════════════════════════════
