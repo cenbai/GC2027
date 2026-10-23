@@ -63,6 +63,7 @@ static uint32_t s_trk_n;
 static float    s_trk_min;
 static float    s_trk_max;
 static uint32_t s_trk_t0_ms;
+static uint32_t s_trk_rej;         // 连续被拒次数（诊断：环境变吵时微调会静默失效）
 static volatile uint32_t s_last_sample_ms; // 最近一次有效陀螺样本的 millis（传感器故障判据）
 
 static bool s_task_started;
@@ -164,9 +165,19 @@ static float imu_vert_axis_dps(void) {
     return IMU_VERT_SIGN * v;
 }
 
+// 微调窗清零。零偏窗开/结算都是"零偏权威换值"：微调窗里积累的残差是相对**旧零偏**算的，
+// 跨代使用就等于把旧代残差加到新零偏上（实机跨代一次 +0.0038 dps = 0.23°/min，理论上限
+// K·IMU_BIAS_STILL_MEAN_DPS = 0.075 dps = 4.5°/min）。换值即清零。
+static void imu_bias_track_reset(void) {
+    s_trk_sum = 0.0;
+    s_trk_n = 0;
+    s_trk_t0_ms = 0;
+}
+
 // 开一个零偏窗（window_ms = IMU_BIAS_MS 开机 / IMU_BIAS_RECAL_MS 重采）。
 // 不动 s_last_gyro_us：重采期间积分继续用旧零偏，样本间隔连续，不产生 dt 空洞。
 static void imu_bias_begin(uint32_t window_ms) {
+    imu_bias_track_reset();
     s_bias_sum = 0.0;
     s_bias_n = 0;
     s_bias_t0_ms = 0;    // 由首个有效样本设置（见 imu_bias_collect）
@@ -190,6 +201,7 @@ static void imu_bias_finish(void) {
     s_bias_dps = (float)(s_bias_sum / (double)s_bias_n);
     s_bias_valid = true;
     s_bias_collecting = false;
+    imu_bias_track_reset();   // 零偏换值 ⇒ 微调窗作废重开（不跨代用残差）
     ++s_bias_gen;
     Serial.printf("[I] gyro bias = %.4f deg/s (n=%u, window=%ums, gen=%lu, span=%.3f)\n",
                   (double)s_bias_dps, (unsigned)s_bias_n, (unsigned)s_bias_window_ms,
@@ -232,6 +244,7 @@ static void imu_bias_track(float resid_dps, uint32_t now_ms) {
     // 只有零偏残差才在这个量级；极差上限挡住振动/被撞的窗。
     if (n >= IMU_BIAS_MIN_N && span <= IMU_BIAS_STILL_SPAN_DPS &&
         fabsf(mean) <= IMU_BIAS_STILL_MEAN_DPS) {
+        s_trk_rej = 0;
         const float step = IMU_BIAS_TRACK_K * mean;
         if (fabsf(step) >= IMU_BIAS_TRACK_STEP_MIN_DPS) {
             s_bias_dps += step;
@@ -240,6 +253,14 @@ static void imu_bias_track(float resid_dps, uint32_t now_ms) {
                           (double)step, (double)s_bias_dps, (double)mean,
                           (unsigned)n, (double)span, (unsigned long)s_bias_gen);
         }
+    } else {
+        // 被拒 = "这一段不是静止"（转动/振动/被撞）。长期被拒 ⇒ 零偏退化成冻结常量，
+        // 而日志上原本看不出来；所以首次被拒 + 每 15 次记一行（限流，跑动期不刷屏）。
+        if (s_trk_rej == 0 || (s_trk_rej % 15) == 0)
+            Serial.printf("[I!] 微调窗被拒（n=%u, |残差均值| %.3f, 极差 %.3f dps, 连续第 %lu 次）：本窗不动零偏\n",
+                          (unsigned)n, (double)fabsf(mean), (double)span,
+                          (unsigned long)(s_trk_rej + 1));
+        ++s_trk_rej;
     }
 }
 
@@ -309,6 +330,7 @@ bool Imu_Init(void) {
     s_trk_sum = 0.0;
     s_trk_n = 0;
     s_trk_t0_ms = 0;
+    s_trk_rej = 0;
 
     if (!imu_device_init()) return false;   // 串口自适应/寄存器配置可能耗时数百 ms
     imu_bias_begin(IMU_BIAS_MS);            // 设备就绪后才开零偏窗（窗口再对齐到首个样本）

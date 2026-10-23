@@ -97,7 +97,7 @@ static void pose_task(void *) {
                 s_last_imu_bias_gen = bias_gen;
                 if (s_kf_ready) {
                     Chassis_KF_ResetBias(&s_kf);
-                    Serial.printf("[KF] bias 归零（IMU 零偏重采 gen=%lu, imu_bias=%.4f dps）\n",
+                    Serial.printf("[KF] 零偏残差归零（IMU 零偏换值 gen=%lu, imu_bias=%.4f dps）\n",
                                   (unsigned long)bias_gen, (double)Imu_BiasDps());
                 }
             }
