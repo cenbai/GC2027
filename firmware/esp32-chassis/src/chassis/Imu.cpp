@@ -7,8 +7,12 @@
 // 依赖：devices/imu_iwt603（WIT 私有协议，UART1=GPIO15/16）、FreeRTOS。
 // 禁止：磁力计融合、振动分桶、陈旧检测、frame_cnt 节流、安装方向自动判定——
 //       垂直轴符号固定 IMU_VERT_SIGN，采样/积分只看 IMU_RATE_PERIOD_MS 节拍上的新陀螺样本。
-// 零偏窗：窗口期直接取样本均值，无静止判据、无丢弃重采（"上电/重锚时车静止"是使用规范）；
-//       重采窗只由"操作者声明静止"的手势触发，不是运行时保护。
+// 零偏链（唯一权威 = 软件侧；模块 GZOFFSET 只在 0x11 显式流程里读-改-写）：
+//   ① 开机窗/重采窗给初值：窗必须通过"有效窗"判据（样本数 + 窗内极差）才结算，否则作废重开；
+//   ② 结算后**继续在线微调**：每 IMU_BIAS_TRACK_MS 用同一判据的残差窗把零偏朝真实零点推 K 步。
+// 只有①没有②时，零偏被冻结在一个 1.5s 窗均值上，而该均值的次间散布可达 1 个模块 LSB
+// （0.061 dps = 3.66°/min）⇒ 静止 yaw 以恒定速率单调膨胀（2026-10-23 实机复现并定位）。
+// 判据只看陀螺信号（样本数/极差/残差均值），不看车辆状态，不是运行时保护。
 
 #include "Imu.h"
 
@@ -48,8 +52,17 @@ static uint32_t s_bias_window_ms;  // 本窗长度（开机窗 IMU_BIAS_MS / 重
 static double   s_bias_sum;
 static uint32_t s_bias_n;
 static uint32_t s_bias_t0_ms;      // 零偏窗起点 = 第一个有效样本的 millis（不以初始化耗时计）
-static volatile uint32_t s_bias_gen;       // 每次窗结算 +1（KF 残差状态据此归零）
+static float    s_bias_min;        // 窗内样本极值（有效窗判据：极差 = max − min）
+static float    s_bias_max;
+static volatile uint32_t s_bias_gen;       // 窗结算/在线微调换值 +1（KF 残差状态据此归零）
 static volatile bool s_bias_restart_req;   // 命令任务置位 → 采样任务开重采窗
+
+// 在线微调窗（残差口径，与积分同源；窗永远在跑，结算后原地重开）
+static double   s_trk_sum;
+static uint32_t s_trk_n;
+static float    s_trk_min;
+static float    s_trk_max;
+static uint32_t s_trk_t0_ms;
 static volatile uint32_t s_last_sample_ms; // 最近一次有效陀螺样本的 millis（传感器故障判据）
 
 static bool s_task_started;
@@ -157,32 +170,77 @@ static void imu_bias_begin(uint32_t window_ms) {
     s_bias_sum = 0.0;
     s_bias_n = 0;
     s_bias_t0_ms = 0;    // 由首个有效样本设置（见 imu_bias_collect）
+    s_bias_min = 0.0f;
+    s_bias_max = 0.0f;
     s_bias_window_ms = window_ms;
     s_bias_collecting = true;
 }
 
-// 零偏窗结算：窗口到期直接取均值，无静止判据、无丢弃重采。
-// 上电时车必须静止是使用规范（AGENTS「实机纪律」）；本函数只做一次标定。
+// 零偏窗结算：窗到期取均值，但**必须先通过"有效窗"判据**（样本数 + 窗内极差）。
+// 没通过的窗一律作废重开（沿用旧零偏继续积分），绝不把含转动/扰动/上电瞬态的均值冻成零偏。
 // 结算即换值：s_bias_dps 是单个 float 写，读侧只看到旧值或新值，不需要锁。
 static void imu_bias_finish(void) {
-    if (s_bias_n == 0) { s_bias_collecting = false; return; }
+    const float span = s_bias_max - s_bias_min;
+    if (s_bias_n < IMU_BIAS_MIN_N || span > IMU_BIAS_STILL_SPAN_DPS) {
+        Serial.printf("[I!] 零偏窗作废（n=%u, 极差 %.3f dps）⇒ 重开窗；沿用零偏 %.4f\n",
+                      (unsigned)s_bias_n, (double)span, (double)s_bias_dps);
+        imu_bias_begin(s_bias_window_ms);
+        return;
+    }
     s_bias_dps = (float)(s_bias_sum / (double)s_bias_n);
     s_bias_valid = true;
     s_bias_collecting = false;
     ++s_bias_gen;
-    Serial.printf("[I] gyro bias = %.4f deg/s (n=%u, window=%ums, gen=%lu)\n",
+    Serial.printf("[I] gyro bias = %.4f deg/s (n=%u, window=%ums, gen=%lu, span=%.3f)\n",
                   (double)s_bias_dps, (unsigned)s_bias_n, (unsigned)s_bias_window_ms,
-                  (unsigned long)s_bias_gen);
+                  (unsigned long)s_bias_gen, (double)span);
 }
 
 // 采样一帧垂直轴角速度进零偏窗；窗口到期即结算。
 static void imu_bias_collect(float vert_dps, uint32_t now_ms) {
     // 窗口对齐到样本流：起点=第一个有效样本。旧写法在设备初始化前就起表，1500ms 窗口
     // 可能只收到十几帧（实机日志 n=14），均值不可信。
-    if (s_bias_n == 0) s_bias_t0_ms = now_ms;
+    if (s_bias_n == 0) { s_bias_t0_ms = now_ms; s_bias_min = vert_dps; s_bias_max = vert_dps; }
+    if (vert_dps < s_bias_min) s_bias_min = vert_dps;
+    if (vert_dps > s_bias_max) s_bias_max = vert_dps;
     s_bias_sum += vert_dps;
     s_bias_n++;
     if (now_ms - s_bias_t0_ms >= s_bias_window_ms) imu_bias_finish();
+}
+
+// ── 在线零偏微调（零偏是慢变量，不是常量）────────────────────────────
+// 窗口内累积"已扣零偏"的原始残差（与积分同源）。窗满且窗仍是静止窗（样本数/极差/|残差均值|
+// 三项）时，零偏朝真实零点推 K 步：bias ← bias + K·mean。
+// 这是"模块零点会变"这一物理事实的唯一正确表达：它让零偏脱离模块 1 LSB 量化栅格（冻结常量
+// 永远落在栅格上，实测同版固件两次上电冻出 −0.0339/−0.1051 dps、漂移 −1.54/+2.60 °/min），
+// 并跟随模块暖机/状态相关的慢漂。判据与零偏窗同源，只处理传感器信号，不做车辆状态判断。
+static void imu_bias_track(float resid_dps, uint32_t now_ms) {
+    if (s_trk_n == 0) { s_trk_t0_ms = now_ms; s_trk_min = resid_dps; s_trk_max = resid_dps; }
+    if (resid_dps < s_trk_min) s_trk_min = resid_dps;
+    if (resid_dps > s_trk_max) s_trk_max = resid_dps;
+    s_trk_sum += resid_dps;
+    s_trk_n++;
+    if (now_ms - s_trk_t0_ms < (uint32_t)IMU_BIAS_TRACK_MS) return;
+
+    const uint32_t n = s_trk_n;
+    const float mean = (float)(s_trk_sum / (double)n);
+    const float span = s_trk_max - s_trk_min;
+    s_trk_sum = 0.0;
+    s_trk_n = 0;
+
+    // |mean| ≤ IMU_BIAS_STILL_MEAN_DPS：真实转动（起步即几十 dps）不可能落进来，
+    // 只有零偏残差才在这个量级；极差上限挡住振动/被撞的窗。
+    if (n >= IMU_BIAS_MIN_N && span <= IMU_BIAS_STILL_SPAN_DPS &&
+        fabsf(mean) <= IMU_BIAS_STILL_MEAN_DPS) {
+        const float step = IMU_BIAS_TRACK_K * mean;
+        if (fabsf(step) >= IMU_BIAS_TRACK_STEP_MIN_DPS) {
+            s_bias_dps += step;
+            ++s_bias_gen;   // 零偏换值 ⇒ KF 的残差零偏归零（同一物理量只允许一个权威）
+            Serial.printf("[I] 零偏在线微调 %+.4f ⇒ %.4f dps (残差均值 %+.4f, n=%u, span=%.3f, gen=%lu)\n",
+                          (double)step, (double)s_bias_dps, (double)mean,
+                          (unsigned)n, (double)span, (unsigned long)s_bias_gen);
+        }
+    }
 }
 
 // ── 采样/积分任务：2ms 节拍；每拍泵数据，只有新陀螺样本推进积分 ─────────────
@@ -205,7 +263,8 @@ static void imu_task(void *arg) {
         const uint32_t now_us = micros();
         const float vert_dps = imu_vert_axis_dps();
 
-        if (s_bias_collecting) imu_bias_collect(vert_dps, millis());
+        const uint32_t now_ms = millis();
+        if (s_bias_collecting) imu_bias_collect(vert_dps, now_ms);
 
         // 只有"首个零偏窗完成前"才不积分：那时没有旧零偏可用（重采不会走到这里）。
         if (!s_bias_valid) {
@@ -213,11 +272,15 @@ static void imu_task(void *arg) {
             continue;
         }
 
+        const float resid_dps = vert_dps - s_bias_dps;
+        // 在线微调窗只在没有标定窗在跑时推进：同一段样本不被两个窗重复消费。
+        if (!s_bias_collecting) imu_bias_track(resid_dps, now_ms);
+
         if (s_last_gyro_us != 0) {
-            // 纯陀螺积分：rate 扣零偏、乘单一标度；dt 用相邻样本的实测间隔（含丢帧间隔）。
+            // 纯陀螺积分：rate = 残差 × 单一标度；dt 用相邻样本的实测间隔（含丢帧间隔）。
             const float dt_s = (float)(now_us - s_last_gyro_us) * 1e-6f;
             if (dt_s > 0.0f) {
-                const float rate_dps = (vert_dps - s_bias_dps) * s_scale;
+                const float rate_dps = resid_dps * s_scale;
                 s_yaw_rad += rate_dps * dt_s * IMU_DEG2RAD;
                 s_rate_dps = rate_dps;
             }
@@ -241,6 +304,11 @@ bool Imu_Init(void) {
     s_bias_valid = false;
     s_bias_collecting = false;
     s_bias_gen = 0;
+    s_bias_min = 0.0f;
+    s_bias_max = 0.0f;
+    s_trk_sum = 0.0;
+    s_trk_n = 0;
+    s_trk_t0_ms = 0;
 
     if (!imu_device_init()) return false;   // 串口自适应/寄存器配置可能耗时数百 ms
     imu_bias_begin(IMU_BIAS_MS);            // 设备就绪后才开零偏窗（窗口再对齐到首个样本）
@@ -248,8 +316,9 @@ bool Imu_Init(void) {
     s_task_started = xTaskCreatePinnedToCore(imu_task, "imu", IMU_TASK_STACK, NULL,
                                              IMU_TASK_PRIO, NULL, IMU_TASK_CORE) == pdPASS;
     if (!s_task_started) return false;
-    Serial.printf("[I] IMU 采样任务启动: %dms 节拍, 零偏窗 %dms, sign=%+.0f, scale=%.4f\n",
-                  IMU_RATE_PERIOD_MS, IMU_BIAS_MS, (double)IMU_VERT_SIGN, (double)IMU_GYRO_SCALE);
+    Serial.printf("[I] IMU 采样任务启动: %dms 节拍, 零偏窗 %dms, 在线微调 %dms×K=%.2f, sign=%+.0f, scale=%.4f\n",
+                  IMU_RATE_PERIOD_MS, IMU_BIAS_MS, IMU_BIAS_TRACK_MS, (double)IMU_BIAS_TRACK_K,
+                  (double)IMU_VERT_SIGN, (double)IMU_GYRO_SCALE);
     return true;
 }
 
