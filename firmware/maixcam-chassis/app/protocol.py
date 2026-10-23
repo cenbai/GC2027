@@ -67,9 +67,10 @@ CMD_ARM_CAM_CTL = 0x2F    # 臂端相机链路控制：sub=0 设置抓帧模式�
 CMD_ARM_VISUAL_CENTER = 0x2E  # 视觉伺服对中：sub=0 启动 1 中止 2 读状态 3 带目标角启动
 CMD_ARM_SCAN = 0x38           # 连续扫描（发现器）：0 启动 1 中止 2 读状态（答 0x39）
 CMD_ARM_RELEASE = 0x37    # 维护态失能/恢复：[state] 1=ZDT广播松轴+舵机脉宽0 0=恢复
-CMD_ARM_FAULT_CLEAR = 0x3D  # 清故障锁存：[force] 0=只清软类(硬类需连续确认) 1=强制清
-                          # （0x3B 已被底盘 0x16 站点精定位的**上报**帧 RPT_STATION_ALIGN 占用，
-                          #   同字节上下行语义不同容易看错，臂侧命令改到空闲的 0x3D）
+CMD_ARM_FAULT_CLEAR = 0x3D  # 兼容应答：臂模块不设故障锁存，固件固定回 ACK=1（只为桥端不 404）
+                          # （0x3D 同时是底盘姿态上报帧 RPT_ATTITUDE：两者上下行方向不同、
+                          #   帧长不同（命令/ACK 4B vs 上报 15B）能区分；0x3B 已被
+                          #   RPT_STATION_ALIGN 占用）
 CMD_ARM_MOVE_MM_POS = 0x3C  # 位置模式到绝对 mm（阶段 0 A/B 测量专用，不是生产入口）
 CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全网全在固件内闭环）
 CMD_ONBOARD_BATCH = 0x33  # [槽1目标环][槽2目标环][槽3目标环]
@@ -351,12 +352,11 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
 
 
 def pack_arm_fault_clear(force=0):
-    """0x3D ARM_FAULT_CLEAR [force]：清故障锁存（0x26/0x25 都解不开的那把锁）。
+    """0x3D ARM_FAULT_CLEAR [force]：兼容应答——臂模块不设故障锁存，固件固定回 ACK=1。
 
-    语义（固件 device_recovery.cpp）：软类（瞬态 TX 失败 / 位置回读失联）直接清；
-    硬类（堵转保护 / 过流过温 / 无进展 / 越软限位）force=0 时只累计人工确认次数，
-    force=1 才真清。清后该轴进入恢复网：只许朝离开硬端的方向、首条 <=2mm、
-    限速 15mm/s，直到正常到位一次才恢复常规转速。
+    force 字段仍按协议下发（0/1），固件不解释；保留该命令只为旧调用方不 404
+    （固件 arm_cmd.cpp 的 0x3D 分支只打日志并回 ACK=1）。轴级异常只终止本条动作、
+    不跨命令锁存，因此不存在“要人工清的那把锁”。
     """
     return struct.pack(">BBB", STREAM, CMD_ARM_FAULT_CLEAR, 1 if force else 0)
 

@@ -708,11 +708,10 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/arm_fault_clear"):
-                # 0x3B ARM_FAULT_CLEAR：清臂轴故障锁存。
-                # 为什么需要这条：0x26 的"新命令清锁存"过去被 dev_check_base 挡死，
-                # 一次瞬态 CAN BUS_OFF 之后只能靠顶硬限位重新校准（0x25）或复位解锁，
-                # 两者都是机械损伤风险动作。清后该轴进入恢复网（见固件日志）。
-                # ⚠ 不查 manip 互锁：清锁存不是运动命令；运动许可仍由固件逐条判据把关。
+                # 0x3D ARM_FAULT_CLEAR：兼容应答——臂模块不设故障锁存，固件固定回 ACK=1。
+                # 保留端点只为旧调用方不 404；0x3D 同时是底盘姿态上报帧 RPT_ATTITUDE，
+                # 上下行方向不同（命令/ACK vs 15B 上报），不冲突。
+                # ⚠ 不查 manip 互锁：它本来就不是运动命令。
                 try:
                     force = int(body.get("force", 0))
                     payload = protocol.pack_arm_fault_clear(force)
@@ -725,7 +724,7 @@ def make_server(bridge, panel, flash=None):
                     "ARM_FAULT_CLEAR(%d)" % force, payload)
                 self._reply_cmd("arm_fault_clear", written, acked, status,
                                 {"force": force},
-                                "ESP32 拒绝清故障（旧固件不支持 0x3B？/有轴未停/轴离线）")
+                                "ESP32 未回 ACK（旧固件无此命令？）")
                 return
 
             if self.path.startswith("/arm_limits"):
