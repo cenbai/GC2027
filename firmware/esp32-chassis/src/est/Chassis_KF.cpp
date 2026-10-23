@@ -157,20 +157,27 @@ void Chassis_KF_SetParams(chassis_kf_t *kf, const chassis_kf_params_t *params) {
     }
 }
 
-// 重锚：状态置给定位姿（bias 归 0），P 回到 P0；最近一次创新诊断作废。
+// 重锚：状态置给定位姿、P 位姿块回 P0；**保留零偏状态 x[3] 与 P[3][3]**；创新诊断作废。
+// 为什么保留零偏（2026-10-23 实机）：bias 只能由绝对航向量测间接观测，而重锚恰恰是航向量测
+// 到来的时刻——旧写法在这里把 bias 归零 + P 回 P0，等于每次刚拿到信息就把估计抹掉，
+// 实测 [KF] 的 b 恒为 0.0000，这条随机游走/漂移从未被估过。开机路径不受影响：
+// Map_Init 先 Chassis_KF_Init（状态与 P 全清、bias=0）再调本函数。
+// 位姿↔零偏的交叉协方差随 P 重建自然归零（位姿由重锚宣布为已知），不影响后续观测性重建。
 // n_predict 是累计诊断计数，不随重锚清零。
 void Chassis_KF_Reset(chassis_kf_t *kf, float x_mm, float y_mm, float heading_deg) {
     if (!kf) return;
+    const float bias_keep = kf->x[3];
+    const float p_bias_keep = kf->P[3][3];
     for (int i = 0; i < CHASSIS_KF_N; ++i)
         for (int j = 0; j < CHASSIS_KF_N; ++j) kf->P[i][j] = 0.0f;
     kf->x[0] = x_mm;
     kf->x[1] = y_mm;
     kf->x[2] = kf_wrap180(heading_deg);
-    kf->x[3] = 0.0f;
+    kf->x[3] = bias_keep;
     kf->P[0][0] = kf->params.p0_xy_mm2;
     kf->P[1][1] = kf->params.p0_xy_mm2;
     kf->P[2][2] = kf->params.p0_heading_deg2;
-    kf->P[3][3] = kf->params.p0_bias_dps2;
+    kf->P[3][3] = p_bias_keep;
     kf_innovation_clear(kf);
 }
 
