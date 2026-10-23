@@ -442,6 +442,38 @@ static void test_lifecycle_and_isolation(void) {
     CHECK_NEAR(c.params.q_odom_mm2_per_mm, 1e-3f, 1e-12);
 }
 
+// ══ 10) 零偏权威：上游零偏换值后残差状态必须归零 ═══════════════════════════
+static void test_bias_authority_reset(void) {
+    chassis_kf_params_t p = make_params(4e-4f, 0.01f, 0.01f, 1e-4f, 25, 0.25f, 100, 1, 0.01f);
+    chassis_kf_t k;
+    Chassis_KF_Init(&k, &p);
+
+    // 造一个脏零偏 + 与航向/位置的交叉协方差（模拟"播种航向误差被 b 通道吸收"）
+    k.x[3] = 0.5989f;
+    k.P[3][3] = 5.8e-4f;
+    k.P[2][3] = k.P[3][2] = -0.38f;
+    k.P[0][3] = k.P[3][0] = 1.0f;
+
+    Chassis_KF_ResetBias(&k);
+    CHECK_NEAR(k.x[3], 0.0, 1e-12);
+    CHECK_NEAR(k.P[3][3], 0.01, 1e-9);
+    for (int i = 0; i < CHASSIS_KF_N; ++i) {
+        if (i == 3) continue;
+        CHECK_NEAR(k.P[3][i], 0.0, 1e-9);
+        CHECK_NEAR(k.P[i][3], 0.0, 1e-9);
+    }
+    CHECK_NEAR(k.P[0][0], 100.0, 1e-9);   // 位置/航向协方差不被动
+    CHECK_NEAR(k.P[2][2], 1.0, 1e-9);
+
+    // 重锚也不再把脏零偏带过界：Reset 保留 b，随后 ResetBias 是唯一清除点
+    k.x[3] = 0.3f; k.P[3][3] = 1e-3f;
+    Chassis_KF_Reset(&k, 5.0f, 6.0f, 10.0f);
+    CHECK_NEAR(k.x[3], 0.3, 1e-6);
+    Chassis_KF_ResetBias(&k);
+    CHECK_NEAR(k.x[3], 0.0, 1e-12);
+    CHECK_NEAR(k.P[3][3], 0.01, 1e-9);
+}
+
 int main(void) {
     std::printf("== test_kf ==\n");
     test_predict_straight_analytic();
@@ -453,6 +485,7 @@ int main(void) {
     test_nees_monte_carlo();
     test_plan_bound();
     test_lifecycle_and_isolation();
+    test_bias_authority_reset();
     if (g_fail == 0) { std::printf("PASS test_kf\n"); return 0; }
     std::printf("FAIL test_kf: %d assertion(s)\n", g_fail);
     return 1;

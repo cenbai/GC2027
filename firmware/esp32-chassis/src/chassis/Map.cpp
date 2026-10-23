@@ -41,6 +41,7 @@ static bool  s_station_meas_pending = false;   // 0x16 成功 → 下一次带�
 static float s_last_yaw_rad = 0.0f;            // 上一拍陀螺积分角（只在本任务写）
 static uint32_t s_last_kf_ms = 0;              // 上一拍时间（dt 用实际节拍）
 static uint32_t s_last_kf_log_ms = 0;          // 1Hz 诊断日志限频
+static uint32_t s_last_imu_bias_gen = 0;       // 上一次见到的 IMU 零偏窗结算计数（换值 → KF 残差归零）
 
 static const float DEG_PER_RAD = 180.0f / (float)M_PI;
 static const float RAD_PER_DEG = (float)M_PI / 180.0f;
@@ -89,6 +90,18 @@ static void pose_task(void *) {
         s_last_kf_ms = now_ms;
 
         taskENTER_CRITICAL(&s_mux);
+        // IMU 软件零偏重采完成（generation 变化）⇒ KF 的零偏残差归零：同一物理量只允许一个权威。
+        {
+            const uint32_t bias_gen = Imu_BiasGeneration();
+            if (bias_gen != s_last_imu_bias_gen) {
+                s_last_imu_bias_gen = bias_gen;
+                if (s_kf_ready) {
+                    Chassis_KF_ResetBias(&s_kf);
+                    Serial.printf("[KF] bias 归零（IMU 零偏重采 gen=%lu, imu_bias=%.4f dps）\n",
+                                  (unsigned long)bias_gen, (double)Imu_BiasDps());
+                }
+            }
+        }
         if (moved) {
             // 航向取"增量发生时"的值（陀螺积分只由 Imu 任务更新，本处只读）。
             const float origin = s_heading_origin_deg;

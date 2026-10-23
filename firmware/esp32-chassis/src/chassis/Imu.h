@@ -24,12 +24,17 @@ float Imu_YawRad(void);      // 纯陀螺积分（rad，逆时针为正，连续
 float Imu_RateDps(void);     // 垂直轴角速度（deg/s，零偏已扣；航向环 D 项用）
 bool  Imu_Ok(void);          // 已收到过有效样本
 uint32_t Imu_LastSampleMs(void); // 最近一次有效陀螺样本的 millis（航向环的传感器故障判据）
-bool  Imu_CalibrateGyro(void); // 0x11：IMU 官方零偏校准（车必须完全静止）
-// 重采软件零偏窗（IMU_BIAS_MS）：内部用（0x11 之后）。0x06 走 Imu_CalibrateGyro 的完整流程。
-// 依据（2026-10-23 实机）：零偏在开机后仍会漂（冷态标定→热机差 0.0385dps≈2.3°/min）；
-// 而单次零偏窗的次间重复性只有 ±0.009dps（±0.5°/min）⇒ 只"重采软件零偏"不够，
-// 必须把残差写进模块 GZOFFSET（0.0001°/s，比 1 LSB=0.061°/s 细 100 倍）再重采。
+// 0x11：IMU 官方零偏校准（车必须完全静止）——读回模块 GZOFFSET → 增量写 → 回读校验 → 重采软件零偏。
+// 只有本命令动模块寄存器；零偏窗未结算（无可用残差）时拒绝写入，绝不把 0 写进模块。
+bool  Imu_CalibrateGyro(void);
+// 重采软件零偏窗（IMU_BIAS_RECAL_MS；0x03/0x06 这类"操作者声明静止"的手势）：只重采软件零偏，
+// 不写模块寄存器。重采期间用旧零偏**继续积分**，窗满原子切换（旧写法窗内不积分 ⇒ 0x06 后
+// 首个动作前 ~1.1s 转角丢失，而桥只等 0.4s）。唯一零偏权威 = 本软件零偏。
 bool  Imu_BiasRestart(void);
+// 零偏窗结算计数：每次窗满 +1。KF 侧据此把"零偏残差"状态归零（同一物理量只允许一个权威）。
+uint32_t Imu_BiasGeneration(void);
+// 当前生效的软件零偏（deg/s，诊断/日志用）。
+float Imu_BiasDps(void);
 void  Imu_SetScale(float scale); // 0x12：陀螺标度（单一全局量）
 float Imu_GetScale(void);
 

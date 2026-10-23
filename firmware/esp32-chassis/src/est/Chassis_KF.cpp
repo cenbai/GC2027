@@ -181,6 +181,18 @@ void Chassis_KF_Reset(chassis_kf_t *kf, float x_mm, float y_mm, float heading_de
     kf_innovation_clear(kf);
 }
 
+// 零偏残差归零：IMU 软件零偏换值后调用（见 Chassis_KF.h 契约）。
+// 只动零偏相关项，位置/航向状态与协方差保持不变；交叉项清零保证 P 仍对称正定。
+void Chassis_KF_ResetBias(chassis_kf_t *kf) {
+    if (!kf) return;
+    kf->x[3] = 0.0f;
+    for (int i = 0; i < CHASSIS_KF_N; ++i) {
+        kf->P[3][i] = 0.0f;
+        kf->P[i][3] = 0.0f;
+    }
+    kf->P[3][3] = kf->params.p0_bias_dps2;
+}
+
 // ══ 预测一拍 ═══════════════════════════════════════════════════════════
 // 状态方程（与控制输入同拍）：
 //   θ⁻ = θ + (rate_meas − bias)·dt

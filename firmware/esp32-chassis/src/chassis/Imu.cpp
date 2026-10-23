@@ -7,8 +7,8 @@
 // 依赖：devices/imu_iwt603（WIT 私有协议，UART1=GPIO15/16）、FreeRTOS。
 // 禁止：磁力计融合、振动分桶、陈旧检测、frame_cnt 节流、安装方向自动判定——
 //       垂直轴符号固定 IMU_VERT_SIGN，采样/积分只看 IMU_RATE_PERIOD_MS 节拍上的新陀螺样本。
-// 标定有效性检查（唯一保留的检查）：零偏窗内样本必须静止（极差/跳变），否则丢弃重采；
-//       这是"零偏值是否可信"的标定条件，不是运行时保护。
+// 零偏窗：窗口期直接取样本均值，无静止判据、无丢弃重采（"上电/重锚时车静止"是使用规范）；
+//       重采窗只由"操作者声明静止"的手势触发，不是运行时保护。
 
 #include "Imu.h"
 
@@ -40,13 +40,16 @@ static float s_gyr[3];       // 最近一帧原始角速度（deg/s，未乘标�
 static float s_euler[3];     // 最近一帧姿态角（rad [roll pitch theta]），垂直轴投影用
 static uint32_t s_last_gyro_us;   // 上一陀螺样本时刻（积分 dt 用实测样本间隔）
 
-// 开机静止零偏窗口
-static float    s_bias_dps;       // 软件零偏（垂直轴，deg/s）
-static bool     s_bias_done;
+// 静止零偏窗（唯一零偏权威 = 软件侧；模块 GZOFFSET 只在 0x11 显式流程里被读-改-写）
+static float    s_bias_dps;        // 当前生效的软件零偏（垂直轴，deg/s）
+static bool     s_bias_valid;      // 已有可用零偏（首个窗完成后置位；积分用）
+static bool     s_bias_collecting; // 窗进行中（重采期间用旧零偏继续积分，窗满才切换）
+static uint32_t s_bias_window_ms;  // 本窗长度（开机窗 IMU_BIAS_MS / 重采窗 IMU_BIAS_RECAL_MS）
 static double   s_bias_sum;
 static uint32_t s_bias_n;
 static uint32_t s_bias_t0_ms;      // 零偏窗起点 = 第一个有效样本的 millis（不以初始化耗时计）
-static volatile bool s_bias_restart_req;   // 官方校准后由命令任务置位，采样任务重采软件零偏
+static volatile uint32_t s_bias_gen;       // 每次窗结算 +1（KF 残差状态据此归零）
+static volatile bool s_bias_restart_req;   // 命令任务置位 → 采样任务开重采窗
 static volatile uint32_t s_last_sample_ms; // 最近一次有效陀螺样本的 millis（传感器故障判据）
 
 static bool s_task_started;
@@ -105,19 +108,36 @@ static bool imu_device_poll(void) {
 }
 
 // ── 硬件面：官方陀螺校准（0x11）─────────────────────────────────────
-// 把当前测得的垂直轴残差写进模块 GZOFFSET（单位 0.0001°/s）并保存；写后软件零偏窗重测。
-// 契约：调用时车必须完全静止（调用方保证）。
+// 模块 GZOFFSET（0x0A）按"读回旧值 → 增量写 → 回读校验"处理：该寄存器是**绝对**偏移量，
+// 旧写法写 -残差（隐含"旧值=0"）会把上一次的 trim 换成另一个值；读不回就拒绝写。
+// 契约：调用时车必须完全静止（调用方保证）；残差来自已结算的软件零偏窗（调用方保证）。
 static bool imu_device_calibrate(float vert_bias_dps) {
     if (!s_device_ok) return false;
-    int32_t off = (int32_t)lroundf(-vert_bias_dps * 10000.0f);
-    off = constrain(off, -32768, 32767);
-    if (!iwt603_write_reg(IWT_REG_GZOFFSET, (uint16_t)(int16_t)off)) {
+
+    uint16_t rb[4];
+    if (!iwt603_read_reg(IWT_REG_GZOFFSET, rb, 300)) {
+        Serial.println("[I!] IWT603 GZOFFSET 回读失败：拒绝写入（黑箱不可验证）");
+        return false;
+    }
+    const int32_t off_cur = (int16_t)rb[0];
+    int32_t off_new = off_cur - (int32_t)lroundf(vert_bias_dps * 10000.0f);
+    off_new = constrain(off_new, -32768, 32767);
+    if (off_new == off_cur) {
+        Serial.printf("[I] IWT603 GZOFFSET 无需改（残差 %.4f dps 不足 1 个寄存器单位）\n",
+                      (double)vert_bias_dps);
+        return true;
+    }
+    if (!iwt603_write_reg(IWT_REG_GZOFFSET, (uint16_t)(int16_t)off_new)) {
         Serial.println("[I!] IWT603 GZOFFSET write FAILED");
         return false;
     }
-    Serial.printf("[I] IWT603 GZOFFSET <- %ld (vert bias %.4f deg/s)\n",
-                  (long)off, (double)vert_bias_dps);
-    return true;
+    uint16_t rb2[4];
+    const bool rb_ok = iwt603_read_reg(IWT_REG_GZOFFSET, rb2, 300);
+    const int32_t off_rb = rb_ok ? (int32_t)(int16_t)rb2[0] : -99999;
+    Serial.printf("[I] IWT603 GZOFFSET %ld -> %ld (残差 %.4f dps) 回读=%ld 校验=%s\n",
+                  (long)off_cur, (long)off_new, (double)vert_bias_dps,
+                  (long)off_rb, (off_rb == off_new) ? "OK" : "MISMATCH");
+    return rb_ok && off_rb == off_new;
 }
 
 // ── 垂直轴投影：把模块原始三轴角速度投影到重力垂直轴 ──────────────────
@@ -131,23 +151,28 @@ static float imu_vert_axis_dps(void) {
     return IMU_VERT_SIGN * v;
 }
 
-static void imu_bias_restart(void) {
-    s_bias_done = false;
-    s_bias_dps = 0.0f;
+// 开一个零偏窗（window_ms = IMU_BIAS_MS 开机 / IMU_BIAS_RECAL_MS 重采）。
+// 不动 s_last_gyro_us：重采期间积分继续用旧零偏，样本间隔连续，不产生 dt 空洞。
+static void imu_bias_begin(uint32_t window_ms) {
     s_bias_sum = 0.0;
     s_bias_n = 0;
     s_bias_t0_ms = 0;    // 由首个有效样本设置（见 imu_bias_collect）
-    s_last_gyro_us = 0;
+    s_bias_window_ms = window_ms;
+    s_bias_collecting = true;
 }
 
 // 零偏窗结算：窗口到期直接取均值，无静止判据、无丢弃重采。
 // 上电时车必须静止是使用规范（AGENTS「实机纪律」）；本函数只做一次标定。
+// 结算即换值：s_bias_dps 是单个 float 写，读侧只看到旧值或新值，不需要锁。
 static void imu_bias_finish(void) {
-    if (s_bias_n == 0) return;
+    if (s_bias_n == 0) { s_bias_collecting = false; return; }
     s_bias_dps = (float)(s_bias_sum / (double)s_bias_n);
-    s_bias_done = true;
-    Serial.printf("[I] gyro bias = %.4f deg/s (n=%u, window=%ums)\n",
-                  (double)s_bias_dps, (unsigned)s_bias_n, (unsigned)IMU_BIAS_MS);
+    s_bias_valid = true;
+    s_bias_collecting = false;
+    ++s_bias_gen;
+    Serial.printf("[I] gyro bias = %.4f deg/s (n=%u, window=%ums, gen=%lu)\n",
+                  (double)s_bias_dps, (unsigned)s_bias_n, (unsigned)s_bias_window_ms,
+                  (unsigned long)s_bias_gen);
 }
 
 // 采样一帧垂直轴角速度进零偏窗；窗口到期即结算。
@@ -157,7 +182,7 @@ static void imu_bias_collect(float vert_dps, uint32_t now_ms) {
     if (s_bias_n == 0) s_bias_t0_ms = now_ms;
     s_bias_sum += vert_dps;
     s_bias_n++;
-    if (now_ms - s_bias_t0_ms >= (uint32_t)IMU_BIAS_MS) imu_bias_finish();
+    if (now_ms - s_bias_t0_ms >= s_bias_window_ms) imu_bias_finish();
 }
 
 // ── 采样/积分任务：2ms 节拍；每拍泵数据，只有新陀螺样本推进积分 ─────────────
@@ -167,11 +192,10 @@ static void imu_task(void *arg) {
     for (;;) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(IMU_RATE_PERIOD_MS));
 
-        // 官方校准后重采软件零偏（模块偏移已写，软件残差需要重测）；只在任务上下文改零偏窗。
+        // 重采请求：开一个重采窗；期间用旧零偏继续积分（旧写法窗内不积分 ⇒ 0x06 后丢首步转角）。
         if (s_bias_restart_req) {
             s_bias_restart_req = false;
-            imu_bias_restart();
-            continue;
+            imu_bias_begin(IMU_BIAS_RECAL_MS);
         }
 
         if (!imu_device_poll()) continue;   // 积分只由新陀螺样本推进
@@ -181,8 +205,10 @@ static void imu_task(void *arg) {
         const uint32_t now_us = micros();
         const float vert_dps = imu_vert_axis_dps();
 
-        if (!s_bias_done) {
-            imu_bias_collect(vert_dps, millis());
+        if (s_bias_collecting) imu_bias_collect(vert_dps, millis());
+
+        // 只有"首个零偏窗完成前"才不积分：那时没有旧零偏可用（重采不会走到这里）。
+        if (!s_bias_valid) {
             s_last_gyro_us = now_us;
             continue;
         }
@@ -211,8 +237,13 @@ bool Imu_Init(void) {
     s_last_gyro_us = 0;
     s_last_sample_ms = 0;
 
+    s_bias_dps = 0.0f;
+    s_bias_valid = false;
+    s_bias_collecting = false;
+    s_bias_gen = 0;
+
     if (!imu_device_init()) return false;   // 串口自适应/寄存器配置可能耗时数百 ms
-    imu_bias_restart();                     // 设备就绪后才开零偏窗（窗口再对齐到首个样本）
+    imu_bias_begin(IMU_BIAS_MS);            // 设备就绪后才开零偏窗（窗口再对齐到首个样本）
 
     s_task_started = xTaskCreatePinnedToCore(imu_task, "imu", IMU_TASK_STACK, NULL,
                                              IMU_TASK_PRIO, NULL, IMU_TASK_CORE) == pdPASS;
@@ -227,29 +258,40 @@ uint32_t Imu_LastSampleMs(void) { return s_last_sample_ms; }
 float Imu_RateDps(void) { return s_rate_dps; }
 bool Imu_Ok(void) { return s_ok; }
 
-// 0x11 官方零偏校准：把当前测得的垂直轴残差写进模块偏移，随后软件零偏重新采样。
-// 契约：调用时车必须完全静止（调用方保证）；零偏窗未完成时传 0（无更可信残差）。
+// 0x11 官方陀螺校准：模块寄存器走"读回 → 增量写 → 回读校验"，随后软件零偏窗重采。
+// 契约：调用时车必须完全静止（调用方保证）。
+// 无可用残差（首个零偏窗还没结算）时拒绝写入 —— 旧写法此时写 0，会把模块里已有的 trim 抹平。
 bool Imu_CalibrateGyro(void) {
     if (!s_task_started) return false;
-    const float residual_dps = s_bias_done ? s_bias_dps : 0.0f;
+    if (!s_bias_valid) {
+        Serial.println("[I!] 零偏窗未结算：拒绝写模块 GZOFFSET（不拿 0 当残差）");
+        return false;
+    }
+    const float residual_dps = s_bias_dps;
     const bool ok = imu_device_calibrate(residual_dps);
     if (ok) {
-        s_bias_restart_req = true;   // 模块零偏已变 → 软件零偏窗重测
-        Serial.printf("[I] IMU 官方校准完成，软件零偏重采（原残差 %.4f deg/s）\n",
+        delay(300);                  // 寄存器写入落定后再开窗（不把写入瞬态采进新零偏）
+        s_bias_restart_req = true;   // 模块零偏已变 → 软件零偏窗重采（长窗）
+        Serial.printf("[I] IMU 官方校准完成，软件零偏重采（写入残差 %.4f deg/s）\n",
                       (double)residual_dps);
     }
     return ok;
 }
 
-// 0x06 重锚时重采软件零偏窗（车静止是 0x06 的使用前提）。
-// 依据：实测零偏在开机冷态标定后继续漂 0.0385dps（2.3°/min），软件永久沿用开机值 ⇒ 航向单调膨胀；
-// 0x11 热机重测后漂移 2.9→0.4°/min。把同一个"重采"动作挂到 0x06 上，跑图前重播种即顺带校准。
+// 重采软件零偏窗（IMU_BIAS_RECAL_MS）：0x03/0x06 这类"操作者声明静止"的手势上调用。
+// 只重采软件零偏（唯一权威），不写模块寄存器；重采期间积分不中断，窗满原子切换。
+// 依据（2026-10-23 实机 + 只读审计）：单次 1500ms 窗（n≈123）的均值噪声极限 ≈±0.5°/min；
+// 且开机窗的现场（模块刚上电/四轮使能前后/未热机）与运行态可差 1 LSB=3.66°/min ⇒
+// "冻结一个开机窗的值"就是静止漂移在 0.05~3.5°/min 之间抽签的来源。
 bool Imu_BiasRestart(void) {
     if (!s_task_started) return false;
     s_bias_restart_req = true;
-    Serial.println("[I] 0x06 重锚：重采软件零偏窗");
+    Serial.printf("[I] 重采软件零偏窗 %dms（不写模块寄存器）\n", (int)IMU_BIAS_RECAL_MS);
     return true;
 }
+
+uint32_t Imu_BiasGeneration(void) { return s_bias_gen; }
+float Imu_BiasDps(void) { return s_bias_dps; }
 
 // 0x12 运行时标度：单一全局量（0x0B 回读真值；只存 RAM，复位回 IMU_GYRO_SCALE）。
 void Imu_SetScale(float scale) { s_scale = scale; }

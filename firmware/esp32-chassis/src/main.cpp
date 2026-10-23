@@ -184,10 +184,10 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len == 3 && d[2] == 1) {
             StepMotor_Enable(true);
             link_ack(1);
-            // 使能 = 进入运行态且车静止（操作者手势）。开机零偏窗是在"电机未使能"状态下取的，
-            // 实测与该状态下的真值差 1 LSB（0.057dps=3.4°/min，见 2026-10-23 实测）；这里补一次
-            // 完整校准（量残差→写模块 GZOFFSET→重采），使运行态残差≈0，不依赖任何门限。
-            Imu_CalibrateGyro();
+            // 使能 = 进入运行态且车静止（操作者手势）。开机零偏窗的现场与运行态可差 1 LSB
+            // （0.061dps=3.66°/min，见 2026-10-23 实测）；这里在运行态重采一次软件零偏（长窗）。
+            // 不写模块寄存器：唯一的零偏权威是软件侧（模块寄存器只在显式 0x11 流程里读改写）。
+            Imu_BiasRestart();
         } else link_ack(0);
         break;
 
@@ -207,7 +207,7 @@ static void handle_command(const cmd_item_t *cmd) {
             Map_Calibrate((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]));
             Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
-            Imu_CalibrateGyro();        // 0x06 车静止：走完整官方零偏流程（量残差→写模块 GZOFFSET→重采软件零偏）
+            Imu_BiasRestart();          // 0x06 车静止：重采软件零偏长窗（唯一权威；不写模块寄存器）
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
@@ -216,7 +216,7 @@ static void handle_command(const cmd_item_t *cmd) {
             Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
-            Imu_CalibrateGyro();              // 0x06 车静止：走完整官方零偏流程（见 Imu.h）
+            Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
             link_ack(1);
         } else link_ack(0);
         break;
@@ -519,10 +519,13 @@ void setup() {
         Serial.println("[C] CAN init FAIL");
     }
 
-    // 2) 驱动层：IMU 航向 → 四轮执行器 → 麦轮里程计
-    Serial.println(Imu_Init() ? "[I] IMU OK" : "[I] IMU init FAIL");
+    // 2) 驱动层：四轮执行器/里程计 → IMU 航向。
+    // 顺序即"零偏窗的现场"：Mecanum_Init 内部 StepMotor_Enable(true)（四轮使能 = 电气状态变化），
+    // 必须先于 Imu_Init 的开机零偏窗，否则窗横跨使能时刻，均值是两状态的混合（实测开机零偏
+    // 在 −0.0042~−0.0625 dps 之间散，正好 1 LSB=3.66°/min ⇒ 漂移在 0.05~3.5°/min 抽签）。
     StepMotor_Init();
     Serial.println(Mecanum_Init() ? "[M] Mecanum OK" : "[M] Mecanum init FAIL");
+    Serial.println(Imu_Init() ? "[I] IMU OK" : "[I] IMU init FAIL");
 
     // 3) 定位层：播种启停区1/朝西 + 启动 20ms 位姿积分任务
     Map_Init();
@@ -554,8 +557,8 @@ void setup() {
     xTaskCreate(radar_task, "radar", 4096, NULL, 2, NULL);
 
     // 固件身份行：烧录后先核对这一行，再谈任何实机结论。
-    Serial.println("[M] FW build 2026-10-22 chassis_plus rewrite=linear-actions "
-                   "map=field-pose cmdq=16 path=0x0C kf=on stn=0x17 turnmeas=0x18");
+    Serial.println("[M] FW build 2026-10-23 chassis_plus rewrite=linear-actions "
+                   "map=field-pose cmdq=16 path=0x0C kf=on stn=0x17 turnmeas=0x18 imu=bias2");
     Serial.println("Ready.");
 
     app_send_boot_report();   // 0x0A + 0x0B 真值回读

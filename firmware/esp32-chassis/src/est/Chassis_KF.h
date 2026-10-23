@@ -87,8 +87,14 @@ chassis_kf_params_t Chassis_KF_DefaultParams(void);
 void Chassis_KF_Init(chassis_kf_t *kf, const chassis_kf_params_t *params);
 // 参数原地更新（0x16/调试）；不改变当前状态与协方差。
 void Chassis_KF_SetParams(chassis_kf_t *kf, const chassis_kf_params_t *params);
-// 重锚（0x06 标定/站点重播种）：状态置为给定位姿（bias 置 0），P 回到 P0。
+// 重锚（0x06 标定/站点重播种）：状态置为给定位姿、P 回到 P0；**零偏状态保留**
+// （零偏只能由绝对航向量测间接观测，而重锚正是量测到来的时刻；清掉 = 刚拿到信息就抹掉）。
 void Chassis_KF_Reset(chassis_kf_t *kf, float x_mm, float y_mm, float heading_deg);
+// 零偏残差归零：x[3]=0、P 的零偏行列回 P0 对角、交叉项清零。
+// 调用时机 = IMU 软件零偏重采完成（Imu_BiasGeneration 变化）。本状态是"软件零偏之后的残差"，
+// 上游刚换了权威值，残差必须从 0 重新开始（同一物理量只允许一个权威；否则会出现实测过的
+// b=0.5989 被重锚永久保留、KF 航向以 36°/min 跑飞）。
+void Chassis_KF_ResetBias(chassis_kf_t *kf);
 
 // 预测一拍：dx_f/dy_l = 车体系位移(mm，dy_l 左正)；rate_dps = 视觉航向变化率(deg/s，
 // 即 d(heading)/dt；与 IMU 的 ω_ccw 差一个负号，接线时由采集层换算并对拍）；
