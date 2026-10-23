@@ -25,6 +25,11 @@ float Imu_RateDps(void);     // 垂直轴角速度（deg/s，零偏已扣；航�
 bool  Imu_Ok(void);          // 已收到过有效样本
 uint32_t Imu_LastSampleMs(void); // 最近一次有效陀螺样本的 millis（航向环的传感器故障判据）
 bool  Imu_CalibrateGyro(void); // 0x11：IMU 官方零偏校准（车必须完全静止）
+// 重采软件零偏窗（IMU_BIAS_MS）：内部用（0x11 之后）。0x06 走 Imu_CalibrateGyro 的完整流程。
+// 依据（2026-10-23 实机）：零偏在开机后仍会漂（冷态标定→热机差 0.0385dps≈2.3°/min）；
+// 而单次零偏窗的次间重复性只有 ±0.009dps（±0.5°/min）⇒ 只"重采软件零偏"不够，
+// 必须把残差写进模块 GZOFFSET（0.0001°/s，比 1 LSB=0.061°/s 细 100 倍）再重采。
+bool  Imu_BiasRestart(void);
 void  Imu_SetScale(float scale); // 0x12：陀螺标度（单一全局量）
 float Imu_GetScale(void);
 

@@ -241,6 +241,16 @@ bool Imu_CalibrateGyro(void) {
     return ok;
 }
 
+// 0x06 重锚时重采软件零偏窗（车静止是 0x06 的使用前提）。
+// 依据：实测零偏在开机冷态标定后继续漂 0.0385dps（2.3°/min），软件永久沿用开机值 ⇒ 航向单调膨胀；
+// 0x11 热机重测后漂移 2.9→0.4°/min。把同一个"重采"动作挂到 0x06 上，跑图前重播种即顺带校准。
+bool Imu_BiasRestart(void) {
+    if (!s_task_started) return false;
+    s_bias_restart_req = true;
+    Serial.println("[I] 0x06 重锚：重采软件零偏窗");
+    return true;
+}
+
 // 0x12 运行时标度：单一全局量（0x0B 回读真值；只存 RAM，复位回 IMU_GYRO_SCALE）。
 void Imu_SetScale(float scale) { s_scale = scale; }
 float Imu_GetScale(void) { return s_scale; }

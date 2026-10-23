@@ -184,6 +184,10 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len == 3 && d[2] == 1) {
             StepMotor_Enable(true);
             link_ack(1);
+            // 使能 = 进入运行态且车静止（操作者手势）。开机零偏窗是在"电机未使能"状态下取的，
+            // 实测与该状态下的真值差 1 LSB（0.057dps=3.4°/min，见 2026-10-23 实测）；这里补一次
+            // 完整校准（量残差→写模块 GZOFFSET→重采），使运行态残差≈0，不依赖任何门限。
+            Imu_CalibrateGyro();
         } else link_ack(0);
         break;
 
@@ -203,6 +207,7 @@ static void handle_command(const cmd_item_t *cmd) {
             Map_Calibrate((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]));
             Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
+            Imu_CalibrateGyro();        // 0x06 车静止：走完整官方零偏流程（量残差→写模块 GZOFFSET→重采软件零偏）
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
@@ -211,6 +216,7 @@ static void handle_command(const cmd_item_t *cmd) {
             Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
+            Imu_CalibrateGyro();              // 0x06 车静止：走完整官方零偏流程（见 Imu.h）
             link_ack(1);
         } else link_ack(0);
         break;
