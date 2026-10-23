@@ -142,6 +142,9 @@ bool Map_Init(void) {
     const chassis_kf_params_t kf_params = Chassis_KF_DefaultParams();
     Chassis_KF_Init(&s_kf, &kf_params);
     Chassis_KF_Reset(&s_kf, MAP_BOOT_X_MM, MAP_BOOT_Y_MM, MAP_BOOT_HEADING_DEG);
+    // 播种航向只是规划默认、不是可信基准：给 KF 如实的大方差（见 KF_P0_HEADING_BOOT_DEG2 注释），
+    // 使复位后第一条绝对航向量测只纠正航向，不把 180° 播种差吸收进零偏状态。
+    s_kf.P[2][2] = KF_P0_HEADING_BOOT_DEG2;
     s_last_yaw_rad = Imu_YawRad();
     s_last_kf_ms = millis();
     s_kf_ready = true;
