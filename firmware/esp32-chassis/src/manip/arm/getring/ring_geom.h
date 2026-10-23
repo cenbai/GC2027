@@ -235,4 +235,14 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #define ALIGN_ACQ_LOG_N 12
 #endif
 
+// ── scan 选框常量 ───────────────────────────────────────────────────────
+// 是否接受"无环号"候选：环号只作择优倾向，不作入口闸门。
+// 为什么允许：相机端可关闭第二级环号分类以换帧率；此时所有框 ring_no 恒为 0，
+//   若仍把环号当闸门，scan 选框永远为空，而取帧段没有失败门会无限等。
+// 为什么安全：可信性判据（形状/裁切/最小尺寸，scan_box_trustworthy）一个字没放宽，
+//   环号只是"有没有读数"的元信息；有带环号候选时，选择结果与只认环号时完全一致。
+// 0 = 关闭退路（只认带环号的候选，旧行为）。
+#ifndef SCAN_ACCEPT_UNNUMBERED
+#define SCAN_ACCEPT_UNNUMBERED 1
+#endif
 #endif

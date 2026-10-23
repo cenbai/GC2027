@@ -47,6 +47,7 @@ static scan_status_t sc_pub;
 static uint32_t sc_drop_sig;
 static uint32_t sc_drop_ms;
 static uint32_t sc_drop_all_ms;
+static uint32_t sc_unnum_ms;   // 无环号退回日志节流（与 scan 丢框日志同窗）
 
 static void publish(uint32_t now) {
     sc_pub.state = sc.state;
@@ -154,26 +155,35 @@ static bool scan_box_trustworthy(const arm_cam_item_t &it) {
     return true;
 }
 
-// 选框：环类、可信完整；**给了期望半径就按半径接近度择优**，否则按面积取最大。
+// 选框：环类、可信完整；**带环号的候选优先（优先是倾向，不是闸门）**：
+// 先只在"已读出环号"的候选里按现有逻辑择优；整帧一个带环号的候选都没有时，
+// 才退回"无环号"候选按同一套逻辑（半径接近度/面积）择优。
+// 为什么允许无环号：相机端可关闭第二级环号分类以换帧率；此时所有框 ring_no 恒为 0，
+//   若仍把环号当闸门，选框永远为空，而 scan 的取帧段没有失败门会无限等。
+// 为什么安全：可信性判据（scan_box_trustworthy 的形状/裁切/最小尺寸）一个字没放宽，
+//   环号只是"有没有读数"的元信息；有带环号候选时，选择结果与只认环号时完全一致。
 // 为什么按半径：scan 入口姿态下画面里常同时有两个 ~150px 的环框，面积只差 0.3%
 // （按面积择优等于抛硬币）；环3 与环2 的半径差约 50mm，能可靠分开。
 // 红线：这是**择优倾向**，不是闸门——没有一个框接近期望半径时退回按面积取最大并继续；
 //       scan 里写"带外不选/不选就走/拒绝"会让搜索失去恢复路径。
 static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8_t n,
                                               float expected_r_mm) {
+    const bool want_r = (expected_r_mm > 0.0f) && isfinite(expected_r_mm);
+    // 当前伸缩读数：把"框的纵向残差"折算成半径要用它（与 align 侧同一口径）。
+    const float d_now_mm = (float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
+    uint8_t dropped = 0;   // 有环号但形状/裁切不可信的框（沿用原有逐框日志）
+
+    // ── 第一优先：带环号的候选（这段与"只认环号"时逐字一致）──
     const arm_cam_item_t *best = NULL;
     uint32_t best_area = 0;
     const arm_cam_item_t *best_r = NULL;
     float best_r_err = 1e9f;
-    const bool want_r = (expected_r_mm > 0.0f) && isfinite(expected_r_mm);
-    // 当前伸缩读数：把"框的纵向残差"折算成半径要用它（与 align 侧同一口径）。
-    const float d_now_mm = (float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
-    uint8_t dropped = 0;
+    bool have_numbered = false;
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
         if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
         if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
-        if (it.ring_no == 0) continue;                 // 只取已读出环号的环框
+        if (it.ring_no == 0) continue;                 // 无环号 ⇒ 留到退路里再考虑
         if (!scan_box_trustworthy(it)) {
             // 日志节流：整帧若只有不可信框，调用方会逐帧重试，逐帧打印会刷屏。
             ++dropped;
@@ -188,6 +198,7 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             }
             continue;
         }
+        have_numbered = true;
         const uint32_t area = (uint32_t)it.w_px * it.h_px;
         if (area > best_area) { best_area = area; best = &it; }
         if (want_r) {
@@ -201,6 +212,43 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             }
         }
     }
+
+    // ── 退路：整帧没有带环号的候选 ⇒ 在无环号候选里按同一套逻辑择优 ──
+#if SCAN_ACCEPT_UNNUMBERED
+    if (!have_numbered) {
+        uint8_t unnum = 0;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t &it = items[i];
+            if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
+            if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
+            if (it.ring_no != 0) continue;
+            if (!scan_box_trustworthy(it)) continue;   // 判据与有环号候选完全相同，不放宽
+            ++unnum;
+            const uint32_t area = (uint32_t)it.w_px * it.h_px;
+            if (area > best_area) { best_area = area; best = &it; }
+            if (want_r) {
+                const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
+                const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
+                const float r_est = ring_radius_observed_mm(d_now_mm, dv, w_sel);
+                if (r_est > 0.0f) {
+                    const float err = fabsf(r_est - expected_r_mm);
+                    if (err < best_r_err) { best_r_err = err; best_r = &it; }
+                }
+            }
+        }
+        // 退回无环号候选时限流打一行：现场据此判断是"相机没做环号分类"还是"真的没环"。
+        if (unnum > 0) {
+            const uint32_t now = millis();
+            if (now - sc_unnum_ms > SCAN_LOG_THROTTLE_MS) {
+                sc_unnum_ms = now;
+                LOG.printf("[AS] 本帧无可读环号的环框（相机侧可能关掉了环号分类），按%s择优（候选 %u 个）\n",
+                              (want_r && best_r != NULL) ? "半径" : "面积", (unsigned)unnum);
+            }
+        }
+    }
+#else
+    (void)have_numbered;   // 关闭退路：只认带环号的候选（旧行为）
+#endif
     // 「整帧无可信框」同样节流：它不是本模块能自行解除的状态（调用方等下一帧），
     // 逐帧打印会刷屏，每 1s 一条即可（与逐框日志共用同一节流窗）。
     if (best == NULL && dropped > 0) {
