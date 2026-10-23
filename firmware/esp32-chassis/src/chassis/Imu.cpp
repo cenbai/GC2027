@@ -242,7 +242,7 @@ static void imu_bias_track(float resid_dps, uint32_t now_ms) {
 
     // |mean| ≤ IMU_BIAS_STILL_MEAN_DPS：真实转动（起步即几十 dps）不可能落进来，
     // 只有零偏残差才在这个量级；极差上限挡住振动/被撞的窗。
-    if (n >= IMU_BIAS_MIN_N && span <= IMU_BIAS_STILL_SPAN_DPS &&
+    if (n >= IMU_BIAS_MIN_N && span <= IMU_BIAS_TRACK_SPAN_DPS &&
         fabsf(mean) <= IMU_BIAS_STILL_MEAN_DPS) {
         s_trk_rej = 0;
         const float step = IMU_BIAS_TRACK_K * mean;
