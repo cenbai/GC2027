@@ -10,6 +10,7 @@
 
 #include "chassis/Chassis.h"
 #include "chassis/Chassis_Config.h"
+#include "chassis/Chassis_Route.h"   // 0x1A 站间规划（core0 规划任务 + 站点表）
 #include "chassis/Imu.h"
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
@@ -264,6 +265,82 @@ static void handle_command(const cmd_item_t *cmd) {
         const int path_ret = Chassis_RunPath(wps, n, speed);
         if (path_ret == 0) send_arrived(0);
         else if (path_ret == 2) send_arrived(2);
+        break;
+    }
+
+    case 0x1A: { // GOTO_STATION [station_id u8][speed_u16] —— 只给站点 ID，腿几何在固件内生成
+        // 为什么只有站点 ID：设计约定"任务序列里不出现场地坐标"（A2.1），站间折线/腿拆分/
+        // C2 圆角/速度与航向剖面全部由 core0 规划任务算（Chassis_Route）。桥 sequence 只发 sid。
+        // len==5：ACK 先于阻塞动作（桥 CMD_TIMEOUT_S=1.5s 等不到整段移动）。
+        if (len != 5) { link_ack(0); break; }
+        const uint8_t sid = d[2];
+        const uint16_t spd = link_read_u16(&d[3]);
+        link_ack(1);
+
+        // 规划输入：当前位姿（Map 唯一权威）+ 雷达点障碍（场地系，最多 16 条）。
+        // 位姿只作规划输入，不进入控制环（动作仍按"方向+距离+航向"执行）。
+        float sx = 0.0f, sy = 0.0f, sh = 0.0f;
+        Map_Pose(&sx, &sy, &sh);
+        route_obst_t obs[16];
+        uint8_t n_obs = 0;
+        const uint8_t n_radar = radar_obst_count();
+        for (uint8_t i = 0; i < n_radar && n_obs < 16; ++i) {
+            int32_t fx = 0, fy = 0;
+            if (!radar_obst_get(i, &fx, &fy, NULL, NULL, NULL, NULL)) continue;
+            obs[n_obs].x_mm = (float)fx;
+            obs[n_obs].y_mm = (float)fy;
+            ++n_obs;
+        }
+
+        route_plan_t plan;
+        if (!Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan) || !plan.feasible) {
+            // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
+            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u（起点 %.0f,%.0f,%.0f）\n",
+                          (unsigned)sid, (unsigned)plan.reason, (double)sx, (double)sy, (double)sh);
+            send_arrived(2);
+            break;
+        }
+        Serial.printf("[R] GOTO_STATION sid=%u legs=%u est=%.2fs len=%.0fmm margin=%.1fmm\n",
+                      (unsigned)sid, (unsigned)plan.n_leg, (double)plan.est_s,
+                      (double)plan.est_len_mm, (double)plan.min_margin_mm);
+
+        // 逐腿执行。路线层保证 n_wp>=2（连续路径）；n_wp==1 分支仅是"保持航向纯平移"的兼容
+        // 兜底（旧 crab 腿语义，Chassis_RunPath 会把车头转到行进方向，不能用于此语义）。
+        // 被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP epoch 收尾）。
+        bool aborted = false;
+        for (uint8_t L = 0; L < plan.n_leg; ++L) {
+            const route_leg_t *leg = &plan.leg[L];
+            if (leg->n_wp == 0) continue;
+            int rc;
+            if (leg->n_wp == 1) {
+                // 保持航向平移：MoveTo 语义正是"世界系点到点 + 保持当前航向"。
+                rc = Chassis_MoveTo((int32_t)lroundf(leg->wp[0].x_mm),
+                                    (int32_t)lroundf(leg->wp[0].y_mm),
+                                    leg->speed_mm_s) ? 0 : 1;
+            } else {
+                rc = Chassis_RunPathTo(leg->wp, leg->n_wp, leg->speed_mm_s,
+                                       leg->end_h_deg, leg->tail_mm, leg->w0, leg->w1);
+            }
+            if (rc != 0) { aborted = true; break; }   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
+        }
+        if (aborted) break;
+
+        // 入库尾巴：折线末点 != 站点停靠点 ⇒ 该站要在环道转好航向再纯平移入位。
+        // 通用判据（不写死站号）：启停区/原料区/二维码的站边放不下 212 转向包络，
+        // 规划只能把末点落在能转的地方（G/R）；旋转在宽区做，入位是保持航向的平移，
+        // 这样到站航向仍然成立，且车停下时车头已是到站航向（下一趟可直接发车）。
+        route_station_t st;
+        if (plan.n_leg > 0 && Chassis_Route_Station(sid, &st)) {
+            const route_leg_t *last = &plan.leg[plan.n_leg - 1];
+            const chassis_wp_t *lp = &last->wp[last->n_wp - 1];
+            if (hypotf(lp->x_mm - st.x_mm, lp->y_mm - st.y_mm) > 1.0f) {
+                if (!Chassis_TurnTo(st.heading_deg)) aborted = true;
+                else if (!Chassis_MoveTo((int32_t)lroundf(st.x_mm), (int32_t)lroundf(st.y_mm),
+                                         spd ? spd : (uint16_t)PATH_SPEED_DEFAULT_MM_S)) aborted = true;
+            }
+        }
+        if (aborted) break;
+        send_arrived(0);
         break;
     }
 
@@ -538,6 +615,11 @@ void setup() {
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）
     Chassis_Init();
+
+    // 4b) 站间规划任务（core0）：0x1A 要用。必须在命令链路前起好——
+    //     Chassis_RouteTask_Plan 只投递/取结果，任务没起来就如实返回失败（不在 core1 偷算）。
+    Serial.println(Chassis_RouteTask_Start() ? "[R] Route task OK (core0)"
+                                             : "[R] Route task init FAIL");
 
     // 5) 上位机链路：完整帧回调（USB RX 任务启动后才会进来）
     link_set_cmd_handler(on_usb_frame);

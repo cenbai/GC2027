@@ -12,8 +12,8 @@
         每条等 ESP32 的 ARRIVED 再发下一条；
   B) 连续路径 —— run_plan_continuous（POST /run 带 body.legs）：
      1) 同一入口重置/航向校验；
-     2) 逐腿（planner legs）发一帧 0x0C PATH_LEG：固件腿内不停车、拐角走相切圆弧、
-        航向=路径切线；桥每条腿只等**一次** ARRIVED；
+     2) 逐腿（planner legs）发一帧 0x0C PATH_LEG：固件腿内不停车、位置走 C2 连续曲线、
+        航向与平移解耦；桥每条腿只等**一次** ARRIVED；
      3) 腿末 trailing turn（最后一个 move 之后的 turn 步骤）补发 TURN_TO；
         腿内其它 turn 已被固件路径切线吸收，不再逐条下发。
   两条通路都不按累计时长放弃；拒绝/STOP/BOOT/断链/真实故障使序列中止，
@@ -198,6 +198,84 @@ def _prepare_context(bridge, zone, heading_deg, reset, context):
     return info, None
 
 
+def run_goto_station(bridge, station_id, zone=None, heading_deg=None, speed=None,
+                     reset=False):
+    """去站点（0x1A GOTO_STATION）：桥只发站点 ID，站间路径由固件 core0 生成。
+
+    为什么这条通路是赛时主通路（用户定案 2026-10-24）：任务序列里不出现场地坐标，
+    桥不持有站点坐标表（A2）；站间折线/选路/C2 圆角/速度航向剖面全在固件内，
+    桥只等一次 ARRIVED。0x0C PATH_LEG 保留为调试/分段下发通路，planner 的走廊复核
+    只在 0x0C 上有效。
+
+    参数：
+      station_id：0..5（protocol.GOTO_STATIONS）；越界在发任何命令前抛 SeqError。
+      zone/heading_deg/reset：与 run_sequence 同语义（reset=True 时先 0x06 带航向重置）。
+        **默认 reset=False**：去站点是从当前位置出发，重置会把位姿拉回启停区中心。
+      speed：腿内限速 mm/s；None → params.DEFAULT_SPEED_MM_S。
+
+    返回 dict：ok/mode="goto_station"/station_id/station/speed/reset/arrived/elapsed_s/error。
+    参数/前置错误抛 SeqError（HTTP 4xx，**未发任何命令**）。
+    执行中的失败放 result（不抛）：reason=2（固件规划不可行/传感器无数据）如实上报。
+    """
+    try:
+        sid = int(station_id)
+    except Exception:
+        raise SeqError("station_id 需为整数，得到 %r" % (station_id,))
+    if sid not in protocol.GOTO_STATIONS:
+        raise SeqError("station_id 需为 %s 之一，得到 %r"
+                       % (sorted(protocol.GOTO_STATIONS), station_id))
+    spd = params.DEFAULT_SPEED_MM_S if speed is None else int(speed)
+    if not 0 <= spd <= 65535:
+        raise SeqError("speed 需在 0..65535 mm/s，得到 %r" % (spd,))
+
+    if not SEQ_LOCK.acquire(blocking=False):
+        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+    try:
+        res = {"ok": False, "mode": "goto_station", "station_id": sid,
+               "station": protocol.GOTO_STATIONS[sid], "speed": spd,
+               "zone": zone, "reset": None, "arrived": None, "elapsed_s": 0.0,
+               "error": None}
+        t_all = time.time()
+        context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
+        try:
+            if reset:
+                zone = _validate_zone(zone)
+                info, prep_err = _prepare_context(bridge, zone, heading_deg, True, context)
+                res["reset"] = info
+                if prep_err:
+                    res["error"] = prep_err
+                    res["elapsed_s"] = round(time.time() - t_all, 2)
+                    return res
+            else:
+                snap = bridge.snapshot()
+                if not snap.get("calibrated"):
+                    res["error"] = "reset=False 但底盘未标定：先跑一次带重置的段再续跑"
+                    res["elapsed_s"] = round(time.time() - t_all, 2)
+                    return res
+
+            since = time.time()
+            # 0x1A：ACK 表示"规划已受理"，完成信号是 ARRIVED（长动作，ACK 先于执行）
+            _send(bridge, "GOTO_STATION(%d %s)" % (sid, protocol.GOTO_STATIONS[sid]),
+                  protocol.pack_goto_station(sid, spd), context=context)
+            arr = _wait_arrival(bridge, since, context)
+            snap = bridge.snapshot()
+            res["arrived"] = {"reason": arr.get("reason"), "x": snap["x"], "y": snap["y"],
+                              "heading_deg": snap["heading_deg"]}
+            if arr.get("reason") == 2:
+                res["error"] = ("到站点 %d(%s) 无法执行（reason=2：规划不可行/传感器无数据）"
+                                % (sid, protocol.GOTO_STATIONS[sid]))
+            else:
+                res["ok"] = True
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
+        except SeqError as exc:
+            res["error"] = str(exc)
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
+    finally:
+        SEQ_LOCK.release()
+
+
 def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True, plan_id=None):
     """执行"（可选）重置 + 序列"。返回结果 dict（含 ok/每步记录）；参数错抛 SeqError。
 
@@ -376,7 +454,7 @@ def run_plan_continuous(bridge, zone, legs, heading_deg=None, speed=None,
     """执行"（可选）入口重置 + planner legs 逐腿连续下发"。返回结果 dict。
 
     与 run_sequence 的差别：不逐 step 下发 turn/move；每条腿只发一帧 0x0C PATH_LEG
-    （固件腿内不停车、拐角圆弧、航向=切线），桥每条腿只等**一次** ARRIVED。
+    （固件腿内不停车、C2 连续路径、航向与平移解耦），桥每条腿只等**一次** ARRIVED。
     腿末 trailing turn（最后一个 move 之后的 turn 步骤）按"当前 /status 航向 +
     相对角和"求绝对目标补一条 TURN_TO；腿内其它 turn 已由固件路径切线吸收。
 

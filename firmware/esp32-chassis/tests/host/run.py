@@ -24,6 +24,7 @@ import argparse
 import glob
 import os
 import subprocess
+import io
 import sys
 
 # Windows 控制台默认 GBK：用例输出里的 °/mm² 等字符会让 print 直接崩，
@@ -43,6 +44,7 @@ CXXFLAGS = [
     "-std=gnu++17", "-O1", "-g",
     "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-variable",
     "-Wno-unused-function", "-Wno-unused-but-set-variable",
+    "-I", BUILD,          # mission_chain_gen.h（由真实规划器生成，见 main()）
     "-I", os.path.join(HERE, "stubs"),
     "-I", SRC,
     "-I", os.path.join(SRC, "chassis"),
@@ -61,6 +63,10 @@ TARGETS = [
     ("test_pid_wrap", ["test_pid_wrap.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
     ("test_chassis", _chassis_test_sources),
     ("test_path", ["test_path.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
+    # 场地级规划（站点表/格点/BFS/拆腿/扫掠复核）：纯逻辑，不链接 Chassis_RouteTask.cpp
+    ("test_route", ["test_route.cpp",
+                    os.path.join(SRC, "chassis", "Chassis_Route.cpp"),
+                    os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_kf", ["test_kf.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("test_station", ["test_station.cpp", os.path.join(SRC, "est", "Station_Error.cpp")]),
@@ -155,6 +161,50 @@ def _find_cxx(requested):
     return None
 
 
+
+# ── 栈帧预算检查：编 Chassis_Route.cpp 量函数静态帧，门槛 = 8192 - 1KB 余量 = 7168B ──
+ROUTE_STACK_LIMIT = 7168
+
+def check_stack_budget(cxx):
+    import tempfile, shutil, glob
+    src = os.path.join(SRC, "chassis", "Chassis_Route.cpp")
+    tmpd = tempfile.mkdtemp(prefix="stackusage_")
+    try:
+        obj = os.path.join(tmpd, "cr.o")
+        cmd = [cxx] + CXXFLAGS + ["-fstack-usage", "-c", src, "-o", obj]
+        print("[run]   stack_budget")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print("[FAIL] stack_budget（编译失败）")
+            sys.stderr.write(r.stderr or "")
+            return False
+        su = os.path.join(tmpd, "cr.su")
+        if not os.path.exists(su):
+            su = glob.glob(os.path.join(tmpd, "*.su"))[0] if glob.glob(os.path.join(tmpd, "*.su")) else None
+        if not su:
+            print("[FAIL] stack_budget（无 .su 产物：当前编译器不支持 -fstack-usage）")
+            return False
+        worst = 0
+        worst_name = ""
+        for line in io.open(su, encoding="utf-8", errors="replace"):
+            parts = line.rstrip().split("\t")
+            if len(parts) < 2:
+                continue
+            try:
+                v = int(parts[1])
+            except ValueError:
+                continue
+            if v > worst:
+                worst, worst_name = v, parts[0].split(":")[-1]
+        ok = worst <= ROUTE_STACK_LIMIT
+        print("       规划器最大静态栈帧 = %d B（门槛 %d B，任务栈 8192 B）%s"
+              % (worst, ROUTE_STACK_LIMIT, "" if ok else "  <== 超限"))
+        if not ok:
+            print("[FAIL] stack_budget: %s" % worst_name)
+        return ok
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cxx", default=os.environ.get("CXX", "g++"), help="C++ 编译器（默认 g++）")
@@ -166,6 +216,19 @@ def main():
     args.cxx = cxx
 
     os.makedirs(BUILD, exist_ok=True)
+
+    # 任务链必须来自**真实规划器**（桥 planner.TASK_SEQUENCE/START_KEY），不允许在测试里硬编码：
+    # 每次回归先跑生成器产出 .build/mission_chain_gen.h；生成失败 = 回归失败（不允许拿旧文件凑）。
+    print("[gen]  mission_chain_gen.h（来源：桥 planner.TASK_SEQUENCE/START_KEY）")
+    gen_py = os.path.join(HERE, "gen_mission_chain.py")
+    gen_res = subprocess.run([sys.executable or "python3", gen_py],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+    sys.stdout.write(gen_res.stdout or "")
+    if gen_res.returncode != 0:
+        print("[FAIL] 任务链生成失败（真实规划器不可用/链自检失败）")
+        sys.stderr.write(gen_res.stderr or "")
+        return 1
+
     results = []
     built = {}
     for name, sources in TARGETS:
@@ -213,6 +276,11 @@ def main():
             results.append(("test_arm_proto_cross", res.returncode == 0))
     else:
         results.append(("test_arm_proto_cross", False))
+
+    # ── 栈帧门槛（core0 规划任务栈 8192B）：用 -fstack-usage 量真实静态帧。
+    # 为什么要自动化：曾实测 Chassis_Route_Plan 静态帧 11328B > 8192B，任务一跑就溢出；
+    # 这种问题主机功能测试全绿也发现不了，必须由构建期门槛兜住。
+    results.append(("stack_budget", check_stack_budget(cxx)))
 
     bad = [n for n, ok in results if not ok]
     print("\n==== host regression: %d/%d passed ====" % (len(results) - len(bad), len(results)))

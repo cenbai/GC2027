@@ -1458,7 +1458,7 @@ async function dispatchReal() {
   }
   const planLegs = (curPlan.legs || []).length;
   const planShape = planLegs
-    ? "连续路径 " + planLegs + " 腿（0x0C 逐腿下发，腿内不停车、拐角圆弧）"
+    ? "连续路径 " + planLegs + " 腿（0x0C 逐腿下发，腿内不停车、C2 圆角）"
     : "逐 step " + curPlan.steps.length + " 步";
   const tip = "真实运行：POST /run 驱动实车\n" +
     "发车区 " + rs.zone.id + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +

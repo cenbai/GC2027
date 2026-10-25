@@ -79,22 +79,23 @@
 #define ALIGN_SPEED_MM_S    80       // 修正移动限速
 #define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）
 
-// ── 连续路径（0x0C PATH_LEG；参考队时间参数化 + 圆角）──────
-// 腿 = 规划器给的一条 legs；腿内不停车，只在站点停。拐角用相切圆弧直接拐。
-// ⚠ PATH_CORNER_R_MM 是固件执行器与桥 planner 走廊复核的共同常量（同一数值）。
-#define PATH_CORNER_R_MM        80.0f   // 拐角圆弧半径（R≤直段一半；桥复核按同值内切）
-#define PATH_LAT_ACC_MM_S2      800.0f  // 拐角横向加速度上限：v_corner ≤ sqrt(a_lat·R)
-#define PATH_W_MAX_DPS          60.0f   // 拐角航向角速度上限：v_corner ≤ ω·R（R=80 时 v_corner≤84mm/s）
-                                        // 实机 2026-10-21：同一 150mm L 腿，ω=120→41mm/14°、107→34mm/4.3°、
-                                        // 72→17mm/0.4°、57→12mm/0.5°、43→8mm/0.2°；电机 1870mm/s² 跟不上
-                                        // 120°/s 圆弧的轮速突变（452mm/s，约 0.24s），降到 60°/s 匹配。
-#define PATH_ACC_MM_S2          800.0f  // 直线段加速度
-#define PATH_DEC_MM_S2          800.0f  // 直线段减速度
-#define PATH_TURN_DPS           90.0f   // 起步原地转向角速度（腿起点若航向不对，先原地转）
-#define PATH_TURN_SETTLE_MS     300     // 起步转向后的原地保持时间（纯前馈计划窗）
-#define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不起步转向（直接沿线走）
+// ── 连续路径（0x0C PATH_LEG / 0x1A GOTO_STATION）──────────────────
+// 位置 = C2 连续曲线：折线 + 内点 κ 连续圆角（两段回旋线、三角形 κ 剖面，无曲率阶跃）。
+// 速度 = 时间最优剖面（|a|、横向 v²κ、限速约束；首末速度 0）。
+// 航向 = 与平移切线解耦的梯形 ω（mecanum 边走边转），在路线层给的弧长窗口内走完 Δψ。
+// 依据与实测：docs/底盘固件架构与编码规范.md §十二、temp/landing/EVIDENCE.md。
+#define PATH_KAPPA_DOT_TARGET   6.5e-5f // 目标 |dκ/ds|，单位 1/mm²（G1：5mm 采样 Δκ≈3.25e-4）。
+                                        // 取 6.5e-5 而非 9.0e-5：独立复核按 5mm 弧长重采样实测比
+                                        // 名义值高约 12%，9e-5 会贴 5e-4 门槛（2026-10-25 定）。
+#define PATH_KAPPA_DOT_HARD     2.0e-3f // 极端紧凑几何的允许上限；超出 ⇒ 该腿不可执行
+#define PATH_LAT_ACC_MM_S2      800.0f  // 曲率横向加速度上限：v ≤ sqrt(a_lat/|κ|)
+#define PATH_ROT_W_MAX_DPS      180.0f  // 航向角速率上限（梯形 ω 峰值；与 YAW_MAX_DPS 同量级）
+#define PATH_W_DOT_TARGET       495.5f  // 航向角加速度目标 °/s²（物理上限 496.0，float32 留余量）
+#define PATH_WHEEL_ACC_MM_S2    1870.0f // 轮速加速度上限（实机标定；ω̇_max = 1870/216 = 496.03 °/s²）
+#define PATH_ACC_MM_S2          800.0f  // 平移加速度
+#define PATH_DEC_MM_S2          800.0f  // 平移减速度
+#define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不安排转向
 #define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认腿速
-#define PATH_COLLINEAR_DEG      0.5f    // 转角小于该值视为共线：不插圆弧、航向不转折
 
 // ── 位姿误差估计（EKF；**占位初值，待实机实测标定**）───────────
 // 已接估计层（Map 同步预测 + 站点视觉量测）；未接控制修正、未整定。

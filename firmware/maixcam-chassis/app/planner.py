@@ -34,8 +34,8 @@ sequence.run_sequence()，不走 HTTP；前端只显示 + 播预演 + 触发。
    依据：Lead 复核表"ROUTE_SPEED 代码与文档不一致：属实，web:833 = 1000"。
 2) PLAN_EXPIRE_S 本模块取 B §8 / A §5.2 的 **1.0s**；app/params.py 现值 3.0（另一份桥侧
    常量）。二者需由 Lead 统一，否则"雷达过期"门限在桥内不一致。以设计文档为准。
-3) 本模块只额外 import 同包 app/params.py 的 **CORNER_R_MM**（桥与固件共享的物理常量，
-   纯数值、无硬件依赖；见 §4.4b 圆弧走廊复核），其余常量仍在本文件，保证 planner
+3) 本模块只额外 import 同包 app/params.py 的 **CORNER_R_MM**（桥内 0x0C 调试通路的
+   圆弧近似半径，纯数值、无硬件依赖；固件无对应常量，见 §4.4b 保守复核），其余常量仍在本文件，保证 planner
    纯标准库、可离线导入；不 import bridge/protocol，也不发起任何串口/网络动作（零动作）。
 
 坐标/单位：场地系 x 右为正、y 下为正，原点=场地左上角；长度为 mm；航向为度
@@ -47,7 +47,7 @@ import math
 import time
 from collections import deque
 
-from . import params       # 只取 CORNER_R_MM（桥/固件共享物理常量，见文件头差异 2/3）
+from . import params       # 只取 CORNER_R_MM（桥内 0x0C 调试通路近似半径，见文件头差异 2/3）
 
 # ══════════════════ §8 参数总表（初值；集中此处，勿散落逻辑里）══════════════════
 # ── 几何 ──
@@ -91,9 +91,9 @@ PLANNER_DYNAMIC_EN = False      # 动态障碍假设（挂起·未实现，见�
 GRAPH_VERSION = 3               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
                                 # 3 = 加入 0x0C 圆弧切角走廊复核（§4.4b），与 v2 相比判据更严
 
-# ── 连续路径拐角（0x0C PATH_LEG；与固件 PATH_CORNER_R_MM 同一数值）──
-# 固件用它把腿内折线拐角编译成相切圆弧；本文件用它做圆弧切角的走廊复核。
-# 唯一事实源 = app/params.py 的 CORNER_R_MM（与固件宏同批维护，不得各写一份）。
+# ── 0x0C 调试通路的拐角半径（桥内私有，固件无对应常量）──
+# 固件连续路径已改为 κ 连续圆角（PATH_KAPPA_DOT_TARGET），桥这边仍用 R 圆弧近似做
+# 走廊复核——比固件真实圆角更保守，只服务调试通路；唯一事实源 = app/params.py。
 CORNER_R_MM = float(params.CORNER_R_MM)
 
 # ── plan_id ──
@@ -143,11 +143,35 @@ def node_xy(key):
     return {"x": GRID_X[int(i)], "y": GRID_Y[int(j)]}
 
 
-# 任务链（web/index.html:822-823）
+# 任务链（web/index.html:822-823）。**这是任务序列的唯一来源**：
+# 站点级任务链由 mission_station_sequence() 从本表派生；测试/仿真/出图一律调它，禁止在别处硬编码。
+#   TASK_SEQUENCE = 两趟任务点（节点键）：二维码 → 原料 → 粗加工 → 暂存 →（第二趟）原料 → 粗加工 → 暂存
+#   起点 = 发车区 START_KEY，终点 = 回发车区（plan_route 的 return_to 默认回起点）
 TASK_SEQUENCE = ("4,2", "2,0", "2,4", "0,2", "2,0", "2,4", "0,2")
 TASK_NEED = ("4,2", "2,0", "2,4", "0,2")
 NODE_NAME = {"4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
              "2,0": "原料区", "2,4": "粗加工区", "0,2": "暂存区"}
+
+# 任务点节点键 → 固件 route_station_id_t / protocol.GOTO_STATIONS 的站点编号
+# （两侧同值：固件枚举 ROUTE_ST_*、桥 protocol.GOTO_STATIONS；改一处必须同批改另两处）
+STATION_ID_OF_NODE = {"4,0": 0, "4,4": 1, "4,2": 2, "2,0": 3, "2,4": 4, "0,2": 5}
+
+
+def mission_station_sequence(zone):
+    """站点级任务链（唯一派生入口）：返回各段移动目标（不含起点；最后一项=回发车区）。
+
+    语义 = docs/跑图方案.md 6.2 两趟展开表（站点级）：
+      发车区 → 二维码 → 原料区 → 粗加工 → 暂存区 → 原料区 → 粗加工 → 暂存区 → 回发车区
+    zone: 1=启停区1 出发，2=启停区2 出发。
+    """
+    start = START_KEY[int(zone)]
+    return [STATION_ID_OF_NODE[k] for k in TASK_SEQUENCE] + [STATION_ID_OF_NODE[start]]
+
+
+def mission_node_sequence(zone):
+    """节点键版本（排障/回显用，与 mission_station_sequence 同源）。"""
+    start = START_KEY[int(zone)]
+    return list(TASK_SEQUENCE) + [start]
 # 发车区（web/index.html:829-832）：1 = 启停区1（起点节点 4,0），2 = 启停区2（4,4）
 DOCK = {1: {"x": 2250, "y": 150, "heading": DOCK_HEADING},
         2: {"x": 2250, "y": 2250, "heading": DOCK_HEADING}}
@@ -545,11 +569,12 @@ def check_corridor(steps, obstacles, r=None, start=None):
     return validate_steps(steps, obstacles, r=r, start=start)
 
 
-# ══════════════════ §4.4b 圆弧走廊复核（0x0C 连续路径）══════════════
-# 固件按 PATH_CORNER_R_MM 把腿内折线拐角编译成相切圆弧（腿内不停车、航向=路径切线），
-# 所以车真正走出的几何不是 sharp 折线，而是"直线 + 圆弧"。这里用**同一个 R**
-# （planner.CORNER_R_MM ← app/params.py ← 固件宏同值）把每条腿的折线采样成圆弧折线，
-# 再做与 validate_steps 同源的 CSO 相交复核；违例 ⇒ 该计划不可行。
+# ══════════════════ §4.4b 圆弧走廊复核（0x0C 调试通路）══════════════
+# 固件把腿内折线编译成 κ 连续圆角（C2，无曲率阶跃），车真正走出的几何不是 sharp 折线。
+# 本段是**桥内调试通路的保守近似**：用 R=CORNER_R_MM 的圆弧内切折线再采样，
+# 做与 validate_steps 同源的 CSO 相交复核；违例 ⇒ 该计划判不可行。
+# 注意：R=200 的切角比固件真实圆角更大（更保守），且固件赛时主通路 0x1A 不经过本段
+# （固件内部用自己的真实编译路径逐拍扫掠复核）。
 # 本段只算"会不会撞"，不改变 steps/legs 的格式与内容（下发几何仍由固件生成）。
 ARC_CORNER_SAMPLES = 6      # 每段圆弧的采样点数（不含两端切点；规格 5~8 点/弧）
 ARC_COLLINEAR_EPS = 1e-3    # 共线判定（rad）：偏转角小于它按直线处理
@@ -652,7 +677,7 @@ def validate_arcs(legs, obstacles, r=None, start=None):
             if pts:
                 prev = pts[-1]
             continue
-        ap = arc_polyline(pts, CORNER_R_MM)     # 拐角半径 = 固件 PATH_CORNER_R_MM
+        ap = arc_polyline(pts, CORNER_R_MM)     # 桥内调试通路的保守圆弧近似（固件几何为 κ 连续圆角）
         for k in range(len(ap) - 1):
             ax, ay = ap[k]
             bx, by = ap[k + 1]
@@ -1043,7 +1068,7 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
         "obstacles_ignored": ignored,
         # ── 以下为便于 /plan 回显与排障的附加字段（非 A §4.4.1 必需）──
         "r_obst": R_OBST,
-        "corner_r_mm": CORNER_R_MM,     # 0x0C 腿内拐角圆弧半径（与固件宏同值）
+        "corner_r_mm": CORNER_R_MM,     # 桥内 0x0C 调试通路的保守圆弧近似半径（固件无对应常量）
         "blocked_nodes": sorted(blocked),
         "cut_edges": sorted(cut),
         "dock_edge_cut": bool(dock_cut),

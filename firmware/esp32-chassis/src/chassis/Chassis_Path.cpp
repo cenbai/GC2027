@@ -1,368 +1,681 @@
-// ══ 连续路径：点位序列 → 时间参数化执行序列（一条腿）══════════════════════
-// 职责：把规划器给的场地系折线编译成「时间 → (世界系速度, 参考航向, 参考航向速率)」：
-//   几何 = 直线段 + 拐角相切圆弧（PATH_CORNER_R_MM）+ 腿起点原地转向（可选）；
-//   速度 = 直线段梯形/三角剖面 + 圆弧恒速；腿内不停车，腿末速度归零。
+// ══ 连续路径：点位序列 → C2 平滑曲线 + 时间参数化计划（一条腿）══════════════
+// 职责：把路线层给的场地系折线编译成「时间 → (世界系速度, 参考航向, 参考航向速率, 曲率)」。
 // 坐标/单位：场地系 x 右、y 下；heading = 车头场地视觉角（0=东 90=南 180=西 270=北）；
-//   mm / mm·s⁻¹ / deg / deg·s⁻¹ / s。航向内部连续未 wrap 累加，只在输出时 wrap。
-// 依赖：Chassis_Config.h（参数唯一来源）+ math.h；不依赖 Arduino/FreeRTOS/Map，可主机编译。
-// 禁止：全局状态/状态机、读位姿或里程计反馈、按位置判到位。本模块只编译计划，执行在 Chassis.cpp。
+//   mm / mm·s⁻¹ / deg / deg·s⁻¹ / deg·s⁻² / s / 1·mm⁻¹。航向内部连续未 wrap 累加，输出时 wrap。
+// 依赖：Chassis_Config.h（参数唯一来源）+ math.h/string.h；不依赖 Arduino/FreeRTOS/Map。
+// 禁止：全局状态/状态机、读位姿或里程计反馈、按位置判到位、运行时安全网。只编译计划。
 
 #include "Chassis_Path.h"
 
 #include <math.h>
+#include <string.h>
 
 #include "Chassis_Config.h"
 
-// ── 编译流水线 ───────────────────────────────────────────────────────────
-// 1) 折线 → 段长 + 段方向：段方向按相邻差累加，得到连续未 wrap 的航向
-//    （避免 179→−179 的跳变把圆弧方向算反）；
-// 2) 内点拐角 → 半径 r=min(PATH_CORNER_R_MM, 0.5·前段长, 0.5·后段长)、
-//    切线长 T=r·tan(|θ|/2)、圆弧长 r·|θ|；|θ|<PATH_COLLINEAR_DEG 视为共线不插弧；
-// 3) 相邻直段放不下两端切线时，等比缩短两端切线长（半径同步缩小）；缩到 0 仍放不下
-//    ⇒ 几何上无法成弧，Build 返回 false；
-// 4) 拐角节点速度上限 vc=min(speed_cap, √(PATH_LAT_ACC_MM_S2·r), PATH_W_MAX_DPS·r)，
-//    再沿直线做前向（加速能力）/后向（减速能力）可达性传播，得到每个节点的最终速度；
-//    圆弧恒速 = 拐角节点速度，直线两端速度 = 相邻节点速度，腿起点/腿末节点速度 0；
-// 5) 每段直线按 (v0, v1, L) 求梯形/三角剖面，圆弧按恒速求时长，相位表按时间累加。
-// 执行端只按时间查表（Chassis_Path_At），不做位姿反馈与到位判定。
+// ── 设计要点（为什么这样做，见 Chassis_Path.h 头注释与 LANDING_CONTRACT.md）──
+// 1) 几何 = 折线 + 内点**κ 连续圆角**。圆角是两段回旋线（κ 从 0 线性升到 κ_pk 再线性降回 0，
+//    "三角形 κ 剖面"），斜率 |dκ/ds| = λ（目标 6.5e-5 1/mm²）。为什么不做插值样条：C2 曲线要"过"90° 尖角顶点必须
+//    做 S 形反向曲率摆动，实测 |dκ/ds| 超一个量级、峰值 κ≈0.024（R≈41mm，实车不可执行）；
+//    圆角切掉 ≤~35mm 正是"最短路径"方向，安全性由路线层用真实编译路径逐拍 OBB 扫掠复核。
+//    切点长 T 与 λ 的关系 T ∝ 1/√λ（固定转角下形状按 1/√λ 相似缩放，推导见 path_corner_ref），
+//    所以先按目标 λ 算 T_ref，再按相邻直线段可用长**自动加大 λ**（缩短 T）——只在装不下时
+//    才让 G1 超标，并由 kappa_slope_max_1_mm2 如实反映。
+// 2) 速度 = 时间最优剖面，1/16 mm/s 量化：v² 在网格段内对弧长线性 ⇒ a=(v_{j+1}²−v_j²)/(2ds)，
+//    用"前/后向可达性 + floor(sqrt)"传播 ⇒ |a| 严格 ≤ PATH_ACC/DEC、横向 v²κ ≤ PATH_LAT_ACC。
+//    段内 v(t) 线性、时长取 2ds/(v_j+v_{j+1}) ⇒ ∫v dt = ds 严格 ⇒ ∫v dt = L（末点精确）。
+// 3) 航向 = 与位置解耦的梯形 ω（mecanum 可任意方向平移）：在路线层给的弧长窗口对应的时间
+//    区间内走完 Δψ；窗口时长不够时对整腿限速二分（不扩窗：窄区不能扩）。ω 峰值/斜坡用
+//    double 反解、斜率目标取 495.5°/s²（合同要求实测 |ω̇| 严格 ≤496，float32 留余量）。
 
-// 数值零容差（几何退化判据，不是可调物理参数；物理参数见 Chassis_Config.h）。
-static const float PATH_DEG2RAD    = 0.017453292519943295f;
-static const float PATH_RAD2DEG    = 57.29577951308232f;
-static const float PATH_EPS_LEN_MM = 0.5f;     // 段长 ≤ 此值视为点位重合（退化输入）
-static const float PATH_EPS_TAN_MM = 1.0e-3f;  // 切线长 ≤ 此值视为放不下圆弧
-static const float PATH_EPS_V_MM_S = 1.0f;     // 拐角恒速 ≤ 此值视为无法成弧
+// ── 数值常量（几何/数值容差，不是可调物理参数；物理参数见 Chassis_Config.h）──
+static const float  PATH_DEG2RAD     = 0.017453292519943295f;
+static const float  PATH_RAD2DEG     = 57.29577951308232f;
+static const float  PATH_EPS_LEN_MM  = 0.5f;      // 段长 ≤ 此值视为点位重合（退化输入）
+static const float  PATH_EPS_TURN_DEG = 1.0e-3f;  // |转角| < 此值视为共线：不圆角、精确直线
+static const float  PATH_TURN_MAX_DEG = 179.5f;   // |转角| > 此值 = 折返尖点：不可执行
+// 圆角/航向的物理参数（PATH_KAPPA_DOT_TARGET/HARD、PATH_W_DOT_TARGET 等）唯一来源在
+// Chassis_Config.h；本文件的 static const 只剩数值/几何容差。
+static const float  PATH_LAT_ACC_SAFE = 0.98f;    // 横向限速安全系数（抗采样间 κ 峰值）
+static const float  PATH_SAMP_MM      = 20.0f;    // 速度剖面弧长网格目标间距
+static const float  PATH_MIN_V_MM_S   = 10.0f;    // 限速二分下界（再低没有工程意义）
+static const float  PATH_MIN_LEN_MM   = 1.0f;     // 整腿弧长下限（退化输入）
+// 速度表量化单位：v_samp 存 v·PATH_V_Q 的整数（uint16），1/16 mm/s 分辨率。
+// 为什么量化：保证 |a| 约束在"存下来的数"上严格成立（a=(v²差)/(2ds)），同时 1/16 分辨率
+// 让量化损失 <0.03%（1mm/s 分辨率会让直线腿慢 0.2%，比赛时计时不可接受）。
+static const float  PATH_V_Q = 16.0f;
+static const double PATH_PI_D = 3.14159265358979323846;
 
-// ── 编译中间量 ──────────────────────────────────────────────────────────
-typedef struct {
-    float len_mm;   // 段长
-    float dir_deg;  // 段方向（atan2 原始值，用于相邻差）
-    float h_deg;    // 段方向累加后的连续航向（未 wrap）
-} path_seg_t;
+// 8 点 Gauss-Legendre（正半轴节点/权重）：圆角位移积分用（被积函数光滑，误差 ~1e-12）
+static const double PATH_GL_X[4] = {0.1834346424956498, 0.5255324099163290,
+                                    0.7966664774136267, 0.9602898564975363};
+static const double PATH_GL_W[4] = {0.3626837833783620, 0.3137066458778873,
+                                    0.2223810344533745, 0.1012285362903763};
 
-typedef struct {
-    float th_deg;      // 转角（带符号，连续未 wrap）
-    float t_mm;        // 切线长 T = r·tan(|θ|/2)
-    float r_mm;        // 有效圆弧半径
-    float arc_len_mm;  // 圆弧长 r·|θ|
-    float vc_mm_s;     // 拐角限速上限
-    bool  has_arc;     // |θ| ≥ PATH_COLLINEAR_DEG 时为 true
-} path_corner_t;
-
-// 相位字段清零（失败/未用相位的取值确定，不对旧值做假设）。
-static void path_phase_zero(chassis_path_phase_t *ph) {
-    ph->kind = (uint8_t)CHASSIS_PH_LINE;
-    ph->t0_s = 0.0f;
-    ph->t1_s = 0.0f;
-    ph->h0_deg = 0.0f;
-    ph->h1_deg = 0.0f;
-    ph->heading_rate_dps = 0.0f;
-    ph->v_peak = 0.0f;
-    ph->t_ramp_s = 0.0f;
-    ph->t_acc_s = 0.0f;
-    ph->t_cruise_s = 0.0f;
-    ph->t_dec_s = 0.0f;
-    ph->v0 = 0.0f;
-    ph->v1 = 0.0f;
+static float path_clampf(float v, float lo, float hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
-static float path_clamp01(float u) {
-    return (u < 0.0f) ? 0.0f : ((u > 1.0f) ? 1.0f : u);
+// floor(sqrt(x))，保证 (q+1)² > x ≥ q²（浮点下界不越界）
+static uint16_t path_isqrt_floor(float x) {
+    if (!(x > 0.0f)) return 0;
+    float r = sqrtf(x);
+    uint32_t q = (uint32_t)r;
+    if (q > 65534u) q = 65534u;
+    while (q > 0u && (float)q * (float)q > x) --q;
+    while (q < 65534u && (float)(q + 1u) * (float)(q + 1u) <= x) ++q;
+    return (uint16_t)q;
 }
 
-// 直线相位内部时间剖面：已知可用长 len_mm、边界速度 v0/v1、速度上限 vmax，
-// 求峰值速度 vp 与加速/匀速/减速三段时长（相位相对时长）。
-//   加速位移 d_acc=(vp²−v0²)/(2a)，减速位移 d_dec=(vp²−v1²)/(2d)；
-//   · 梯形：d_acc+d_dec ≤ len ⇒ vp=vmax，中间匀速段走 len−d_acc−d_dec；
-//   · 三角：放不下 ⇒ 令 d_acc+d_dec=len 解 vp：
-//       vp²·(1/(2a)+1/(2d)) = len + v0²/(2a) + v1²/(2d)
-//       ⇒ vp² = (2·len + v0²/a + v1²/d) / (1/a + 1/d)。
-//   边界速度已由节点速度传播保证可达，所以解出的 vp 必 ≥ max(v0,v1)；
-//   下面的 vmin 钳位只吸收浮点残差。
-static void path_line_profile(chassis_path_phase_t *ph, float len_mm,
-                              float v0, float v1, float vmax) {
-    const float aa = (float)PATH_ACC_MM_S2;
-    const float ad = (float)PATH_DEC_MM_S2;
+// ── 航向梯形 ω（时间域，double 计算避免 float32 量化外溢）──────────────────
+// 剖面：0 →(斜率 W_DOT) w_pk →(保持) →(斜率 −W_DOT) 0，总时长 dur_s，面积 = 转角。
+// dw(t) = ∫₀ᵗ ω dt（°），rate(t) = ω（°/s）。
+static double path_trap_dh_d(double dur, double ramp, double wpk, double t) {
+    if (!(dur > 0.0) || !(t > 0.0)) return 0.0;
+    if (t >= dur) return wpk * (dur - ramp);
+    if (t < ramp) return 0.5 * (wpk / ramp) * t * t;
+    const double t_cruise_end = dur - ramp;
+    if (t <= t_cruise_end) return 0.5 * wpk * ramp + wpk * (t - ramp);
+    const double u = dur - t;
+    return wpk * (dur - ramp) - 0.5 * (wpk / ramp) * u * u;
+}
 
-    float vp = vmax;
-    if (vp < v0) vp = v0;
-    if (vp < v1) vp = v1;
+static double path_trap_rate_d(double dur, double ramp, double wpk, double t) {
+    if (!(dur > 0.0) || !(ramp > 0.0) || t <= 0.0 || t >= dur) return 0.0;
+    if (t < ramp) return wpk * (t / ramp);
+    const double t_cruise_end = dur - ramp;
+    if (t <= t_cruise_end) return wpk;
+    return wpk * ((dur - t) / ramp);
+}
 
-    float d_acc = (vp > v0) ? (vp * vp - v0 * v0) / (2.0f * aa) : 0.0f;
-    float d_dec = (vp > v1) ? (vp * vp - v1 * v1) / (2.0f * ad) : 0.0f;
-    if (d_acc + d_dec > len_mm) {
-        const float vp2 = (2.0f * len_mm + v0 * v0 / aa + v1 * v1 / ad) /
-                          (1.0f / aa + 1.0f / ad);
-        vp = (vp2 > 0.0f) ? sqrtf(vp2) : 0.0f;
-        const float vmin = (v0 > v1) ? v0 : v1;
-        if (vp < vmin) vp = vmin;
-        if (vp > vmax) vp = vmax;
-        d_acc = (vp > v0) ? (vp * vp - v0 * v0) / (2.0f * aa) : 0.0f;
-        d_dec = (vp > v1) ? (vp * vp - v1 * v1) / (2.0f * ad) : 0.0f;
-        if (d_acc > len_mm) d_acc = len_mm;
-        if (d_acc + d_dec > len_mm) d_dec = len_mm - d_acc;
+// 已知转角与时长反解梯形峰值角速率（取小根 = 单侧斜坡不超过半程）：
+//   θ = w_pk·(D − w_pk/W_DOT) ⇒ w_pk = W_DOT·(D − √(D² − 4θ/W_DOT))/2
+static double path_trap_peak_d(double dh_abs_deg, double dur_s) {
+    double disc = dur_s * dur_s - 4.0 * dh_abs_deg / (double)PATH_W_DOT_TARGET;
+    if (!(disc > 0.0)) disc = 0.0;
+    const double w = 0.5 * (double)PATH_W_DOT_TARGET * (dur_s - sqrt(disc));
+    return (w > 0.0) ? w : 0.0;
+}
+
+// 梯形 ω 的时长下界：纯斜率约束 2√(θ/W_DOT)；峰值被 PATH_ROT_W_MAX_DPS 限住时
+// θ/W_CAP + W_CAP/W_DOT。两者都要满足 ⇒ 取大者。（合同：|ω|≤180、|ω̇|≤496）
+static double path_rot_duration_d(double dh_abs_deg) {
+    if (!(dh_abs_deg >= (double)PATH_TURN_MIN_DEG)) return 0.0;
+    const double w_dot = (double)PATH_W_DOT_TARGET;
+    const double w_cap = (double)PATH_ROT_W_MAX_DPS;
+    const double d_slope = 2.0 * sqrt(dh_abs_deg / w_dot);
+    const double d_cap = dh_abs_deg / w_cap + w_cap / w_dot;
+    return (d_slope > d_cap) ? d_slope : d_cap;
+}
+
+// ── 圆角参考形状（给定 λ 下的对称三角形 κ 剖面回旋线）────────────────────
+// 输入转角 |θ|（rad）与斜率 λ，输出：
+//   T：圆角切点长（顶点沿两段直线到切点的距离，两侧相等）；
+//   ell：单段回旋线长（圆角总弧长 = 2·ell）；kpk：峰值曲率 = λ·ell = √(θλ)；
+//   inset：圆角相对折线（两条射线）的最大偏离 mm（切线内切深度）。
+// 形状相似律：固定 θ、令 λ' = αλ ⇒ 全部长度按 1/√α 缩放（角度剖面不变），故 T ∝ 1/√λ，
+// 调用方只需按 λ_ref 算一次，之后按 sqrt(λ_ref/λ) 缩放。
+static bool path_corner_ref(double th_rad, double lam, double *T_out, double *ell_out,
+                            double *kpk_out, double *inset_out) {
+    const double a = fabs(th_rad);
+    if (!(a > 1e-9) || !(lam > 0.0) || a > (PATH_TURN_MAX_DEG * (double)PATH_DEG2RAD) + 1e-3)
+        return false;
+    const double ell = sqrt(a / lam);
+    const double kpk = lam * ell;
+    if (!(ell > 1e-6) || !isfinite(ell)) return false;
+    const double lb = 2.0 * ell;
+    // θ(s)：s<ell: λs²/2；s≥ell: λ(2·ell·s − s²/2 − ell²)
+    // 位移 = ∫(cos θ, sin θ) ds，分两段 8 点 Gauss。
+    double dx = 0.0, dy = 0.0;
+    for (int half = 0; half < 2; ++half) {
+        const double lo = (half == 0) ? 0.0 : ell;
+        const double hi = (half == 0) ? ell : lb;
+        const double mid = 0.5 * (lo + hi), hw = 0.5 * (hi - lo);
+        double sx = 0.0, sy = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            for (int sg = -1; sg <= 1; sg += 2) {
+                const double s = mid + hw * (double)sg * PATH_GL_X[i];
+                const double th = (s < ell) ? (0.5 * lam * s * s)
+                                            : (lam * (2.0 * ell * s - 0.5 * s * s - ell * ell));
+                sx += PATH_GL_W[i] * cos(th);
+                sy += PATH_GL_W[i] * sin(th);
+            }
+        }
+        dx += sx * hw;
+        dy += sy * hw;
+    }
+    // 由"曲线终点必须落在出向直线上"解切点长：出向单位向量 = (cos a, sin a)。
+    // 位移 = T·(u_in + u_out) ⇒ T = Dy/sin a = Dx/(1+cos a)（两式等价，取数值稳定者）。
+    const double st = sin(a), ct = cos(a);
+    double T;
+    if (st > 1e-6) T = dy / st;
+    else T = dx / (1.0 + ct);
+    if (!(T > 1e-6) || !isfinite(T)) return false;
+    // 内切偏离：曲线到两条射线的最大距离（射线1：入向从 A 起；射线2：出向从顶点 C 起；
+    // 顶点 C 在局部系 (T,0)）。位置用 128 步中点积分近似（只作诊断，误差 ≤0.2mm）。
+    double inset = 0.0, x = 0.0, y = 0.0;
+    const int ns = 128;
+    const double hs = lb / (double)ns;
+    for (int k = 0; k < ns; ++k) {
+        const double s_mid = ((double)k + 0.5) * hs;
+        const double th = (s_mid < ell) ? (0.5 * lam * s_mid * s_mid)
+                                        : (lam * (2.0 * ell * s_mid - 0.5 * s_mid * s_mid - ell * ell));
+        x += cos(th) * hs;
+        y += sin(th) * hs;
+        const double px = x, py = y;
+        const double d1 = (px <= T) ? fabs(py) : hypot(px - T, py);
+        const double vx = px - T, vy = py;
+        const double proj = vx * ct + vy * st;
+        const double d2 = (proj < 0.0) ? hypot(vx, vy) : fabs(-vx * st + vy * ct);
+        const double dmin = (d1 < d2) ? d1 : d2;
+        if (dmin > inset) inset = dmin;
+    }
+    *T_out = T;
+    *ell_out = ell;
+    *kpk_out = kpk;
+    *inset_out = inset;
+    return true;
+}
+
+// ── 速度剖面：量化网格上的前向/后向可达性传播 + 精确时间积分 ─────────────
+// vs[j] 存 v·PATH_V_Q 的整数；cap[j] 是节点横向限速上限（来自 |v²κ| ≤ a_lat），vmax_q 是整腿限速。
+// 传播用 floor(√(u² + 2Q²·a·ds)) ⇒ 存下来的数满足 (v_{j+1}²−v_j²)/(2ds) ≤ a **严格成立**
+// （量化为整数、且只用 floor 降低，不会把约束撑破）。时间：段内 v(t) 线性 ⇒
+// ∫v dt = (v_j+v_{j+1})/2·dt = ds 严格守恒，末点因此精确。返回整腿时长（<0 = 失败）。
+static float path_fill_profile(uint16_t *vs, float *ts, uint8_t ns, float ds,
+                               uint16_t vmax_q, const uint16_t *cap) {
+    const float q2 = PATH_V_Q * PATH_V_Q;
+    const float acc2 = 2.0f * q2 * (float)PATH_ACC_MM_S2 * ds;   // 前向：u² 增量
+    const float dec2 = 2.0f * q2 * (float)PATH_DEC_MM_S2 * ds;
+    vs[0] = 0;
+    vs[ns] = 0;
+    for (uint8_t j = 1; j < ns; ++j)
+        vs[j] = (cap[j] < vmax_q) ? cap[j] : vmax_q;
+
+    for (int pass = 0; pass < 6; ++pass) {
+        bool changed = false;
+        for (uint8_t j = 1; j <= ns; ++j) {                 // 前向：加速能力
+            const float r2 = (float)vs[j - 1] * (float)vs[j - 1] + acc2;
+            const uint16_t q = path_isqrt_floor(r2);
+            if (vs[j] > q) { vs[j] = q; changed = true; }
+        }
+        vs[0] = 0;
+        for (int j = (int)ns - 1; j >= 0; --j) {            // 后向：减速能力
+            const float r2 = (float)vs[j + 1] * (float)vs[j + 1] + dec2;
+            const uint16_t q = path_isqrt_floor(r2);
+            if (vs[j] > q) { vs[j] = q; changed = true; }
+        }
+        vs[ns] = 0;
+        if (!changed) break;
     }
 
-    float d_cruise = len_mm - d_acc - d_dec;
-    if (d_cruise < 0.0f) d_cruise = 0.0f;
+    float t = 0.0f;
+    ts[0] = 0.0f;
+    for (uint8_t j = 0; j < ns; ++j) {
+        const uint32_t sum = (uint32_t)vs[j] + (uint32_t)vs[j + 1];
+        if (sum == 0u) return -1.0f;
+        t += (2.0f * ds * PATH_V_Q) / (float)sum;            // dt = 2ds/(v_j+v_j+1)
+        ts[j + 1] = t;
+    }
+    return t;
+}
 
-    ph->v0 = v0;
-    ph->v1 = v1;
-    ph->v_peak = vp;
-    ph->t_acc_s = (vp > v0) ? (vp - v0) / aa : 0.0f;
-    ph->t_cruise_s = (vp > 0.0f) ? d_cruise / vp : 0.0f;
-    ph->t_dec_s = (vp > v1) ? (vp - v1) / ad : 0.0f;
+// 弧长 s → 时间 t（速度剖面段内可解析反解；用 2rem/(vj+√(vj²+2a·rem)) 避免相消）
+static float path_time_of_s(const chassis_path_t *plan, float s) {
+    if (!(s > 0.0f)) return 0.0f;
+    // 用当前速度剖面的末节点时间（编译期会多次重建剖面；不能用尚未更新的 total_s）
+    if (s >= plan->len_mm) return plan->t_samp[plan->n_samp];
+    const uint8_t ns = plan->n_samp;
+    const float ds = plan->len_mm / (float)ns;
+    int j = (int)(s / ds);
+    if (j < 0) j = 0;
+    if (j >= (int)ns) j = (int)ns - 1;
+    const float sj = (float)j * ds;
+    const float vj = (float)plan->v_samp[j] * (1.0f / PATH_V_Q);
+    const float vj1 = (float)plan->v_samp[j + 1] * (1.0f / PATH_V_Q);
+    const float dur = plan->t_samp[j + 1] - plan->t_samp[j];
+    const float a = (dur > 1e-9f) ? ((vj1 - vj) / dur) : 0.0f;
+    const float rem = s - sj;
+    float tau;
+    const float disc = vj * vj + 2.0f * a * rem;
+    const float root = sqrtf((disc > 0.0f) ? disc : 0.0f);
+    if (root + vj > 1e-6f) tau = (2.0f * rem) / (root + vj);
+    else tau = (dur > 0.0f) ? dur : 0.0f;
+    if (tau < 0.0f) tau = 0.0f;
+    if (tau > dur) tau = dur;
+    return plan->t_samp[j] + tau;
+}
+
+// 时间 t → (速度, 弧长)：段内 v(t) 线性、s(t) 二次 ⇒ 与 path_fill_profile 的构造严格一致。
+static void path_sv_of_t(const chassis_path_t *plan, float t, float *v_out, float *s_out) {
+    const uint8_t ns = plan->n_samp;
+    const float ds = plan->len_mm / (float)ns;
+    // 二分定位（t_samp 单调不减；ns ≤ 144）
+    int lo = 0, hi = (int)ns - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (plan->t_samp[mid] <= t) lo = mid; else hi = mid - 1;
+    }
+    const int j = lo;
+    const float vj = (float)plan->v_samp[j] * (1.0f / PATH_V_Q);
+    const float vj1 = (float)plan->v_samp[j + 1] * (1.0f / PATH_V_Q);
+    const float dur = plan->t_samp[j + 1] - plan->t_samp[j];
+    const float a = (dur > 1e-9f) ? ((vj1 - vj) / dur) : 0.0f;
+    float tau = t - plan->t_samp[j];
+    if (tau < 0.0f) tau = 0.0f;
+    if (tau > dur) tau = dur;
+    float v = vj + a * tau;
+    if (v < 0.0f) v = 0.0f;
+    float s = (float)j * ds + vj * tau + 0.5f * a * tau * tau;
+    if (s < 0.0f) s = 0.0f;
+    if (s > plan->len_mm) s = plan->len_mm;
+    *v_out = v;
+    *s_out = s;
+}
+
+// 弧长 s → (切向角 deg, 曲率 1/mm)：逐段累加（段数 ≤42）。
+static void path_geom_at(const chassis_path_t *plan, float s, float *tan_deg, float *kappa) {
+    const float len = plan->len_mm;
+    if (!(s > 0.0f)) s = 0.0f;
+    if (s > len) s = len;
+    float s0 = 0.0f;
+    float th = plan->tan_start_deg;
+    const uint8_t np = plan->n_piece;
+    for (uint8_t i = 0; i < np; ++i) {
+        const chassis_path_piece_t *pc = &plan->piece[i];
+        const float plen = pc->len_mm;
+        if (s <= s0 + plen || i + 1u == np) {
+            float d = s - s0;
+            if (d < 0.0f) d = 0.0f;
+            if (d > plen) d = plen;
+            const float k0 = pc->k0_1_mm;
+            const float k1 = pc->k1_1_mm;
+            const float sig = (plen > 1e-6f) ? ((k1 - k0) / plen) : 0.0f;
+            const float dth = k0 * d + 0.5f * sig * d * d;
+            th += dth * PATH_RAD2DEG;
+            *tan_deg = th;
+            *kappa = k0 + sig * d;
+            return;
+        }
+        th += (0.5f * (pc->k0_1_mm + pc->k1_1_mm) * plen) * PATH_RAD2DEG;
+        s0 += plen;
+    }
+    *tan_deg = th;
+    *kappa = 0.0f;
+}
+
+// ══ 编译主体 ═══════════════════════════════════════════════════════════════
+static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
+                                  float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg,
+                                  float end_h_deg, float straight_tail_mm,
+                                  float w0_frac, float w1_frac) {
+    if (!plan) return false;
+    memset(plan, 0, sizeof(*plan));
+    if (!wps || n == 0 || n > CHASSIS_PATH_MAX_WP) return false;
+    if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
+    for (uint8_t i = 0; i < n; ++i)
+        if (!isfinite(wps[i].x_mm) || !isfinite(wps[i].y_mm)) return false;
+
+    // ── 1) 折线：节点/段长/段方向/内点转角 ─────────────────────────────────
+    float node_x[CHASSIS_PATH_MAX_NODE], node_y[CHASSIS_PATH_MAX_NODE];
+    float seg_len[CHASSIS_PATH_MAX_SEG], seg_dir[CHASSIS_PATH_MAX_SEG];
+    node_x[0] = sx_mm; node_y[0] = sy_mm;
+    for (uint8_t i = 0; i < n; ++i) {
+        node_x[i + 1] = wps[i].x_mm;
+        node_y[i + 1] = wps[i].y_mm;
+    }
+    float poly_len = 0.0f;
+    for (uint8_t i = 0; i < n; ++i) {
+        const float dx = node_x[i + 1] - node_x[i];
+        const float dy = node_y[i + 1] - node_y[i];
+        const float len = sqrtf(dx * dx + dy * dy);
+        if (!(len > PATH_EPS_LEN_MM)) return false;      // 重合点/零长段：退化输入
+        seg_len[i] = len;
+        seg_dir[i] = atan2f(dy, dx) * PATH_RAD2DEG;
+        poly_len += len;
+    }
+    if (!(poly_len > PATH_MIN_LEN_MM) || !isfinite(poly_len)) return false;
+
+    // 内点转角（有符号、wrap180 后的最短方向）。折返尖点(|θ|→180°)切点长→∞：直接判不可执行。
+    float turn_deg[CHASSIS_PATH_MAX_WP];
+    for (uint8_t k = 1; k < n; ++k) {
+        turn_deg[k] = Chassis_Path_Wrap180(seg_dir[k] - seg_dir[k - 1]);
+        if (fabsf(turn_deg[k]) > PATH_TURN_MAX_DEG) return false;
+    }
+
+    // tail 段必须是末尾直线：先按折线总长钳位（超过折线长度 = 参数矛盾，如实拒绝）
+    float tail_req = straight_tail_mm;
+    if (!isfinite(tail_req) || tail_req < 0.0f) tail_req = 0.0f;
+    if (tail_req > poly_len) return false;
+    if (tail_req > poly_len - 0.1f) tail_req = (poly_len > 0.2f) ? (poly_len - 0.1f) : 0.0f;
+
+    // ── 2) 每个内点：目标 λ_ref 下的参考形状（T_ref/ell_ref/κ_pk_ref/inset_ref）──
+    bool  rnd[CHASSIS_PATH_MAX_WP];
+    float Tref[CHASSIS_PATH_MAX_WP], ellref[CHASSIS_PATH_MAX_WP];
+    float kpkref[CHASSIS_PATH_MAX_WP], insetref[CHASSIS_PATH_MAX_WP];
+    float lam[CHASSIS_PATH_MAX_WP];
+    memset(rnd, 0, sizeof(rnd));
+    for (uint8_t k = 1; k < n; ++k) {
+        if (fabsf(turn_deg[k]) < PATH_EPS_TURN_DEG) continue;    // 共线：精确直线，不圆角
+        double T = 0.0, ell = 0.0, kpk = 0.0, inset = 0.0;
+        if (!path_corner_ref((double)turn_deg[k] * (double)PATH_DEG2RAD,
+                             (double)PATH_KAPPA_DOT_TARGET, &T, &ell, &kpk, &inset))
+            return false;
+        rnd[k] = true;
+        Tref[k] = (float)T;
+        ellref[k] = (float)ell;
+        kpkref[k] = (float)kpk;
+        insetref[k] = (float)inset;
+        lam[k] = PATH_KAPPA_DOT_TARGET;
+    }
+    // 由 λ 缩放：T(λ)=T_ref·√(λ_ref/λ)，ell 同比例，κ_pk(λ)=κ_pk_ref·√(λ/λ_ref)
+    #define PATH_T_OF(k) (Tref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]))
+    #define PATH_ELL_OF(k) (ellref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]))
+    #define PATH_KPK_OF(k) (kpkref[k] * sqrtf(lam[k] / PATH_KAPPA_DOT_TARGET))
+
+    // ── 3) 按相邻直线段可用长自适应加大 λ（缩短圆角），把圆角塞进折线 ─────────
+    // gap = 相邻两个圆角（或起点/终点）之间折线长度；占用 = T_prev + T_cur ≤ gap。
+    // 末端 gap 还要给 tail 直线留出 tail_req。
+    for (int pass = 0; pass < 12; ++pass) {
+        bool changed = false;
+        int prev = 0;
+        float gap = seg_len[0];
+        for (uint8_t k = 1; k < n; ++k) {
+            if (!rnd[k]) { gap += seg_len[k]; continue; }
+            const float tp = rnd[prev] ? PATH_T_OF(prev) : 0.0f;
+            const float tk = PATH_T_OF(k);
+            const float occ = tp + tk;
+            const float avail = gap - 0.02f * gap;       // 留 2% 直线余量（避免两圆角相切退化）
+            if (occ > avail && avail > 1e-3f) {
+                const float f = occ / avail;             // T ∝ λ^(−1/2) ⇒ λ' = λ·f²
+                if (rnd[prev]) lam[prev] *= f * f;
+                lam[k] *= f * f;
+                changed = true;
+            }
+            prev = (int)k;
+            gap = seg_len[k];
+        }
+        // 末端：占用 T_last ≤ gap − tail_req
+        if (rnd[prev]) {
+            const float tl = PATH_T_OF(prev);
+            const float avail = gap - tail_req;
+            if (tl > avail && avail > 1e-3f) {
+                const float f = tl / avail;
+                lam[prev] *= f * f;
+                changed = true;
+            } else if (avail <= 1e-3f) {
+                return false;                        // tail 比剩余直线还长：不可执行
+            }
+        }
+        if (!changed) break;
+    }
+    float lam_max = 0.0f, kpk_max = 0.0f, inset_max = 0.0f;
+    for (uint8_t k = 1; k < n; ++k) {
+        if (!rnd[k]) continue;
+        if (lam[k] > lam_max) lam_max = lam[k];
+        const float kp = fabsf(PATH_KPK_OF(k));
+        if (kp > kpk_max) kpk_max = kp;
+        const float ins = insetref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]);
+        if (ins > inset_max) inset_max = ins;
+    }
+    if (lam_max > PATH_KAPPA_DOT_HARD) return false;   // 极端紧凑几何：圆角退化不可执行
+    plan->kappa_slope_max_1_mm2 = lam_max;
+    plan->kappa_peak_1_mm = kpk_max;
+    plan->max_inset_mm = inset_max;
+
+    // ── 4) 发射 piece 表：直线段 + 每圆角两段回旋线（升 κ / 降 κ）─────────────
+    uint8_t npi = 0;
+    float s_acc = 0.0f;
+    plan->tan_start_deg = seg_dir[0];
+    int prev = 0;
+    float gap = seg_len[0];
+    for (uint8_t k = 1; k < n; ++k) {
+        if (!rnd[k]) { gap += seg_len[k]; continue; }
+        const float tp = rnd[prev] ? PATH_T_OF(prev) : 0.0f;
+        const float tk = PATH_T_OF(k);
+        float line_len = gap - tp - tk;
+        if (line_len < 0.0f) line_len = 0.0f;
+        if (line_len > 1e-4f) {
+            if (npi >= CHASSIS_PATH_MAX_PIECE) return false;
+            chassis_path_piece_t *pc = &plan->piece[npi++];
+            pc->len_mm = line_len;
+            pc->k0_1_mm = 0.0f;
+            pc->k1_1_mm = 0.0f;
+            s_acc += line_len;
+        }
+        const float ell = PATH_ELL_OF(k);
+        const float kpk = (turn_deg[k] > 0.0f) ? PATH_KPK_OF(k) : -PATH_KPK_OF(k);
+        if (!(ell > 0.0f) || !isfinite(ell) || !isfinite(kpk)) return false;
+        if (npi + 2u > CHASSIS_PATH_MAX_PIECE) return false;
+        chassis_path_piece_t *p1 = &plan->piece[npi++];
+        p1->len_mm = ell; p1->k0_1_mm = 0.0f; p1->k1_1_mm = kpk;
+        chassis_path_piece_t *p2 = &plan->piece[npi++];
+        p2->len_mm = ell; p2->k0_1_mm = kpk; p2->k1_1_mm = 0.0f;
+        s_acc += 2.0f * ell;
+        prev = (int)k;
+        gap = seg_len[k];
+    }
+    {
+        const float tp = rnd[prev] ? PATH_T_OF(prev) : 0.0f;
+        float line_len = gap - tp;
+        if (line_len < 0.0f) line_len = 0.0f;
+        if (line_len > 1e-4f) {
+            if (npi >= CHASSIS_PATH_MAX_PIECE) return false;
+            chassis_path_piece_t *pc = &plan->piece[npi++];
+            pc->len_mm = line_len;
+            pc->k0_1_mm = 0.0f;
+            pc->k1_1_mm = 0.0f;
+            s_acc += line_len;
+        }
+    }
+    if (npi == 0 || !(s_acc > PATH_MIN_LEN_MM) || !isfinite(s_acc)) return false;
+    plan->n_piece = npi;
+    plan->len_mm = s_acc;
+    const float L = s_acc;
+    if (tail_req > L - 0.1f) return false;
+
+    // ── 5) 速度剖面：弧长网格 + 横向限速（邻域最大 |κ|，抗采样间峰值）────────
+    float vmax_req = speed_cap_mm_s;
+    if (!isfinite(vmax_req) || vmax_req <= 0.0f) vmax_req = (float)PATH_SPEED_DEFAULT_MM_S;
+    if (vmax_req < PATH_MIN_V_MM_S) vmax_req = PATH_MIN_V_MM_S;
+    if (vmax_req > 4090.0f) vmax_req = 4090.0f;     // v_samp 是 uint16·(1/16mm/s)，防溢出
+    uint16_t vmax_q = (uint16_t)floorf(vmax_req * PATH_V_Q);
+    if (vmax_q < (uint16_t)(2.0f * PATH_V_Q)) vmax_q = (uint16_t)(2.0f * PATH_V_Q);
+
+    int ns_i = (int)ceilf(L / PATH_SAMP_MM);
+    if (ns_i < 16) ns_i = 16;
+    if (ns_i > CHASSIS_PATH_MAX_SAMP) ns_i = CHASSIS_PATH_MAX_SAMP;
+    const uint8_t ns = (uint8_t)ns_i;
+    const float ds = L / (float)ns;
+    plan->n_samp = ns;
+
+    uint16_t cap[CHASSIS_PATH_MAX_SAMP + 1];
+    for (uint8_t j = 0; j <= ns; ++j) cap[j] = 65535u;
+    {
+        const float a_lat = PATH_LAT_ACC_SAFE * (float)PATH_LAT_ACC_MM_S2;
+        const float q2 = PATH_V_Q * PATH_V_Q;
+        // κ 在采样点之间是线性变化的（|dκ/ds| ≤ lam_max）：区间内 κ 的上界 =
+        // 两端采样最大值 + lam_max·(采样间隔/2)；这里采样间隔 = ds/2，所以每个节点
+        // 用 ±2 个采样点的最大值再补 lam_max·ds/4，得到"邻域内 κ 的严格上界"。
+        const float kappa_slack = 0.25f * plan->kappa_slope_max_1_mm2 * ds;
+        float kappa_peak = 0.0f;
+        for (int m = 0; m <= 2 * (int)ns; ++m) {
+            float s = 0.5f * ds * (float)m;
+            if (s > L) s = L;
+            float tan_tmp = 0.0f, kap = 0.0f;
+            path_geom_at(plan, s, &tan_tmp, &kap);
+            const float ak = fabsf(kap);
+            if (ak > kappa_peak) kappa_peak = ak;
+            const float a_ub = ak + kappa_slack;     // 邻域 κ 严格上界
+            uint16_t vc = 65535u;
+            if (a_ub > 1.0e-6f) {
+                float v = sqrtf(q2 * a_lat / a_ub);  // u = Q·v
+                if (!(v > PATH_V_Q)) v = PATH_V_Q;
+                vc = (v > 65534.0f) ? 65534u : (uint16_t)floorf(v);
+            }
+            int j0 = (m - 1) / 2;                 // ceil((m-2)/2)
+            if (j0 < 0) j0 = 0;
+            int j1 = (m + 2) / 2;
+            if (j1 > (int)ns) j1 = (int)ns;
+            for (int j = j0; j <= j1; ++j)
+                if (vc < cap[j]) cap[j] = vc;
+        }
+        if (kappa_peak > plan->kappa_peak_1_mm) plan->kappa_peak_1_mm = kappa_peak;
+    }
+
+    float total = path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, vmax_q, cap);
+    if (!(total > 0.0f) || !isfinite(total)) return false;
+
+    // ── 6) 航向：与位置解耦的梯形 ω，窗口 = 路线层给的弧长比例 ───────────────
+    float h_end = isfinite(end_h_deg) ? end_h_deg : seg_dir[n - 1];
+    plan->h_start_deg = sh_deg;
+    plan->h_end_deg = h_end;
+    const float dh = Chassis_Path_Wrap180(h_end - sh_deg);
+    plan->rot_dh_deg = dh;
+    const double dh_abs = fabs((double)dh);
+    // 留 0.2% 余量：梯形峰值反解在"时长恰好=下界"时判别式可能被 float 噪声压成负值，
+    // 会退化成 w_ramp=0 的恒速转（= ω 单拍阶跃，本模块明确禁止）。
+    const double rot_dur = path_rot_duration_d(dh_abs) * 1.002 + 1.0e-5;
+    plan->has_rot = 0u;
+    if (dh_abs >= (double)PATH_TURN_MIN_DEG) {
+        float w0 = isfinite(w0_frac) ? w0_frac : 0.0f;
+        float w1 = isfinite(w1_frac) ? w1_frac : 1.0f;
+        w0 = path_clampf(w0, 0.0f, 1.0f);
+        w1 = path_clampf(w1, 0.0f, 1.0f);
+        if (w1 < w0) { const float tmp = w0; w0 = w1; w1 = tmp; }
+        float s0 = w0 * L;
+        float s1 = w1 * L;
+        const float s_tail = L - tail_req;
+        if (s1 > s_tail) s1 = s_tail;
+        if (s0 > s1) s0 = s1;
+        float t0 = path_time_of_s(plan, s0);
+        float t1 = path_time_of_s(plan, s1);
+        float dwin = t1 - t0;
+        if (rot_dur > 0.0 && (double)dwin < rot_dur) {
+            // 窗口时长不够装 Δψ：对**整腿限速**二分（窗口是几何量，不扩窗）。
+            const uint16_t vlo = (uint16_t)floorf(PATH_MIN_V_MM_S * PATH_V_Q);
+            uint16_t lo = vlo, hi = vmax_q;
+            if (!(path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, vlo, cap) > 0.0f))
+                return false;
+            float d_lo = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
+            if (!(d_lo >= (float)rot_dur)) return false;   // 最低速也装不下：如实不可行
+            for (int it = 0; it < 18; ++it) {
+                const uint16_t mid = (uint16_t)(((uint32_t)lo + (uint32_t)hi) / 2u);
+                if (mid <= lo || mid >= hi) break;
+                float tt = path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, mid, cap);
+                if (!(tt > 0.0f)) return false;
+                const float dm = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
+                if ((double)dm >= rot_dur) lo = mid; else hi = mid;
+            }
+            vmax_q = lo;
+            total = path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, vmax_q, cap);
+            if (!(total > 0.0f) || !isfinite(total)) return false;
+            t0 = path_time_of_s(plan, s0);
+            t1 = path_time_of_s(plan, s1);
+            dwin = t1 - t0;
+        }
+        if (!(dwin > 0.0f) || !(dwin >= (float)rot_dur)) return false;
+        const double wpk = path_trap_peak_d(dh_abs, (double)dwin);
+        const double wramp = wpk / (double)PATH_W_DOT_TARGET;
+        if (!(wramp > 0.0) || !isfinite(wramp) || !isfinite(wpk)) return false;
+        plan->has_rot = 1u;
+        plan->rot_t0_s = t0;
+        plan->rot_t1_s = t1;
+        plan->rot_w_ramp_s = (float)wramp;
+        plan->rot_w_pk_dps = (float)((dh < 0.0f) ? -wpk : wpk);
+    }
+    plan->v_scale = ((float)vmax_q / PATH_V_Q) / vmax_req;
+    plan->v_max_mm_s = (float)vmax_q / PATH_V_Q;
+    plan->total_s = total;
+    plan->n_wp = n;
+    plan->n_ph = 1u;                          // 兼容字段（Chassis_KF_PlanBound 判"计划可用"）
+    plan->ph[0].h0_deg = sh_deg;              // 兼容字段（名义起点航向）
+    plan->built = true;
+    return true;
+    #undef PATH_T_OF
+    #undef PATH_ELL_OF
+    #undef PATH_KPK_OF
 }
 
 bool Chassis_Path_Build(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
                         float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg) {
-    if (!plan) return false;
-    plan->n_wp = 0;
-    plan->n_ph = 0;
-    plan->total_s = 0.0f;
-    plan->built = false;
-    for (uint8_t k = 0; k < CHASSIS_PATH_MAX_PH; ++k) path_phase_zero(&plan->ph[k]);
-
-    if (!wps || n == 0 || n > CHASSIS_PATH_MAX_WP) return false;
-    if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
-
-    const float vmax = (speed_cap_mm_s > 0.0f) ? speed_cap_mm_s
-                                               : (float)PATH_SPEED_DEFAULT_MM_S;
-
-    // ── 1) 折线 → 段长/段方向（航向连续未 wrap 累加）─────────────────
-    path_seg_t seg[CHASSIS_PATH_MAX_WP];
-    float px = sx_mm, py = sy_mm;
-    for (uint8_t i = 0; i < n; ++i) {
-        if (!isfinite(wps[i].x_mm) || !isfinite(wps[i].y_mm)) return false;
-        const float dx = wps[i].x_mm - px;
-        const float dy = wps[i].y_mm - py;
-        const float len = sqrtf(dx * dx + dy * dy);
-        if (!(len > PATH_EPS_LEN_MM)) return false;   // 点重合/段长 0：退化输入
-        seg[i].len_mm = len;
-        seg[i].dir_deg = atan2f(dy, dx) * PATH_RAD2DEG;
-        seg[i].h_deg = (i == 0)
-            ? seg[i].dir_deg
-            : (seg[i - 1].h_deg + Chassis_Path_Wrap180(seg[i].dir_deg - seg[i - 1].dir_deg));
-        px = wps[i].x_mm;
-        py = wps[i].y_mm;
-    }
-
-    // ── 2) 内点拐角：半径/切线长/圆弧长/拐角限速上限 ──────────────────
-    path_corner_t corner[CHASSIS_PATH_MAX_WP];   // 只有 n−1 个有效（j=0..n−2）
-    for (uint8_t j = 0; j + 1 < n; ++j) {
-        corner[j].th_deg = Chassis_Path_Wrap180(seg[j + 1].h_deg - seg[j].h_deg);
-        corner[j].t_mm = 0.0f;
-        corner[j].r_mm = 0.0f;
-        corner[j].arc_len_mm = 0.0f;
-        corner[j].vc_mm_s = 0.0f;
-        corner[j].has_arc = false;
-
-        const float a_th = fabsf(corner[j].th_deg);
-        if (a_th < (float)PATH_COLLINEAR_DEG) continue;   // 共线：不插弧，也不减速
-
-        float r = (float)PATH_CORNER_R_MM;
-        const float half_prev = 0.5f * seg[j].len_mm;
-        const float half_next = 0.5f * seg[j + 1].len_mm;
-        if (r > half_prev) r = half_prev;
-        if (r > half_next) r = half_next;
-        corner[j].has_arc = true;
-        corner[j].r_mm = r;
-        corner[j].t_mm = r * tanf(0.5f * a_th * PATH_DEG2RAD);
-        corner[j].arc_len_mm = r * a_th * PATH_DEG2RAD;
-    }
-
-    // ── 3) 切线长×2 不超过直段可用长：放不下时等比缩短两端切线（半径同步缩小）──
-    for (uint8_t pass = 0; pass <= n; ++pass) {
-        bool shrunk = false;
-        for (uint8_t i = 0; i < n; ++i) {
-            const float tl = (i > 0) ? corner[i - 1].t_mm : 0.0f;
-            const float tr = (i + 1 < n) ? corner[i].t_mm : 0.0f;
-            const float over = tl + tr - seg[i].len_mm;
-            if (over <= 0.0f) continue;
-            const float sum = tl + tr;
-            const float keep = (sum > 0.0f) ? (seg[i].len_mm / sum) : 0.0f;
-            if (i > 0) corner[i - 1].t_mm = tl * keep;
-            if (i + 1 < n) corner[i].t_mm = tr * keep;
-            shrunk = true;
-        }
-        if (!shrunk) break;   // 所有直段都已容纳两端切线（确定性收敛，非运行时上限）
-    }
-
-    float line_len[CHASSIS_PATH_MAX_WP];
-    for (uint8_t i = 0; i < n; ++i) {
-        const float tl = (i > 0) ? corner[i - 1].t_mm : 0.0f;
-        const float tr = (i + 1 < n) ? corner[i].t_mm : 0.0f;
-        const float len = seg[i].len_mm - tl - tr;
-        if (len < -PATH_EPS_TAN_MM) return false;   // 缩不进去：相邻直段太短，无法成弧
-        line_len[i] = (len > 0.0f) ? len : 0.0f;
-    }
-    for (uint8_t j = 0; j + 1 < n; ++j) {
-        if (!corner[j].has_arc) continue;
-        const float a_th = fabsf(corner[j].th_deg);
-        const float tan_half = tanf(0.5f * a_th * PATH_DEG2RAD);
-        if (!(corner[j].t_mm > PATH_EPS_TAN_MM) || !(tan_half > 0.0f)) return false;
-        const float r = corner[j].t_mm / tan_half;
-        const float vc_lat = sqrtf((float)PATH_LAT_ACC_MM_S2 * r);
-        const float vc_yaw = (float)PATH_W_MAX_DPS * PATH_DEG2RAD * r;
-        float vc = (vc_lat < vc_yaw) ? vc_lat : vc_yaw;
-        if (vc > vmax) vc = vmax;
-        if (!(vc > PATH_EPS_V_MM_S)) return false;   // 半径/限速太小：无法成弧
-        corner[j].r_mm = r;
-        corner[j].arc_len_mm = r * a_th * PATH_DEG2RAD;
-        corner[j].vc_mm_s = vc;
-    }
-
-    // ── 4) 拐角节点速度 + 前向/后向可达性传播 ────────────────────────
-    // 节点链：node[0]=腿起点（0）、node[i+1]=第 i 个拐角的速度、node[n]=腿末（0）。
-    // 直线 i 从 node[i] 走到 node[i+1]；圆弧 i 是 node[i+1] 处的恒速节点。
-    // 传播只压低节点速度（不抬高），因此圆弧/共线节点的初值就是上限。
-    float node[CHASSIS_PATH_MAX_WP + 1];
-    node[0] = 0.0f;
-    node[n] = 0.0f;
-    for (uint8_t j = 0; j + 1 < n; ++j)
-        node[j + 1] = corner[j].has_arc ? corner[j].vc_mm_s : vmax;
-
-    for (uint8_t pass = 0; pass <= n; ++pass) {
-        for (uint8_t i = 0; i < n; ++i) {          // 前向：加速能力
-            const float reach = sqrtf(node[i] * node[i] +
-                                      2.0f * (float)PATH_ACC_MM_S2 * line_len[i]);
-            if (node[i + 1] > reach) node[i + 1] = reach;
-        }
-        for (int i = (int)n - 1; i >= 0; --i) {    // 后向：减速能力
-            const float reach = sqrtf(node[i + 1] * node[i + 1] +
-                                      2.0f * (float)PATH_DEC_MM_S2 * line_len[i]);
-            if (node[i] > reach) node[i] = reach;
-        }
-    }
-    for (uint8_t j = 0; j + 1 < n; ++j) {
-        if (corner[j].has_arc && !(node[j + 1] > PATH_EPS_V_MM_S)) return false;
-    }
-
-    // ── 5) 相位表 ────────────────────────────────────────────────────
-    uint8_t nph = 0;
-    float t_s = 0.0f;
-
-    // 起步原地转向：与首段方向差按最短方向转（PATH_TURN_DPS），转完原地保持
-    // PATH_TURN_SETTLE_MS（计划窗；settle 段航向速率输出 0）。
-    const float dh0 = Chassis_Path_Wrap180(seg[0].h_deg - sh_deg);
-    if (fabsf(dh0) > (float)PATH_TURN_MIN_DEG) {
-        if (nph >= CHASSIS_PATH_MAX_PH) return false;
-        chassis_path_phase_t *ph = &plan->ph[nph++];
-        const float ramp_s = fabsf(dh0) / (float)PATH_TURN_DPS;
-        ph->kind = (uint8_t)CHASSIS_PH_TURN;
-        ph->t0_s = t_s;
-        ph->h0_deg = sh_deg;
-        ph->h1_deg = sh_deg + dh0;
-        ph->t_ramp_s = ramp_s;
-        ph->heading_rate_dps = (ramp_s > 0.0f) ? (dh0 / ramp_s) : 0.0f;
-        t_s += ramp_s + (float)PATH_TURN_SETTLE_MS * 0.001f;
-        ph->t1_s = t_s;
-    }
-
-    for (uint8_t i = 0; i < n; ++i) {
-        // 直线相位：恒向，速度剖面包在相位内
-        if (nph >= CHASSIS_PATH_MAX_PH) return false;
-        chassis_path_phase_t *ph = &plan->ph[nph++];
-        ph->kind = (uint8_t)CHASSIS_PH_LINE;
-        ph->t0_s = t_s;
-        ph->h0_deg = seg[i].h_deg;
-        ph->h1_deg = seg[i].h_deg;
-        path_line_profile(ph, line_len[i], node[i], node[i + 1], vmax);
-        t_s += ph->t_acc_s + ph->t_cruise_s + ph->t_dec_s;
-        ph->t1_s = t_s;
-
-        // 拐角圆弧相位：恒速、航向 h0→h1 线性，时长 = r·|θ| / vc
-        if (i + 1 < n && corner[i].has_arc) {
-            if (nph >= CHASSIS_PATH_MAX_PH) return false;
-            const float v_arc = node[i + 1];
-            const float dur_s = corner[i].arc_len_mm / v_arc;
-            chassis_path_phase_t *pa = &plan->ph[nph++];
-            pa->kind = (uint8_t)CHASSIS_PH_ARC;
-            pa->t0_s = t_s;
-            pa->h0_deg = seg[i].h_deg;
-            pa->h1_deg = seg[i + 1].h_deg;
-            pa->v0 = v_arc;
-            pa->v1 = v_arc;
-            pa->v_peak = v_arc;
-            pa->heading_rate_dps = (dur_s > 0.0f)
-                ? ((pa->h1_deg - pa->h0_deg) / dur_s) : 0.0f;
-            t_s += dur_s;
-            pa->t1_s = t_s;
-        }
-    }
-
-    if (!isfinite(t_s) || t_s < 0.0f) return false;
-    plan->n_wp = n;
-    plan->n_ph = nph;
-    plan->total_s = t_s;
-    plan->built = true;
-    return true;
+    return Chassis_Path_BuildTo_(plan, wps, n, speed_cap_mm_s, sx_mm, sy_mm, sh_deg,
+                                 NAN, 0.0f, 0.0f, 1.0f);
 }
 
-// 直线相位内 t 时刻的速度（mm/s）：加速段线性升流 → 匀速 → 减速段线性降流。
-static float path_line_speed_at(const chassis_path_phase_t *ph, float tau_s) {
-    if (tau_s <= 0.0f) return ph->v0;
-    if (ph->t_acc_s > 0.0f && tau_s < ph->t_acc_s) {
-        const float a = (ph->v_peak - ph->v0) / ph->t_acc_s;
-        return ph->v0 + a * tau_s;
-    }
-    tau_s -= ph->t_acc_s;
-    if (tau_s < ph->t_cruise_s) return ph->v_peak;
-    tau_s -= ph->t_cruise_s;
-    if (ph->t_dec_s > 0.0f && tau_s < ph->t_dec_s) {
-        const float d = (ph->v_peak - ph->v1) / ph->t_dec_s;
-        return ph->v_peak - d * tau_s;
-    }
-    return ph->v1;
+bool Chassis_Path_BuildTo(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
+                          float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg,
+                          float end_h_deg) {
+    return Chassis_Path_BuildTo_(plan, wps, n, speed_cap_mm_s, sx_mm, sy_mm, sh_deg,
+                                 end_h_deg, 0.0f, 0.0f, 1.0f);
 }
 
+bool Chassis_Path_BuildTo2(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
+                           float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg,
+                           float end_h_deg, float straight_tail_mm) {
+    return Chassis_Path_BuildTo_(plan, wps, n, speed_cap_mm_s, sx_mm, sy_mm, sh_deg,
+                                 end_h_deg, straight_tail_mm, 0.0f, 1.0f);
+}
+
+bool Chassis_Path_BuildToW(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
+                           float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg,
+                           float end_h_deg, float straight_tail_mm,
+                           float w0_frac, float w1_frac) {
+    return Chassis_Path_BuildTo_(plan, wps, n, speed_cap_mm_s, sx_mm, sy_mm, sh_deg,
+                                 end_h_deg, straight_tail_mm, w0_frac, w1_frac);
+}
+
+// ══ 运行时查询（每 2ms 一拍）═══════════════════════════════════════════════
 void Chassis_Path_At(const chassis_path_t *plan, float t_s, chassis_path_out_t *out) {
     if (!out) return;
     out->vx_field_mm_s = 0.0f;
     out->vy_field_mm_s = 0.0f;
     out->heading_deg = 0.0f;
     out->heading_rate_dps = 0.0f;
-    if (!plan || !plan->built || plan->n_ph == 0) return;
+    out->kappa_1_mm = 0.0f;
+    if (!plan || !plan->built || plan->n_piece == 0 || plan->n_samp == 0) return;
 
-    // 计划结束（含 total_s=0 的退化计划）：速度 0，航向停在末相位终点。
+    // 计划结束（含退化计划）：速度 0，航向停在腿末航向（执行端腿末保持就靠这一拍）。
     if (!(plan->total_s > 0.0f) || t_s >= plan->total_s) {
-        out->heading_deg = Chassis_Path_Wrap180(plan->ph[plan->n_ph - 1].h1_deg);
+        out->heading_deg = Chassis_Path_Wrap180(plan->h_end_deg);
+        float tan_tmp = 0.0f, kap = 0.0f;
+        path_geom_at(plan, plan->len_mm, &tan_tmp, &kap);
+        out->kappa_1_mm = kap;
         return;
     }
     if (t_s < 0.0f) t_s = 0.0f;
 
-    // 时间 → 相位（相位数 ≤ CHASSIS_PATH_MAX_PH，线性扫描即可）。
-    const chassis_path_phase_t *ph = &plan->ph[plan->n_ph - 1];
-    for (uint8_t k = 0; k < plan->n_ph; ++k) {
-        if (t_s < plan->ph[k].t1_s) { ph = &plan->ph[k]; break; }
-    }
-    const float tau_s = t_s - ph->t0_s;
+    // 平移：速度大小 × 路径切向（与车头航向解耦，麦轮可任意方向平移）。
+    float v = 0.0f, s = 0.0f;
+    path_sv_of_t(plan, t_s, &v, &s);
+    float tan_deg = 0.0f, kappa = 0.0f;
+    path_geom_at(plan, s, &tan_deg, &kappa);
+    const float tr = tan_deg * PATH_DEG2RAD;
+    out->vx_field_mm_s = v * cosf(tr);
+    out->vy_field_mm_s = v * sinf(tr);
+    out->kappa_1_mm = kappa;
 
-    float h_deg = ph->h0_deg;
-    float v_mm_s = 0.0f;
-    if (ph->kind == (uint8_t)CHASSIS_PH_TURN) {
-        // 原地转向：名义斜坡内航向线性变化（角速率 = PATH_TURN_DPS），settle 段保持终点。
-        const float ramp_s = ph->t_ramp_s;
-        h_deg += (ph->h1_deg - ph->h0_deg) *
-                 ((ramp_s > 0.0f) ? path_clamp01(tau_s / ramp_s) : 1.0f);
-        out->heading_rate_dps = (tau_s < ramp_s) ? ph->heading_rate_dps : 0.0f;
-    } else if (ph->kind == (uint8_t)CHASSIS_PH_ARC) {
-        // 拐角圆弧：恒速 + 航向线性过渡。
-        const float dur_s = ph->t1_s - ph->t0_s;
-        h_deg += (ph->h1_deg - ph->h0_deg) *
-                 ((dur_s > 0.0f) ? path_clamp01(tau_s / dur_s) : 1.0f);
-        out->heading_rate_dps = ph->heading_rate_dps;
-        v_mm_s = ph->v0;
-    } else {
-        // 直线：恒向，速度按相位内剖面。
-        v_mm_s = path_line_speed_at(ph, tau_s);
+    // 航向：t<rot_t0 恒起点航向；窗内梯形 ω（double 计算）；t≥rot_t1 恒到站航向。
+    if (!plan->has_rot) {
+        out->heading_deg = Chassis_Path_Wrap180(plan->h_end_deg);
+        return;
     }
-
-    if (v_mm_s < 0.0f) v_mm_s = 0.0f;
-    const float h_rad = h_deg * PATH_DEG2RAD;
-    out->vx_field_mm_s = v_mm_s * cosf(h_rad);
-    out->vy_field_mm_s = v_mm_s * sinf(h_rad);
-    out->heading_deg = Chassis_Path_Wrap180(h_deg);
+    const float t0 = plan->rot_t0_s, t1 = plan->rot_t1_s;
+    if (t_s < t0) {
+        out->heading_deg = Chassis_Path_Wrap180(plan->h_start_deg);
+        return;
+    }
+    if (t_s >= t1) {
+        out->heading_deg = Chassis_Path_Wrap180(plan->h_end_deg);
+        return;
+    }
+    const double dur = (double)(t1 - t0);
+    const double ramp = (double)plan->rot_w_ramp_s;
+    const double wpk = (double)plan->rot_w_pk_dps;
+    const double tau = (double)t_s - (double)t0;
+    const double dh = path_trap_dh_d(dur, ramp, wpk, tau);
+    const double rate = path_trap_rate_d(dur, ramp, wpk, tau);
+    out->heading_deg = Chassis_Path_Wrap180((float)((double)plan->h_start_deg + dh));
+    out->heading_rate_dps = (float)rate;
 }
 
 float Chassis_Path_Duration(const chassis_path_t *plan) {

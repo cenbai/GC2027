@@ -18,8 +18,8 @@
                                       (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
                                       每条等到位；任一步中止即返回未完成步骤。
                   {zone, legs[]}    → 连续路径（无 steps 时走这条）：planner 的 legs 原样传入，
-                                      逐腿发一帧 0x0C PATH_LEG（固件腿内不停车、拐角圆弧、
-                                      航向=路径切线），每条腿只等一次 ARRIVED；
+                                      逐腿发一帧 0x0C PATH_LEG（固件腿内不停车、C2 连续路径、
+                                      航向与平移解耦），每条腿只等一次 ARRIVED；
                                       腿末 trailing turn 由桥补 TURN_TO。
                                       zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
@@ -299,7 +299,7 @@ def make_server(bridge, panel, flash=None):
             if self.path.startswith("/run"):
                 # 序列执行（内核见 app/sequence.py），两条通路：
                 #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
-                #     0x0C PATH_LEG（腿内不停车、拐角圆弧、航向=切线），每条腿只等一次
+                #     0x0C PATH_LEG（腿内不停车、C2 连续路径、航向与平移解耦），每条腿只等一次
                 #     ARRIVED；腿末 trailing turn 由桥补 TURN_TO。
                 #   · 无 legs → 逐 step 通路（turn/move 原样逐条下发、每条等 ARRIVED），
                 #     兼容 script/*.py 与不带 legs 的裸 steps 调用。
@@ -346,6 +346,32 @@ def make_server(bridge, panel, flash=None):
                         rejected_by = "concurrency"
                     code = 409 if rejected_by else 400
                     self._json({"ok": False, "error": msg, "rejected_by": rejected_by}, code)
+                    return
+                self._json(result, 200 if result.get("ok") else 409)
+                return
+
+            if self.path.startswith("/goto_station"):
+                # 去站点（赛时主通路）：桥只发站点 ID，站间路径由固件 core0 生成。
+                # body: {"station_id":0..5, "speed":mm/s(可选), "reset":false(默认),
+                #        "zone":1|2(仅 reset=true 时用), "heading_deg":θ(可选)}
+                # reset 默认 False：去站点是从当前位置出发，重置会把位姿拉回启停区中心。
+                try:
+                    sid = int(body["station_id"])
+                except Exception:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"station_id":0..5}'
+                                         '（0=启停区1 1=启停区2 2=二维码 3=原料区 4=粗加工 5=暂存区）'}, 400)
+                    return
+                try:
+                    result = sequence.run_goto_station(
+                        bridge, sid, zone=body.get("zone"),
+                        heading_deg=body.get("heading_deg"), speed=body.get("speed"),
+                        reset=bool(body.get("reset", False)))
+                except sequence.SeqError as exc:
+                    msg = str(exc)
+                    rejected_by = "concurrency" if "已有序列在执行中" in msg else None
+                    self._json({"ok": False, "error": msg,
+                                "rejected_by": rejected_by}, 409 if rejected_by else 400)
                     return
                 self._json(result, 200 if result.get("ok") else 409)
                 return

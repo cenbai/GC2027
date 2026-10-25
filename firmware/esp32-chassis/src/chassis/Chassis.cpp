@@ -73,8 +73,8 @@ static void chassis_ctrl_task(void *arg) {
         // 故 ω = −PID(err)：航向偏小（err>0）→ ω<0 = 顺时针 = 视觉角增大 → 收回目标。
         const float err = Chassis_Wrap180(s_heading_hold_deg - heading);
         // 航向速率前馈：参考航向以 rate 增大（视觉角增大）要求 ω_ccw = −rate；
-        // 与 PID 同号相加再取负，圆弧/起步转向时前馈承担主要角速度、PID 只修残差，
-        // 纯时间计划因此不会在拐角处落后于参考航向。
+        // 与 PID 同号相加再取负，腿内转向（弧长窗口梯形 ω）时前馈承担主要角速度、PID 只修残差，
+        // 纯时间计划因此不会在转向段落后于参考航向。
         const float omega_ccw_dps = -(Chassis_PID_Update(&s_yaw_pid, err) + s_heading_rate_dps);
 
         // 世界系速度旋到车体：车头=(cos h,sin h)、车体左=(sin h,−cos h)。
@@ -281,20 +281,30 @@ bool Chassis_TurnBy(float delta_deg) {
 
 // ══ 连续路径执行（0x0C PATH_LEG）：一条腿 ═════════════════════════════
 // 阻塞：点位序列（场地系 mm，不含起点）→ Chassis_Path 编译成时间参数化计划
-// （直线 + 拐角相切圆弧 + 可选起步原地转向）→ 按 micros 墙钟逐拍查表下发：
+// （C2 连续路径：折线 + 内点 κ 连续圆角；航向与平移解耦的梯形 ω）→ 按 micros 墙钟逐拍查表下发：
 //   每拍 Chassis_Path_At(t) → Chassis_SetPathSetpoint(世界系速度, 参考航向, 航向速率前馈)。
-// 腿内不停车、无到位判定；计划退化/几何失败（点位重合、放不下圆弧等）时不动作，返回 2。
-// 终点：先零速停平移，再保末段航向 MOVE_SETTLE_MS（让车头收稳），最后停表（目标保留）。
+// 腿内不停车、无到位判定；计划退化/几何不可执行（点位重合、折返尖点、圆角放不下等）时不动作，返回 2。
+// 终点：先零速停平移，再保**到站航向** MOVE_SETTLE_MS（让车头收稳），最后停表（目标保留）。
 // 返回 0=走完；1=被用户 STOP 中止；2=无法执行（几何退化 / IMU 样本停更）。
 // 控制任务全程照常运行；任何返回路径都保证电机已停。
 int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s) {
+    return Chassis_RunPathTo(wps, n, speed_mm_s, NAN, 0.0f, 0.0f, 1.0f);
+}
+
+int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
+                      float end_h_deg, float tail_mm, float w0, float w1) {
     if (wps == NULL || n == 0) return 2;
 
     float sx_mm = 0.0f, sy_mm = 0.0f, sh_deg = 0.0f;
     Map_Pose(&sx_mm, &sy_mm, &sh_deg);   // 腿起点 = 当前场地系位姿（仅作计划输入）
 
     chassis_path_t plan;                 // 命令任务栈上，一次性计划；不落全局状态
-    if (!Chassis_Path_Build(&plan, wps, n, (float)speed_mm_s, sx_mm, sy_mm, sh_deg)) {
+    // 到站航向与转向窗口由规划器给：执行端必须用同一套编译入口复现，
+    // 否则"规划时在宽区转"的执行时会变成"按末段方向转"，到站航向直接丢掉。
+    const bool built = Chassis_Path_BuildToW(&plan, wps, n, (float)speed_mm_s,
+                                              sx_mm, sy_mm, sh_deg, end_h_deg,
+                                              tail_mm, w0, w1);
+    if (!built) {
         return 2;                        // 退化输入/无法成弧：如实报"无法执行"，不当成功
     }
     const float total_s = Chassis_Path_Duration(&plan);

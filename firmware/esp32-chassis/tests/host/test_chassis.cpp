@@ -436,7 +436,14 @@ static void test_run_path_l_shape(void) {
     // 采样钩子只采速度；为了拿 rate 再跑一次（静态全局副本）
     (void)rates;
     CHECK(ret == 0);
-    CHECK_NEAR(sampled_distance(), 178.54, 2.0);          // 50 + 78.54 + 50
+    // 执行距离的不变式 = 时间剖面积分 = **计划弧长**（不是折线长）：C2 圆角会切掉拐角
+    // ⇒ 计划弧长 < 折线长 200mm，且随圆角参数变化；拿旧圆弧公式的 178.54 当常数是过期口径。
+    // 直接按 Chassis_RunPath 同一入口编译参考计划，读它的 len_mm。
+    chassis_path_t plan_ref;
+    const bool built_ref = Chassis_Path_BuildToW(&plan_ref, wps, 2, 300.0f,
+                                                 0.0f, 0.0f, 0.0f, NAN, 0.0f, 0.0f, 1.0f);
+    CHECK(built_ref);
+    CHECK_NEAR(sampled_distance(), (double)plan_ref.len_mm, 2.0);
     // 腿末目标 = 末段切线 90°；Chassis_Stop 不覆写目标（停止不是重锚事件）
     CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);            // 前馈已清
     CHECK_NEAR(s_heading_hold_deg, 90.0, 1.0);            // 目标保持计划末段航向
@@ -460,7 +467,10 @@ static void test_run_path_heading_rate_sample(void) {
     CHECK(ret == 0);
     float max_rate = 0.0f;
     for (float r : s_rates) max_rate = std::fmax(max_rate, r);
-    CHECK_NEAR(max_rate, (double)PATH_W_MAX_DPS, 1.0);   // 圆弧段 heading_rate = vc/r = ω_max
+    // 航向与平移切线解耦后，圆弧的"切线"仍按 ω_max 转，但车头航向由整腿一条连续剖面给出，
+    // 峰值由 ∫ωdt=Δψ 与可用时长反解 ⇒ 必然 ≤ PATH_ROT_W_MAX_DPS，且通常远低于它。
+    CHECK(max_rate > 0.0f);
+    CHECK(max_rate <= (double)PATH_ROT_W_MAX_DPS * 1.001);
     float min_head = 1e9f, max_head = -1e9f;
     for (float h : s_heads) { min_head = std::fmin(min_head, h); max_head = std::fmax(max_head, h); }
     CHECK_NEAR(min_head, 0.0, 1.0);

@@ -440,9 +440,11 @@ static void kf_project_3sigma(const chassis_kf_t *kf, float heading_deg,
 }
 
 // 沿计划传播协方差：名义轨迹由 Chassis_Path_At 的参考速度/航向/航向速率驱动，
-// 与运行时同一 F/Q 逐拍 Predict（无测量）。计划里"航向 = 路径切线"，故车体系位移
-// 只沿车头方向：dx_f = v·dt、dy_l = 0；heading_rate 直接作为预测输入 rate。
-// 输出：腿末沿/横 3σ 与全程最大横向 3σ（误差预算主判据）。
+// 与运行时同一 F/Q 逐拍 Predict（无测量）。航向与平移切线**解耦**（mecanum 蟹行 +
+// 腿内转向），所以车体系位移必须由世界系速度按参考航向旋转得到：
+//   dx_f = (vx·cos h + vy·sin h)·dt，dy_l = (−vx·sin h + vy·cos h)·dt；
+// heading_rate 直接作为预测输入 rate。
+// 输出：腿末沿/横 3σ 与全程最大横向 3σ（离线误差预算工具，不接控制、不参与判定）。
 bool Chassis_KF_PlanBound(const chassis_path_t *plan,
                           const chassis_kf_params_t *params,
                           chassis_kf_bound_t *out) {
@@ -482,7 +484,12 @@ bool Chassis_KF_PlanBound(const chassis_path_t *plan,
         Chassis_Path_At(plan, t_s + 0.5f * step_s, &o);
         const float v_mm_s = sqrtf(o.vx_field_mm_s * o.vx_field_mm_s +
                                    o.vy_field_mm_s * o.vy_field_mm_s);
-        Chassis_KF_Predict(&kf, v_mm_s * step_s, 0.0f, o.heading_rate_dps, step_s);
+        // 世界系速度 → 车体系位移（航向与切线解耦，不能假设只有前向分量）
+        const float h_rad = o.heading_deg * KF_DEG2RAD;
+        const float ch = cosf(h_rad), sh = sinf(h_rad);
+        const float dx_f_mm = (o.vx_field_mm_s * ch + o.vy_field_mm_s * sh) * step_s;
+        const float dy_l_mm = (-o.vx_field_mm_s * sh + o.vy_field_mm_s * ch) * step_s;
+        Chassis_KF_Predict(&kf, dx_f_mm, dy_l_mm, o.heading_rate_dps, step_s);
         dist_mm += v_mm_s * step_s;
         kf_project_3sigma(&kf, o.heading_deg, &end_along, &end_cross);
         if (end_cross > max_cross) max_cross = end_cross;

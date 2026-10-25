@@ -19,8 +19,8 @@
 命令帧（`0xAA [len] <payload>`，payload 首字节 0xFE）：
   0x0C PATH_LEG 一条腿连续路径 [FE][0C][n_u8][speed_u16][(x_i16, y_i16)]×n
                  n≤14（LINK_MAX_PAYLOAD=64 ⇒ len=5+4n≤61），点位场地系 mm、
-                 不含起点（起点=固件当前 Map 位姿）；固件腿内不停车、拐角按
-                 PATH_CORNER_R_MM 走相切圆弧、航向=路径切线；腿末停稳后回 0x09
+                 不含起点（起点=固件当前 Map 位姿）；固件腿内不停车、位置走
+                 C2 连续曲线（折线+κ 连续圆角）、航向与平移解耦；腿末停稳后回 0x09
                  ARRIVED(reason=0)，被 0x02 STOP 中止则不发；无法执行（几何退化/IMU 停更）
                  回 ARRIVED(reason=2)，桥按本腿失败如实中止。
 ACK（4 字节，独立于定长帧）：0xAA 0x02 0x01 [status]  status 1=执行 0=拒绝
@@ -51,6 +51,7 @@ CMD_CALIBRATE = 0x06
 CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_PATH_LEG = 0x0C      # 连续路径：一条腿的点位序列（场地系 mm；腿内不停车、腿末 ARRIVED(0)）
+CMD_GOTO_STATION = 0x1A  # 去站点：[station_id][speed_u16]；站间规划与腿几何全在固件 core0
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_STATION_HEADING = 0x17 # 站点三环线航向订正：[target_heading_cdeg_i16]；一次，完成回 ARRIVED
 CMD_STATION_TURNMEAS = 0x18  # 转向误差标定：[op] 0=建参考点集 1=量测（只量测不动车；结果 0x3E）
@@ -179,8 +180,8 @@ def pack_path_leg(points, speed_mm_s):
       （腿起点航向不对时固件先原地转向，见 Chassis_Path）。
     - speed = 腿内速度上限 mm/s（u16；0 表示用固件 PATH_SPEED_DEFAULT_MM_S）。
     - 完成事件：腿末停稳后固件回 0x09 ARRIVED(reason=0)；被 0x02 STOP 中止不发。
-    - 腿内几何（拐角相切圆弧半径 / 航向=切线）全在固件；桥侧一致性复核用
-      planner 的同一 CORNER_R_MM（见 app/params.py）。
+    - 腿内几何（C2 圆角 / 航向与翻译解耦）全在固件；桥内 0x0C 调试通路只用
+      planner 的 CORNER_R_MM 做保守圆弧近似复核（固件无对应常量，见 app/params.py）。
 
     ⚠ 这里只做**协议结构性**校验（点数/坐标 i16/speed u16）；几何可行性在 planner。
     """
@@ -204,6 +205,44 @@ def pack_path_leg(points, speed_mm_s):
             raise ValueError("PATH_LEG 点位 %r 超出 i16 可表示范围（场地系 mm）" % (p,))
         payload += struct.pack(">hh", x, y)
     return bytes(payload)
+
+
+# 站点 ID 表：固件 chassis/Chassis_Route.h 的 route_station_id_t 同批维护（唯一来源是固件）。
+# 站点位的"到站航向"= 站点表给定的名义航向（启停区1/2 朝西 180、二维码朝南 90、原料区朝西 180、
+# 粗加工朝东 0、暂存朝南 90）；车头在腿内弧长窗口里转到位，到站不需要原地转向
+# （启停区/二维码/原料区的可用空间小于车体半对角线，原地转会擦边）。
+GOTO_STATIONS = {
+    0: "启停区1",
+    1: "启停区2",
+    2: "二维码",
+    3: "原料区",
+    4: "粗加工",
+    5: "暂存区",
+}
+
+
+def pack_goto_station(station_id, speed_mm_s=0):
+    """0x1A GOTO_STATION：只下发站点 ID，站间折线/腿拆分/C2 圆角全在固件内生成。
+
+    线格式（大端）：`AA [len=5] FE 1A [station_id_u8][speed_u16]`
+
+    - station_id 见 GOTO_STATIONS（固件同名枚举同批维护）。
+    - speed = 腿内速度上限 mm/s（u16；0 = 固件 PATH_SPEED_DEFAULT_MM_S）。
+    - ACK 先于动作：规划+执行是阻塞动作，桥按 ARRIVED 事件判完成。
+    - 完成：全部腿走完且腿末停稳 → 0x09 ARRIVED(reason=0)，位姿 = 站点位姿、
+      航向 = 到站航向；规划不可行 → ARRIVED(reason=2)，桥按失败中止；
+      被 0x02 STOP 中止 → 不发 ARRIVED。
+    - 为什么把规划放进固件（用户定案 2026-10-24）：桥不再生成坐标序列，
+      场地坐标不出现在任务序列里；固件 core0 规划任务与 core1 实时域分离。
+    """
+    sid = int(station_id)
+    if sid not in GOTO_STATIONS:
+        raise ValueError("station_id 需为 %s 之一，得到 %r"
+                         % (sorted(GOTO_STATIONS), station_id))
+    speed = int(speed_mm_s)
+    if not 0 <= speed <= 65535:
+        raise ValueError("GOTO_STATION speed 超出 u16 可表示范围（0~65535 mm/s）")
+    return struct.pack(">BBBH", STREAM, CMD_GOTO_STATION, sid, speed)
 
 
 def pack_stop():

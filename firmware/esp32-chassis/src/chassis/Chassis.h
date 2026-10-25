@@ -42,7 +42,7 @@ bool Chassis_Init(void);
 // 控制任务把速度按实测航向旋到车体，叠加航向 PID 的 ω 后交 Mecanum_Drive。
 void  Chassis_SetSpeed(float vx_field_mm_s, float vy_field_mm_s);
 // 路径执行专用设置点：多一个参考航向与航向速率前馈（deg/s）。
-// 控制任务输出 ω_ccw = −(PID(航向误差) + 航向速率)：圆弧/转向段用前馈消掉跟踪滞后。
+// 控制任务输出 ω_ccw = −(PID(航向误差) + 航向速率)：腿内转向段用前馈消掉跟踪滞后。
 void  Chassis_SetPathSetpoint(float vx_field_mm_s, float vy_field_mm_s,
                               float heading_deg, float heading_rate_dps);
 // 只保航向（速度 0）：写绝对航向目标（命令值，不取实测）。
@@ -73,7 +73,8 @@ bool Chassis_TurnTo(float heading_deg);
 // 不从实测航向重算（参考队 Need_Value += Delta_Angle）。
 bool Chassis_TurnBy(float delta_deg);
 // 连续路径执行（0x0C PATH_LEG）：一条腿的点位序列（场地系），内部用 Chassis_Path
-// 编译成时间参数化计划并逐拍执行；腿内不停车、航向走切线（含拐角圆弧）。
+// 编译成时间参数化计划并逐拍执行；腿内不停车。位置 = C2 连续曲线（折线 + 内点 κ 连续
+// 圆角，无曲率阶跃）；航向与平移切线**解耦**（mecanum 边走边转，梯形 ω，∫ωdt=Δψ）。
 // 起始位姿取 Map_Pose 当前值（位姿只作规划输入）。
 // 电机已停后返回：
 //   0 = 正常走完（main 回 ARRIVED(0)）；
@@ -81,6 +82,13 @@ bool Chassis_TurnBy(float delta_deg);
 //   2 = 无法执行：几何退化/无法成弧，或 IMU 样本停更 > IMU_STALE_ABORT_MS
 //       （main 回 ARRIVED(2)，桥按"本腿失败"如实中止序列——这是错误上报，不是安全门）。
 int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s);
+
+// 连续路径 + 指定到站航向与转向窗口（w0/w1 为占该腿**弧长**比例，[0,1]；被 tail_mm 截断）。
+// 与 Chassis_RunPath 的唯一区别：航向剖面按 h_start→end_h 在窗口内连续转完，
+// 到站航向与"在宽区转"的窗口都由规划器决定，不再固定成"末段方向"。
+// 按弧长而不是时间：宽区/窄区是几何量，路线层在 S 空间直接算出可用弧长区间。
+int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
+                      float end_h_deg, float tail_mm, float w0, float w1);
 
 // 站点视觉精定位（0x16）：测环心像素 → J 反解车体系位移 → 走一步 → 再测，
 // 进 ALIGN_TOL_MM 收手；唯一中止 = 视觉无新测量（ALIGN_FRAME_TIMEOUT_MS）或被 0x02 STOP

@@ -70,15 +70,8 @@ def main():
         need = 5 + 4 * protocol.MAX_PATH_LEG_POINTS
         check(need <= fw_consts["link_max_payload"],
               "0x0C 满载帧长 %d > 固件 LINK_MAX_PAYLOAD=%d" % (need, fw_consts["link_max_payload"]))
-    # 圆弧半径：固件 PATH_CORNER_R_MM 与桥 params.CORNER_R_MM 必须同值（跨端物理常量）
-    if fw_consts.get("path_corner_r_mm") is not None:
-        try:
-            import params as _bp
-            check(abs(_bp.CORNER_R_MM - fw_consts["path_corner_r_mm"]) < 1e-6,
-                  "桥 CORNER_R_MM=%r != 固件 PATH_CORNER_R_MM=%r"
-                  % (_bp.CORNER_R_MM, fw_consts["path_corner_r_mm"]))
-        except ImportError:
-            print("WARN 无法导入桥 params.py，跳过 CORNER_R_MM 跨端核对")
+    # 注：圆弧半径不再是跨端常量——固件连续路径已改为 κ 连续圆角（PATH_KAPPA_DOT_*），
+    # 桥 params.CORNER_R_MM 只服务桥内 0x0C 调试通路的走廊复核，与固件几何不再同口径。
     # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B) / attitude(3D) / turnmeas(3E)
     check(len(frames) == 8, "预期 8 帧，实得 %d" % len(frames))
     if len(frames) != 8:
@@ -208,6 +201,8 @@ def main():
         ("0x0C PATH(1pt)", protocol.pack_path_leg([(100, 200)], 600), 9, 0x0C),
         ("0x0C PATH(3pt)", protocol.pack_path_leg([(100, 200), (300, 400), (500, 600)], 1000), 17, 0x0C),
         ("0x0C PATH(14pt)", protocol.pack_path_leg([(100 + i * 10, 200) for i in range(14)], 0), 61, 0x0C),
+        ("0x1A GOTO_ST(s0)", protocol.pack_goto_station(0, 600),   5, 0x1A),
+        ("0x1A GOTO_ST(s5)", protocol.pack_goto_station(5, 0),     5, 0x1A),
     ]
     for name, payload, want_len, want_cmd in pack_cases:
         check(len(payload) == want_len,
@@ -222,6 +217,22 @@ def main():
     # ── 0x0C PATH_LEG 逐字节布局（与 main.cpp case 0x0C 的解析偏移对齐）──
     # 固件解析：d[2]=n；d[3..4]=speed_u16；点 i 在 d[5+4i]=x_i16、d[6+4i]=y_i16；len=5+4n。
     pts = [(1234, -567), (-32768, 32767), (0, 0)]
+    # ── 0x1A GOTO_STATION 逐字节布局（与 main.cpp case 0x1A 的解析偏移对齐）──
+    # 固件解析：d[2]=station_id_u8；d[3..4]=speed_u16；len==5。
+    for sid in sorted(protocol.GOTO_STATIONS):
+        gf = protocol.pack_goto_station(sid, 1234)
+        check(gf == struct.pack(">BBBH", protocol.STREAM, protocol.CMD_GOTO_STATION, sid, 1234),
+              "0x1A station_id=%d 布局不符：%s" % (sid, gf.hex()))
+        check(len(gf) == 5, "0x1A payload len=%d，固件分发要求 5" % len(gf))
+        check(gf[2] == sid and struct.unpack(">H", gf[3:5])[0] == 1234,
+              "0x1A station_id/speed 偏移不符：%s" % gf.hex())
+    for bad_sid in (6, 255, -1):
+        try:
+            protocol.pack_goto_station(bad_sid)
+            check(False, "pack_goto_station 未拒绝 station_id=%r" % (bad_sid,))
+        except ValueError:
+            pass
+
     leg = protocol.pack_path_leg(pts, 1000)
     check(len(leg) == 5 + 4 * len(pts), "0x0C 帧长 %d != 5+4n" % len(leg))
     check(leg[0] == protocol.STREAM and leg[1] == protocol.CMD_PATH_LEG,

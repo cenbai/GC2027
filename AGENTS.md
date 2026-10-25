@@ -69,7 +69,7 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 - **ESP32-S3 = 唯一运动执行者，执行模型 = 「命令任务 + 独立控制拍 + 同步刷新」**（[规范](docs/底盘固件架构与编码规范.md) §四）：`loop()` 是命令任务——一次一条、串行执行阻塞动作（MOVE_TO/TURN_TO/STATION_ALIGN/整条腿 PATH_LEG 等），串行本身就是互斥，**不设命令互斥锁/执行域互锁/状态机**；2ms 控制任务（航向 PID + 麦轮逆解）与 10ms 四轮帧刷新任务独立于命令任务，阻塞动作期间照常运行；**航向环只在动作驱动期间出力**（动作设置点置位、`Chassis_Stop` 清除，空闲四轮零速不跑 PID——等价参考队把 PID 写在动作 while 内，不是时间窗门限）。`0x02 STOP` 由 USB RX 任务置中断标志（≤2ms 停下阻塞动作），命令任务再停轮/停臂/冻结序列。**禁止**再引入：底盘运动总锁、未标定拒绝、执行域互锁、单槽命令队列、到位稳定窗/复核、停滞/进度/配额判据、心跳/停止重发/空闲自愈/看门狗、边界保护（**机械臂的「无进展终止」不在禁项内**：它是动作结果判据，只终止本条动作、不锁存、不设次数/时长配额，[规范](docs/底盘固件架构与编码规范.md) §一.2 已显式豁免，依据见[机械臂模块设计](docs/机械臂模块设计.md) §11.4②）。
 - **地图唯一维护者 = ESP32 [src/chassis/Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)**：坐标系基准、车体系位移→场地系积分、标定重播种、`/status` 位姿。**位姿只用于规划输入与上报，不进入底盘控制环**（动作按"方向+距离+航向"执行）；相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→底盘位移的换算与闭环全部在 ESP32（A3）。
 - **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 [src/link/arm_link.*](firmware/esp32-chassis/src/link/arm_link.h)，消息层在 [src/link/arm_cam.*](firmware/esp32-chassis/src/link/arm_cam.h)）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。
-- **任务执行通路**：设计约定（公理 A2.1）任务执行只走 `GOTO_STATION(station_id, action)`，场地坐标不出现在任务序列。固件尚未落地该命令；**过渡期实际通路 = 桥 `planner.py` 生成坐标 steps → `POST /run`**（web「真实运行」），带坐标 `MOVE_TO`/`TURN_TO` 同时是长期调试接口。**连续站间运动 = `0x0C PATH_LEG`**（一条腿一帧：点位序列→固件 `Chassis_Path` 编译成 直线+相切圆弧+起步转向 的时间参数化计划，腿内不停车、航向=路径切线；腿末停稳后回 ARRIVED）。桥 `/run` 带 `body.legs` 时逐腿下发，无 legs 仍走逐 step 旧通路。**旧点位执行器（0x0C-0x0F BEGIN/POINT/COMMIT、/run_path、/path）与旧 KF 状态帧 0x15 已删除，不要复活**；连续运动只经 `0x0C PATH_LEG`，0x3C 是臂的 `ARM_MOVE_MM_POS`（不是 KF）。命令分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) 为准。
+- **任务执行通路**：设计约定（公理 A2.1）任务执行只走 `GOTO_STATION(station_id)`，站点动作由上层任务序列编排，场地坐标不出现在任务序列。固件已落地该命令（`0x1A`：站点 ID + 速度；规划在 ESP32 core0 生成并执行）；**过渡期实际通路 = 桥 `planner.py` 生成坐标 steps → `POST /run`**（web「真实运行」），带坐标 `MOVE_TO`/`TURN_TO` 同时是长期调试接口。**连续站间运动 = `0x0C PATH_LEG`**（一条腿一帧：点位序列→固件 `Chassis_Path` 编译成 **C2 连续曲线**（折线 + 内点 κ 连续圆角）的时间参数化计划，腿内不停车；**航向与平移解耦**——车头在路线层给的**弧长窗口**内按梯形 ω 转完，到站航向精确、末段 `tail_mm` 内航向恒定；**路线层不产出 1 点腿**（1 点腿 = 保持航向纯平移的语义由 2 点腿 + `end_h` 覆盖）；腿末停稳后回 ARRIVED）。桥 `/run` 带 `body.legs` 时逐腿下发，无 legs 仍走逐 step 旧通路。**旧点位执行器（0x0C-0x0F BEGIN/POINT/COMMIT、/run_path、/path）与旧 KF 状态帧 0x15 已删除，不要复活**；连续运动只经 `0x0C PATH_LEG`，0x3C 是臂的 `ARM_MOVE_MM_POS`（不是 KF）。命令分发以 [src/main.cpp](firmware/esp32-chassis/src/main.cpp) 为准。
 
 ## 定位、协议与标定红线
 
@@ -101,8 +101,8 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 | 机械臂设计前置约束 | [机械臂模块设计](docs/机械臂模块设计.md) §一（A0–A5，冲突以其为准） |
 | 机械臂模块 / 取放 | [arm 模块 AGENTS](firmware/esp32-chassis/src/manip/arm/AGENTS.md)、[机械臂模块设计](docs/机械臂模块设计.md)（§五 模块、§七 协议、§八 链式流程、§九 验证状态） |
 | 位姿误差估计 / KF | [规范](docs/底盘固件架构与编码规范.md) §十三 + [Chassis_KF.h](firmware/esp32-chassis/src/est/Chassis_KF.h) + [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h) 的 `KF_*` 参数（标定方法在 §十三 表内） |
-| 连续运动 / 拐角 / 路径协议 | [规范](docs/底盘固件架构与编码规范.md) §十二 + [Chassis_Path.h](firmware/esp32-chassis/src/chassis/Chassis_Path.h) + [protocol.py](firmware/maixcam-chassis/app/protocol.py) 的 `pack_path_leg`；圆弧半径常量 `PATH_CORNER_R_MM`（固件）与 `CORNER_R_MM`（桥 params.py）必须同值改 |
-| 移动指令选型 | [跑图方案](docs/跑图方案.md) §三：设计约定任务执行走 `GOTO_STATION`（待落地）；当前过渡期实际通路 = 桥 planner 生成坐标 steps → `POST /run`；`MOVE_TO`/`TURN_TO` 亦为长期调试接口 |
+| 连续运动 / 拐角 / 路径协议 | [规范](docs/底盘固件架构与编码规范.md) §十二 + [Chassis_Path.h](firmware/esp32-chassis/src/chassis/Chassis_Path.h) + [Chassis_Route.h](firmware/esp32-chassis/src/chassis/Chassis_Route.h) + [protocol.py](firmware/maixcam-chassis/app/protocol.py) 的 `pack_path_leg`；新参数 `PATH_KAPPA_DOT_TARGET`（|dκ/ds| 目标）/ `PATH_W_DOT_TARGET`（ω̇ 目标）与弧长窗口 `w0/w1` 口径；桥 `CORNER_R_MM` 只服务 0x0C 调试通路的保守圆弧复核，**固件无对应常量** |
+| 移动指令选型 | [跑图方案](docs/跑图方案.md) §三：正式任务执行走已落地的 `GOTO_STATION`；当前过渡期实际通路仍是桥 planner 生成坐标 steps → `POST /run`；`MOVE_TO`/`TURN_TO` 亦为长期调试接口 |
 | 桥 / 调试台 | [firmware/maixcam-chassis/README.md](firmware/maixcam-chassis/README.md)、`firmware/maixcam-chassis/app/`、[web/index.html](firmware/maixcam-chassis/web/index.html) |
 | 电机 / CAN 协议 | 技能 `zdt-motor`、`can-nalyst-ii`；驱动 [src/zdt_motor.h](firmware/esp32-chassis/src/zdt_motor.h) |
 
@@ -114,6 +114,7 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 - 新结论/实测数据 → `docs/实测/`；设计变更 → 对应设计文档。
 - 正式工具随仓库放对应功能目录；临时脚本一律 `temp/`。
 - **口径单一来源（红线）**：同一语义/常量/状态/字段只允许一处权威定义（代码宏、协议表或状态帧字段），其余位置只引用、不复制；修改口径时**同批**同步所有引用（源码注释、docs、AGENTS），不得靠事后集中整理。
+- **任务序列唯一来源 = 桥 [planner.py](firmware/maixcam-chassis/app/planner.py) 的 `TASK_SEQUENCE`/`START_KEY`**（派生入口 `mission_station_sequence(zone)`，站点级 8 段、末段回发车区）；测试/仿真/出图由 [gen_mission_chain.py](firmware/esp32-chassis/tests/host/gen_mission_chain.py) 生成头文件，**禁止在 C++/脚本里硬编码任务链**。
 - **待办标签统一**：计划内待办用 `TODO`、已知缺陷/风险用 `FIXME`、需决策/存疑用 `XXX`；禁止用「未完成」「待办」等模糊分类名作为章节标题或状态口径。
 - **文件引用统一 Markdown 链接**：AGENTS 文件（根与模块）中的文件引用一律用 Markdown 行内链接（方括号文本 + 圆括号路径），路径相对本文件；文档、源码、图片同一规则。设计文档内引用其他文档/图片必须用链接，源码符号可保留行内代码。
 
@@ -126,7 +127,7 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 - **FIXME** **臂与底盘不能并发**：命令任务串行执行，臂的 5ms 控制拍是独立任务但只在臂动作期间出力；桥/脚本必须等上一个动作的完成事件（`0x09`/`0x29`）再下发下一个，**不要在臂运动期间下发底盘移动命令**。固件不再有执行域互锁——并发误用会让臂的 20ms 速度闭环暂停、心跳超时停机。这是使用规范，不是固件保护；不要为此加回互锁。
 - **XXX** **阻塞底盘动作期间臂心跳会超时**（`ARM_HEARTBEAT_MS=500`）：臂本来静止，驱动器心跳停机无功能影响，下一条臂命令恢复；实机若发现停机后臂命令异常，方案是把 arm 反馈拆独立任务，**不要**改回加安全网。
 - **FIXME** **KF 已接估计层、未接控制**：`Map` 的 20ms 位姿任务每拍跑 `Chassis_KF_Predict`，0x16/0x17 站点量测经 `Chassis_KF_UpdateStation` 喂入，1Hz 输出 NEES；但**不接入控制修正**（连续路径仍纯前馈）。`Chassis_Config.h` 的 `KF_*` 已按 2026-10-23 实机数据标定；换工况前不得把 `Chassis_KF_PlanBound` 的 3σ 单独当设计/验收判据，也别擅自加"KF 未收敛停车"类判据。
-- **FIXME** **圆弧半径是跨端常量**：固件 [Chassis_Config.h](firmware/esp32-chassis/src/chassis/Chassis_Config.h) `PATH_CORNER_R_MM` 与桥 [params.py](firmware/maixcam-chassis/app/params.py) `CORNER_R_MM` 必须同值；planner 用它在走廊复核里按"拐角内切圆弧"判撞，不一致会出现"规划按折线安全、实走切角撞"。
+- **FIXME** **桥 0x0C 调试通路的 `CORNER_R_MM` 是桥侧保守近似**：桥 [params.py](firmware/maixcam-chassis/app/params.py) 的 `CORNER_R_MM`（R=200）只服务 0x0C 调试通路的走廊复核（把腿折线按圆弧内切再采样）；**固件无对应常量**，固件实际走 κ 连续圆角（90° inset≈39mm，桥的圆弧 inset≈83mm 更保守）。**固件赛时规划（0x1A）不经过它**——规划与复核全在固件内，用真实编译路径逐拍 OBB 扫掠。
 - **XXX** **旧点位执行器协议已删除**（旧 0x0C-0x0F BEGIN/POINT/COMMIT、0x15 KF 状态帧、`/run_path`、`/kf_param`）：旧脚本/文档引用一律视为过期，不要复活；0x0C 现为 `PATH_LEG`（连续路径一条腿）、0x3C 现为 `ARM_MOVE_MM_POS`（臂位置模式），见上。0x33 ONBOARD_BATCH / 0x32 BATCH_PROGRESS 同样从未实现、已整链撤除。
 
 ## 提交与推送

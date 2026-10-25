@@ -17,7 +17,7 @@
 #include "app/chassis_events.h"
 #include "chassis/Chassis_Path.h"   // CHASSIS_PATH_MAX_WP（0x0C 单帧点数上限）
 #include "link/link.h"              // LINK_MAX_PAYLOAD（0x0C 帧长上限）
-#include "chassis/Chassis_Config.h" // PATH_CORNER_R_MM（桥 planner 圆弧复核共用常量）
+#include "chassis/Chassis_Config.h" // LINK_MAX_PAYLOAD/CHASSIS_PATH_MAX_WP 等常量导出
 
 // ── 依赖替身 ────────────────────────────────────────────────────────────
 static float g_x = 1234.0f, g_y = 567.0f, g_h = 180.25f;
@@ -59,7 +59,6 @@ int main(void) {
     // 防止"固件改了 n 上限/载荷上限、桥没改"的静默不一致。
     std::printf("# link_max_payload %d\n", LINK_MAX_PAYLOAD);
     std::printf("# path_max_wp %d\n", CHASSIS_PATH_MAX_WP);
-    std::printf("# path_corner_r_mm %.3f\n", (double)PATH_CORNER_R_MM);
 
     // 顺序固定，Python 侧按序核对：BOOT 内部 = 0x0A + 0x0B
     Serial.tx.clear();
