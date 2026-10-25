@@ -24,7 +24,7 @@ extern "C" {
 
 // 0x20 MANIP_ACTION 的 action 值（协议码，不得改号）。
 typedef enum {
-    TASK_ACTION_PICK_TURNTABLE = 1,  // 转盘取料（param = 槽位 1..3）
+    TASK_ACTION_PICK_TURNTABLE = 1,  // 车载物料盘取料（param = 槽位 1..3）；不是场上原料区电动转盘
     TASK_ACTION_PLACE_RING     = 2,  // 向圆环放置（param 忽略）
     TASK_ACTION_STACK          = 3,  // 码垛（param = 层 1..3）
     TASK_ACTION_STOW           = 4,  // 收拢
