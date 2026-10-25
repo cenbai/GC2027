@@ -116,6 +116,41 @@ static const task_step_t s_tmpl_onboard[] = {
     ST_LIFT(0 /*本轮落点上方抬离*/),                     // 16
 };
 
+// ── 原料区电动转盘取料（action=9）：与环/车载盘作业不同的一套位姿 ──────────
+// 目标面 = 场上转盘面（命题只给"总高度 80-100mm"区间），抓取深度必须实机实测。
+// 步序：抬到转盘上位（避免转臂扫到盘沿）→ 转到抓取角 → 伸到抓取读数 → 张爪
+//      → 降到抓取深度 → 闭爪 → 落稳 → 抬到持料高度。
+// 与 s_tmpl_pick 的区别：不转车载料盘（第 0 步那个 ST_SERVO(TRAY) 是车载盘专属），
+// 抓取深度也不同。参数全部来自 ARM_RAW_*（未标定时为哨兵值，见下方 static_assert）。
+static const task_step_t s_tmpl_raw_turn[] = {
+    ST_LIFT(ARM_RAW_LIFT_SAFE_PULSES),    // 0 抬到转盘上方安全深度
+    ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_ROT_PICK_DEG),  // 1 转到抓取角
+    ST_EXTEND(ARM_RAW_EXTEND_PICK_PULSES),             // 2 伸到抓取读数
+    ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_APPROACH_DEG), // 3 张爪到位
+    ST_LIFT(ARM_RAW_LIFT_PICK_PULSES),    // 4 降到转盘面上的抓取深度
+    ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),    // 5 闭爪
+    ST_WAIT(GRIP_SETTLE_MS),              // 6 料落稳
+    ST_LIFT(ARM_LIFT_CARRY_PULSES),       // 7 抬到持料高度（不夹着料跑，只是离面）
+};
+
+// ── 把手上这 1 件放到车载物料盘槽位（action=10）──────────────────────────
+// 步序：抬到横移安全深度 → 转到放料角 → 伸到放料读数 → 降到放料深度
+//      → 张爪 → 落稳 → 抬离 → 缩回 → 转回收拢角。
+// 与 s_tmpl_place 的区别：落点是车载料盘（有槽位角）而不是场地环；深度/读数来自
+// ARM_RAW_*（未标定时为哨兵值）。槽位角由 build_steps 运行时代入第 0 步以外不使用——
+// 料盘槽位角在 PICK 侧才转，放料这一侧直接转到放料角。
+static const task_step_t s_tmpl_place_tray[] = {
+    ST_LIFT(ARM_RAW_LIFT_SAFE_PULSES),    // 0 抬到横移安全深度
+    ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_ROT_PLACE_DEG), // 1 转到放料角
+    ST_EXTEND(ARM_RAW_EXTEND_PLACE_PULSES),            // 2 伸到放料读数
+    ST_LIFT(ARM_RAW_LIFT_PLACE_PULSES),   // 3 降到放料深度
+    ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG), // 4 张爪放料
+    ST_WAIT(GRIP_SETTLE_MS),              // 5 料落稳
+    ST_LIFT(ARM_RAW_LIFT_SAFE_PULSES),    // 6 抬离
+    ST_EXTEND(ARM_EXTEND_HOME_PULSES),    // 7 缩回
+    ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG), // 8 转回收拢角
+};
+
 // 步索引必须与模板下标一一对应；下面的静态断言锁定"索引 < 模板行数"，
 // 改模板时编译期就能发现错位（错一位就是静默改错参数）。
 #define PICK_STEP_TRAY_ANGLE     0
@@ -162,6 +197,23 @@ static_assert(sizeof s_tmpl_onboard / sizeof s_tmpl_onboard[0] <= MANIP_MAX_STEP
 static_assert(ARM_ONBOARD_TRANSFER_PULSES > ARM_LIFT_MIN_PULSES &&
               ARM_ONBOARD_TRANSFER_PULSES <= ARM_LIFT_PSI_GUARD_COUNTS,
               "PICK_ONBOARD transfer depth violates lift limits");
+// ── 原料区转盘取料：未标定就不许编译进可用动作 ─────────────────────────
+// 断言只在总开关 ARM_RAW_PICK_ENABLE=1（准备启用该动作）时参与编译：
+// 默认 0 ⇒ 动作 9/10 在 task_start 处直接拒绝启动，构建保持绿色；
+// 置 1 后若参数还是哨兵值，编译期立刻报错 ⇒ 不可能"带着猜的数上电乱动"。
+#if ARM_RAW_PICK_ENABLE
+static_assert(ARM_RAW_LIFT_PICK_PULSES   != ARM_RAW_POSE_UNCALIBRATED,
+              "ARM_RAW_LIFT_PICK_PULSES 未标定：转盘面抓取深度必须实机实测后填入 config/manip.h");
+static_assert(ARM_RAW_EXTEND_PICK_PULSES != ARM_RAW_POSE_UNCALIBRATED,
+              "ARM_RAW_EXTEND_PICK_PULSES 未标定：转盘抓取伸缩读数必须实机实测后填入");
+static_assert(ARM_RAW_LIFT_PLACE_PULSES  != ARM_RAW_POSE_UNCALIBRATED,
+              "ARM_RAW_LIFT_PLACE_PULSES 未标定：装车盘放料深度必须实机实测后填入");
+static_assert(ARM_RAW_EXTEND_PLACE_PULSES!= ARM_RAW_POSE_UNCALIBRATED,
+              "ARM_RAW_EXTEND_PLACE_PULSES 未标定：装车盘放料伸缩读数必须实机实测后填入");
+static_assert(ARM_RAW_LIFT_SAFE_PULSES   != ARM_RAW_POSE_UNCALIBRATED,
+              "ARM_RAW_LIFT_SAFE_PULSES 未标定：转盘上方安全深度必须实机实测后填入");
+#endif // ARM_RAW_PICK_ENABLE
+
 // 模板里的站位角必须在转臂软件上限内，否则整个动作在第一步就被 ctrl 拒绝。
 static_assert(ARM_ROT_RING_DEG <= ARM_ROT_SOFT_MAX_DEG,
               "ARM_ROT_RING_DEG exceeds ARM_ROT_SOFT_MAX_DEG");
@@ -283,6 +335,23 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
         memcpy(s_steps, s_tmpl_place, sizeof s_tmpl_place);
         s_steps[PLACE_STEP_LIFT].pos_mm = (float)lift_pulses / ARM_LIFT_COUNTS_PER_MM;
         return sizeof s_tmpl_place / sizeof s_tmpl_place[0];
+    }
+
+    case TASK_ACTION_PICK_RAW_TURN: {
+        // 场上原料区转盘取 1 件。param = 工位 1..3（三工位的转臂角不同，
+        // 抓取深度同为转盘面高度 ⇒ 逐工位只差转臂角与伸缩读数）。
+        if (param < 1 || param > 3) return 0;
+        if (!ARM_RAW_PICK_ENABLE) return 0;   // 未标定：拒绝启动（不是错误码，直接不建表）
+        memcpy(s_steps, s_tmpl_raw_turn, sizeof s_tmpl_raw_turn);
+        return sizeof s_tmpl_raw_turn / sizeof s_tmpl_raw_turn[0];
+    }
+
+    case TASK_ACTION_PLACE_ON_TRAY: {
+        // 把手上这件料放到车载物料盘槽位 param=1..3。
+        if (param < 1 || param > ARM_TRAY_SLOT_COUNT) return 0;
+        if (!ARM_RAW_PICK_ENABLE) return 0;
+        memcpy(s_steps, s_tmpl_place_tray, sizeof s_tmpl_place_tray);
+        return sizeof s_tmpl_place_tray / sizeof s_tmpl_place_tray[0];
     }
 
     default:
@@ -585,6 +654,8 @@ const char *task_action_name(uint8_t action) {
     case TASK_ACTION_PICK_ONBOARD:   return "PICK_ONBOARD";
     case TASK_ACTION_CHAIN_PICK:     return "CHAIN_PICK";
     case TASK_ACTION_LOCATE_RINGS:   return "LOCATE_RINGS";
+    case TASK_ACTION_PICK_RAW_TURN:  return "PICK_RAW_TURN";   // 场上原料区转盘（不是车载盘）
+    case TASK_ACTION_PLACE_ON_TRAY:  return "PLACE_ON_TRAY";   // 放到车载物料盘槽位
     default:                         return "?";
     }
 }

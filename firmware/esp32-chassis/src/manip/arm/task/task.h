@@ -32,6 +32,12 @@ typedef enum {
     TASK_ACTION_PICK_ONBOARD   = 6,  // 车载物料取放：param=0 任一环，1..3 指定环
     TASK_ACTION_CHAIN_PICK     = 7,  // 三环链式取放：定位一环→取料→放料→下一环
     TASK_ACTION_LOCATE_RINGS   = 8,  // 三环批量定位：纯定位不取放
+    // ── 原料区电动转盘取料（与上面 1..8 的环/车载盘作业不是一回事）──────────
+    // 目标面是"场上转盘面（命题：总高度 80-100mm 区间，须实测）"，不是场地地面，
+    // 也不是车载物料盘。见 docs/原料区取料与环取放口径分界.md。
+    // 标定前这两个动作一律拒绝启动（模板参数是哨兵值，编译期断言会先拦住）。
+    TASK_ACTION_PICK_RAW_TURN  = 9,  // 从场上原料区转盘取 1 件（param = 工位 1..3）
+    TASK_ACTION_PLACE_ON_TRAY  = 10, // 把手上这 1 件放到车载物料盘（param = 槽位 1..3）
 } task_action_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置；码值沿用协议）。

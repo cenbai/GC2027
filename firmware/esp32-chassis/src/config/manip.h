@@ -520,6 +520,46 @@
 // 环列方向先验：环2 只会在环3 的同一侧。+1 = 环2 在环3 的 ψ 增大侧。
 #define ARM_RING2_ARC_SIDE               1.0f
 
+// ── 原料区电动转盘：停窗判定判据（getring/raw_turn_wait，纯逻辑）─────────
+// 命题依据（docs/2027年…命题.pdf 表 2 与 4.1 初赛原文）：
+//   「转盘匀速的转动速度 6-10 秒/圈，**每转停留次数和时间以现场为准**」
+// ⇒ 只能按"看到它不动了"判断，禁止任何"等固定时长就认为停了"的判据。
+// 判据通道：物料相对**盘心**的极角（对车体微动免疫）；盘心不可得时退化为物料像素位移。
+// ⚠ 以下全部为**未实机**初值：须按实机帧率与转盘实际停窗实测后修正，并在本段写来源日期。
+#define ARM_RAW_TURN_SAMPLE_MIN_MS   120U    // 参与判据的最小采样间隔（ms）；更密的帧不参与判据
+#define ARM_RAW_TURN_MOVING_DEG      2.0f    // 两次采样极角差 > 此值 ⇒ 判"在转"（deg）
+#define ARM_RAW_TURN_STILL_DEG       0.35f   // 两次采样极角差 ≤ 此值 ⇒ 记为"静止样本"（deg）
+#define ARM_RAW_TURN_STILL_SAMPLES   3U      // 连续静止样本数 ⇒ 判停稳（× 采样间隔 = 最短确认时长）
+#define ARM_RAW_TURN_MOVING_SAMPLES  2U      // 连续"在转"样本数 ⇒ 确认已开始转
+#define ARM_RAW_TURN_MISS_MAX        4U      // 允许的连续无观测次数（只影响"未知"上报，不是失败门）
+#define ARM_RAW_TURN_STILL_PX        2.0f    // 退化通道（仅物料像素）的静止门，单位 **px**
+
+// ── 原料区电动转盘：取料动作位姿（**全部未标定**，标定前不得启用动作）─────────
+// 用途：0x20 action=9 从场上转盘取料、action=10 把料放到车载物料盘槽位。
+// 这些位姿与环作业完全不是一套（见 docs/原料区取料与环取放口径分界.md）：
+//   · 目标面是转盘面（命题给"总高度 80-100mm"是**区间**，实机必须实测）；
+//   · 环作业的 144.81mm 地面接触深、环半径带 186~237mm 在这里一律不适用。
+//
+// ⚠ 标定前状态：以下一律写成 ARM_RAW_*_UNCALIBRATED 哨兵值。
+//   理由（规范 §一.5 / §八）：没有实测来源的数值不许冒充标定值。哨兵值一旦被动作模板
+//   读到，编译期 static_assert 直接拦住（见 task.cpp），不可能带着猜的数上电乱动。
+// 总开关：0 = 动作 9/10 一律拒绝启动（默认；参数未标定时的安全状态）。
+// 置 1 前必须先把下面所有 ARM_RAW_* 换成实测值并写明来源日期，否则编译期断言报错。
+#define ARM_RAW_PICK_ENABLE         0
+
+#define ARM_RAW_POSE_UNCALIBRATED   (-1000000)
+#define ARM_RAW_LIFT_PICK_PULSES      ARM_RAW_POSE_UNCALIBRATED  // 转盘面上抓取时的下降深度
+#define ARM_RAW_EXTEND_PICK_PULSES    ARM_RAW_POSE_UNCALIBRATED  // 抓取时的伸缩收回读数
+#define ARM_RAW_ROT_PICK_DEG          ((float)ARM_RAW_POSE_UNCALIBRATED) // 抓取转臂命令角
+// 放到车载物料盘槽位：抬升到持料高度后转到槽位角、伸到位、降下、松爪。
+#define ARM_RAW_LIFT_PLACE_PULSES     ARM_RAW_POSE_UNCALIBRATED  // 放料下降深度
+#define ARM_RAW_EXTEND_PLACE_PULSES   ARM_RAW_POSE_UNCALIBRATED  // 放料伸缩读数
+#define ARM_RAW_ROT_PLACE_DEG         ((float)ARM_RAW_POSE_UNCALIBRATED) // 放料转臂命令角
+// 转盘上方安全深度：转臂扫过时夹爪必须在盘面之上（不打到盘沿与相邻物料）。
+// 与环作业的 ARM_LIFT_TURNTABLE_SAFE_MM=45mm 不是同一件事（那个是"车载料盘上方"），
+// 转盘面离地更高，安全深度必须按转盘实测高度重定 ⇒ 同样未标定。
+#define ARM_RAW_LIFT_SAFE_PULSES      ARM_RAW_POSE_UNCALIBRATED  // 转盘上方安全深度
+
 // ── 粗保视速度与尺度（像素→速度比例）──────────────────────────────
 // 自动下降尺度上限 230；最终几何验收上限独立为 BOX_MAX=255，不误挡操作高度大框。
 #define ARM_VIS_MAX_W_PX         230.0f

@@ -98,6 +98,8 @@ _ARM_UNIT_TARGETS = [
     ("test_arm_servo", ["test_arm_servo.cpp"] + _ARM_COMMON),
     ("test_arm_chain", ["test_arm_chain.cpp"] + _ARM_COMMON_NO_CHAIN),
     ("test_arm_stop", ["test_arm_stop.cpp"] + _ARM_COMMON),
+    # 原料区转盘停窗判定：纯逻辑（不碰器件/相机/时钟），只编本模块源码。
+    ("test_arm_rawturn", ["test_arm_rawturn.cpp"] + _ARM_COMMON),
     ("arm_frame_dump", ["arm_frame_dump.cpp"] + _ARM_COMMON),
 ]
 TARGETS.extend(_ARM_UNIT_TARGETS)
