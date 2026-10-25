@@ -42,6 +42,7 @@ void arm_raw_turn_wait_reset(arm_raw_turn_wait_t *w) {
     w->still_run      = 0;
     w->moving_run     = 0;
     w->miss_run       = 0;
+    w->still_since_ms = 0;
     w->state          = ARM_RAW_TURN_UNKNOWN;
 }
 
@@ -130,8 +131,17 @@ arm_raw_turn_state_t arm_raw_turn_wait_feed(arm_raw_turn_wait_t *w,
 
     // ── 状态迁移（只按"连续 N 个同类样本"确认，单样本不改判）─────────
     if (w->moving_run >= w->moving_samples) {
+        // 一旦确认在转，本轮"停稳起点"作废：下次停稳要重新计时，
+        // 不能把两次停窗的时间累加（那是两个不同的停位，料可能不一样）。
+        w->still_since_ms = 0;
         w->state = ARM_RAW_TURN_MOVING;
     } else if (w->still_run >= w->still_samples) {
+        if (w->state != ARM_RAW_TURN_STILL) {
+            // 刚从"非停稳"进入停稳：用**判出停稳的那一拍的样本时刻**作为计时起点。
+            // 用 last_ms 而不是 now_ms：本样本就是触发确认的样本，两者相同，
+            // 但语义上"从这一刻起已稳"，后续按时间累加才不会把一个采样周期算漏。
+            w->still_since_ms = w->last_ms;
+        }
         w->state = ARM_RAW_TURN_STILL;
     }
     return w->state;
@@ -143,4 +153,28 @@ bool arm_raw_turn_wait_angle(const arm_raw_turn_wait_t *w, float *angle_deg_out)
     if (!w->last_by_angle) return false;   // 像素通道给不出极角
     *angle_deg_out = w->last_angle_deg;
     return true;
+}
+
+uint32_t arm_raw_turn_wait_still_ms(const arm_raw_turn_wait_t *w, uint32_t now_ms) {
+    if (!w) return 0;
+    if (w->state != ARM_RAW_TURN_STILL) return 0;
+    if (now_ms < w->still_since_ms) return 0;   // 时钟回绕/非法输入：不当成"稳了很久"
+    return now_ms - w->still_since_ms;
+}
+
+arm_raw_grab_state_t arm_raw_turn_wait_grab_ready(const arm_raw_turn_wait_t *w,
+                                                  uint32_t now_ms,
+                                                  uint32_t grab_settle_ms,
+                                                  float *angle_deg_out) {
+    if (!w) return ARM_RAW_GRAB_NOT_STILL;
+    if (w->state != ARM_RAW_TURN_STILL) return ARM_RAW_GRAB_NOT_STILL;
+
+    // 时长门：把"停多久才算稳"交给调用方给的物理时长，不用样本数近似时间。
+    if (arm_raw_turn_wait_still_ms(w, now_ms) < grab_settle_ms) return ARM_RAW_GRAB_TOO_SHORT;
+
+    // 停稳但没有极角（只有像素通道）：不能说"可以抓"——抓哪个角度未知。
+    if (!w->last_by_angle) return ARM_RAW_GRAB_NO_ANGLE;
+
+    if (angle_deg_out) *angle_deg_out = w->last_angle_deg;
+    return ARM_RAW_GRAB_OK;
 }

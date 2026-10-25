@@ -151,7 +151,54 @@ int main(void) {
     }
     TEST_CHECK(w.state != ARM_RAW_TURN_STILL);
 
-    // ── 8) 动作 9/10 在未标定状态下必须拒绝启动 ──
+    // ── 8) 抓取时机契约：判出停稳 ≠ 可以立刻下爪 ──
+    // 命题：停窗时长以现场为准 ⇒ 必须"稳够久"才下爪，否则停窗边缘下爪会追着转盘跑。
+    {
+        arm_raw_turn_wait_init(&w);
+        // 停住：t=0,200,400,600 四个静止样本 ⇒ t=600 判停稳
+        feed_angle(&w, 0, 0.0f);
+        feed_angle(&w, 200, 0.0f);
+        feed_angle(&w, 400, 0.0f);
+        feed_angle(&w, 600, 0.0f);
+        TEST_CHECK(w.state == ARM_RAW_TURN_STILL);
+
+        float ang = 0.0f;
+        // 刚判停稳的当下：不满足"稳够久"（时长门 1500ms）
+        TEST_CHECK(arm_raw_turn_wait_grab_ready(&w, 600, 1500, &ang) == ARM_RAW_GRAB_TOO_SHORT);
+        // 稳了 900ms：还不够
+        TEST_CHECK(arm_raw_turn_wait_grab_ready(&w, 1500, 1500, &ang) == ARM_RAW_GRAB_TOO_SHORT);
+        // 稳了 ≥1500ms：可以下爪，且给出极角
+        TEST_CHECK(arm_raw_turn_wait_grab_ready(&w, 2100, 1500, &ang) == ARM_RAW_GRAB_OK);
+        TEST_CHECK_NEAR(0.0, ang, 1e-4);
+
+        // 还在转的时候一律不给抓
+        arm_raw_turn_wait_init(&w);
+        feed_angle(&w, 0, 0.0f);
+        feed_angle(&w, 200, 10.0f);
+        feed_angle(&w, 400, 20.0f);
+        TEST_CHECK(w.state == ARM_RAW_TURN_MOVING);
+        TEST_CHECK(arm_raw_turn_wait_grab_ready(&w, 5000, 1500, &ang) == ARM_RAW_GRAB_NOT_STILL);
+
+        // 转起来之后"停稳计时"必须归零：不能把两次停窗的时长累加
+        arm_raw_turn_wait_init(&w);
+        feed_angle(&w, 0, 0.0f);
+        feed_angle(&w, 200, 0.0f);
+        feed_angle(&w, 400, 0.0f);
+        feed_angle(&w, 600, 0.0f);          // 第一次停稳
+        feed_angle(&w, 800, 30.0f);         // 又转了
+        feed_angle(&w, 1000, 60.0f);
+        TEST_CHECK(w.state == ARM_RAW_TURN_MOVING);
+        TEST_CHECK(arm_raw_turn_wait_still_ms(&w, 1000) == 0);
+        // 再次停稳后重新计时：到 2000ms 只有 400ms，不该放行
+        feed_angle(&w, 1400, 60.0f);
+        feed_angle(&w, 1600, 60.0f);
+        feed_angle(&w, 1800, 60.0f);
+        feed_angle(&w, 2000, 60.0f);
+        TEST_CHECK(w.state == ARM_RAW_TURN_STILL);
+        TEST_CHECK(arm_raw_turn_wait_grab_ready(&w, 2000, 1500, &ang) == ARM_RAW_GRAB_TOO_SHORT);
+    }
+
+    // ── 9) 动作 9/10 在未标定状态下必须拒绝启动 ──
     // 这是"参数没实测就不许动"的强制点：判据参数是哨兵值，动作层必须拒绝建表。
     // 一旦有人把 ARM_RAW_PICK_ENABLE 置 1 却没填实测值，编译期断言会先报错（task.cpp）。
 #if !ARM_RAW_PICK_ENABLE

@@ -102,6 +102,7 @@ typedef struct {
     uint32_t still_run;        // 连续静止样本数
     uint32_t moving_run;       // 连续"在转"样本数
     uint32_t miss_run;         // 连续无有效观测次数
+    uint32_t still_since_ms;   // 本轮"停稳"从哪一刻开始算（进入 STILL 的样本时刻）
     arm_raw_turn_state_t state;
 } arm_raw_turn_wait_t;
 
@@ -116,6 +117,41 @@ arm_raw_turn_state_t arm_raw_turn_wait_feed(arm_raw_turn_wait_t *w,
 
 // 取停稳时的极角（仅 state==STILL 时有意义）。返回 false = 当前没判停稳。
 bool arm_raw_turn_wait_angle(const arm_raw_turn_wait_t *w, float *angle_deg_out);
+
+// ── 抓取时机契约 ───────────────────────────────────────────────────
+// 判出 STILL 只是必要条件，不是充分条件：从"判出停稳"到"臂真正下爪"之间还有一段
+// 机械动作时间（转臂+伸缩+升降），这段时间里转盘可能又开始转。所以下爪前必须确认
+// "已经稳了足够久"，且这个时长要覆盖一段完整的动作时间。
+//
+// 判据用**时间**而不是样本数：命题明确"每转停留次数和时间以现场为准"，
+// 停窗长短未定；用样本数会把"帧率"偷偷变成时间判据（帧率一变判据就变），
+// 用时间才对齐物理事实。still_ms 由调用方传入，本模块只做比较。
+#ifndef ARM_RAW_TURN_GRAB_SETTLE_MS
+#define ARM_RAW_TURN_GRAB_SETTLE_MS  1500U   // 兜底；权威值见 config/manip.h
+#endif
+#if defined(__cplusplus)
+// 时长门必须覆盖"判停→咬合"的动作时间。两者都为 0 会让下面的用例失去意义，
+// 这里锁住下界不是安全网，而是判据本身要成立的必要条件。
+static_assert(ARM_RAW_TURN_GRAB_SETTLE_MS > 0U,
+              "grab settle time must be positive");
+#endif
+
+// 当前是否满足"可以下爪"：state==STILL 且 已连续静止 ≥ grab_settle_ms。
+// 不满足时返回 false；reason 可给出原因码（只用于日志，不作失败判据）。
+typedef enum {
+    ARM_RAW_GRAB_OK          = 0,   // 可以下爪
+    ARM_RAW_GRAB_NOT_STILL   = 1,   // 还没判停稳
+    ARM_RAW_GRAB_TOO_SHORT   = 2,   // 停稳了但持续时间还不够
+    ARM_RAW_GRAB_NO_ANGLE    = 3,   // 停稳但给不出极角（退化通道）
+} arm_raw_grab_state_t;
+
+arm_raw_grab_state_t arm_raw_turn_wait_grab_ready(const arm_raw_turn_wait_t *w,
+                                                  uint32_t now_ms,
+                                                  uint32_t grab_settle_ms,
+                                                  float *angle_deg_out);
+
+// 已连续静止多久（ms）；未判停稳返回 0。只读，供日志/上层判断。
+uint32_t arm_raw_turn_wait_still_ms(const arm_raw_turn_wait_t *w, uint32_t now_ms);
 
 // 清空运行状态（保留判据参数）。换工位/重新开始观察时调用。
 void arm_raw_turn_wait_reset(arm_raw_turn_wait_t *w);

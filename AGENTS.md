@@ -14,7 +14,7 @@
 | `firmware/maixcam-streaming/` | MaixCAM 图传 app |
 | `firmware/桌面圆环检测/` | PC 桌面圆环检测工具（Windows 一键脚本） |
 | `docs/` | 现行案设计文档（中文）。**底盘架构与编码规范唯一来源：[docs/底盘固件架构与编码规范.md](docs/底盘固件架构与编码规范.md)**；`docs/new/` = 规划案/历史提案 |
-| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn`；桥地址均默认按设备名解析 |
+| `script/` | 实机跑图脚本：`square_lap.py` 走 `POST /run`；`rotate_complex.py`/`rotate_cw.py` 走 `/turn`；桥地址均默认按设备名解析。`raw_turn_reach.py` 是原料区转盘停靠点可达性核算（纯几何，不碰设备） |
 | `.agents/skills/` | 会话技能：`maixcam-ssh`、`maixcam-esp-flash`、`zdt-motor`、`can-nalyst-ii` |
 | `temp/` | 临时脚本/截图（git 忽略，勿入库） |
 
