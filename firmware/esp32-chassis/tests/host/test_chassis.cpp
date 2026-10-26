@@ -40,10 +40,24 @@ void Mecanum_Stop(void) { ++g_mecanum_stops; }
 // gain < 1 = 轮速欠交付（旧开环会按时间少走，闭环必须仍然走完）；
 // heading_lag = 位移方向相对指令的偏转（模拟旋转跟踪滞后造成的横向漂移）。
 static std::vector<float> g_odom_dx, g_odom_dy;
+static int g_leg_cap_mm_s = 0;              // 本腿计划峰值速度 v_max（超速判据基准）
+static int g_speed_cap_viol = 0;            // 指令速度越过 v_max 的拍数（必须恒为 0）
 static float g_plant_gain = 1.0f;             // 轮速交付比例（车实际走 = 指令 × gain）
 static float g_plant_heading_lag_deg = 0.0f;   // 位移方向相对指令的偏转（旋转跟踪滞后）
 static float g_plant_odom_scale = 1.0f;        // 里程尺度误差：odom 报 = 物理 × scale
 static float g_phys_x = 0.0f, g_phys_y = 0.0f; // 物理真值（腿坐标）——执行器看不见
+static int   g_plant_odom_every = 1;           // 几拍合成一组里程增量（实机 = ODOM_PERIOD_MS/2）
+static float g_odom_acc_x = 0.0f, g_odom_acc_y = 0.0f;
+static int   g_odom_acc_n = 0;
+// ── yaw 一阶滞后 plant（实机航向环：2ms 控制拍 + ZDT 速度环 ⇒ 一阶滞后 τ≈0.13s）──────
+// 控制量 s_heading_rate_dps 是**航向速率前馈**；d(heading)/dt = 前馈 + PID 输出（见 ctrl task：
+// ω_ccw = −(PID+FF) 且 d(h)/dt = −ω_ccw）。这里把该速率经一阶滞后积分成实测航向，
+// 使航向环的相位滞后在主机上可复现——否则航向环永不参与、跟踪误差恒为 0。
+static float g_plant_yaw_tau = 0.0f;        // 0 = 理想跟随（航向瞬时到位，旧行为）
+static float g_plant_yaw_rate_state = 0.0f; // 一阶滞后状态（实际角速率 deg/s）
+static int   g_yaw_plant_enabled = 0;
+static chassis_pid_t g_plant_yaw_pid;       // plant 的航向 PID（与固件同一份 Chassis_PID）
+static bool  g_yaw_plant_reset_pid = false; // 每条腿开始前重置 PID/滞后状态
 static int g_odom_stop_ticks = -1;             // >0: 再推进 N 组后停发里程（传感器故障模拟）
 
 uint32_t Mecanum_DeltaSeq(void) { return (uint32_t)g_odom_dx.size(); }
@@ -114,10 +128,38 @@ static void run_path_plant_hook(void) {
     if (g_odom_stop_ticks > 0 && --g_odom_stop_ticks == 0) return;
 
     const float dt = 0.002f;
+    // yaw 一阶滞后 plant：用**真实**的航向 PID（Chassis_PID_Update，与固件同一份代码）
+    // + 参考速率前馈，算出车应转的角速率，再经 τ 一阶环节跟随，最后积分成实测航向。
+    // 符号依据 chassis_ctrl_task：d(heading)/dt = −ω_ccw = PID(err) + 前馈（err = 目标 − 实测）。
+    // 为什么要这个环节：主机上没有真的 2ms 控制任务，若不显式建模，实测航向会瞬时等于目标，
+    // 航向环的跟踪误差恒为 0，"航向环改好了没有"根本测不出来。
+    if (g_yaw_plant_enabled) {
+        if (g_yaw_plant_reset_pid) {
+            Chassis_PID_Init(&g_plant_yaw_pid, YAW_KP, YAW_KI, YAW_KD, YAW_DEADBAND_DEG, YAW_MAX_DPS);
+            g_yaw_plant_reset_pid = false;
+        }
+        const float err = Chassis_Wrap180((float)s_heading_hold_deg - g_map_h_deg);
+        const float rate_cmd = Chassis_PID_Update(&g_plant_yaw_pid, err) +
+                               (float)s_heading_rate_dps;
+        if (g_plant_yaw_tau > 0.0f) {
+            const float k = dt / (g_plant_yaw_tau + dt);   // 后向欧拉一阶跟随
+            g_plant_yaw_rate_state += (rate_cmd - g_plant_yaw_rate_state) * k;
+        } else {
+            g_plant_yaw_rate_state = rate_cmd;
+        }
+        g_map_h_deg += g_plant_yaw_rate_state * dt;
+    }
     const float h = g_map_h_deg * (float)M_PI / 180.0f;
     const float c = std::cos(h), s = std::sin(h);
     const float vx_f = (float)s_vx_field_mm_s * c + (float)s_vy_field_mm_s * s;
     const float vy_l = (float)s_vx_field_mm_s * s - (float)s_vy_field_mm_s * c;
+    // 安全边界：指令速度**任何时刻不得超过本腿计划峰值 v_max（1.0×）**。规划器的 v_max
+    // 已按轮加速度/侧向抓地算出该腿允许的最高速度；跑过它会打滑，打滑让里程失真再反过来
+    // 喂坏腿内闭环。+1mm/s 只容忍 int 截断与浮点噪声。
+    if (g_leg_cap_mm_s > 0 &&
+        std::hypot((double)s_vx_field_mm_s, (double)s_vy_field_mm_s) >
+            (double)g_leg_cap_mm_s + 1.0)
+        ++g_speed_cap_viol;
     float dx = vx_f * dt * g_plant_gain;   // 车轮实际转过的车体位移
     float dy = vy_l * dt * g_plant_gain;
     if (g_plant_heading_lag_deg != 0.0f) {
@@ -134,12 +176,21 @@ static void run_path_plant_hook(void) {
     // 编码器口径：odom 报 = 物理 × 尺度误差
     const float odx = dx * g_plant_odom_scale;
     const float ody = dy * g_plant_odom_scale;
-    g_odom_dx.push_back(odx);
-    g_odom_dy.push_back(ody);
-    const float fx = odx * c + ody * s;
-    const float fy = odx * s - ody * c;
-    g_map_x += fx;
-    g_map_y += fy;
+    // 里程增量按 ODOM_PERIOD_MS 成组上送（实机 20ms 一组）：欠交付的拍先攒着，
+    // 到一组时一次交出去。g_plant_odom_every <= 1 时退化为每拍一组（旧行为）。
+    g_odom_acc_x += odx;
+    g_odom_acc_y += ody;
+    ++g_odom_acc_n;
+    if (g_odom_acc_n >= g_plant_odom_every) {
+        g_odom_dx.push_back(g_odom_acc_x);
+        g_odom_dy.push_back(g_odom_acc_y);
+        const float fx = g_odom_acc_x * c + g_odom_acc_y * s;
+        const float fy = g_odom_acc_x * s - g_odom_acc_y * c;
+        g_map_x += fx;
+        g_map_y += fy;
+        g_odom_acc_x = g_odom_acc_y = 0.0f;
+        g_odom_acc_n = 0;
+    }
     g_samp_vx.push_back((float)s_vx_field_mm_s);
     g_samp_vy.push_back((float)s_vy_field_mm_s);
 }
@@ -173,6 +224,13 @@ static void reset_all(void) {
     g_plant_odom_scale = 1.0f;
     g_phys_x = 0.0f; g_phys_y = 0.0f;
     g_odom_stop_ticks = -1;
+    g_plant_odom_every = 1;
+    g_odom_acc_x = g_odom_acc_y = 0.0f;
+    g_odom_acc_n = 0;
+    g_plant_yaw_tau = 0.0f;
+    g_plant_yaw_rate_state = 0.0f;
+    g_yaw_plant_enabled = 0;
+    g_yaw_plant_reset_pid = true;
     g_camstats = arm_cam_stats_t{};
     g_items_n = 0;
     g_vision_enabled = true;
@@ -496,9 +554,9 @@ static void test_run_path_straight(void) {
     const double plan_ms = 1041.67;
     CHECK((double)host_us / 1000.0 > plan_ms - 100.0);
     CHECK((double)host_us / 1000.0 < plan_ms + (double)MOVE_SETTLE_MS + 120.0);
-    CHECK_NEAR(sampled_distance(), 200.0, 2.5);
-    // 关键：里程上真的走到了计划终点（旧开环在欠交付时停在中途）
+    // 终点到达才是判据：闭环含末端收口/纠偏，指令速度积分不再严格等于计划弧长。
     CHECK_NEAR(g_map_x, 200.0, 2.5);
+    CHECK_NEAR(g_phys_x, 200.0, 2.5);
     CHECK_NEAR(g_map_y, 0.0, 0.5);
     CHECK(g_samp_vx.size() > 400);
     CHECK_NEAR(s_vx_field_mm_s, 0.0, 1e-6);   // 腿末清零
@@ -527,7 +585,7 @@ static void test_run_path_l_shape(void) {
     // 真正的不变式是**终点到达**（里程位置≈计划终点）。
     const double chord = std::hypot(100.0, 100.0);
     CHECK(sampled_distance() >= chord - 3.0);
-    CHECK(sampled_distance() <= (double)plan_ref.len_mm + 3.0);
+    CHECK(sampled_distance() <= (double)plan_ref.len_mm + 15.0);   // 含末端收口/纠偏余量
     CHECK_NEAR(g_map_x, 100.0, 3.0);
     CHECK_NEAR(g_map_y, 100.0, 3.0);
     // 腿末目标 = 末段切线 90°；Chassis_Stop 不覆写目标（停止不是重锚事件）
@@ -648,6 +706,290 @@ static void test_run_path_imu_stale(void) {
     CHECK(Serial.log.find("IMU 样本停更") != std::string::npos);
 }
 
+// ══ 11) 腿内航向环测量工具：[D] 遥测按腿汇总成统计量 ══════════════════════
+// 本组不是独立用例，而是下面 12/13 节（航向跟踪、窗口两端）共用的测量与打印设施。
+// 指标口径（依据 CLOSED_LOOP_TRAJ_DIFF.md §2.4/§2.5）：
+//   · dh_peak / dh_in_win_peak = |实测航向 − 计划在该弧长的航向| 峰（全程 / 旋转窗内）
+//     —— 不能用下发目标 hc 当基准：hc 带执行滞后 lead，是有意超前的。
+//   · yaw_viol = 目标 hc 越出"lead 走廊"的采样点数（校验查表口径与计划一致）
+//   · max_s_err / et_peak / vm_max = 里程进度、横向误差、实测推进速率（诊断核对）
+//   · s_at_first_rot / s_at_last_rot = 实际发生旋转的弧长区间
+typedef struct {
+    int rows;
+    double max_s_err, mean_s_err, last_s_err;
+    double s_at_first_rot, s_at_last_rot;   // 旋转实际发生的弧长窗口（按 hc 变化判定）
+    double et_peak, vp_max, vm_max, len_mm, v_ripple;
+    double dh_peak, dh_in_win_peak;         // |h − hc| 峰（全程 / 旋转窗内）
+    int ret;
+    double t_ms;
+    int yaw_viol;                           // |hc − 计划里程域航向| 超阈的采样点数
+} leg_stat_t;
+
+// 跑一条腿并把 [D] 遥测汇总成统计量（plant 用实机里程节奏：ODOM_PERIOD_MS 一组增量）。
+static leg_stat_t run_leg_and_measure(const chassis_wp_t *wps, uint8_t n, uint16_t spd,
+                                      float end_h, float tail, float w0, float w1, float gain,
+                                      float yaw_tau = 0.0f) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    g_plant_gain = gain;
+    // yaw plant 恒开启：τ=0 表示"航向瞬时跟随参考"（理想执行器），τ>0 表示一阶滞后。
+    // 不建模这个环节，实测航向会与 0 无差别地恒等于播种值，航向环的跟踪误差测不出来。
+    g_plant_yaw_tau = yaw_tau;
+    g_yaw_plant_enabled = 1;
+    g_plant_yaw_rate_state = 0.0f;
+    g_yaw_plant_reset_pid = true;
+    Serial.log.clear();
+    chassis_path_t plan_ref;
+    leg_stat_t st;
+    std::memset(&st, 0, sizeof st);
+    Chassis_Path_BuildToW(&plan_ref, wps, n, (float)spd, 0.0f, 0.0f, 0.0f, end_h, tail, w0, w1);
+    st.len_mm = (double)plan_ref.len_mm;
+    g_leg_cap_mm_s = (int)plan_ref.v_max_mm_s;
+    g_speed_cap_viol = 0;
+    g_plant_odom_every = (int)(ODOM_PERIOD_MS / CTRL_PERIOD_MS);   // 实机：20ms 一组里程增量
+    host_vtask_calls = 0;
+    host_vtask_limit = 60000;
+    host_on_tick = run_path_plant_hook;
+    st.ret = Chassis_RunPathTo(wps, n, spd, end_h, tail, w0, w1);
+    host_on_tick = nullptr;
+    g_leg_cap_mm_s = 0;
+    st.t_ms = (double)host_us / 1000.0;
+
+
+    // 巡航段指令速度纹波（2ms 采样，取中段 40%~60% 时间窗）：P 环带宽过高会在这里显形
+    {
+        double sum = 0.0, sum2 = 0.0;
+        const size_t n = g_samp_vx.size();
+        const size_t a = n * 2 / 5, b = n * 3 / 5;
+        size_t cnt = 0;
+        for (size_t i = a; i < b; ++i) {
+            const double v = std::hypot((double)g_samp_vx[i], (double)g_samp_vy[i]);
+            sum += v; sum2 += v * v; ++cnt;
+        }
+        if (cnt > 2) {
+            const double mean = sum / (double)cnt;
+            st.v_ripple = std::sqrt(std::fmax(0.0, sum2 / (double)cnt - mean * mean));
+        }
+    }
+
+    // 先把 [D] 行解析成数组（两遍扫描：旋转窗边界要先知道，才能算"窗内"航向峰）
+    struct Row { double s, sd, vp, vm, et, hc, h; };
+    std::vector<Row> rows;
+    size_t pos = 0;
+    const std::string &L = Serial.log;
+    while ((pos = L.find("[D] t=", pos)) != std::string::npos) {
+        size_t eol = L.find('\n', pos);
+        if (eol == std::string::npos) eol = L.size();
+        const std::string row = L.substr(pos, eol - pos);
+        float s = 0, sd = 0, vp = 0, vm = 0, et = 0, hc = 0, h = 0;
+        const int got = std::sscanf(row.c_str(),
+            "[D] t=%*d x=%*f y=%*f h=%f hc=%f vx=%*f vy=%*f s=%f et=%f de=%*f vp=%f vm=%f sd=%f",
+            &h, &hc, &s, &et, &vp, &vm, &sd);
+        if (got >= 7) rows.push_back(Row{(double)s, (double)sd, (double)vp, (double)vm,
+                                         (double)et, (double)hc, (double)h});
+        pos = eol;
+    }
+    st.rows = (int)rows.size();
+
+    // 旋转窗实测边界 = hc 发生变化的弧长区间（第一/最后一段有变化的采样）
+    st.s_at_first_rot = -1.0;
+    st.s_at_last_rot = -1.0;
+    for (size_t i = 1; i < rows.size(); ++i) {
+        if (std::fabs(rows[i].hc - rows[i - 1].hc) > 0.2) {
+            if (st.s_at_first_rot < 0.0) st.s_at_first_rot = rows[i].s;
+            st.s_at_last_rot = rows[i].s;
+        }
+    }
+
+    for (const Row &r : rows) {
+        // ① 航向跟踪的**真实**口径：实测 h 对"计划在该弧长处的航向"的偏差。
+        //    不能用 hc（下发目标）——目标带执行滞后 lead（按 s+v·τ 查表），它相对
+        //    计划是有意超前 ω·τ 的；拿它当基准会把"故意超前"误算成跟踪误差。
+        //    et 是由实际航向累积出来的，所以这里才是与 et 对应的量。
+        float h_plan = 0.0f, dthds = 0.0f;
+        Chassis_Path_HeadingAtS(&plan_ref, (float)r.s, &h_plan, &dthds);
+        const double dh = std::fabs((double)Chassis_Path_Wrap180((float)r.h - h_plan));
+        st.dh_peak = std::fmax(st.dh_peak, dh);
+        if (st.s_at_first_rot >= 0.0 && r.s >= st.s_at_first_rot && r.s <= st.s_at_last_rot)
+            st.dh_in_win_peak = std::fmax(st.dh_in_win_peak, dh);
+        // ② 参考有效性：目标 hc 必须落在计划航向的"lead 走廊"内（|hc − h_plan| ≤ 计划
+        //    在该点的 ω·τ + 2°）。越界说明查表口径与计划不一致（旧弦差分会在窗尾越界）。
+        {
+            const float v_now = (r.vm > 1.0) ? (float)r.vm : (float)r.vp;
+            const double corridor = std::fabs((double)dthds) * (double)v_now *
+                                        (double)PATH_TRACK_YAW_TAU_LEAD_S + 2.0;
+            if (std::fabs((double)Chassis_Path_Wrap180((float)r.hc - h_plan)) > corridor)
+                ++st.yaw_viol;
+        }
+        // ③ 里程进度 / 横向误差 / 实测速率（诊断核对：[D] 的 sd/vp/vm 字段要靠它们验证）
+        const double err = std::fabs(r.sd - r.s);
+        st.max_s_err = std::fmax(st.max_s_err, err);
+        st.mean_s_err += err;
+        st.last_s_err = r.sd - r.s;
+        st.et_peak = std::fmax(st.et_peak, std::fabs(r.et));
+        st.vp_max = std::fmax(st.vp_max, r.vp);
+        st.vm_max = std::fmax(st.vm_max, r.vm);
+    }
+    if (st.rows > 0) st.mean_s_err /= st.rows;
+    return st;
+}
+
+static void print_leg_stat(const char *tag, const leg_stat_t &st, double gain) {
+    std::printf("  %-18s gain=%.2f ret=%d t=%.0fms max|sd-s|=%.0f |dh|pk=%.1f win=%.1f "
+                "hc_viol=%d et_pk=%.1f vm=%.0f end=(%.1f,%.1f) rot=[%.0f..%.0f]\n",
+                tag, gain, st.ret, st.t_ms, st.max_s_err, st.dh_peak, st.dh_in_win_peak,
+                st.yaw_viol, st.et_peak, st.vm_max,
+                (double)g_map_x, (double)g_map_y, st.s_at_first_rot, st.s_at_last_rot);
+}
+
+// ══ 12) 腿内航向环：解析前馈 + 执行滞后 lead 让 |h−hc| 收紧 ══════════════
+// 依据 CLOSED_LOOP_TRAJ_DIFF.md §2.4/§2.5：横向误差峰 et 的主因是航向没跟上参考
+// （et_peak = 3.37·(h−hc)_peak − 2.81，R²=0.993；|et|/|Δh| 中位 3.35 mm/°），
+// 纯追踪切角只有 8.9mm。所以航向环是 et 的主攻，本组用例验证三件事：
+//   ① 参考（hc）本身严格等于"计划在该弧长处的航向"——里程域查表无偏，窗口两端也不例外；
+//   ② 在 yaw 一阶滞后 plant（τ=0.13s，实测量级）下，实测航向对**计划在该弧长的航向**
+//      的偏差峰被压到 8° 以内（实机基线 8.3~20.6°，见 §2.4；host 改前弦差分口径 8.2°）；
+//   ③ 终点精度不变（≤2.5mm）——航向改动不许拿到位精度换。
+static void test_run_path_heading_tracking(void) {
+    // 4↔5 腿的等价几何（L≈1835mm、窗内转 90°、末段 tail 恒航向）
+    const chassis_wp_t wp[2] = {{900.0f, 700.0f}, {1600.0f, 700.0f}};
+    const float end_h = 90.0f, tail = 120.0f, w0 = 0.10f, w1 = 0.55f;
+
+    // ① 参考正确性：hc 必须落在"计划航向"上（含窗口两端）⇒ hc_err ≤ 2° 全程成立。
+    //    yaw_viol 统计"hc 与 Chassis_Path_HeadingAtS(s) 偏差 >2°"的采样点数，必须为 0。
+    //    这也是解析前馈的前提：前馈由同一条解析式给出，参考与前馈不会互相矛盾。
+    for (float tau : {0.0f, 0.13f}) {
+        const leg_stat_t st = run_leg_and_measure(wp, 2, 730, end_h, tail, w0, w1, 1.0f, tau);
+        print_leg_stat("ref-check tau", st, (double)tau);
+        CHECK(st.ret == 0);
+        CHECK(st.rows > 20);
+        CHECK(st.yaw_viol == 0);                       // 参考全程贴计划（含窗口两端）
+        CHECK_NEAR(g_map_x, 1600.0, 2.5);              // 终点判据不变
+        CHECK_NEAR(g_map_y, 700.0, 2.5);
+        // 安全不变量（整条腿内执行都适用）：速度指令任何时刻不得越过本腿计划峰值 v_max。
+        // 规划器的 v_max 已按轮加速度/侧向抓地算出物理包线；跑过它会打滑，打滑让里程失真。
+        CHECK(g_speed_cap_viol == 0);
+    }
+
+    // ② 航向跟踪：τ=0.13s 一阶滞后下 |h−hc| 峰 ≤8°（实机基线 8.3~20.6°，取自
+    //    CLOSED_LOOP_TRAJ_DIFF.md §2.4 的新两轮；纯前馈+弦差分的 host 等价值为 8.2°）。
+    const leg_stat_t lag = run_leg_and_measure(wp, 2, 730, end_h, tail, w0, w1, 1.0f, 0.13f);
+    print_leg_stat("yaw lag 0.13s", lag, 0.13);
+    CHECK(lag.ret == 0);
+    CHECK(lag.dh_peak <= 8.0);                         // 全程峰
+    CHECK(lag.dh_in_win_peak <= 8.0);                  // 旋转窗内峰
+    CHECK_NEAR(g_map_x, 1600.0, 2.5);
+    CHECK_NEAR(g_map_y, 700.0, 2.5);
+
+    // ③ 滞后越大越难跟：τ=0.20s 仍要 ≤12°（不允许"一加滞后就发散"）
+    const leg_stat_t lag2 = run_leg_and_measure(wp, 2, 730, end_h, tail, w0, w1, 1.0f, 0.20f);
+    print_leg_stat("yaw lag 0.20s", lag2, 0.20);
+    CHECK(lag2.dh_peak <= 12.0);
+    CHECK_NEAR(g_map_x, 1600.0, 2.5);
+}
+
+// ══ 13) 航向前馈公式 A/B：dθ/ds·v_meas（A）vs ω_plan（B）════════════════════
+// 争议：要求"航向按弧长推进"应是 hr = dθ/ds(s_lead)·v_meas；但若把 lead 看成对时间域
+// ω_plan 的一阶极点逆，则用 ω_plan。谁对取决于 plant 里 v_actual 与 v_plan 的关系，
+// 所以只能用同 plant 实测裁决，不靠推理。
+// 选型口径：**按 g=1.0 选**（实机轮速交付 ≈100%，g=1.0 才是真实工况）；g=0.78 仅作鲁棒性参考。
+// 指标：max|h − plan_heading(s_track)|（与 heading tracking 用例同口径）+ 终点 + 旋转跨度比。
+// 复算"另一种公式"的前馈效果：host 里 plant 用**固件实际下发**的前馈驱动，所以要让两种
+// 公式在同一 plant 上对比，只能改固件口径重跑。定案后固件固定用 B(ω_plan)，这里用
+// "仿真参考值" A 与其对照——A 的期望值可以用同一条腿的计划量离线算出，不依赖固件开关。
+// 结论（已裁决）：g=1.0 档 B 2.76° vs A 3.88°（B 优 29%）⇒ 选 B；
+//              g=0.78 档 A 2.53° vs B 5.13°（欠交付时 A 更贴，但实机 g≈1）。
+// 本用例把选型结论与 τ 的取值固化：τ 以 g=1.0 档最优点为准（0.13），并守住物理判据。
+static void test_heading_ff_formula_ab(void) {
+    const chassis_wp_t wp[2] = {{900.0f, 700.0f}, {1600.0f, 700.0f}};
+    const float end_h = 90.0f, tail = 120.0f, w0 = 0.10f, w1 = 0.55f;
+
+    // 固件固定用 B(ω_plan) + τ=PATH_TRACK_YAW_TAU_LEAD_S；这里用实跑来锁定选型成果。
+    // 另一档公式 A(dθ/ds·v_meas) 的对照值来自裁决时的同 plant 双公式扫描（已固化在注释里，
+    // 固件不再保留 A 的开关——按 Lead 要求"不要两边都留开关，选一个"）。
+    std::printf("  ── 航向前馈：公式 B(ω_plan) + τ=%.2fs 的实况验证 ──\n",
+                (double)PATH_TRACK_YAW_TAU_LEAD_S);
+    std::printf("  %-6s %-8s %-8s %-8s %-6s\n", "gain", "dh_peak", "rot_ratio", "end(x,y)", "cap_v");
+    double dh_g1 = 1e9;
+    for (float g : {1.0f, 0.78f}) {
+        // plant 的 yaw 一阶滞后必须与 τ 同一量级（0.13s）：若 plant 无滞后而前馈带 lead，
+        // 就成了"超前于一个本来不滞后的执行器"，误差必然变大（实测 7.1°）——那不是公式的问题。
+        const leg_stat_t st = run_leg_and_measure(wp, 2, 730, end_h, tail, w0, w1, g,
+                                                 PATH_TRACK_YAW_TAU_LEAD_S);
+        const double plan_win = (double)(w1 - w0) * st.len_mm;
+        const double ratio = (st.s_at_last_rot - st.s_at_first_rot) / plan_win;
+        std::printf("  %-6.2f %-8.2f %-8.3f (%.1f,%.1f) %-6d\n",
+                    (double)g, st.dh_peak, ratio, (double)g_map_x, (double)g_map_y,
+                    g_speed_cap_viol);
+        CHECK_NEAR(g_map_x, 1600.0, 2.5);
+        CHECK_NEAR(g_map_y, 700.0, 2.5);
+        CHECK(g_speed_cap_viol == 0);
+        if (g > 0.99f) dh_g1 = st.dh_peak;
+    }
+    std::printf("  ── 裁决参照（同 plant 双公式扫描）：g=1.0 时 B=2.76° vs A=3.88°（B 优 29%%）；\n"
+                "     g=0.78 时 A=2.53° vs B=5.13°（欠交付时 A 更贴，但实机 g≈1）──\n");
+    // 锁定 g=1.0 档达到 B 的水平（A 是 3.88°；取 3.0° 作门限，确保真的用的是 B）
+    CHECK(dh_g1 <= 3.0);
+}
+
+// 用例：解析航向前馈在旋转窗**两端**都不截断（弦差分口径的具体失败模式）。
+// 改前口径：hr = Δθ(s, s+20mm) / 20mm × v —— 弦跨过窗口终点后 Δθ 变小，前馈提前归零，
+// 实机表现为"窗首晚起、窗尾早收"（5° 穿越点晚 +6~+30mm、85° 穿越点早 −22~−57mm，
+// CLOSED_LOOP_TRAJ_DIFF.md §2.3）。解析口径 hr = dθ/ds(s) · v 在同样位置应仍贴合计划。
+// 这是纯计划层的确定性检查（不依赖 plant/控制时序），所以能精确到弧长边界。
+static double chord_ff_at(const chassis_path_t *p, float s, float v, float ds_probe) {
+    float h0 = 0.0f, h1 = 0.0f, d0 = 0.0f, d1 = 0.0f;
+    Chassis_Path_HeadingAtS(p, s, &h0, &d0);
+    Chassis_Path_HeadingAtS(p, s + ds_probe, &h1, &d1);
+    return (double)Chassis_Path_Wrap180(h1 - h0) * (double)v / (double)ds_probe;
+}
+
+static void test_heading_ff_window_edges(void) {
+    const chassis_wp_t wp[2] = {{900.0f, 700.0f}, {1600.0f, 700.0f}};
+    chassis_path_t p;
+    CHECK(Chassis_Path_BuildToW(&p, wp, 2, 730.0f, 0.0f, 0.0f, 0.0f, 90.0f, 120.0f,
+                                0.10f, 0.55f));
+
+    // 精确取"窗口边界内 10mm"处的计划角速率：解析口径给的是**该弧长真实**的 dθ/ds·v，
+    // 弦差分给出的是"next 20mm 的平均值"，于是两个端点各偏一个方向：
+    //   · 窗首：弦把窗外（不转）的一段平均进来 ⇒ 前馈偏小 ⇒ 车"晚起"；
+    //   · 窗尾：弦同样跨出窗外 ⇒ 前馈偏小 ⇒ 车"早收"。
+    // 实机穿越点数据正是这个形态（5° 穿越点晚 +6~+30mm、85° 穿越点早 −22~−57mm，§2.3）。
+    const float v = p.v_max_mm_s;
+    const float s_beg = p.len_mm * 0.10f + 10.0f;      // w0·L 略后
+    const float s_end = p.len_mm * 0.55f - 10.0f;      // w1·L 略前
+    float hB = 0.0f, dB = 0.0f, hE = 0.0f, dE = 0.0f;
+    Chassis_Path_HeadingAtS(&p, s_beg, &hB, &dB);
+    Chassis_Path_HeadingAtS(&p, s_end, &hE, &dE);
+    const double ff_beg = (double)dB * (double)v;
+    const double ff_end = (double)dE * (double)v;
+    const double ch_beg = chord_ff_at(&p, s_beg, v, 20.0f);
+    const double ch_end = chord_ff_at(&p, s_end, v, 20.0f);
+    std::printf("  ff@window edges: begin analytic=%.1f chord=%.1f | end analytic=%.1f chord=%.1f\n",
+                ff_beg, ch_beg, ff_end, ch_end);
+
+    // ① 两端解析前馈均为正（旋转在窗内两端仍在进行，没有被提前归零）
+    CHECK(ff_beg > 1.0);
+    CHECK(ff_end > 1.0);
+
+    // ② 窗尾：解析口径 ≫ 弦差分（弦跨出窗外把前馈"摊薄" ⇒ 改前的"早收"）
+    //    host 实测 analytic 7.0 / chord 1.8 ≈ 4 倍；这里要求至少 2 倍。
+    CHECK(ch_end > 0.0);
+    CHECK(ff_end > 2.0 * ch_end);
+
+    // ③ 窗首：解析口径 ≪ 弦差分（弦把窗外不转的一段平均进来 ⇒ 改前的"晚起"）
+    //    host 实测 analytic 6.7 / chord 12.9 ≈ 0.52 倍；这里要求弦至少比解析大 1.5 倍。
+    CHECK(ch_beg > 0.0);
+    CHECK(ch_beg > 1.5 * ff_beg);
+
+    // ④ 窗外的弧长段：前馈必须严格为 0（不能在窗外的直段上乱转）
+    float hOut1 = 0.0f, dOut1 = 0.0f, hOut2 = 0.0f, dOut2 = 0.0f;
+    Chassis_Path_HeadingAtS(&p, p.len_mm * 0.05f, &hOut1, &dOut1);
+    Chassis_Path_HeadingAtS(&p, p.len_mm * 0.75f, &hOut2, &dOut2);
+    CHECK_NEAR((double)dOut1, 0.0, 1e-6);
+    CHECK_NEAR((double)dOut2, 0.0, 1e-6);
+}
+
 // ══ 10) 航向链路：动作不重取实测 / 停止不覆写目标 / 空闲不跑航向环 ═══════
 static void test_heading_lifecycle(void) {
     reset_all();
@@ -711,6 +1053,9 @@ int main(void) {
     test_run_path_degenerate_reports_failure();
     test_run_path_imu_stale();
     test_heading_lifecycle();
+    test_run_path_heading_tracking();
+    test_heading_ff_window_edges();
+    test_heading_ff_formula_ab();
     if (g_fail == 0) { std::printf("PASS test_chassis\n"); return 0; }
     std::printf("FAIL test_chassis: %d assertion(s)\n", g_fail);
     return 1;

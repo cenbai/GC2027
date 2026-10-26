@@ -140,6 +140,21 @@ float Chassis_Path_Duration(const chassis_path_t *plan);
 // 弧长 s → (切向角 deg, 曲率 1/mm)，s 越界按端点处理。切向角为**未归一**的
 // tan_start_deg + ∫κ ds（只保证 cos/sin 正确；不要直接做角度比较/平均）。
 void  Chassis_Path_GeomAtS(const chassis_path_t *plan, float s_mm, float *tan_deg, float *kappa_1_mm);
+// 弧长 s → 计划时间 t（速度剖面 s(t) 的逆）：把"按时间定义"的航向窗口/前馈搬到
+// 里程域执行——腿内位置、航向、速度前馈三者共用同一个弧长进度 s。
+float Chassis_Path_TAtS(const chassis_path_t *plan, float s_mm);
+// 计划时间 t → (计划速度大小, 计划弧长 s_des)：**诊断/核对用**（不参与指令）。
+// 执行端把 v_plan 与 s_des 连同实测速率 v_meas、实测弧长 s_track 一起打进 [D] 行，
+// 实机据此核对"计划速度 / 实测推进速率 / 计划弧长进度"三者是否一致。
+// t<0 按 0；t≥total_s 输出 (0, len_mm)。
+void  Chassis_Path_SVAtT(const chassis_path_t *plan, float t_s, float *v_mm_s, float *s_mm);
+// 弧长 s → (计划航向 deg, dθ/ds [deg/mm])：**解析**前馈，替代"前后两点弦差分"。
+// 为什么必须解析：dθ/ds = ω(t)/v(t)（链式法则，t = TAtS(s)）。弦差分在窗口首尾各有一个
+// 采样宽度的平滑，导致前馈在窗尾提前归零（实测旋转"早收"）、窗首滞后（实测 5° 穿越点
+// 晚 +6~+30mm、85° 穿越点早 −22~−57mm；依据 CLOSED_LOOP_TRAJ_DIFF.md §2.3）。
+// 解析式在旋转窗的精确弧长边界上给出正确相邻值，两端都不截断。
+void  Chassis_Path_HeadingAtS(const chassis_path_t *plan, float s_mm,
+                              float *heading_deg, float *dtheta_ds_deg_per_mm);
 
 // 角度归一到 (-180, 180]（本模块与 Chassis 共用同一约定）。
 static inline float Chassis_Path_Wrap180(float d) {

@@ -757,6 +757,64 @@ float Chassis_Path_Duration(const chassis_path_t *plan) {
     return (plan && plan->built) ? plan->total_s : 0.0f;
 }
 
+float Chassis_Path_TAtS(const chassis_path_t *plan, float s_mm) {
+    if (!plan || !plan->built || plan->n_samp == 0) return 0.0f;
+    if (!(s_mm > 0.0f)) return 0.0f;
+    if (s_mm >= plan->len_mm) return plan->total_s;
+    const uint8_t ns = plan->n_samp;
+    const float ds = plan->len_mm / (float)ns;
+    int j = (int)(s_mm / ds);
+    if (j < 0) j = 0;
+    if (j > (int)ns - 1) j = (int)ns - 1;
+    const float v0 = (float)plan->v_samp[j] * (1.0f / PATH_V_Q);
+    const float v1 = (float)plan->v_samp[j + 1] * (1.0f / PATH_V_Q);
+    const float dur = plan->t_samp[j + 1] - plan->t_samp[j];
+    const float frac = s_mm - (float)j * ds;
+    float tau = dur;
+    if (dur > 1e-9f) {
+        const float a = (v1 - v0) / dur;
+        if (fabsf(a) < 1.0e-6f) {
+            tau = (v0 > 1.0e-3f) ? (frac / v0) : dur;
+        } else {
+            const float disc = v0 * v0 + 2.0f * a * frac;
+            if (disc > 0.0f) tau = (-v0 + sqrtf(disc)) / a;
+        }
+    }
+    if (tau < 0.0f) tau = 0.0f;
+    if (tau > dur) tau = dur;
+    return plan->t_samp[j] + tau;
+}
+
+void Chassis_Path_HeadingAtS(const chassis_path_t *plan, float s_mm,
+                              float *heading_deg, float *dtheta_ds_deg_per_mm) {
+    float h = 0.0f, dthds = 0.0f;
+    if (plan && plan->built && plan->n_piece > 0 && plan->n_samp > 0) {
+        chassis_path_out_t o;
+        Chassis_Path_At(plan, Chassis_Path_TAtS(plan, s_mm), &o);
+        h = o.heading_deg;
+        // dθ/ds = ω / v（链式法则）。旋转窗落在腿中段、窗内 v 是巡航速度（数百 mm/s），
+        // 除法安全；起停段 ω = 0，即使 v→0 商也为 0。下限只防 0/0 的 NaN。
+        const float v = hypotf(o.vx_field_mm_s, o.vy_field_mm_s);
+        if (v > 1.0f) dthds = o.heading_rate_dps / v;
+    }
+    if (heading_deg) *heading_deg = h;
+    if (dtheta_ds_deg_per_mm) *dtheta_ds_deg_per_mm = dthds;
+}
+
+void Chassis_Path_SVAtT(const chassis_path_t *plan, float t_s, float *v_mm_s, float *s_mm) {
+    float v = 0.0f, s = 0.0f;
+    if (plan && plan->built && plan->n_samp > 0 && plan->total_s > 0.0f) {
+        if (t_s < 0.0f) t_s = 0.0f;
+        if (t_s >= plan->total_s) {
+            s = plan->len_mm;                       // 计划走完：v=0、s=腿长
+        } else {
+            path_sv_of_t(plan, t_s, &v, &s);
+        }
+    }
+    if (v_mm_s) *v_mm_s = v;
+    if (s_mm) *s_mm = s;
+}
+
 void Chassis_Path_GeomAtS(const chassis_path_t *plan, float s_mm, float *tan_deg, float *kappa_1_mm) {
     float t = 0.0f, k = 0.0f;
     if (plan && plan->built && plan->n_piece > 0) {
