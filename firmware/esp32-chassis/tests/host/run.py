@@ -68,6 +68,9 @@ TARGETS = [
                     os.path.join(SRC, "chassis", "Chassis_Route.cpp"),
                     os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_kf", ["test_kf.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
+    # 有向腿 2D 补偿表（迭代学习）：纯逻辑。只编真实 Chassis_Learn.cpp（白盒 include 其
+    # static 符号做符号/限幅复核），不依赖 Route/Chassis 的运动实现。
+    ("test_learn", ["test_learn.cpp"]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("test_station", ["test_station.cpp", os.path.join(SRC, "est", "Station_Error.cpp")]),
     ("frame_dump", ["frame_dump.cpp",

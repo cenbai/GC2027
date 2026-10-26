@@ -399,6 +399,56 @@ static void test_already_there(void) {
     }
 }
 
+// ── 目标点补偿（有向腿迭代学习）：只位移终点，几何/扫掠照常重跑 ──────────────
+// 验证：① 补偿真的作用在腿末点上；② 回归 0,0 完全恢复名义（per-plan 状态不残留）；
+// ③ 超大补偿必然不可行 ⇒ 如实 false（回退由调用方做，这里不兜底）。
+static void test_goal_offset(void) {
+    std::printf("== 目标点补偿（SetGoalOffset）==\n");
+    route_station_t st;
+    CHECK(Chassis_Route_Station((uint8_t)ROUTE_ST_RAW, &st));
+
+    const float sx = 1200.0f, sy = 700.0f, sh = 90.0f;   // 远离站点的自由起点，必生成腿
+    route_plan_t nom, off;
+    // 补偿是显式入参（纯函数）：同入参 ⇒ 同输出，不依赖调用顺序。
+    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600, &nom));
+    CHECK(nom.feasible);
+    CHECK(nom.n_leg >= 1);
+    CHECK(nom.goal_offset_applied == 1u);          // 无补偿 ⇒ 恒"已应用"
+    const route_leg_t *nl = &nom.leg[nom.n_leg - 1];
+    const chassis_wp_t *ne = &nl->wp[nl->n_wp - 1];
+
+    CHECK(Chassis_Route_PlanWithOffset((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600,
+                                       25.0f, -15.0f, &off));
+    CHECK(off.feasible);
+    const route_leg_t *ol = &off.leg[off.n_leg - 1];
+    const chassis_wp_t *oe = &ol->wp[ol->n_wp - 1];
+    const double mvx = (double)oe->x_mm - (double)ne->x_mm;
+    const double mvy = (double)oe->y_mm - (double)ne->y_mm;
+    std::printf("   offset (25,-15) → end moved (%.1f,%.1f) applied=%u shift=%.2f\n",
+                mvx, mvy, (unsigned)off.goal_offset_applied, (double)off.goal_offset_shift_mm);
+    CHECK(std::fabs(mvx - 25.0) <= 2.0);
+    CHECK(std::fabs(mvy + 15.0) <= 2.0);
+    CHECK(off.goal_offset_applied == 1u);          // 补偿确实落到目标上
+
+    // 纯函数性：重新用 0,0 规划必须与首次逐点一致（无残留状态）
+    route_plan_t back;
+    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600, &back));
+    CHECK(back.feasible);
+    CHECK(back.n_leg == nom.n_leg);
+    {
+        const route_leg_t *bl = &back.leg[back.n_leg - 1];
+        const chassis_wp_t *be = &bl->wp[bl->n_wp - 1];
+        CHECK(std::fabs((double)be->x_mm - (double)ne->x_mm) <= 1e-3);
+        CHECK(std::fabs((double)be->y_mm - (double)ne->y_mm) <= 1e-3);
+    }
+
+    // 补偿让目标跑到场外 ⇒ 必然不可行（调用方据此回退名义目标，这里不兜底）
+    route_plan_t bad;
+    CHECK(!Chassis_Route_PlanWithOffset((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600,
+                                        2000.0f, 0.0f, &bad));
+    CHECK(!bad.feasible);
+}
+
 // ── 场景矩阵：四分类判定（分母 = 物理可达）+ 执行重放 ────────────────────
 typedef struct { int rec, miss, fp, refu; } stat_t;
 
@@ -1154,6 +1204,7 @@ int main(void) {
     test_perturbed_start();
     test_zone_obstacle_strict();
     test_zone_legalize_deadband();
+    test_goal_offset();
     test_wheel_acc_budget();
     test_mission_chain();
     test_plan_timing();   // 计时单独最后跑

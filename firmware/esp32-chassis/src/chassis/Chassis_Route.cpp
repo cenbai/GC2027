@@ -76,6 +76,8 @@ static double g_zone_x0, g_zone_y0, g_zone_x1, g_zone_y1;
 //     一律严格拒绝。区外、主腿永远严格。
 static double g_start_ax, g_start_ay;
 static double g_zone_deficit = 0.0;
+// 目标点补偿是**显式入参**（不经静态状态）：保持 Chassis_Route_Plan 的纯函数契约
+// （同样入参 ⇒ 同样输出，与调用顺序无关）。见 rt_ts_plan 的为参。
 
 typedef struct { double x0, y0, x1, y1; } rt_rect_t;
 
@@ -1516,9 +1518,11 @@ static double rt_cand_score(const rt_cand_t *c) {
 // ─────────────────────────────────────────────────────────────────────────
 static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
                        double speed, const route_obst_t *obs, uint8_t n_obs,
-                       route_plan_t *out) {
-    const double gx = (double)RT_ST[sid].x_mm;
-    const double gy = (double)RT_ST[sid].y_mm;
+                       double goal_dx, double goal_dy, route_plan_t *out) {
+    // 目标点 = 站点标称 + 本次规划的有向腿补偿（显式入参，0 = 名义目标 = 原行为）。
+    // 只位移"这次要去哪儿"，站点表/名义坐标/声明区/起点接受全部不动。
+    const double gx = (double)RT_ST[sid].x_mm + goal_dx;
+    const double gy = (double)RT_ST[sid].y_mm + goal_dy;
     const double gh = (double)RT_ST[sid].heading_deg;
 
     rt_space_build(&g_T, RT_HALF, obs, n_obs);
@@ -1631,11 +1635,22 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
         const double d = rt_nearest_in(&g_T, gx, gy, &px, &py);
         if (!(d <= (double)ROUTE_ST_SOFT_MM)) { out->reason = 3; return false; }
         gx_p = px; gy_p = py; goal_soft = true;
-        // 尾巴：main 在末点做 TurnTo(到站航向) + MoveTo(站点)。这段必然穿过软余量带
+        // 尾巴：main 在末点做 TurnTo(到站航向) + MoveTo(目标)。这段必然穿过软余量带
         // （站点就在软余量里），所以判据用软余量而不是 -EPS，否则软余量形同虚设。
         if (rt_seg_margin(gx_p, gy_p, gx, gy, gh, obs, n_obs) < -(double)ROUTE_ST_SOFT_MM) {
             out->reason = 3;
             return false;
+        }
+        // ── 补偿"未被应用"检测（只针对带补偿的规划）──────────────────────
+        // 软钳 rt_nearest_in 把带补偿的目标挪动过大 ⇒ 补偿实际没落到终点上，等于白学；
+        // 如实标记（out->goal_offset_applied = 0），由调用方回退名义目标重规划。
+        // 这里**不重试**、不兜底，只报告事实。
+        if (goal_dx != 0.0 || goal_dy != 0.0) {
+            const double shift = hypot(px - gx, py - gy);
+            if (shift > (double)LEARN_TARGET_SHIFT_TOL_MM) {
+                out->goal_offset_applied = 0;
+                out->goal_offset_shift_mm = (float)shift;
+            }
         }
         tail_est = (double)rt_translate_time(d, speed) + (double)MOVE_SETTLE_MS * 0.001;
         cg = rt_cell_of(&g_T, px, py);
@@ -1898,9 +1913,20 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
 bool Chassis_Route_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
                         const route_obst_t *obs, uint8_t n_obs,
                         uint16_t speed_mm_s, route_plan_t *out) {
+    return Chassis_Route_PlanWithOffset(station_id, sx_mm, sy_mm, sh_deg, obs, n_obs,
+                                        speed_mm_s, 0.0f, 0.0f, out);
+}
+
+// 目标点补偿走**显式入参**：Chassis_Route_Plan* 仍是纯函数（同样入参 ⇒ 同样输出），
+// 不依赖任何"上次设置"的静态状态，也就不会被调用顺序影响。
+bool Chassis_Route_PlanWithOffset(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
+                                  const route_obst_t *obs, uint8_t n_obs,
+                                  uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
+                                  route_plan_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->reason = 1;
+    out->goal_offset_applied = 1;  // 默认"补偿已生效"；软钳挪动过大时由 rt_ts_plan 置 0
     out->start_zone_sid = 0xFF;   // 0 也是合法站点号：默认必须先置"无关联"
     if (station_id >= (uint8_t)ROUTE_ST_COUNT) { out->reason = 3; return false; }
     if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) { out->reason = 2; return false; }
@@ -1931,10 +1957,14 @@ bool Chassis_Route_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_d
         out->start_legalize_mm = 0.0f;
         out->start_plan_x_mm = sx_mm;
         out->start_plan_y_mm = sy_mm;
+        out->goal_offset_applied = 1;   // 无腿可规划：不存在"补偿未生效"的问题
+        out->goal_offset_shift_mm = 0.0f;
         return true;
     }
+    const double gdx = isfinite(goal_dx_mm) ? (double)goal_dx_mm : 0.0;
+    const double gdy = isfinite(goal_dy_mm) ? (double)goal_dy_mm : 0.0;
     return rt_ts_plan(station_id, (double)sx_mm, (double)sy_mm, (double)sh_deg,
-                      speed, obs, n_obs, out);
+                      speed, obs, n_obs, gdx, gdy, out);
 }
 
 bool Chassis_Route_Station(uint8_t station_id, route_station_t *out) {

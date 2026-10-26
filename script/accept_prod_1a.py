@@ -26,8 +26,11 @@ import argparse
 import datetime
 import hashlib
 import ipaddress
+import csv
 import json
+import math
 import os
+import random
 import re
 import socket
 import sys
@@ -35,6 +38,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +69,56 @@ ALLOWED_POST_PATHS = ("/goto_station", "/align_station", "/arm_pos", "/arm_move_
 SCHEMA = "accept_1a/v2"
 HEADING_TOL_DEG = 1.0
 ALIGN_DF_LIMIT_MM = 150.0        # 0x16 首次修正量上界（站点声明区/对位可收敛上界，Lead 2026-10-26 裁决）
+
+# ── ILC 重复测量（每有向腿 2D 补偿迭代学习验收；设计见 temp/design/ILC_ACCEPT_DESIGN.md）──
+# 学习算法/状态在固件；本工具只按 baseline→learn→freeze 阶段驱动往返、用 0x16 的 df0/dr0
+# 测物理残差、出表/收敛曲线/三段统计。e 口径（与固件学习式 c←clamp(c+0.5e) 对齐）：
+#   df0/dr0 = 0x16 首次修正量（车体系 f 前/r 右，固件 Chassis_AlignRing 的 J^-1·(−e_px)）；
+#   e_field = R(h)·(df0,dr0)，旋转取"车头=(cos h,sin h)、车体右=(−sin h,cos h)"（与固件同式）；
+#   到站物理偏移 q_field = −e_field（只记录）；|e_phys| = hypot(df0,dr0)（旋转不变）。
+# 阶段开关：固件当前无 ILC 状态/开关命令 ⇒ 自动降级为"纯测量+计划阶段标注"
+#   （phase_enforced=False、冻结段收敛/振荡判据记 N/A + warning；不静默 PASS、不放宽物理判据）。
+# 建议协议（**待 Lead 批准，勿私自落地**）：
+#   GET  /status → "ilc": {"mode":0|1|2, "mode_name":"off|learn|freeze",
+#                          "legs":{"4->5":{"cx_mm":..,"cy_mm":..,"n":..}, ...}, ...}
+#   POST /ilc_control {"op":0|1|2|3}  0=off(不补偿不学习) 1=learn(补偿+学习)
+#                                     2=freeze(补偿不学习) 3=reset(清表)
+#   ESP32 帧建议 0x3F ILC_CTL [op]（ACK=1）；学习表在 RAM（复位清空），日志 "[ILC] ..."。
+ILC_SCHEMA = "ilc/v1"
+ILC_PHASES = ("baseline", "learn", "freeze")
+ILC_PHASE_MODE = {"baseline": 0, "learn": 1, "freeze": 2}
+ILC_MODE_NAME = {0: "off", 1: "learn", 2: "freeze"}
+ILC_STATUS_KEY = "ilc"
+ILC_CTRL_PATH = "/ilc_control"
+ILC_ALLOWED_POST_PATHS = tuple(ALLOWED_POST_PATHS) + ("/arm_observe", ILC_CTRL_PATH)
+ILC_ROLLING_WINDOW = 3          # 滚动均值窗口（样本）
+ILC_BOOT_ITERS = 2000           # bootstrap 重采样次数
+ILC_BOOT_ALPHA = 0.05           # 95% 区间
+ILC_BIAS_SIGMAS = 3.0           # 启用门：2D 门 t_2D>=3；en_x/en_y 不作判据
+ILC_MIN_SAMPLES = 8             # 启用门最少样本（N>=8）
+ILC_T_STAT_MIN = 2.0            # 学习段末轮 t 门槛（不降）
+ILC_LEARN_ROLLING_LIMIT_MM = 20.0   # 5->4 学习后滚动均值上限
+ILC_MIN_LEARN_FREEZE_SAMPLES = 12   # 5->4 判据所需 learn+freeze 有效样本数
+ILC_MIN_POST_ENABLE_SAMPLES = 4     # 5->4 主判据：post-enable 有效样本数下限
+ILC_NO_DEGRADE_MM = 10.0        # 4->5 不劣化容差（相对启用前均值）
+ILC_OSC_RISE_MM = 10.0          # 启用后滚动均值回升上限
+ILC_OSC_FLIPS_MAX = 1           # 允许的滚动均值符号翻转次数（无振荡）
+ILC_OSC_DEADBAND_MM = 5.0       # 符号翻转死区
+ILC_FREEZE_C_DELTA_MM = 10.0    # 冻结段 c 变化容差（噪声带 ~2σ/√N；非停学命令）
+ILC_FREEZE_E_LIMIT_MM = 20.0    # 单次 |e| 参考（只记录，不作通过条件）
+ILC_LEARN_E_LIMIT_MM = 200.0    # 固件学习门：|e|>200mm 不学习
+ILC_STEP_LIMIT_MM = 50.0        # 单次 c 变化上限（2D 赋值可一次到 mean，限 50）
+ILC_TOTAL_LIMIT_MM = 50.0       # 固件累计补偿限幅（LEARN_COMP_MAX_MM=50）
+ILC_STATE_MISMATCH_MM = 5.0     # 固件 c 与 mean 模长一致性容差
+ILC_SKIP_FIRST_LEG = 1          # 剔除人工摆放/3参calibrate后的首腿
+ILC_EXPECT_ENABLE_ROUND = 8     # 验收期望：5->4 第 8 轮启用（pooled sd_2D, N>=8, t_2D>=3）
+ILC_EXPECT_NEVER_ENABLE_LEG = "4->5"
+ILC_SHARED_VECTORS_PATH = os.path.join(REPO, "temp", "ilc", "shared_vectors.json")
+ILC_E_CONVENTION = ("e_landing=-Rot(h)(df0,dr0)（物理落点偏差，验收统计用）；"
+                    "c_comp=+Rot(h)(df0,dr0)=-e_landing（固件补偿坐标，报表分列）；"
+                    "统计对象 u=w+c_applied（w=c_comp）；2D 门 t_2D=|mean(u)|/se_2D，"
+                    "se_2D=sqrt((var_ux+var_uy)/2)/sqrt(N)，N>=8 且 t_2D>=3 才启用")
+
 STATION_MARGIN_S = 1.5
 TOTAL_MARGIN_S = 3.0
 DEFAULT_SPEED = 1000
@@ -76,7 +130,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 EVID_SEQ = 0
 RAWLOG_MATCH = ("[R]", "[R!]", "[M] FW build", "[M] Map", "[M] 0x16 站点重锚", "[M!]",
                 "[B] BOOT", "[C!]", "[Z] A5", "[Z] A6",
-                "[SA]")   # [SA]=0x16 精定位闭环固件日志（J/e/moved）；[M] 0x16 站点重锚=0x16 成功后
+                "[SA]", "[ILC]")   # [SA]=0x16 精定位闭环固件日志（J/e/moved）；[M] 0x16 站点重锚=0x16 成功后
                           # Map/odom/KF 硬重锚日志（K4/重锚安全用）；[M!]=站号无效不重锚
 
 
@@ -372,8 +426,8 @@ def map_snapshot(client):
         return {"error": repr(exc)[:120]}
 
 
-VISIT_MATCH = ("[R]", "[R!]", "[SA]", "[KF]", "[M] 0x16 站点重锚", "[M] Map calibrate pos",
-               "[M] Map calibrate pos+heading", "[M!]")
+VISIT_MATCH = ("[R]", "[R!]", "[SA]", "[KF]", "[ILC]", "[M] 0x16 站点重锚",
+               "[M] Map calibrate pos", "[M] Map calibrate pos+heading", "[M!]")
 RAWLOG_WINDOW_MARGIN_S = 0.3   # visit 窗口时间容差（mock 快速场景在 selftest 里临时调小）
 
 
@@ -956,6 +1010,9 @@ def run_kf_loop(client, ev, pair, rounds, speed, station_timeout, align_timeout)
             rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
             rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
                                                     rec["rawlog_matched"], sid)
+            if (rec.get("ilc_state") or {}).get("state") is None:
+                rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
             visits.append(rec)
             continue
         try:
@@ -978,6 +1035,9 @@ def run_kf_loop(client, ev, pair, rounds, speed, station_timeout, align_timeout)
             rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
             rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
                                                     rec["rawlog_matched"], sid)
+            if (rec.get("ilc_state") or {}).get("state") is None:
+                rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
             visits.append(rec)
             continue
         before = read_station_align(client)
@@ -1027,6 +1087,9 @@ def run_kf_loop(client, ev, pair, rounds, speed, station_timeout, align_timeout)
         rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
         rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
                                                 rec["rawlog_matched"], sid)
+        if (rec.get("ilc_state") or {}).get("state") is None:
+            rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
         visits.append(rec)
     elapsed = time.time() - t_all
     ok = all(c["pass"] is not False for c in checks)
@@ -1092,6 +1155,1548 @@ def write_kf_evidence(ev):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(ev, f, ensure_ascii=False, indent=1)
     return path
+
+
+
+# ══════════════════ ILC 重复测量（每有向腿 2D 补偿滚动均值型迭代学习验收）══════════════════
+# Lead 2026-10-27 最终口径：
+#   · 序列默认 baseline 2 + learn 10 + freeze 2 = 14 轮（快速定性 12 轮：2+8+2）；
+#     期间**禁止发 0x06/0x11/0x12**（会清统计/破坏协议）；校准与摆放在会话开头一次性完成。
+#   · 符号（严格分开，不混用）：
+#       e_landing = −Rot(h)·(df0,dr0)   物理落点偏差（验收统计/判据用）
+#       c_comp    = +Rot(h)·(df0,dr0)   固件补偿量坐标（= −e_landing；读 /status.ilc 用）
+#     Rot(h)：车头=(cos h,sin h)、车体右=(−sin h,cos h)（固件 Chassis_AlignRing 同式）。
+#   · 判据（单次 |e| 只记录，不作通过条件）：
+#       ① 5→4 学习后滚动均值 ≤20mm（learn+freeze 有效样本 >=12）；
+#       ② 4→5 未启用且不劣化（滚动均值不高于基线+10mm）；
+#       ③ 无振荡（启用后滚动均值不回升 >10mm，符号翻转 <=1 次）；
+#       ④ 冻结段 c 不变（首/末冻结 visit 的 c 向量差 <=0.5mm）；
+#       ⑤ 0x16 成功率 100%；⑥ 期间无 calibrate（0x06/0x11/0x12）；⑦ 锁单一固件。
+#   · 学习状态在固件：每腿存 N/mean/sd（c_comp 坐标）与 c；N>=3 且 |mean|>2·sd/√N 才启用；
+#     随机滑移不靠学习消除。
+# 阶段开关（固件未提供则降级为纯测量+计划阶段标注，统计类判据记 N/A，不静默 PASS）：
+#   GET  /status → "ilc": {"mode":0|1|2, "mode_name":"off|learn|freeze",
+#                          "legs":{"4->5":{"n":..,"mean_x_mm":..,"mean_y_mm":..,"sd_mm":..,
+#                                          "cx_mm":..,"cy_mm":..,"enabled":bool}}}
+#   POST /ilc_control {"op":0|1|2|3}（0=off 1=learn 2=freeze 3=reset；待 Lead 批准后落地）
+ILC_PROTOCOL_VIOLATION_MARKERS = ("[ILC] 0x06", "[ILC] 0x11", "[ILC] 0x12",
+                                  "[I] GYRO SCALE", "[I] IMU 官方校准完成")
+ILC_CALIBRATE_TOKENS = ("0x06", "0x11", "0x12", "calibrate")
+
+
+def _ilc_num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def _ilc_leg_hash(leg):
+    return int(zlib.crc32(str(leg).encode("utf-8")) & 0xFFFFFFFF)
+
+
+def ilc_leg_id(from_sid, to_sid):
+    return "%d->%d" % (int(from_sid), int(to_sid))
+
+
+def _ilc_rot_body_to_field(df0_mm, dr0_mm, heading_deg):
+    h = math.radians(float(heading_deg))
+    c, s = math.cos(h), math.sin(h)
+    return (float(df0_mm) * c - float(dr0_mm) * s,
+            float(df0_mm) * s + float(dr0_mm) * c)
+
+
+def ilc_e_landing(df0_mm, dr0_mm, heading_deg):
+    x, y = _ilc_rot_body_to_field(df0_mm, dr0_mm, heading_deg)
+    return (-x, -y)
+
+
+def ilc_c_comp(df0_mm, dr0_mm, heading_deg):
+    return _ilc_rot_body_to_field(df0_mm, dr0_mm, heading_deg)
+
+
+def ilc_phase_of_round(round_i, baseline_rounds, learn_rounds, freeze_rounds):
+    if round_i <= baseline_rounds:
+        return "baseline"
+    if round_i <= baseline_rounds + learn_rounds:
+        return "learn"
+    return "freeze"
+
+
+def ilc_detect_start_sid(client):
+    try:
+        r = client.get("/status", timeout=STATUS_TIMEOUT_S)
+    except ExecError:
+        return None
+    st = r.get("json") or {}
+    sx, sy = _ilc_num(st.get("x")), _ilc_num(st.get("y"))
+    if sx is None or sy is None:
+        return None
+    zone_mm = float(getattr(bparams, "ROUTE_ST_ZONE_MM", 150.0))
+    best = None
+    for sid, (px, py) in (getattr(bparams, "STATION_POS_MM", {}) or {}).items():
+        dx, dy = sx - float(px), sy - float(py)
+        if abs(dx) <= zone_mm and abs(dy) <= zone_mm:
+            d = dx * dx + dy * dy
+            if best is None or d < best[0]:
+                best = (d, int(sid))
+    return None if best is None else best[1]
+
+
+def ilc_build_plan(pair, start_sid, baseline_rounds, learn_rounds, freeze_rounds,
+                   repeat_mode=False):
+    p0, p1 = int(pair[0]), int(pair[1])
+    total_rounds = int(baseline_rounds) + int(learn_rounds) + int(freeze_rounds)
+    if start_sid is None:
+        raise ExecError("ilc_start", "无法从 /status 判定起点站（位姿缺失）；先把车摆到 %s 或 %s 的站点声明区"
+                        % (p0, p1))
+    start_sid = int(start_sid)
+    if start_sid not in (p0, p1):
+        raise ExecError("ilc_start", "ILC 起点必须在 pair [%d,%d] 的站点声明区内（当前最近站 %d）；"
+                        "先人工把车摆到 %d 或 %d（工具不做 0x06 重播种）"
+                        % (p0, p1, start_sid, p0, p1))
+    other = p1 if start_sid == p0 else p0
+    visits_plan, prev = [], start_sid
+    for k in range(total_rounds * 2):
+        tgt = other if (k % 2 == 0) else start_sid
+        idx = k + 1
+        round_i = (idx + 1) // 2
+        phase = "repeat" if repeat_mode else ilc_phase_of_round(
+            round_i, baseline_rounds, learn_rounds, freeze_rounds)
+        visits_plan.append({"i": idx, "round": round_i,
+                            "leg_in_round": 1 if idx % 2 == 1 else 2,
+                            "phase": phase, "from_sid": prev, "target_sid": tgt,
+                            "leg": ilc_leg_id(prev, tgt)})
+        prev = tgt
+    rounds_plan = []
+    for round_i in range(1, total_rounds + 1):
+        vs = [v for v in visits_plan if v["round"] == round_i]
+        rounds_plan.append({"round": round_i,
+                            "phase": ("repeat" if repeat_mode else ilc_phase_of_round(
+                                round_i, baseline_rounds, learn_rounds, freeze_rounds)),
+                            "visits": [v["i"] for v in vs],
+                            "legs": [v["leg"] for v in vs]})
+    warnings = []
+    if start_sid == p0:
+        warnings.append("ilc_start=pair[0]：首轮目标是 %d（pair[1]），round 边界=回到起点站 %d"
+                        % (other, start_sid))
+    if not repeat_mode and total_rounds not in (14, 12):
+        warnings.append("ilc_rounds_nonstandard: 总轮数=%d（标准 14 / 快速 12）；"
+                        "样本量可能不足，统计类判据自动记 N/A" % total_rounds)
+    return visits_plan, rounds_plan, warnings
+
+
+def ilc_read_state(client):
+    out = {"source": None, "state": None, "error": None}
+    try:
+        r = client.get("/status", timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        out["error"] = repr(exc)[:160]
+        return out
+    st = r.get("json") or {}
+    ilc = st.get(ILC_STATUS_KEY)
+    if isinstance(ilc, dict):
+        out["source"] = "status." + ILC_STATUS_KEY
+        out["state"] = ilc
+    return out
+
+
+def ilc_read_lines(client, limit=8):
+    try:
+        _, raw = read_rawlog(client)
+    except Exception:
+        return []
+    lines = raw.get("lines") or []
+    order = sorted(range(len(lines)), key=lambda i: lines[i].get("age_s", 0.0))
+    out = []
+    for idx in reversed(order):
+        text = lines[idx].get("text") or ""
+        if "[ILC]" in text:
+            out.append(text[:240])
+            if len(out) >= limit:
+                break
+    return list(reversed(out))
+
+
+def ilc_state_from_log_lines(lines):
+    """从 rawlog 的 [ILC] 行重建学习状态（真实固件无 /status.ilc 时的唯一状态来源）。
+
+    固件格式（main.cpp）：
+      [ILC] <f>→<t> df0=.. dr0=.. h=.. rc=.. n=.. c_comp=(x,y) e_landing=(x,y) t=(tx,ty)
+            en=.. fz=.. apply=..
+      [ILC] sid=<t> dest=(x,y) c_comp=(x,y)
+    返回 {"available": True, "source": "rawlog[ILC]", "legs": {leg: {n, cx_mm, cy_mm, enabled}}}。
+    """
+    legs = {}
+    for ln in lines or []:
+        text = ln if isinstance(ln, str) else (ln.get("text") or "")
+        if "[ILC]" not in text:
+            continue
+        m = re.search(r"\[ILC\]\s*(\d+)\s*(?:→|->)\s*(\d+)\s+df0=", text)
+        if m:
+            f_sid, t_sid = int(m.group(1)), int(m.group(2))
+            leg = "%d->%d" % (f_sid, t_sid)
+            ent = legs.setdefault(leg, {"n": None, "cx_mm": None, "cy_mm": None,
+                                        "enabled": None})
+            m2 = re.search(r"\bn=(\d+)", text)
+            if m2:
+                ent["n"] = int(m2.group(1))
+            m3 = re.search(r"c_comp=\((-?[\d.]+),(-?[\d.]+)\)", text)
+            if m3:
+                ent["cx_mm"] = float(m3.group(1))
+                ent["cy_mm"] = float(m3.group(2))
+            m4 = re.search(r"\ben=(\d+)(?:/(\d+))?", text)
+            if m4:
+                en = int(m4.group(1))
+                if m4.group(2) is not None:
+                    en = max(en, int(m4.group(2)))
+                ent["enabled"] = bool(en)
+            legs[leg] = ent
+            continue
+        m5 = re.search(r"\[ILC\]\s*sid=(\d+)\s+dest=.*?c_comp=\((-?[\d.]+),(-?[\d.]+)\)", text)
+        if m5:
+            t_sid = int(m5.group(1))
+            legs.setdefault("%d-->" % t_sid, {})
+            legs["last_goto_c_%d" % t_sid] = {"cx_mm": float(m5.group(2)),
+                                              "cy_mm": float(m5.group(3))}
+    if not legs:
+        return {"available": False, "detail": "rawlog 无 [ILC] 行"}
+    clean = {k: v for k, v in legs.items() if not k.startswith("last_goto_c_")}
+    return {"available": True, "source": "rawlog[ILC]", "legs": clean}
+
+
+
+def ilc_switch_try(client, phase, support):
+    res = {"phase": phase, "op": (0 if phase == "repeat" else ILC_PHASE_MODE.get(phase)),
+           "attempted": False, "applied": False, "http": None, "response": None, "error": None}
+    op = res["op"]
+    if op is None:
+        res["error"] = "unknown_phase"
+        return res
+    if support.get("available") is False:
+        res["error"] = "switch_unsupported"
+        return res
+    res["attempted"] = True
+    try:
+        r = client.post(ILC_CTRL_PATH, {"op": op}, timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        support["available"] = False
+        support["errors"].append("no_endpoint: %r" % (exc,))
+        res["error"] = "no_endpoint"
+        return res
+    res["http"] = r["status"]
+    res["response"] = r.get("json")
+    js = r.get("json") or {}
+    if r["status"] == 200 and js.get("ok") is True:
+        res["applied"] = True
+        support["available"] = True
+        if isinstance(js.get(ILC_STATUS_KEY), dict):
+            support["state"] = js[ILC_STATUS_KEY]
+            support["source"] = "POST " + ILC_CTRL_PATH
+        return res
+    res["error"] = (js.get("error") or ("http_%s" % r["status"]))[:160]
+    if r["status"] in (404, 405):
+        support["available"] = False
+    return res
+
+
+def ilc_scan_calibrate(rows, raw_preflight_lines=None):
+    """扫描期间 calibrate 痕迹（0x06/0x11/0x12）：命中即判本会话协议无效。
+
+    只在**会话内**判定：逐 visit 的 rawlog_matched 窗口 + 结束时 rawlog 尾部；
+    会话开始前的校准/摆放不计（由调用方在首个 goto 之前完成）。
+    """
+    hits = []
+    for r in rows:
+        for ln in r.get("rawlog_matched") or []:
+            text = ln.get("text") if isinstance(ln, dict) else str(ln)
+            for mk in ILC_PROTOCOL_VIOLATION_MARKERS:
+                if mk in (text or ""):
+                    hits.append({"visit": r.get("i"), "marker": mk,
+                                 "line": (text or "")[:200]})
+                    break
+    return hits
+def ilc_visit_row(rec, skip_first_leg=1):
+    g = rec.get("goto") or {}
+    resp = g.get("response") or {}
+    arrived = resp.get("arrived") or {}
+    al = rec.get("align") or {}
+    sa = al.get("result") or {}
+    obs = al.get("arm_observe") or {}
+    hdg = _ilc_num(arrived.get("heading_deg"))
+    df0 = _ilc_num(sa.get("df0_mm"))
+    dr0 = _ilc_num(sa.get("dr0_mm"))
+    e_abs = math.hypot(df0, dr0) if (df0 is not None and dr0 is not None) else None
+    if df0 is not None and dr0 is not None and hdg is not None:
+        ex, ey = ilc_e_landing(df0, dr0, hdg)
+        cx, cy = ilc_c_comp(df0, dr0, hdg)
+    else:
+        ex = ey = cx = cy = None
+    nominal = (bparams.STATION_ARRIVAL_HEADING_DEG.get(int(rec.get("station_id")))
+               if hasattr(bparams, "STATION_ARRIVAL_HEADING_DEG") else None)
+    dh = norm180(hdg - float(nominal)) if (hdg is not None and isinstance(nominal, (int, float))) else None
+    code = sa.get("code") if sa else None
+    align_ok = bool(code == 0 and df0 is not None and dr0 is not None
+                    and abs(df0) <= ALIGN_DF_LIMIT_MM and abs(dr0) <= ALIGN_DF_LIMIT_MM)
+    post = al.get("post_residual_mm")
+    excluded = bool(int(skip_first_leg) > 0 and rec.get("i") <= int(skip_first_leg))
+    raw_lines = []
+    for ln in rec.get("rawlog_matched") or []:
+        text = ln.get("text") if isinstance(ln, dict) else str(ln)
+        raw_lines.append((text or "")[:240])
+    return {
+        "i": rec.get("i"), "round": rec.get("round"), "phase": rec.get("phase"),
+        "leg": rec.get("leg"), "from_sid": rec.get("from_sid"),
+        "to_sid": rec.get("station_id"), "station_name": rec.get("name"),
+        "goto_http": g.get("http_status"), "goto_tx_ok": bool(g.get("ok")),
+        "goto_ok": bool(g.get("ok")), "reason": arrived.get("reason"),
+        "dt_s": g.get("dt_s"), "route_legs": len(g.get("legs") or []),
+        "heading_deg": hdg, "heading_nominal_deg": nominal, "heading_delta_deg": dh,
+        "heading_ok": bool(dh is not None and abs(dh) <= HEADING_TOL_DEG),
+        "arm_ok": bool(obs.get("ok")), "arm_within_tol": bool(obs.get("within_tol")),
+        "arm_error": obs.get("error"), "arm_info": obs.get("info"),
+        "align_code": code, "align_iters": sa.get("iters"),
+        "align_result_present": bool(sa), "align_ok": align_ok,
+        "df0_mm": df0, "dr0_mm": dr0, "e_abs_mm": (round(e_abs, 3) if e_abs is not None else None),
+        "e_landing_x_mm": (round(ex, 3) if ex is not None else None),
+        "e_landing_y_mm": (round(ey, 3) if ey is not None else None),
+        "c_comp_x_mm": (round(cx, 3) if cx is not None else None),
+        "c_comp_y_mm": (round(cy, 3) if cy is not None else None),
+        "du_px": sa.get("du_px"), "dv_px": sa.get("dv_px"),
+        "wait_dt_s": al.get("wait_dt_s"),
+        "post_residual_mm": (post or {}).get("value_mm") if isinstance(post, dict) else None,
+        "reanchor_found": bool(al.get("reanchor")) if code == 0 else None,
+        "align_error": ("0x3B 缺失/超时" if sa is None and not al.get("skipped")
+                        else (al.get("reason") if al.get("skipped") else None)),
+        "ilc_lines": rec.get("ilc_lines") or [],
+        "ilc_state": (rec.get("ilc_state") or {}).get("state"),
+        "rawlog_matched": raw_lines,
+        "excluded_sample": excluded,
+        "exclude_reason": ("first_leg_after_placement" if excluded else None),
+        "valid": bool(align_ok and not excluded),
+        "outlier_e200": bool(e_abs is not None and e_abs > ILC_LEARN_E_LIMIT_MM),
+    }
+
+
+def _ilc_abs_stats(vals):
+    vals = [float(v) for v in vals if isinstance(v, (int, float))]
+    if not vals:
+        return {"n": 0, "mean": None, "median": None, "max": None}
+    sv = sorted(vals)
+    n = len(sv)
+    med = sv[n // 2] if n % 2 else 0.5 * (sv[n // 2 - 1] + sv[n // 2])
+    return {"n": n, "mean": round(sum(vals) / n, 3), "median": round(med, 3),
+            "max": round(sv[-1], 3)}
+
+
+def _ilc_vec_stats(samples):
+    n = len(samples)
+    if n == 0:
+        return {"n": 0, "mean_x_mm": None, "mean_y_mm": None, "mean_norm_mm": None,
+                "sd_x_mm": None, "sd_y_mm": None, "sd_comb_mm": None,
+                "bias_limit_mm": None, "bias_significant": False, "t": None}
+    mx = sum(x for x, _ in samples) / n
+    my = sum(y for _, y in samples) / n
+    if n > 1:
+        vx = sum((x - mx) ** 2 for x, _ in samples) / (n - 1)
+        vy = sum((y - my) ** 2 for _, y in samples) / (n - 1)
+    else:
+        vx = vy = 0.0
+    sd_comb = math.sqrt(0.5 * (vx + vy))
+    mean_norm = math.hypot(mx, my)
+    limit = ILC_BIAS_SIGMAS * sd_comb / math.sqrt(n)
+    t = (mean_norm / (sd_comb / math.sqrt(n))) if sd_comb > 1.0e-9 else None
+    return {"n": n, "mean_x_mm": round(mx, 3), "mean_y_mm": round(my, 3),
+            "mean_norm_mm": round(mean_norm, 3),
+            "sd_x_mm": round(math.sqrt(vx), 3), "sd_y_mm": round(math.sqrt(vy), 3),
+            "sd_comb_mm": round(sd_comb, 3), "bias_limit_mm": round(limit, 3),
+            "bias_significant": bool(n >= ILC_MIN_SAMPLES and mean_norm > limit),
+            "t": (round(t, 3) if t is not None else None)}
+
+
+def _ilc_rolling(samples, window):
+    out = []
+    for idx in range(len(samples)):
+        lo = max(0, idx - int(window) + 1)
+        sub = samples[lo:idx + 1]
+        n = len(sub)
+        mx = sum(s["x"] for s in sub) / n
+        my = sum(s["y"] for s in sub) / n
+        out.append({"visit": samples[idx]["visit"], "round": samples[idx].get("round"),
+                    "phase": samples[idx].get("phase"), "n_in_window": n,
+                    "mean_x_mm": round(mx, 3), "mean_y_mm": round(my, 3),
+                    "mean_norm_mm": round(math.hypot(mx, my), 3)})
+    return out
+
+
+def _ilc_bootstrap_diff_norm(base, target, iters, alpha, leg=None):
+    nb, nt = len(base), len(target)
+    if nb == 0 or nt == 0:
+        return {"n_base": nb, "n_target": nt, "low": None, "high": None, "mean": None,
+                "iters": int(iters)}
+    rnd = random.Random((_ilc_leg_hash(leg) if leg is not None else 0) * 104729
+                        + nb * 37 + nt * 131 + 7)
+    vals = []
+    for _ in range(int(iters)):
+        sx = sy = 0.0
+        for _k in range(nb):
+            q = rnd.randrange(nb)
+            sx += base[q][0]
+            sy += base[q][1]
+        mb = math.hypot(sx / nb, sy / nb)
+        sx = sy = 0.0
+        for _k in range(nt):
+            q = rnd.randrange(nt)
+            sx += target[q][0]
+            sy += target[q][1]
+        mt = math.hypot(sx / nt, sy / nt)
+        vals.append(mt - mb)
+    vals.sort()
+    lo = vals[max(0, int((alpha / 2.0) * len(vals)))]
+    hi = vals[min(len(vals) - 1, int((1.0 - alpha / 2.0) * len(vals)))]
+    return {"n_base": nb, "n_target": nt, "low": round(lo, 3), "high": round(hi, 3),
+            "mean": round(sum(vals) / len(vals), 3), "iters": int(iters)}
+
+
+def _ilc_fw_leg(state, leg):
+    if not isinstance(state, dict):
+        return None
+    ent = (state.get("legs") or {}).get(leg)
+    if not isinstance(ent, dict):
+        return None
+    return {"n": ent.get("n"), "mean_x_mm": ent.get("mean_x_mm"),
+            "mean_y_mm": ent.get("mean_y_mm"), "sd_mm": ent.get("sd_mm"),
+            "cx_mm": ent.get("cx_mm"), "cy_mm": ent.get("cy_mm"),
+            "enabled": ent.get("enabled")}
+
+
+def _ilc_fw_c(ent):
+    if not isinstance(ent, dict):
+        return None
+    cx, cy = _ilc_num(ent.get("cx_mm")), _ilc_num(ent.get("cy_mm"))
+    if cx is None or cy is None:
+        return None
+    return (cx, cy)
+
+
+def _ilc_fw_t(ent):
+    if not isinstance(ent, dict):
+        return None
+    mx = _ilc_num(ent.get("mean_x_mm")) or 0.0
+    my = _ilc_num(ent.get("mean_y_mm")) or 0.0
+    sd = _ilc_num(ent.get("sd_mm"))
+    n = _ilc_num(ent.get("n"))
+    if not sd or not n or sd <= 1.0e-9:
+        return None
+    return round(math.hypot(mx, my) / (sd / math.sqrt(n)), 3)
+
+
+def _ilc_expected_learn(leg, pre_stats):
+    """期望启用腿：5->4（Lead 裁决）；其它 leg 按基线偏差显著性动态判。"""
+    if leg == "5->4":
+        return True
+    if leg == "4->5":
+        return False
+    return bool((pre_stats or {}).get("bias_significant"))
+
+
+def ilc_leg_analysis(rows, rolling_window=ILC_ROLLING_WINDOW,
+                     boot_iters=ILC_BOOT_ITERS, alpha=ILC_BOOT_ALPHA):
+    legs = sorted({r["leg"] for r in rows if r.get("leg")})
+    out = {}
+    for leg in legs:
+        visits = [r for r in rows if r.get("leg") == leg]
+        samples = [{"visit": r["i"], "round": r["round"], "phase": r["phase"],
+                    "x": float(r["e_landing_x_mm"]), "y": float(r["e_landing_y_mm"]),
+                    "abs": float(r["e_abs_mm"])}
+                   for r in visits
+                   if r.get("valid") and r.get("e_landing_x_mm") is not None]
+        fw_timeline = []
+        for r in visits:
+            ent = _ilc_fw_leg(r.get("ilc_state"), leg)
+            if ent is not None:
+                fw_timeline.append({"visit": r["i"], "round": r["round"],
+                                    "phase": r["phase"], **ent})
+        enabled_first = None
+        for ent in fw_timeline:
+            if bool(ent.get("enabled")):
+                enabled_first = ent
+                break
+        enabled_ever = enabled_first is not None
+        fw_learn_end = None
+        for ent in fw_timeline:
+            if ent.get("phase") == "learn":
+                fw_learn_end = ent
+        fw_final = fw_timeline[-1] if fw_timeline else None
+        enabled_first_visit = enabled_first["visit"] if enabled_first else None
+        pre = [s for s in samples
+               if enabled_first_visit is None or s["visit"] < enabled_first_visit]
+        post = [s for s in samples
+                if enabled_first_visit is not None and s["visit"] >= enabled_first_visit]
+        learn_freeze = [s for s in samples if s["phase"] in ("learn", "freeze")]
+        all_stats = _ilc_vec_stats([(s["x"], s["y"]) for s in samples])
+        pre_stats = _ilc_vec_stats([(s["x"], s["y"]) for s in pre])
+        post_stats = _ilc_vec_stats([(s["x"], s["y"]) for s in post])
+        rolling = _ilc_rolling(samples, rolling_window)
+        final_window = learn_freeze[-int(rolling_window):]
+        final_stats = _ilc_vec_stats([(s["x"], s["y"]) for s in final_window])
+        learn_ci = _ilc_bootstrap_diff_norm(
+            [(s["x"], s["y"]) for s in pre],
+            [(s["x"], s["y"]) for s in final_window],
+            boot_iters, alpha, leg) if (len(pre) >= 2 and len(final_window) >= 2) else None
+        freeze = [s for s in samples if s["phase"] == "freeze"]
+        freeze_stats = _ilc_vec_stats([(s["x"], s["y"]) for s in freeze])
+        # 振荡：启用后滚动均值不回升 >10mm；滚动均值符号翻转 <=1
+        post_roll = [p for p in rolling if enabled_first_visit is not None
+                     and p["visit"] >= enabled_first_visit]
+        enable_roll = None
+        for p in rolling:
+            if p["visit"] == enabled_first_visit:
+                enable_roll = p["mean_norm_mm"]
+        rise = (max(p["mean_norm_mm"] for p in post_roll) - enable_roll
+                if (post_roll and enable_roll is not None) else None)
+        flips = 0
+        for a, b in zip(post_roll, post_roll[1:]):
+            if (abs(a["mean_x_mm"]) > ILC_OSC_DEADBAND_MM
+                    and abs(b["mean_x_mm"]) > ILC_OSC_DEADBAND_MM
+                    and a["mean_x_mm"] * b["mean_x_mm"] < 0):
+                flips += 1
+            if (abs(a["mean_y_mm"]) > ILC_OSC_DEADBAND_MM
+                    and abs(b["mean_y_mm"]) > ILC_OSC_DEADBAND_MM
+                    and a["mean_y_mm"] * b["mean_y_mm"] < 0):
+                flips += 1
+        # 冻结段 c 不变：冻结阶段首末 fw 状态
+        freeze_fw = [ent for ent in fw_timeline if ent.get("phase") == "freeze"]
+        freeze_c_first = _ilc_fw_c(freeze_fw[0]) if freeze_fw else None
+        freeze_c_last = _ilc_fw_c(freeze_fw[-1]) if freeze_fw else None
+        freeze_c_delta = (round(math.hypot(freeze_c_last[0] - freeze_c_first[0],
+                                           freeze_c_last[1] - freeze_c_first[1]), 3)
+                          if (freeze_c_first is not None and freeze_c_last is not None)
+                          else None)
+        expected_learn = _ilc_expected_learn(leg, pre_stats)
+        out[leg] = {
+            "leg": leg, "n_total": len(visits), "n_samples": len(samples),
+            "n_learn_freeze_samples": len(learn_freeze),
+            "expected_learn": expected_learn,
+            "all": all_stats, "pre_enable": pre_stats, "post_enable": post_stats,
+            "final": final_stats, "freeze": freeze_stats,
+            "rolling": rolling, "fw_timeline": fw_timeline,
+            "enabled_ever": bool(enabled_ever),
+            "enabled_first_visit": enabled_first_visit,
+            "enabled_first_round": (enabled_first["round"] if enabled_first else None),
+            "fw_learn_end": fw_learn_end, "fw_final": fw_final,
+            "fw_learn_t": _ilc_fw_t(fw_learn_end),
+            "fw_learn_mean_norm_mm": (round(math.hypot(
+                _ilc_num((fw_learn_end or {}).get("mean_x_mm")) or 0.0,
+                _ilc_num((fw_learn_end or {}).get("mean_y_mm")) or 0.0), 3)
+                if fw_learn_end else None),
+            "learn_bootstrap": learn_ci,
+            "enable_round_rolling_mean_mm": enable_roll,
+            "post_roll_rise_mm": (round(rise, 3) if rise is not None else None),
+            "rolling_sign_flips": flips,
+            "freeze_c_first": freeze_c_first, "freeze_c_last": freeze_c_last,
+            "freeze_c_delta_mm": freeze_c_delta,
+            "median_abs_all_mm": _ilc_abs_stats([s["abs"] for s in samples]).get("median"),
+            "median_abs_final_window_mm": _ilc_abs_stats(
+                [s["abs"] for s in final_window]).get("median"),
+        }
+    return out
+
+
+def ilc_stage_stats(rows, rolling_window=ILC_ROLLING_WINDOW):
+    out = {"per_phase": {}, "per_phase_leg": {"rolling_window": int(rolling_window)},
+           "note": "统计用 e_landing（物理落点偏差）；已剔除首腿；单次 |e| 仅参考"}
+    for ph in ("baseline", "learn", "freeze", "repeat"):
+        ph_rows = [r for r in rows if r["phase"] == ph]
+        if not ph_rows:
+            continue
+        valid = [r for r in ph_rows if r.get("valid") and r.get("e_landing_x_mm") is not None]
+        st = _ilc_vec_stats([(float(r["e_landing_x_mm"]), float(r["e_landing_y_mm"]))
+                             for r in valid])
+        st["e_abs"] = _ilc_abs_stats([r["e_abs_mm"] for r in valid])
+        st["visits"] = len(ph_rows)
+        st["excluded"] = sum(1 for r in ph_rows if r.get("excluded_sample"))
+        out["per_phase"][ph] = st
+        for leg in sorted({r["leg"] for r in ph_rows if r.get("leg")}):
+            rr = [r for r in valid if r["leg"] == leg]
+            out["per_phase_leg"]["%s|%s" % (ph, leg)] = _ilc_vec_stats(
+                [(float(r["e_landing_x_mm"]), float(r["e_landing_y_mm"])) for r in rr])
+    total = len(rows)
+    ok16 = sum(1 for r in rows if r["align_code"] == 0 and r["align_result_present"])
+    out["align_16"] = {"visits": total, "success": ok16,
+                       "rate": (round(float(ok16) / total, 4) if total else None),
+                       "criterion": "0x16 无失败（每次 code==0 且 0x3B 有结果）"}
+    return out
+
+
+def ilc_repeat_stats(rows):
+    legs = sorted({r["leg"] for r in rows if r.get("leg")})
+    out = {"per_leg": {}, "note": "不学习；同一上电/固件；会话内 std 反映随机滑移+重复性"}
+    for leg in legs:
+        visits = [r for r in rows if r.get("leg") == leg]
+        valid = [r for r in visits if r.get("valid") and r.get("e_landing_x_mm") is not None]
+        smp = [(float(r["e_landing_x_mm"]), float(r["e_landing_y_mm"])) for r in valid]
+        st = _ilc_vec_stats(smp)
+        ab = _ilc_abs_stats([r["e_abs_mm"] for r in valid])
+        half = len(smp) // 2
+        first = _ilc_vec_stats(smp[:half])
+        second = _ilc_vec_stats(smp[half:])
+        drift = None
+        if first.get("mean_norm_mm") is not None and second.get("mean_norm_mm") is not None:
+            drift = round(second["mean_norm_mm"] - first["mean_norm_mm"], 3)
+        out["per_leg"][leg] = {"n": st.get("n"), "mean_x_mm": st.get("mean_x_mm"),
+                               "mean_y_mm": st.get("mean_y_mm"),
+                               "mean_norm_mm": st.get("mean_norm_mm"),
+                               "sd_comb_mm": st.get("sd_comb_mm"),
+                               "sd_x_mm": st.get("sd_x_mm"), "sd_y_mm": st.get("sd_y_mm"),
+                               "median_abs_e_mm": ab.get("median"),
+                               "max_abs_e_mm": ab.get("max"),
+                               "first_half_mean_norm_mm": first.get("mean_norm_mm"),
+                               "second_half_mean_norm_mm": second.get("mean_norm_mm"),
+                               "drift_norm_mm": drift}
+    return out
+
+
+def ilc_state_consistency(rows, initial_state):
+    have = isinstance(initial_state, dict)
+    prev_state = initial_state
+    legs = {}
+    step_viol, outlier_viol, mismatch = [], [], []
+    for row in rows:
+        st = row.get("ilc_state")
+        if isinstance(st, dict):
+            have = True
+        leg = row.get("leg")
+        cur = _ilc_fw_leg(st, leg)
+        pre = _ilc_fw_leg(prev_state, leg)
+        ent = legs.setdefault(leg, {"n_seen": [], "max_abs_c_mm": 0.0,
+                                    "max_step_mm": 0.0, "enabled_at_end": None})
+        if cur is not None:
+            ent["n_seen"].append(cur.get("n"))
+            ent["enabled_at_end"] = cur.get("enabled")
+            ccur = _ilc_fw_c(cur)
+            cpre = _ilc_fw_c(pre)
+            if ccur is not None:
+                ent["max_abs_c_mm"] = round(max(ent["max_abs_c_mm"],
+                                                math.hypot(ccur[0], ccur[1])), 3)
+            if ccur is not None and cpre is not None:
+                step = math.hypot(ccur[0] - cpre[0], ccur[1] - cpre[1])
+                ent["max_step_mm"] = round(max(ent["max_step_mm"], step), 3)
+                if step > ILC_STEP_LIMIT_MM + 0.5:
+                    step_viol.append({"visit": row.get("i"), "leg": leg,
+                                      "step_mm": round(step, 3)})
+            if cur.get("enabled") and cur.get("mean_x_mm") is not None:
+                mx = _ilc_num(cur.get("mean_x_mm")) or 0.0
+                my = _ilc_num(cur.get("mean_y_mm")) or 0.0
+                if ccur is not None:
+                    d = abs(math.hypot(ccur[0], ccur[1]) - math.hypot(mx, my))
+                    if d > ILC_STATE_MISMATCH_MM:
+                        mismatch.append({"visit": row.get("i"), "leg": leg,
+                                         "diff_mm": round(d, 3)})
+            if (row.get("e_abs_mm") is not None
+                    and row["e_abs_mm"] > ILC_LEARN_E_LIMIT_MM
+                    and ccur is not None and cpre is not None):
+                if math.hypot(ccur[0] - cpre[0], ccur[1] - cpre[1]) > 1.0:
+                    outlier_viol.append({"visit": row.get("i"), "leg": leg,
+                                         "e_abs_mm": row["e_abs_mm"]})
+        if isinstance(st, dict):
+            prev_state = st
+    if not have:
+        return {"available": False, "detail": "status 无 ilc.legs（固件未提供学习状态）"}
+    over = [{"leg": k, "max_abs_c_mm": v["max_abs_c_mm"]}
+            for k, v in legs.items() if v["max_abs_c_mm"] > ILC_TOTAL_LIMIT_MM + 0.5]
+    return {"available": True, "legs": legs, "step_violations": step_viol,
+            "outlier_violations": outlier_viol, "c_mean_mismatch": mismatch,
+            "over_total_limit": over,
+            "ok": not step_viol and not outlier_viol and not mismatch and not over,
+            "limits": {"step_mm": ILC_STEP_LIMIT_MM, "total_mm": ILC_TOTAL_LIMIT_MM,
+                       "learn_e_mm": ILC_LEARN_E_LIMIT_MM,
+                       "c_mean_tol_mm": ILC_STATE_MISMATCH_MM}}
+def ilc_checks(rows, visits_plan, support, phase_enforced, leg_analysis, stage_stats,
+               state_consistency, protocol_hits, ev=None):
+    checks, warnings, violations = [], [], []
+    for row in rows:
+        i = row["i"]
+        checks.append(check("kf.1", "visit%d.goto_tx" % i, bool(row["goto_tx_ok"]),
+                            "POST /goto_station ok", {"http": row["goto_http"]}))
+        checks.append(check("kf.1", "visit%d.reason" % i, row["reason"] == 0,
+                            "arrived.reason", row["reason"]))
+        checks.append(check("kf.1", "visit%d.goto_gate" % i, bool(row["goto_ok"]),
+                            "到站门", {"goto_ok": row["goto_ok"]}))
+        checks.append(check("kf.2", "visit%d.heading" % i, bool(row["heading_ok"]),
+                            "arrived.heading vs 站名义<=%.1fdeg" % HEADING_TOL_DEG,
+                            {"heading_deg": row["heading_deg"],
+                             "expected": row["heading_nominal_deg"],
+                             "delta": row["heading_delta_deg"]}))
+        checks.append(check("kf.2", "visit%d.arm_observe" % i, bool(row["arm_ok"]),
+                            "POST /arm_observe ok/回读 ±5mm", {"error": row.get("arm_error")}))
+        checks.append(check("kf.2", "visit%d.align" % i, bool(row["align_ok"]),
+                            "0x16 code==0 且 |df0|,|dr0|<=150mm",
+                            {"code": row["align_code"], "df0_mm": row["df0_mm"],
+                             "dr0_mm": row["dr0_mm"], "error": row.get("align_error")}))
+        if row["align_code"] == 0:
+            checks.append(check("kf.C1.1", "visit%d.reanchor" % i,
+                                bool(row["reanchor_found"]),
+                                "每 visit 重锚行 [M] 0x16 站点重锚（code=0 必须出现）",
+                                {"found": row["reanchor_found"]}))
+    calls = support.get("calls") or []
+    switch_ok = bool(calls) and all(c.get("applied") for c in calls)
+    if not phase_enforced:
+        checks.append(check("ilc.0", "ilc_phase_enforced", None,
+                            "baseline→learn→freeze 阶段开关由固件执行",
+                            {"supported": support.get("available")}))
+        warnings.append("ilc_phase_not_enforced: 固件未提供 ILC 阶段开关/状态；本趟只做测量与报表，"
+                        "统计类判据记 N/A（未静默通过）")
+    else:
+        checks.append(check("ilc.0", "ilc_phase_enforced", switch_ok,
+                            "baseline→learn→freeze 阶段开关由固件执行",
+                            {"supported": support.get("available"),
+                             "source": support.get("source"),
+                             "calls": [{"phase": c.get("phase"), "applied": c.get("applied"),
+                                        "http": c.get("http"), "error": c.get("error")}
+                                       for c in calls]}))
+    got = [(r["i"], r.get("to_sid")) for r in rows]
+    want = [(v["i"], v["target_sid"]) for v in visits_plan]
+    checks.append(check("ilc.1", "ilc_sequence", got == want,
+                        "planned visits/目标一致（不重试、不跳站）",
+                        {"planned": len(want), "got": len(got)}))
+    if got != want:
+        warnings.append("ilc_sequence_mismatch: 计划 %d 次 visit、实到 %d 次" % (len(want), len(got)))
+    a16 = stage_stats.get("align_16") or {}
+    rate = a16.get("rate")
+    checks.append(check("ilc.2", "ilc_16_success",
+                        bool(rows) and isinstance(rate, (int, float)) and rate >= 1.0,
+                        "0x16 成功率 100%（每次到站 code==0 且 0x3B 有结果）",
+                        {"visits": a16.get("visits"), "success": a16.get("success"),
+                         "rate": rate}))
+    fw = ((ev or {}).get("firmware") or {})
+    ident = bool(fw.get("identity_verified"))
+    checks.append(check("ilc.3", "ilc_firmware_lock", True if ident else None,
+                        "ILC 验收锁单一固件（/esp/state sha256 == 本地 bin）",
+                        {"identity_verified": ident,
+                         "local_sha256": fw.get("local_sha256"),
+                         "device_sha256": fw.get("device_sha256")}))
+    if not ident:
+        warnings.append("ilc_firmware_identity_unavailable: 未验证设备固件与本地 bin 一致；"
+                        "同一会话内必须锁定单一固件（记录 sha 供复核）")
+    if False:
+        for cid, nm, fld in (
+                ("ilc.4", "ilc_learn_effect",
+                 "5→4 滚动均值<=20mm(>=12样本)；4→5 未启用且不劣化"),
+                ("ilc.5", "ilc_no_oscillation", "启用后滚动均值不回升>10mm、符号翻转<=1"),
+                ("ilc.6", "ilc_freeze_c_unchanged", "冻结段 c 不变（首末差<=0.5mm）")):
+            checks.append(check(cid, nm, None, fld + "（阶段未强制）",
+                                {"phase_enforced": False}))
+    else:
+        if not phase_enforced:
+            warnings.append("ilc_phase_observational: 固件未提供阶段开关/状态；"
+                            "baseline/learn/freeze 按轮次窗口观测（前 2 轮=基线、末 2 轮=冻结），"
+                            "统计判据直接由测量+[ILC]日志计算（不发停学命令）")
+        learn_bad, learn_na, never_bad, never_na = [], [], [], []
+        for leg, la in leg_analysis.items():
+            exp = bool(la.get("expected_learn"))
+            n_lf = la.get("n_learn_freeze_samples") or 0
+            final = (la.get("final") or {}).get("mean_norm_mm")
+            if exp:
+                if n_lf < ILC_MIN_LEARN_FREEZE_SAMPLES:
+                    learn_na.append({"leg": leg, "n": n_lf,
+                                     "need": ILC_MIN_LEARN_FREEZE_SAMPLES})
+                    continue
+                bad = []
+                post = la.get("post_enable") or {}
+                if not la.get("enabled_ever"):
+                    bad.append("not_enabled")
+                if (post.get("n") or 0) < ILC_MIN_POST_ENABLE_SAMPLES:
+                    bad.append("post_enable_samples_lt_min")
+                elif (post.get("mean_norm_mm") or 0.0) > ILC_LEARN_ROLLING_LIMIT_MM:
+                    bad.append("post_enable_mean_gt_limit")
+                if la.get("fw_learn_t") is not None and la["fw_learn_t"] < ILC_T_STAT_MIN:
+                    bad.append("fw_t_lt_min")
+                if bad:
+                    learn_bad.append({"leg": leg, "reasons": bad,
+                                      "post_enable_n": post.get("n"),
+                                      "post_enable_mean_mm": post.get("mean_norm_mm"),
+                                      "post_enable_limit_mm": ILC_LEARN_ROLLING_LIMIT_MM,
+                                      "post_enable_min_samples": ILC_MIN_POST_ENABLE_SAMPLES,
+                                      "final_window_mm_trend": final,
+                                      "n_learn_freeze": n_lf,
+                                      "enabled_ever": la.get("enabled_ever"),
+                                      "fw_learn_t": la.get("fw_learn_t")})
+            else:
+                if la.get("enabled_ever"):
+                    never_bad.append({"leg": leg, "reason": "should_never_enable",
+                                      "enabled_first_round": la.get("enabled_first_round")})
+                    continue
+                pre_mean = (la.get("pre_enable") or {}).get("mean_norm_mm")
+                if final is None or pre_mean is None:
+                    never_na.append({"leg": leg})
+                elif final > pre_mean + ILC_NO_DEGRADE_MM:
+                    never_bad.append({"leg": leg, "reason": "degraded",
+                                      "final_rolling_mm": final,
+                                      "pre_mean_mm": pre_mean,
+                                      "tolerance_mm": ILC_NO_DEGRADE_MM})
+        n_exp = sum(1 for la in leg_analysis.values() if la.get("expected_learn"))
+        if learn_bad or never_bad:
+            le_ok = False
+        elif (learn_na and len(learn_na) == n_exp and not never_na):
+            le_ok = None
+        elif learn_na:
+            le_ok = None
+        else:
+            le_ok = True
+        checks.append(check("ilc.4", "ilc_learn_effect", le_ok,
+                            "5→4 post-enable 全部有效样本均值<=%.0fmm 且 post-enable>=%d 样本、"
+                            "learn+freeze>=%d 样本；4→5 未启用且不劣化(<=基线+%.0fmm)"
+                            % (ILC_LEARN_ROLLING_LIMIT_MM, ILC_MIN_POST_ENABLE_SAMPLES,
+                               ILC_MIN_LEARN_FREEZE_SAMPLES, ILC_NO_DEGRADE_MM),
+                            {"learn_failed": learn_bad, "never_enable_failed": never_bad,
+                             "insufficient": learn_na + never_na,
+                             "per_leg": {k: {"expected_learn": v.get("expected_learn"),
+                                             "enabled_ever": v.get("enabled_ever"),
+                                             "enabled_first_round": v.get("enabled_first_round"),
+                                             "n_learn_freeze_samples":
+                                                 v.get("n_learn_freeze_samples"),
+                                             "final_rolling_mm":
+                                                 (v.get("final") or {}).get("mean_norm_mm"),
+                                             "pre_enable_mean_mm":
+                                                 (v.get("pre_enable") or {}).get("mean_norm_mm"),
+                                             "fw_learn_t": v.get("fw_learn_t"),
+                                             "post_enable_n":
+                                                 (v.get("post_enable") or {}).get("n"),
+                                             "post_enable_mean_mm":
+                                                 (v.get("post_enable") or {}).get("mean_norm_mm")}
+                                         for k, v in leg_analysis.items()}}))
+        osc_bad, osc_na = [], []
+        for leg, la in leg_analysis.items():
+            flips = la.get("rolling_sign_flips")
+            rise = la.get("post_roll_rise_mm")
+            if flips is None:
+                osc_na.append(leg)
+                continue
+            if flips > ILC_OSC_FLIPS_MAX:
+                osc_bad.append({"leg": leg, "sign_flips": flips,
+                                "max_allowed": ILC_OSC_FLIPS_MAX})
+            if rise is not None and rise > ILC_OSC_RISE_MM:
+                osc_bad.append({"leg": leg, "post_enable_rise_mm": rise,
+                                "max_allowed_mm": ILC_OSC_RISE_MM})
+        checks.append(check("ilc.5", "ilc_no_oscillation",
+                            (False if osc_bad else (None if osc_na else True)),
+                            "无振荡：符号翻转<=%d、启用后滚动均值不回升>%.0fmm"
+                            % (ILC_OSC_FLIPS_MAX, ILC_OSC_RISE_MM),
+                            {"failed": osc_bad, "insufficient": osc_na,
+                             "per_leg": {k: {"sign_flips": v.get("rolling_sign_flips"),
+                                             "post_enable_rise_mm": v.get("post_roll_rise_mm")}
+                                         for k, v in leg_analysis.items()}}))
+        fc_bad, fc_na = [], []
+        any_freeze = any((la.get("freeze") or {}).get("n") for la in leg_analysis.values())
+        for leg, la in leg_analysis.items():
+            if not any_freeze:
+                continue
+            d = la.get("freeze_c_delta_mm")
+            if d is None:
+                fc_na.append(leg)
+            elif d > ILC_FREEZE_C_DELTA_MM:
+                fc_bad.append({"leg": leg, "freeze_c_delta_mm": d,
+                               "max_allowed_mm": ILC_FREEZE_C_DELTA_MM,
+                               "c_first": la.get("freeze_c_first"),
+                               "c_last": la.get("freeze_c_last")})
+        if not any_freeze:
+            fc_ok = None
+        elif fc_bad:
+            fc_ok = False
+        elif fc_na and len(fc_na) == len(leg_analysis):
+            fc_ok = None
+        else:
+            fc_ok = True
+        checks.append(check("ilc.6", "ilc_freeze_c_unchanged", fc_ok,
+                            "冻结段 c 不变（冻结阶段首末 c 向量差<=%.1fmm）"
+                            % ILC_FREEZE_C_DELTA_MM,
+                            {"failed": fc_bad, "insufficient": fc_na,
+                             "per_leg": {k: {"freeze_c_delta_mm": v.get("freeze_c_delta_mm")}
+                                         for k, v in leg_analysis.items()}}))
+    checks.append(check("ilc.7", "ilc_protocol_no_calibrate", (not protocol_hits) if
+                        (phase_enforced or rows) else None,
+                        "期间禁止 0x06/0x11/0x12（会清统计/破坏 ILC 协议）",
+                        {"hits": protocol_hits}))
+    if protocol_hits:
+        warnings.append("ilc_protocol_invalid: 检测到会话内 calibrate 痕迹 %d 条（0x06/0x11/0x12）；"
+                        "本次 ILC 验收协议无效" % len(protocol_hits))
+    if state_consistency.get("available"):
+        checks.append(check("ilc.8", "ilc_learning_state",
+                            bool(state_consistency.get("ok")),
+                            "学习状态：N 递增/c 与 mean 一致(|Δ|<=%.0fmm)/|Δc|<=30mm/|c|<=80mm/"
+                            "|e|>200mm 不学习" % ILC_STATE_MISMATCH_MM, state_consistency))
+    else:
+        checks.append(check("ilc.8", "ilc_learning_state", None,
+                            "学习状态（固件未提供 ilc.legs）", "N/A"))
+        warnings.append("ilc_state_unavailable: /status 无 ilc.legs；N/mean/sd/c 由工具测量统计给出"
+                        "（不核验固件内部状态）")
+    outliers = [r for r in rows if r.get("outlier_e200")]
+    if outliers:
+        warnings.append("ilc_outlier_samples: %d 站 |e|>%.0fmm（固件应不学习只冻结；只记录）"
+                        % (len(outliers), ILC_LEARN_E_LIMIT_MM))
+    checks.append(check("ilc.9", "ilc_single_abs_e_record_only", None,
+                        "单次 |e| 统计（只记录，不作通过条件）",
+                        {"n": len([r for r in rows if r.get("e_abs_mm") is not None]),
+                         "median_mm": _ilc_abs_stats([r["e_abs_mm"] for r in rows
+                                                      if r.get("e_abs_mm") is not None]).get("median")}))
+    if True:
+        exp_never = ILC_EXPECT_NEVER_ENABLE_LEG
+        exp_learn = None
+        for _leg, _la in leg_analysis.items():
+            if _la.get("expected_learn"):
+                exp_learn = _leg
+                break
+        timing_bad = []
+        if exp_never in leg_analysis and leg_analysis[exp_never].get("enabled_ever"):
+            timing_bad.append({"leg": exp_never, "reason": "expected_never_enable"})
+        if exp_learn and not (leg_analysis.get(exp_learn) or {}).get("enabled_ever"):
+            timing_bad.append({"leg": exp_learn, "reason": "expected_enable_missing"})
+        elif (exp_learn and (leg_analysis.get(exp_learn) or {}).get("enabled_first_round")
+              != ILC_EXPECT_ENABLE_ROUND):
+            warnings.append("ilc_enable_round_unexpected: %s 首启轮=%s 期望=%d"
+                            % (exp_learn,
+                               (leg_analysis.get(exp_learn) or {}).get("enabled_first_round"),
+                               ILC_EXPECT_ENABLE_ROUND))
+        checks.append(check("ilc.10", "ilc_expected_timing", not timing_bad,
+                            "验收期望：%s 全程未启用、期望学习腿启用（期望首启轮=%d）"
+                            % (exp_never, ILC_EXPECT_ENABLE_ROUND),
+                            {"failed": timing_bad, "expected_never": exp_never,
+                             "expected_learn": exp_learn,
+                             "per_leg": {k: {"enabled_ever": v.get("enabled_ever"),
+                                             "enabled_first_round":
+                                                 v.get("enabled_first_round")}
+                                         for k, v in leg_analysis.items()}}))
+    violations = [c for c in checks if c["pass"] is False]
+    return checks, warnings, violations
+
+
+def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
+                        station_timeout, align_timeout):
+    visits, warnings = [], []
+    active_phase = None
+    for pv in visits_plan:
+        i, sid = pv["i"], pv["target_sid"]
+        name = bprotocol.GOTO_STATIONS[sid]
+        rec = {"i": i, "station_id": sid, "name": name, "round": pv["round"],
+               "phase": pv["phase"], "leg": pv["leg"], "from_sid": pv["from_sid"],
+               "leg_in_round": pv["leg_in_round"]}
+        if pv["phase"] != active_phase:
+            sw = ilc_switch_try(client, pv["phase"], support)
+            sw["visit"] = i
+            support["calls"].append(sw)
+            if sw.get("applied"):
+                active_phase = pv["phase"]
+            elif phase_enforced:
+                phase_enforced = False
+                warnings.append("ilc_phase_switch_failed: 阶段 %s 未生效（%s）；"
+                                "本趟降级为纯测量，统计类判据记 N/A"
+                                % (pv["phase"], sw.get("error")))
+        req = {"station_id": sid, "speed": speed}
+        visit_t0 = time.time()
+        t0 = time.time()
+        try:
+            resp = client.post("/goto_station", req, timeout=station_timeout)
+        except ExecError as exc:
+            _raise_with_visits(exc, visits, rec)
+        dt = time.time() - t0
+        js = resp["json"] or {}
+        arrived = js.get("arrived") or {}
+        reason = arrived.get("reason")
+        err_msg = str(js.get("error") or "")
+        if (resp["status"] == 409 and ("STOP" in err_msg or "BOOT" in err_msg)):
+            _raise_with_visits(ExecError("stop_abort", "0x1A 被 STOP/BOOT 中止：%s" % err_msg),
+                               visits, rec)
+        goto_ok = (resp["status"] == 200 and js.get("ok") is True and reason == 0)
+        rec["goto"] = {"request": req, "http_status": resp["status"], "dt_s": round(dt, 3),
+                       "response": js, "ok": goto_ok}
+        route = read_goto_route(client, sid)
+        rec["goto"]["route"] = route.get("route")
+        rec["goto"]["legs"] = route.get("legs") or []
+        rec["goto"]["rawlog_line"] = route.get("route_line")
+        rec["goto"]["rawlog_error_line"] = read_goto_error_line(client, sid) if not goto_ok else None
+        if not goto_ok and "in_zone=0" in (rec["goto"]["rawlog_error_line"] or ""):
+            _raise_with_visits(ExecError(
+                "vehicle_off_station",
+                "0x1A 规划拒绝（起点不在站点声明区 in_zone=0）：%s；"
+                "车辆需人工复位到站点后重新采集（已保留已跑 visits）"
+                % (rec["goto"]["rawlog_error_line"] or "")[:160]), visits, rec)
+        if not goto_ok:
+            rec["align"] = {"skipped": True, "reason": "goto_not_ok_no_align"}
+            warnings.append("visit%d(%s): goto 未成功；按到站门不发 0x16，继续本轮" % (i, name))
+            rec["ilc_state"] = ilc_read_state(client)
+            rec["ilc_lines"] = ilc_read_lines(client)
+            rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
+            rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
+                                                    rec["rawlog_matched"], sid)
+            if (rec.get("ilc_state") or {}).get("state") is None:
+                rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
+            visits.append(rec)
+            continue
+        try:
+            obs = arm_observe(client)
+        except ExecError as exc:
+            _raise_with_visits(exc, visits, rec)
+        rec["align"] = {"arm_observe": obs}
+        if not obs.get("ok"):
+            rec["align"]["skipped"] = True
+            rec["align"]["reason"] = "arm_observe_failed"
+            warnings.append("visit%d(%s): arm_observe 失败；不发 0x16，继续本轮" % (i, name))
+            rec["ilc_state"] = ilc_read_state(client)
+            rec["ilc_lines"] = ilc_read_lines(client)
+            rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
+            rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
+                                                    rec["rawlog_matched"], sid)
+            if (rec.get("ilc_state") or {}).get("state") is None:
+                rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
+            visits.append(rec)
+            continue
+        before = read_station_align(client)
+        before_sig = align_signature(before)
+        map_before = map_snapshot(client)
+        a0 = time.time()
+        try:
+            aresp = client.post("/align_station", {"op": 0}, timeout=15)
+        except ExecError as exc:
+            _raise_with_visits(exc, visits, rec)
+        ack_dt = time.time() - a0
+        sa, wait_dt = wait_new_align(client, before_sig, align_timeout)
+        rec["align"].update({"request": {"op": 0}, "http_status": aresp["status"],
+                             "ack_dt_s": round(ack_dt, 3), "response": aresp["json"],
+                             "wait_dt_s": round(wait_dt, 3), "result": sa,
+                             "sa_log_lines": read_sa_lines(client)})
+        if sa is None:
+            warnings.append("visit%d(%s): 0x16 无新 0x3B（超时）；继续本轮" % (i, name))
+        else:
+            rec["align"]["post_residual_mm"] = read_align_post_mm(
+                client, sa.get("du_px"), sa.get("dv_px"))
+            map_after = map_snapshot(client)
+            rec["align"]["map"] = {"before": map_before, "after": map_after,
+                                   "delta": map_delta(map_before, map_after)}
+            if sa.get("code") == 0:
+                rec["align"]["reanchor"] = read_reanchor(client, sid)
+                if rec["align"]["reanchor"] is None:
+                    warnings.append("visit%d(%s): 0x16 code=0 但未找到 [M] 0x16 站点重锚 行"
+                                    "（固件版本/日志丢失；只记 warning）" % (i, name))
+        rec["ilc_state"] = ilc_read_state(client)
+        rec["ilc_lines"] = ilc_read_lines(client)
+        rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
+        rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
+                                                rec["rawlog_matched"], sid)
+        if (rec.get("ilc_state") or {}).get("state") is None:
+            rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
+        visits.append(rec)
+    return visits, warnings, phase_enforced, support
+
+
+def run_ilc_loop(client, ev, pair, baseline_rounds, learn_rounds, freeze_rounds,
+                 speed, station_timeout, align_timeout, start_sid=None,
+                 rolling_window=ILC_ROLLING_WINDOW, boot_iters=ILC_BOOT_ITERS,
+                 alpha=ILC_BOOT_ALPHA, skip_first_leg=ILC_SKIP_FIRST_LEG):
+    if start_sid is None:
+        start_sid = ilc_detect_start_sid(client)
+    visits_plan, rounds_plan, plan_warn = ilc_build_plan(
+        pair, start_sid, baseline_rounds, learn_rounds, freeze_rounds)
+    t_all = time.time()
+    probe = ilc_read_state(client)
+    support = {"available": (True if probe.get("state") is not None else None),
+               "source": probe.get("source"), "state": probe.get("state"),
+               "calls": [], "errors": []}
+    initial_state = probe.get("state")
+    phase_enforced = True
+    visits, loop_warn, phase_enforced, support = _ilc_execute_visits(
+        client, visits_plan, support, phase_enforced, speed, station_timeout, align_timeout)
+    elapsed = time.time() - t_all
+    rows = [ilc_visit_row(v, skip_first_leg) for v in visits]
+    protocol_hits = ilc_scan_calibrate(rows)
+    leg_analysis = ilc_leg_analysis(rows, rolling_window, boot_iters, alpha)
+    stage_stats = ilc_stage_stats(rows, rolling_window)
+    state_consistency = ilc_state_consistency(rows, initial_state)
+    checks, extra_warn, violations = ilc_checks(
+        rows, visits_plan, support, phase_enforced, leg_analysis, stage_stats,
+        state_consistency, protocol_hits, ev)
+    warnings = list(plan_warn) + list(loop_warn) + list(extra_warn)
+    if int(baseline_rounds) + int(learn_rounds) + int(freeze_rounds) == 12:
+        warnings.append("ilc_quick_12r: 12 轮仅作定性快检（统计验收建议 14 轮；"
+                        "抽样说明：12 轮下统计漏检约 4~8%）")
+    ok = all(c["pass"] is not False for c in checks)
+    meta = {
+        "schema": ILC_SCHEMA, "mode": "ilc", "speed": speed,
+        "plan": {"pair": [int(pair[0]), int(pair[1])], "start_sid": int(start_sid),
+                 "baseline_rounds": int(baseline_rounds),
+                 "learn_rounds": int(learn_rounds), "freeze_rounds": int(freeze_rounds),
+                 "total_rounds": int(baseline_rounds) + int(learn_rounds) + int(freeze_rounds),
+                 "visits": visits_plan, "rounds": rounds_plan},
+        "switch": {"available": support.get("available"), "source": support.get("source"),
+                   "errors": support.get("errors"),
+                   "calls": [{"phase": c.get("phase"), "op": c.get("op"),
+                              "attempted": c.get("attempted"), "applied": c.get("applied"),
+                              "http": c.get("http"), "error": c.get("error"),
+                              "visit": c.get("visit")} for c in support.get("calls")]},
+        "phase_enforced": bool(phase_enforced),
+        "rows": rows, "leg_analysis": leg_analysis, "stage_stats": stage_stats,
+        "state_consistency": state_consistency, "protocol_hits": protocol_hits,
+        "stats_config": {"rolling_window": int(rolling_window),
+                         "boot_iters": int(boot_iters), "alpha": float(alpha),
+                         "bias_sigmas": ILC_BIAS_SIGMAS,
+                         "t_stat_min": ILC_T_STAT_MIN,
+                         "learn_rolling_limit_mm": ILC_LEARN_ROLLING_LIMIT_MM,
+                         "min_learn_freeze_samples": ILC_MIN_LEARN_FREEZE_SAMPLES,
+                         "no_degrade_mm": ILC_NO_DEGRADE_MM,
+                         "osc_rise_mm": ILC_OSC_RISE_MM,
+                         "osc_flips_max": ILC_OSC_FLIPS_MAX,
+                         "freeze_c_delta_mm": ILC_FREEZE_C_DELTA_MM,
+                         "skip_first_leg": int(skip_first_leg)},
+        "initial_state": initial_state,
+        "e_convention": "e_landing=-Rot(h)(df0,dr0)（验收）; c_comp=+Rot(h)(df0,dr0)=-e_landing（固件）",
+        "limits": {"learn_e_mm": ILC_LEARN_E_LIMIT_MM,
+                   "step_mm": ILC_STEP_LIMIT_MM, "total_mm": ILC_TOTAL_LIMIT_MM,
+                   "single_abs_e_reference_mm": ILC_FREEZE_E_LIMIT_MM},
+        "aborted": False, "elapsed_s": round(elapsed, 3),
+    }
+    return ok, checks, warnings, violations, elapsed, visits, meta
+
+
+def run_ilc_repeat(client, ev, pair, rounds, speed, station_timeout, align_timeout,
+                   start_sid=None, rolling_window=ILC_ROLLING_WINDOW,
+                   skip_first_leg=ILC_SKIP_FIRST_LEG):
+    if start_sid is None:
+        start_sid = ilc_detect_start_sid(client)
+    visits_plan, rounds_plan, plan_warn = ilc_build_plan(
+        pair, start_sid, 0, int(rounds), 0, repeat_mode=True)
+    t_all = time.time()
+    probe = ilc_read_state(client)
+    support = {"available": (True if probe.get("state") is not None else None),
+               "source": probe.get("source"), "state": probe.get("state"),
+               "calls": [], "errors": []}
+    phase_enforced = True
+    visits, loop_warn, phase_enforced, support = _ilc_execute_visits(
+        client, visits_plan, support, phase_enforced, speed, station_timeout, align_timeout)
+    elapsed = time.time() - t_all
+    rows = [ilc_visit_row(v, skip_first_leg) for v in visits]
+    stage = ilc_stage_stats(rows, rolling_window)
+    repeat = ilc_repeat_stats(rows)
+    learning_disabled = None
+    if support.get("available"):
+        last = None
+        for r in reversed(rows):
+            last = r.get("ilc_state")
+            if isinstance(last, dict):
+                break
+        if isinstance(last, dict):
+            learning_disabled = bool(int(last.get("mode", -1)) == 0)
+            for v in (last.get("legs") or {}).values():
+                if isinstance(v, dict) and bool(v.get("enabled")):
+                    learning_disabled = False
+    warnings = list(plan_warn) + list(loop_warn)
+    checks = []
+    for row in rows:
+        i = row["i"]
+        checks.append(check("kf.1", "visit%d.goto_tx" % i, bool(row["goto_tx_ok"]),
+                            "POST /goto_station ok", {"http": row["goto_http"]}))
+        checks.append(check("kf.1", "visit%d.reason" % i, row["reason"] == 0,
+                            "arrived.reason", row["reason"]))
+        checks.append(check("kf.2", "visit%d.align" % i, bool(row["align_ok"]),
+                            "0x16 code==0 且 |df0|,|dr0|<=150mm", {"code": row["align_code"]}))
+    a16 = stage.get("align_16") or {}
+    checks.append(check("ilc.2", "ilc_16_success", bool(a16.get("rate") == 1.0),
+                        "0x16 成功率 100%", a16))
+    checks.append(check("ilc.1", "ilc_sequence", len(rows) == len(visits_plan),
+                        "planned visits 全部执行",
+                        {"planned": len(visits_plan), "got": len(rows)}))
+    checks.append(check("ilc.repeat.1", "ilc_repeat_learning_disabled",
+                        True if learning_disabled else None,
+                        "重复性测量要求不学习（/status.ilc mode=0 且无 enabled）",
+                        {"learning_disabled": learning_disabled,
+                         "switch_available": support.get("available")}))
+    if learning_disabled is False:
+        warnings.append("ilc_repeat_learning_active: 固件 ILC 学习未关闭；std 可能被学习污染")
+    if support.get("available") is False:
+        warnings.append("ilc_repeat_off_unavailable: 固件未提供阶段开关；无法确认学习关闭，"
+                        "std 解释需谨慎")
+    violations = [c for c in checks if c["pass"] is False]
+    ok = all(c["pass"] is not False for c in checks)
+    meta = {"schema": ILC_SCHEMA, "mode": "repeat", "speed": speed,
+            "plan": {"pair": [int(pair[0]), int(pair[1])], "start_sid": int(start_sid),
+                     "rounds": int(rounds), "visits": visits_plan, "rounds_plan": rounds_plan},
+            "switch": {"available": support.get("available"),
+                       "source": support.get("source"),
+                       "calls": [{"phase": c.get("phase"), "op": c.get("op"),
+                                  "applied": c.get("applied"), "http": c.get("http"),
+                                  "error": c.get("error")} for c in support.get("calls")]},
+            "phase_enforced": bool(phase_enforced),
+            "rows": rows, "stage_stats": stage, "repeat_stats": repeat,
+            "stats_config": {"rolling_window": int(rolling_window),
+                             "skip_first_leg": int(skip_first_leg)},
+            "e_convention": "e_landing=-Rot(h)(df0,dr0)（物理落点偏差）",
+            "learning_disabled": learning_disabled,
+            "elapsed_s": round(elapsed, 3), "aborted": False}
+    return ok, checks, warnings, violations, elapsed, visits, meta
+
+
+def run_ilc_dry_run(client, pair, baseline_rounds, learn_rounds, freeze_rounds,
+                    speed, start_sid=None, rolling_window=ILC_ROLLING_WINDOW,
+                    boot_iters=ILC_BOOT_ITERS, alpha=ILC_BOOT_ALPHA,
+                    skip_first_leg=ILC_SKIP_FIRST_LEG):
+    started = time.time()
+    if start_sid is None:
+        start_sid = ilc_detect_start_sid(client)
+    visits_plan, rounds_plan, plan_warn = ilc_build_plan(
+        pair, start_sid, baseline_rounds, learn_rounds, freeze_rounds)
+    probe = ilc_read_state(client)
+    checks = [check("ilc.0", "ilc_plan",
+                    len(visits_plan) == 2 * (int(baseline_rounds) + int(learn_rounds)
+                                             + int(freeze_rounds)),
+                    "visits=2*(baseline+learn+freeze)",
+                    {"visits": len(visits_plan), "rounds": len(rounds_plan),
+                     "start_sid": start_sid, "rolling_window": rolling_window,
+                     "boot_iters": boot_iters, "alpha": alpha,
+                     "skip_first_leg": skip_first_leg,
+                     "sequence": "%d+%d+%d" % (baseline_rounds, learn_rounds, freeze_rounds)})]
+    warnings = list(plan_warn)
+    if probe.get("state") is None:
+        warnings.append("ilc_phase_not_enforced: dry-run 未发现 /status.ilc（固件未提供阶段开关）；"
+                        "实跑将降级为纯测量+计划阶段标注")
+    print("[accept_1a ilc-dry-run] pair=%s start=%s 阶段=baseline%d/learn%d/freeze%d visits=%d "
+          "rolling=%d boot=%d alpha=%.2f"
+          % (pair, start_sid, baseline_rounds, learn_rounds, freeze_rounds, len(visits_plan),
+             rolling_window, boot_iters, alpha))
+    for v in visits_plan:
+        print("  visit %2d round %2d %-8s %s  -> sid=%d(%s)"
+              % (v["i"], v["round"], v["phase"], v["leg"],
+                 v["target_sid"], bprotocol.GOTO_STATIONS[v["target_sid"]]))
+    if probe.get("state") is not None:
+        print("  [ilc] /status.ilc 可读：%s" % json.dumps(probe["state"], ensure_ascii=False)[:200])
+    else:
+        print("  [ilc] /status.ilc 不可读（阶段开关未落地）")
+    meta = {"schema": ILC_SCHEMA, "mode": "ilc_dry_run", "speed": speed,
+            "plan": {"visits": visits_plan, "rounds": rounds_plan, "pair": list(pair),
+                     "start_sid": start_sid, "baseline_rounds": baseline_rounds,
+                     "learn_rounds": learn_rounds, "freeze_rounds": freeze_rounds},
+            "switch": {"available": probe.get("state") is not None,
+                       "source": probe.get("source"), "state": probe.get("state")},
+            "stats_config": {"rolling_window": rolling_window, "boot_iters": boot_iters,
+                             "alpha": alpha, "skip_first_leg": skip_first_leg},
+            "elapsed_s": round(time.time() - started, 3)}
+    return True, checks, warnings, [], meta
+def _csv_num(v, nd=3):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return ""
+    return ("%%.%df" % nd) % float(v)
+
+
+def ilc_repeat_checks(rows, visits_plan, stage):
+    """重复性模式离线复算判据（物理 + 0x16 + 序列；无学习判据）。"""
+    checks, violations = [], []
+    for row in rows:
+        i = row["i"]
+        checks.append(check("kf.1", "visit%d.goto_tx" % i, bool(row["goto_tx_ok"]),
+                            "POST /goto_station ok", {"http": row["goto_http"]}))
+        checks.append(check("kf.1", "visit%d.reason" % i, row["reason"] == 0,
+                            "arrived.reason", row["reason"]))
+        checks.append(check("kf.2", "visit%d.align" % i, bool(row["align_ok"]),
+                            "0x16 code==0 且 |df0|,|dr0|<=150mm",
+                            {"code": row["align_code"]}))
+    a16 = stage.get("align_16") or {}
+    checks.append(check("ilc.2", "ilc_16_success", bool(a16.get("rate") == 1.0),
+                        "0x16 成功率 100%", a16))
+    checks.append(check("ilc.1", "ilc_sequence", len(rows) == len(visits_plan),
+                        "planned visits 全部执行",
+                        {"planned": len(visits_plan), "got": len(rows)}))
+    violations = [c for c in checks if c["pass"] is False]
+    return checks, violations
+
+
+
+def ilc_requests_summary(client):
+    if client is None:
+        return {"GET": 0, "POST": 0, "post_paths": {}, "other": []}
+    return {"GET": client.counts["GET"], "POST": client.counts["POST"],
+            "post_paths": dict(client.counts["posts"]),
+            "other": [p for p in client.counts["posts"] if p not in ILC_ALLOWED_POST_PATHS]}
+
+
+def _ilc_write_csv(base, suffix, header, data):
+    path = os.path.join(EVID_DIR, base + suffix)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for row in data:
+            w.writerow(row)
+    return path
+
+
+def write_ilc_evidence(ev):
+    os.makedirs(EVID_DIR, exist_ok=True)
+    pair = "".join(str(x) for x in (ev.get("pair") or []))
+    ilc = ev.get("ilc") or {}
+    mode = ilc.get("mode") or "ilc"
+    base = ("%s_%s_pair%s" % ("ilc_repeat" if mode == "repeat" else "ilc",
+                              stamp(), pair))
+    json_path = os.path.join(EVID_DIR, base + ".json")
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(ev, f, ensure_ascii=False, indent=1)
+    rows = ilc.get("rows") or []
+    paths = {"json": json_path, "base": base}
+    paths["curve_csv"] = _ilc_write_csv(
+        base, "_curve.csv",
+        ["visit", "round", "phase", "leg", "from_sid", "to_sid", "station", "align_code",
+         "df0_mm", "dr0_mm", "e_abs_mm", "e_landing_x_mm", "e_landing_y_mm",
+         "c_comp_x_mm", "c_comp_y_mm", "heading_deg", "wait_dt_s", "excluded_sample",
+         "valid"],
+        [[r.get("i"), r.get("round"), r.get("phase"), r.get("leg"), r.get("from_sid"),
+          r.get("to_sid"), r.get("station_name"), r.get("align_code"),
+          _csv_num(r.get("df0_mm")), _csv_num(r.get("dr0_mm")),
+          _csv_num(r.get("e_abs_mm")), _csv_num(r.get("e_landing_x_mm")),
+          _csv_num(r.get("e_landing_y_mm")), _csv_num(r.get("c_comp_x_mm")),
+          _csv_num(r.get("c_comp_y_mm")), _csv_num(r.get("heading_deg")),
+          _csv_num(r.get("wait_dt_s")), int(bool(r.get("excluded_sample"))),
+          int(bool(r.get("valid")))] for r in rows])
+    rounds = {}
+    for r in rows:
+        rounds.setdefault(r.get("round"), []).append(r)
+    paths["rounds_csv"] = _ilc_write_csv(
+        base, "_rounds.csv",
+        ["round", "phase", "leg", "visit", "from_sid", "to_sid", "align_code",
+         "df0_mm", "dr0_mm", "e_abs_mm", "e_landing_x_mm", "e_landing_y_mm",
+         "excluded_sample", "valid"],
+        [[round_i, r.get("phase"), r.get("leg"), r.get("i"), r.get("from_sid"),
+          r.get("to_sid"), r.get("align_code"), _csv_num(r.get("df0_mm")),
+          _csv_num(r.get("dr0_mm")), _csv_num(r.get("e_abs_mm")),
+          _csv_num(r.get("e_landing_x_mm")), _csv_num(r.get("e_landing_y_mm")),
+          int(bool(r.get("excluded_sample"))), int(bool(r.get("valid")))]
+         for round_i in sorted(rounds.keys(), key=lambda x: (x is None, x))
+         for r in rounds[round_i]])
+    stage = ilc.get("stage_stats") or {}
+    phase_rows = []
+    for ph in ("baseline", "learn", "freeze", "repeat"):
+        st = (stage.get("per_phase") or {}).get(ph)
+        if not st:
+            continue
+        ea = st.get("e_abs") or {}
+        phase_rows.append([ph, "ALL", st.get("n"), _csv_num(st.get("mean_x_mm")),
+                           _csv_num(st.get("mean_y_mm")), _csv_num(st.get("mean_norm_mm")),
+                           _csv_num(st.get("sd_comb_mm")),
+                           _csv_num(st.get("bias_limit_mm")),
+                           int(bool(st.get("bias_significant"))), _csv_num(st.get("t")),
+                           _csv_num(ea.get("median")), _csv_num(ea.get("max")),
+                           st.get("excluded", "")])
+        for key, lst in (stage.get("per_phase_leg") or {}).items():
+            if not isinstance(lst, dict) or "|" not in key:
+                continue
+            k_ph, k_leg = key.split("|", 1)
+            if k_ph != ph:
+                continue
+            phase_rows.append([ph, k_leg, lst.get("n"), _csv_num(lst.get("mean_x_mm")),
+                               _csv_num(lst.get("mean_y_mm")),
+                               _csv_num(lst.get("mean_norm_mm")),
+                               _csv_num(lst.get("sd_comb_mm")),
+                               _csv_num(lst.get("bias_limit_mm")),
+                               int(bool(lst.get("bias_significant"))),
+                               _csv_num(lst.get("t")), "", "", ""])
+    paths["phase_csv"] = _ilc_write_csv(
+        base, "_phases.csv",
+        ["phase", "leg", "n", "mean_x_mm", "mean_y_mm", "mean_norm_mm", "sd_comb_mm",
+         "bias_limit_mm", "bias_significant", "t", "median_abs_e_mm", "max_abs_e_mm",
+         "excluded"], phase_rows)
+    leg_rows = []
+    for leg, la in (ilc.get("leg_analysis") or {}).items():
+        fw = la.get("fw_final") or {}
+        c = _ilc_fw_c(fw)
+        c_norm = round(math.hypot(c[0], c[1]), 3) if c else ""
+        leg_rows.append([
+            leg, int(bool(la.get("expected_learn"))), int(bool(la.get("enabled_ever"))),
+            la.get("enabled_first_round"), la.get("n_learn_freeze_samples"),
+            (la.get("post_enable") or {}).get("n"),
+            _csv_num((la.get("post_enable") or {}).get("mean_norm_mm")),
+            _csv_num((la.get("final") or {}).get("mean_norm_mm")),
+            _csv_num((la.get("pre_enable") or {}).get("mean_norm_mm")),
+            _csv_num((la.get("pre_enable") or {}).get("sd_comb_mm")),
+            _csv_num(la.get("fw_learn_t")),
+            _csv_num((la.get("learn_bootstrap") or {}).get("low")),
+            _csv_num((la.get("learn_bootstrap") or {}).get("high")),
+            _csv_num(la.get("post_roll_rise_mm")), la.get("rolling_sign_flips"),
+            _csv_num(la.get("freeze_c_delta_mm")), _csv_num(c_norm),
+            ("" if fw.get("enabled") is None else int(bool(fw.get("enabled")))),
+            fw.get("n"), _csv_num(la.get("median_abs_all_mm")),
+            _csv_num(la.get("median_abs_final_window_mm")),
+            ("learned" if la.get("enabled_ever") else
+             ("not_learned" if not la.get("expected_learn") else "not_enabled"))])
+    paths["legs_csv"] = _ilc_write_csv(
+        base, "_legs.csv",
+        ["leg", "expected_learn", "enabled_ever", "enabled_first_round",
+         "n_learn_freeze_samples", "post_enable_n", "post_enable_mean_mm",
+         "final_window_mean_mm_trend", "pre_enable_mean_mm",
+         "pre_enable_sd_comb_mm", "fw_learn_t", "learn_bootstrap_low",
+         "learn_bootstrap_high", "post_roll_rise_mm", "rolling_sign_flips",
+         "freeze_c_delta_mm", "c_mm_fw", "enabled_fw", "n_fw", "median_abs_all_mm",
+         "median_abs_final_window_mm", "verdict"], leg_rows)
+    paths["rolling_csv"] = _ilc_write_csv(
+        base, "_rolling.csv",
+        ["leg", "visit", "round", "phase", "n_in_window", "mean_x_mm", "mean_y_mm",
+         "mean_norm_mm"],
+        [[leg, p.get("visit"), p.get("round"), p.get("phase"), p.get("n_in_window"),
+          _csv_num(p.get("mean_x_mm")), _csv_num(p.get("mean_y_mm")),
+          _csv_num(p.get("mean_norm_mm"))]
+         for leg, la in (ilc.get("leg_analysis") or {}).items()
+         for p in (la.get("rolling") or [])])
+    repeat = ilc.get("repeat_stats") or {}
+    if repeat.get("per_leg"):
+        paths["repeat_csv"] = _ilc_write_csv(
+            base, "_repeat.csv",
+            ["leg", "n", "mean_x_mm", "mean_y_mm", "mean_norm_mm", "sd_comb_mm",
+             "sd_x_mm", "sd_y_mm", "median_abs_e_mm", "max_abs_e_mm",
+             "first_half_mean_norm_mm", "second_half_mean_norm_mm", "drift_norm_mm"],
+            [[leg, v.get("n"), _csv_num(v.get("mean_x_mm")),
+              _csv_num(v.get("mean_y_mm")), _csv_num(v.get("mean_norm_mm")),
+              _csv_num(v.get("sd_comb_mm")), _csv_num(v.get("sd_x_mm")),
+              _csv_num(v.get("sd_y_mm")), _csv_num(v.get("median_abs_e_mm")),
+              _csv_num(v.get("max_abs_e_mm")),
+              _csv_num(v.get("first_half_mean_norm_mm")),
+              _csv_num(v.get("second_half_mean_norm_mm")),
+              _csv_num(v.get("drift_norm_mm"))]
+             for leg, v in repeat["per_leg"].items()])
+    return paths
+
+
+def print_ilc_report(ev, paths=None):
+    ilc = ev.get("ilc") or {}
+    plan = ilc.get("plan") or {}
+    rows = ilc.get("rows") or []
+    stage = ilc.get("stage_stats") or {}
+    legs = ilc.get("leg_analysis") or {}
+    cfg = ilc.get("stats_config") or {}
+    mode = ilc.get("mode") or "ilc"
+    if mode == "repeat":
+        print("[ilc-repeat] pair=%s start=%s rounds=%s speed=%s 学习关闭=%s"
+              % (plan.get("pair"), plan.get("start_sid"), plan.get("rounds"),
+                 ilc.get("speed"), ilc.get("learning_disabled")))
+        print("  leg     n   mean_norm  sd_comb  median|e|  max|e|  前半mean 后半mean 漂移")
+        for leg, v in (ilc.get("repeat_stats") or {}).get("per_leg", {}).items():
+            print("  %-6s %3s  %9s  %7s  %8s  %7s  %8s  %8s  %7s"
+                  % (leg, v.get("n"), _csv_num(v.get("mean_norm_mm")),
+                     _csv_num(v.get("sd_comb_mm")), _csv_num(v.get("median_abs_e_mm")),
+                     _csv_num(v.get("max_abs_e_mm")),
+                     _csv_num(v.get("first_half_mean_norm_mm")),
+                     _csv_num(v.get("second_half_mean_norm_mm")),
+                     _csv_num(v.get("drift_norm_mm"))))
+    else:
+        if plan:
+            print("[ilc] pair=%s start=%s 阶段=baseline%s/learn%s/freeze%s speed=%s 阶段开关=%s "
+                  "rolling=%s boot=%s"
+                  % (plan.get("pair"), plan.get("start_sid"),
+                     plan.get("baseline_rounds"), plan.get("learn_rounds"),
+                     plan.get("freeze_rounds"), ilc.get("speed"),
+                     "enforced" if ilc.get("phase_enforced") else
+                     "NOT-enforced(measurement-only)",
+                     cfg.get("rolling_window"), cfg.get("boot_iters")))
+        print("[ilc] 逐站记录（单次 |e| 只记录；e_landing=−Rot(h)(df0,dr0)；c_comp=+Rot(h)(df0,dr0)）")
+        print("  visit round phase    leg    code  df0_mm  dr0_mm  |e|mm  e_landing(x,y)  c_comp(x,y)")
+        for r in rows:
+            print("  %5s %5s %-8s %-6s %4s  %7s %7s %6s  (%s,%s)  (%s,%s)%s"
+                  % (r.get("i"), r.get("round"), r.get("phase"), r.get("leg"),
+                     r.get("align_code"), _csv_num(r.get("df0_mm"), 1),
+                     _csv_num(r.get("dr0_mm"), 1), _csv_num(r.get("e_abs_mm"), 1),
+                     _csv_num(r.get("e_landing_x_mm"), 1),
+                     _csv_num(r.get("e_landing_y_mm"), 1),
+                     _csv_num(r.get("c_comp_x_mm"), 1),
+                     _csv_num(r.get("c_comp_y_mm"), 1),
+                     "  [首腿剔除]" if r.get("excluded_sample") else ""))
+        print("[ilc] 每有向腿：N/mean/sd/滚动均值/c/显著性与判据")
+        for leg, la in legs.items():
+            pre = la.get("pre_enable") or {}
+            fin = la.get("final") or {}
+            fw = la.get("fw_final") or {}
+            c = _ilc_fw_c(fw)
+            c_norm = round(math.hypot(c[0], c[1]), 2) if c else None
+            print("  %-6s 期望学习=%-5s 已启用=%-5s 首启轮=%-3s 样本(learn+freeze)=%s"
+                  % (leg, la.get("expected_learn"), la.get("enabled_ever"),
+                     la.get("enabled_first_round"), la.get("n_learn_freeze_samples")))
+            print("         基线(启用前) n=%-3s mean_norm=%6smm sd=%6smm" %
+                  (pre.get("n"), _csv_num(pre.get("mean_norm_mm")),
+                   _csv_num(pre.get("sd_comb_mm"))))
+            post = la.get("post_enable") or {}
+            print("         主判据 post-enable n=%s mean_norm=%6smm (<=%smm, n>=%s) 学习末t=%s"
+                  % (post.get("n"), _csv_num(post.get("mean_norm_mm")),
+                     ILC_LEARN_ROLLING_LIMIT_MM, ILC_MIN_POST_ENABLE_SAMPLES,
+                     _csv_num(la.get("fw_learn_t"))))
+            print("         趋势参考(learn+freeze末3窗) n=%s mean_norm=%6smm（不作判据）"
+                  % (fin.get("n"), _csv_num(fin.get("mean_norm_mm"))))
+            print("         c_fw=%smm enabled=%s N_fw=%s freeze_dc=%smm osc(flips=%s,rise=%smm)"
+                  % (_csv_num(c_norm), fw.get("enabled"), fw.get("n"),
+                     _csv_num(la.get("freeze_c_delta_mm")),
+                     la.get("rolling_sign_flips"), _csv_num(la.get("post_roll_rise_mm"))))
+            roll = la.get("rolling") or []
+            if roll:
+                print("         滚动均值(visit:norm mm)=" + " ".join(
+                    "%s:%s" % (p.get("visit"), _csv_num(p.get("mean_norm_mm"), 1))
+                    for p in roll))
+        a16 = stage.get("align_16") or {}
+        print("[ilc] 0x16 成功率 %s/%s (rate=%s)" %
+              (a16.get("success"), a16.get("visits"), a16.get("rate")))
+        print("[ilc] 三段统计（e_landing 均值向量模；单次|e|仅参考）")
+        print("  phase     n   mean_norm  sd_comb  t      mean|e|  max|e|  剔除")
+        for ph in ("baseline", "learn", "freeze"):
+            st = (stage.get("per_phase") or {}).get(ph) or {}
+            ea = st.get("e_abs") or {}
+            print("  %-8s %3s  %9s  %7s  %5s  %6s  %6s  %s"
+                  % (ph, st.get("n"), _csv_num(st.get("mean_norm_mm")),
+                     _csv_num(st.get("sd_comb_mm")), _csv_num(st.get("t")),
+                     _csv_num(ea.get("mean")), _csv_num(ea.get("max")),
+                     st.get("excluded", "")))
+        hits = ilc.get("protocol_hits") or []
+        print("[ilc] 协议：期间 calibrate 痕迹=%d（0x06/0x11/0x12 禁止）%s"
+              % (len(hits), "" if not hits else " -> 协议无效"))
+    analysis = ev.get("analysis") or {}
+    print("[ilc] 判据: pass=%s fail=%s na=%s"
+          % (analysis.get("pass"), analysis.get("fail"), analysis.get("na")))
+    if analysis.get("fail"):
+        for c in analysis.get("checks") or []:
+            if c.get("pass") is False:
+                print("  FAIL %s %s value=%s"
+                      % (c.get("criterion"), c.get("name"),
+                         json.dumps(c.get("value"), ensure_ascii=False)[:240]))
+    if paths:
+        print("[ilc] evidence: json=%s" % paths.get("json"))
+        for k in ("curve_csv", "rounds_csv", "phase_csv", "legs_csv", "rolling_csv",
+                  "repeat_csv"):
+            if paths.get(k):
+                print("[ilc]           %s=%s" % (k[:-4], paths.get(k)))
+
+
+def analyze_ilc_evidence(ev):
+    ilc = ev.get("ilc") or {}
+    rows = ilc.get("rows") or [ilc_visit_row(v, 0) for v in ev.get("visits") or []]
+    plan = ilc.get("plan") or {}
+    support = {"available": (ilc.get("switch") or {}).get("available"),
+               "source": (ilc.get("switch") or {}).get("source"),
+               "calls": (ilc.get("switch") or {}).get("calls") or [], "errors": []}
+    cfg = ilc.get("stats_config") or {}
+    phase_enforced = bool(ilc.get("phase_enforced"))
+    stage = ilc_stage_stats(rows, cfg.get("rolling_window", ILC_ROLLING_WINDOW))
+    ilc["stage_stats"] = stage
+    if (ilc.get("mode") or "ilc") == "repeat":
+        checks, violations = ilc_repeat_checks(rows, plan.get("visits") or [], stage)
+        ilc["repeat_stats"] = ilc_repeat_stats(rows)
+        ev["ilc"] = ilc
+        return (all(c["pass"] is not False for c in checks), checks, [], violations)
+    leg_analysis = ilc_leg_analysis(rows, cfg.get("rolling_window", ILC_ROLLING_WINDOW),
+                                    cfg.get("boot_iters", ILC_BOOT_ITERS),
+                                    cfg.get("alpha", ILC_BOOT_ALPHA))
+    state_consistency = ilc_state_consistency(rows, ilc.get("initial_state"))
+    protocol_hits = ilc.get("protocol_hits")
+    if protocol_hits is None:
+        protocol_hits = ilc_scan_calibrate(rows)
+    checks, warnings, violations = ilc_checks(
+        rows, plan.get("visits") or [], support, phase_enforced, leg_analysis, stage,
+        state_consistency, protocol_hits, ev)
+    ilc["leg_analysis"] = leg_analysis
+    ilc["state_consistency"] = state_consistency
+    ilc["protocol_hits"] = protocol_hits
+    ev["ilc"] = ilc
+    return (all(c["pass"] is not False for c in checks), checks, warnings, violations)
 
 
 def analyze_evidence(ev):
@@ -1183,6 +2788,59 @@ def analyze_evidence(ev):
 
 # ══════════════════════════ selftest mock bridge ══════════════════════════
 
+def ilc_load_shared_vectors():
+    try:
+        with open(ILC_SHARED_VECTORS_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def ilc_gate_2d(samples, min_n=ILC_MIN_SAMPLES, t_min=ILC_BIAS_SIGMAS):
+    """验收工具复算门（与固件 shared_vectors 对齐）：N>=8 且 t_2D>3（2D，RMS 合并方差）。
+
+    只看 2D；en_x/en_y（逐轴）**不作判据**（Lead 2026-10-27 裁决）。
+    """
+    n = len(samples)
+    if n < min_n:
+        return False, {"n": n, "t_2d": None}
+    mx = sum(x for x, _ in samples) / n
+    my = sum(y for _, y in samples) / n
+    vx = sum((x - mx) ** 2 for x, _ in samples) / max(1, n - 1)
+    vy = sum((y - my) ** 2 for _, y in samples) / max(1, n - 1)
+    sd2 = math.sqrt(0.5 * (vx + vy))
+    t2 = math.hypot(mx, my) / (sd2 / math.sqrt(n)) if sd2 > 1.0e-9 else 0.0
+    return bool(t2 > t_min), {"n": n, "t_2d": round(t2, 3), "sd_2d": round(sd2, 3)}
+
+
+def ilc_gate_per_axis(samples, min_n=ILC_MIN_SAMPLES, t_min=ILC_BIAS_SIGMAS):
+    """逐轴门（**禁止用于真实判据**；仅 selftest 反向用例，证明不能用逐轴口径）。"""
+    n = len(samples)
+    if n < min_n:
+        return False, {"n": n, "t_x": None, "t_y": None}
+    mx = sum(x for x, _ in samples) / n
+    my = sum(y for _, y in samples) / n
+    vx = sum((x - mx) ** 2 for x, _ in samples) / max(1, n - 1)
+    vy = sum((y - my) ** 2 for _, y in samples) / max(1, n - 1)
+    tx = (abs(mx) / (math.sqrt(vx) / math.sqrt(n))) if vx > 1.0e-9 else 0.0
+    ty = (abs(my) / (math.sqrt(vy) / math.sqrt(n))) if vy > 1.0e-9 else 0.0
+    return bool(tx > t_min or ty > t_min), {"n": n, "t_x": round(tx, 3),
+                                            "t_y": round(ty, 3)}
+
+
+def ilc_samples_from_vector(vec, n=9):
+    """由 shared vector 生成确定性 u 样本（mean 分配 + ±sd/2 交替，避免随机性）。"""
+    mx = float((vec.get("bias_landing_mm") or [0.0, 0.0])[0])
+    my = float((vec.get("bias_landing_mm") or [0.0, 0.0])[1])
+    sx = float(vec.get("sigma_x_mm", 0.0))
+    sy = float(vec.get("sigma_y_mm", 0.0))
+    out = []
+    for k in range(int(n)):
+        sign = 1.0 if (k % 2 == 0) else -1.0
+        out.append((mx + sign * sx / 2.0, my + sign * sy / 2.0))
+    return out
+
+
 class Mock1ABridge(object):
     """进程内 mock 桥：实现 /status /esp/state /rawlog /goto_station /align_station。"""
 
@@ -1205,6 +2863,36 @@ class Mock1ABridge(object):
         self.map_x = float(scen.get("map_x", 2250.0))
         self.map_y = float(scen.get("map_y", 150.0 if scen.get("zone", 2) == 1 else 2250.0))
         self.reanchor_count = 0
+        # ── ILC mock：按 temp/ilc/shared_vectors.json 模拟固件学习状态（2D 门）──
+        self.ilc_supported = bool(scen.get("ilc") or scen.get("ilc_repeat")
+                                  or scen.get("ilc_dry_run")
+                                  or scen.get("ilc_legs")) and not scen.get("ilc_no_switch")
+        self.ilc_mode = 0
+        self.ilc_calls = []
+        self.ilc_reset_count = 0
+        self.ilc_vectors = ilc_load_shared_vectors()
+        self.ilc_sigma_scale = float(scen.get("ilc_sigma_scale", 1.0))
+        self.ilc_series = [tuple(x) for x in (scen.get("ilc_series") or [])]
+        self.ilc_disable_learning = bool(scen.get("ilc_disable_learning"))
+        self.ilc_freeze_c_reset = bool(scen.get("ilc_freeze_c_reset"))
+        self.ilc_freeze_c_drift = float(scen.get("ilc_freeze_c_drift", 0.0))
+        self.ilc_comp_scale = float(scen.get("ilc_comp_scale", 1.0))
+        self.ilc_calibrate_at_visit = scen.get("ilc_calibrate_at_visit")
+        self.ilc_align_idx = 0
+        self.ilc_rnd = random.Random(int(scen.get("ilc_seed", 20261027)))
+        self.ilc_legs = {}
+        leg_cfg = scen.get("ilc_legs") or {}
+        for _leg, cfg in leg_cfg.items():
+            _b = cfg.get("bias_landing_mm") or [0.0, 0.0]
+            self.ilc_legs[str(_leg)] = {
+                "bias": (float(_b[0]), float(_b[1])),
+                "sx": float(cfg.get("sigma_x_mm", 8.0)) * self.ilc_sigma_scale,
+                "sy": float(cfg.get("sigma_y_mm", 8.0)) * self.ilc_sigma_scale,
+                "enable_from_visit": cfg.get("enable_from_visit"),
+                "n": 0, "mean_u": [0.0, 0.0], "sd_u": 0.0,
+                "c": [0.0, 0.0], "enabled": False, "samples": [],
+            }
+        self.prev_sid = scen.get("start_sid")
 
     def add_log(self, text):
         """mock rawlog：按时间戳存，读时再换算 age_s（与真实桥一致）。"""
@@ -1228,6 +2916,19 @@ class Mock1ABridge(object):
             }
             if self.scen.get("moving"):
                 st["moving"] = True
+            if self.ilc_supported:
+                legs = {}
+                for k, v in self.ilc_legs.items():
+                    legs[k] = {"n": v["n"],
+                               "mean_x_mm": round(v["mean_u"][0], 3),
+                               "mean_y_mm": round(v["mean_u"][1], 3),
+                               "sd_mm": round(v["sd_u"], 3),
+                               "cx_mm": round(v["c"][0], 3),
+                               "cy_mm": round(v["c"][1], 3),
+                               "enabled": bool(v["enabled"])}
+                st["ilc"] = {"mode": self.ilc_mode,
+                             "mode_name": ILC_MODE_NAME.get(self.ilc_mode, "?"),
+                             "legs": legs, "reset_count": self.ilc_reset_count}
             return st
 
     def esp_state(self):
@@ -1279,6 +2980,44 @@ class MockHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         b = self.bridge
         body = self._body()
+        if self.path.startswith(ILC_CTRL_PATH):
+            with b.lock:
+                if not b.ilc_supported:
+                    return self._send(404, {"ok": False, "error": "not found"})
+                try:
+                    op = int(body.get("op"))
+                except Exception:
+                    return self._send(400, {"ok": False, "error": "bad op"})
+                b.ilc_calls.append(op)
+                if op in ILC_MODE_NAME:
+                    b.ilc_mode = op
+                    if op == 2 and b.ilc_freeze_c_reset:
+                        for v in b.ilc_legs.values():
+                            v["c"] = [0.0, 0.0]
+                    if op == 2 and b.ilc_freeze_c_drift:
+                        for v in b.ilc_legs.values():
+                            v["c"] = [v["c"][0] + b.ilc_freeze_c_drift, v["c"][1]]
+                elif op == 3:
+                    b.ilc_mode = 0
+                    b.ilc_reset_count += 1
+                    for v in b.ilc_legs.values():
+                        v.update({"n": 0, "mean_u": [0.0, 0.0], "sd_u": 0.0,
+                                  "c": [0.0, 0.0], "enabled": False, "samples": []})
+                else:
+                    return self._send(400, {"ok": False, "error": "bad op"})
+                legs = {}
+                for k, v in b.ilc_legs.items():
+                    legs[k] = {"n": v["n"],
+                               "mean_x_mm": round(v["mean_u"][0], 3),
+                               "mean_y_mm": round(v["mean_u"][1], 3),
+                               "sd_mm": round(v["sd_u"], 3),
+                               "cx_mm": round(v["c"][0], 3),
+                               "cy_mm": round(v["c"][1], 3),
+                               "enabled": bool(v["enabled"])}
+                return self._send(200, {"ok": True, "ilc": {
+                    "mode": b.ilc_mode,
+                    "mode_name": ILC_MODE_NAME.get(b.ilc_mode, "?"),
+                    "legs": legs, "reset_count": b.ilc_reset_count}})
         if self.path.startswith("/goto_station"):
             with b.lock:
                 idx = b.goto_calls
@@ -1340,11 +3079,81 @@ class MockHandler(BaseHTTPRequestHandler):
                 idx = b.align_calls
                 b.align_calls += 1
                 code = b.align_codes[idx] if idx < len(b.align_codes) else 0
+                b.ilc_align_idx += 1
+                leg = None
+                f_sid = int(b.prev_sid) if b.prev_sid is not None else None
+                t_sid = int(b.current_sid) if b.current_sid is not None else None
+                if f_sid is not None and t_sid is not None:
+                    leg = "%d->%d" % (f_sid, t_sid)
+                hdg_rad = math.radians(float(bparams.STATION_ARRIVAL_HEADING_DEG[b.current_sid])
+                                       + float(b.scen.get("heading_off", 0.0)))
+                df0 = float(b.scen.get("df0_mm", 12.0))
+                dr0 = float(b.scen.get("dr0_mm", -8.0))
+                st_leg = b.ilc_legs.get(leg) if leg else None
+                if b.ilc_series and idx < len(b.ilc_series):
+                    df0, dr0 = float(b.ilc_series[idx][0]), float(b.ilc_series[idx][1])
+                elif st_leg is not None:
+                    e_x = (st_leg["bias"][0] + st_leg["c"][0]
+                           + b.ilc_rnd.gauss(0.0, st_leg["sx"]))
+                    e_y = (st_leg["bias"][1] + st_leg["c"][1]
+                           + b.ilc_rnd.gauss(0.0, st_leg["sy"]))
+                    w_x, w_y = -e_x, -e_y
+                    cc, ss = math.cos(hdg_rad), math.sin(hdg_rad)
+                    df0 = w_x * cc + w_y * ss
+                    dr0 = -w_x * ss + w_y * cc
+                    if (b.ilc_mode != 2 and not b.ilc_disable_learning and code == 0
+                            and math.hypot(df0, dr0) <= ILC_LEARN_E_LIMIT_MM):
+                        # 真实固件无阶段开关：统计从第 1 轮积累（前 7 轮 N<8 天然无补偿）
+                        u = (w_x + st_leg["c"][0], w_y + st_leg["c"][1])
+                        st_leg["samples"].append(u)
+                        n = len(st_leg["samples"])
+                        mux = sum(q[0] for q in st_leg["samples"]) / n
+                        muy = sum(q[1] for q in st_leg["samples"]) / n
+                        vx = (sum((q[0] - mux) ** 2 for q in st_leg["samples"]) / (n - 1)
+                              if n > 1 else 0.0)
+                        vy = (sum((q[1] - muy) ** 2 for q in st_leg["samples"]) / (n - 1)
+                              if n > 1 else 0.0)
+                        st_leg["n"] = n
+                        st_leg["mean_u"] = [mux, muy]
+                        st_leg["sd_u"] = math.sqrt(0.5 * (vx + vy))
+                        learning_active = ((b.ilc_mode == 1) or (not b.ilc_supported))
+                        if learning_active:
+                            gate_ok, ginfo = ilc_gate_2d(st_leg["samples"])
+                            forced_ok = True
+                            if st_leg.get("enable_from_visit") is not None:
+                                forced_ok = b.goto_calls >= int(st_leg["enable_from_visit"])
+                            if gate_ok and forced_ok and not st_leg["enabled"]:
+                                st_leg["enabled"] = True
+                            if st_leg["enabled"]:
+                                # 固件语义：c = mean(u)（2D 赋值，两轴同时；总量限幅）
+                                # ilc_comp_scale<1 = mock 只施加部分补偿（用于判据 FAIL 用例）
+                                nc = [mux * b.ilc_comp_scale, muy * b.ilc_comp_scale]
+                                mag = math.hypot(nc[0], nc[1])
+                                if mag > ILC_TOTAL_LIMIT_MM and mag > 1.0e-6:
+                                    k = ILC_TOTAL_LIMIT_MM / mag
+                                    nc = [nc[0] * k, nc[1] * k]
+                                st_leg["c"] = [round(nc[0], 3), round(nc[1], 3)]
+                if (st_leg is not None and b.ilc_mode == 2
+                        and b.ilc_freeze_c_drift):
+                    st_leg["c"] = [st_leg["c"][0] + b.ilc_freeze_c_drift,
+                                   st_leg["c"][1]]
+                b.prev_sid = b.current_sid
                 b.station_align = {"kind": "station_align", "code": code, "iters": 1,
                                    "du_px": 1.0, "dv_px": -1.0,
-                                   "df0_mm": float(b.scen.get("df0_mm", 12.0)),
-                                   "dr0_mm": float(b.scen.get("dr0_mm", -8.0)),
+                                   "df0_mm": round(df0, 3), "dr0_mm": round(dr0, 3),
                                    "note": "mock", "at": time.time() + idx * 0.001}
+                if st_leg is not None:
+                    # 固件日志口径：c_comp = 固件累计补偿 c（PeekComp），e_landing = −c
+                    # （验收报表侧 e_landing 由 df0/dr0 独立换算，不依赖本行）
+                    ccx, ccy = st_leg["c"]
+                    b.add_log("[ILC] %u→%u df0=%.1f dr0=%.1f h=%.1f rc=0 n=%u "
+                              "c_comp=(%.1f,%.1f) e_landing=(%.1f,%.1f) t=(0.00,0.00) "
+                              "en=%u/%u fz=0 apply=1"
+                              % (f_sid, t_sid,
+                                 df0, dr0, math.degrees(hdg_rad), st_leg["n"],
+                                 ccx, ccy, -ccx, -ccy,
+                                 int(bool(st_leg["enabled"])),
+                                 int(bool(st_leg["enabled"]))))
                 # 0x16 硬重锚（对齐固件语义）：code==0+站号有效 ⇒ Map 重播种 + 重锚日志
                 if code == 0 and b.current_sid is not None and not b.scen.get("reanchor_missing"):
                     zs = {0: (2250.0, 150.0), 1: (2250.0, 2250.0), 2: (600.0, 600.0),
@@ -1357,8 +3166,11 @@ class MockHandler(BaseHTTPRequestHandler):
                     b.add_log("[M] Map calibrate pos (%.1f, %.1f)" % (zx, zy))
                 elif code != 0:
                     b.add_log("[M!] 0x16 未成功 code=%d，不重锚（站号已清）" % code)
-                time.sleep(0.05)   # mock 模拟 0x16 收尾耗时，隔离相邻 visit 的日志窗口
-            return self._send(200, {"ok": True, "op": 0, "note": "ACK"})
+                if (b.ilc_calibrate_at_visit is not None
+                        and b.goto_calls == int(b.ilc_calibrate_at_visit)):
+                    b.add_log("[ILC] 0x06 重播种：清统计、保留已验证 c_comp、首腿不学"
+                              "   # mock 非法 calibrate")
+                time.sleep(0.05)   # mock 模拟 0x16 收尾耗时，隔离相邻 visit 的日志窗口            return self._send(200, {"ok": True, "op": 0, "note": "ACK"})
         return self._send(404, {"error": "not found"})
 
 
@@ -1397,7 +3209,44 @@ def run_mock_scenario(name, scen, expect_exit):
             exit_code = 1
         else:
             try:
-                if scen.get("kf"):
+                if (scen.get("ilc") or scen.get("ilc_repeat")
+                        or scen.get("ilc_dry_run") is not None):
+                    m = scen.get("ilc") or {}
+                    rw = int(scen.get("ilc_rolling_window", ILC_ROLLING_WINDOW))
+                    bi = int(scen.get("ilc_boot_iters", ILC_BOOT_ITERS))
+                    al = float(scen.get("ilc_alpha", ILC_BOOT_ALPHA))
+                    sk = int(scen.get("ilc_skip_first_leg", ILC_SKIP_FIRST_LEG))
+                    elapsed = 0.0
+                    if scen.get("ilc_repeat"):
+                        ok, checks, warn, viol, elapsed, visits, meta = run_ilc_repeat(
+                            client, ev, m.get("pair") or [4, 5],
+                            int(scen.get("repeat_rounds", m.get("repeat_rounds", 6))),
+                            scen.get("speed", DEFAULT_SPEED),
+                            scen.get("station_timeout", 5.0),
+                            scen.get("align_timeout", 5.0), None, rw, sk)
+                        ev["visits"] = visits
+                    elif scen.get("ilc_dry_run") is not None:
+                        ok, checks, warn, viol, meta = run_ilc_dry_run(
+                            client, m.get("pair") or [4, 5],
+                            int(m.get("baseline_rounds", 2)),
+                            int(m.get("learn_rounds", 10)),
+                            int(m.get("freeze_rounds", 2)),
+                            scen.get("speed", DEFAULT_SPEED), None, rw, bi, al, sk)
+                        visits = []
+                    else:
+                        ok, checks, warn, viol, elapsed, visits, meta = run_ilc_loop(
+                            client, ev, m.get("pair") or [4, 5],
+                            int(m.get("baseline_rounds", 2)),
+                            int(m.get("learn_rounds", 10)),
+                            int(m.get("freeze_rounds", 2)),
+                            scen.get("speed", DEFAULT_SPEED),
+                            scen.get("station_timeout", 5.0),
+                            scen.get("align_timeout", 5.0), None, rw, bi, al, sk)
+                        ev["visits"] = visits
+                    ev["ilc"] = meta
+                    ev["elapsed_s"] = round(elapsed, 3)
+                    exit_code = 0 if ok else 1
+                elif scen.get("kf"):
                     kf = scen["kf"]
                     ok, checks, warn, viol, elapsed, visits, aborted = run_kf_loop(
                         client, ev, kf["pair"], kf["rounds"], scen.get("speed", DEFAULT_SPEED),
@@ -1458,6 +3307,52 @@ def run_mock_scenario(name, scen, expect_exit):
             if got != scen["expect_not_reanchored_count"]:
                 problems.append("not_reanchored=%d expect=%d"
                                 % (got, scen["expect_not_reanchored_count"]))
+        meta_ilc = ev.get("ilc") or {}
+        if "expect_phase_enforced" in scen:
+            got = bool(meta_ilc.get("phase_enforced"))
+            if got != bool(scen["expect_phase_enforced"]):
+                problems.append("phase_enforced=%r expect=%r"
+                                % (got, scen["expect_phase_enforced"]))
+        la = meta_ilc.get("leg_analysis") or {}
+        if "expect_enabled_legs" in scen:
+            got = sorted(k for k, v in la.items() if v.get("enabled_ever"))
+            want = sorted(scen["expect_enabled_legs"])
+            if got != want:
+                problems.append("enabled_legs=%r expect=%r" % (got, want))
+        if "expect_not_enabled_legs" in scen:
+            for leg in scen["expect_not_enabled_legs"]:
+                v = la.get(leg) or {}
+                if v.get("enabled_ever"):
+                    problems.append("leg %s unexpectedly enabled" % leg)
+        if "expect_enabled_first_round" in scen:
+            for leg, want in scen["expect_enabled_first_round"].items():
+                got = (la.get(leg) or {}).get("enabled_first_round")
+                if got != want:
+                    problems.append("%s enabled_first_round=%r expect=%r"
+                                    % (leg, got, want))
+        if "expect_protocol_hits" in scen:
+            got = len(meta_ilc.get("protocol_hits") or [])
+            if got != int(scen["expect_protocol_hits"]):
+                problems.append("protocol_hits=%d expect=%d"
+                                % (got, int(scen["expect_protocol_hits"])))
+        if "expect_post_enable" in scen:
+            for leg, want in scen["expect_post_enable"].items():
+                v = (la.get(leg) or {}).get("post_enable") or {}
+                if (v.get("n") or 0) < int(want.get("n_min", 0)):
+                    problems.append("%s post_enable_n=%r expect>=%r"
+                                    % (leg, v.get("n"), want.get("n_min")))
+                if v.get("mean_norm_mm") is None or float(v["mean_norm_mm"]) > float(
+                        want.get("mean_max", 1e9)):
+                    problems.append("%s post_enable_mean=%r expect<=%r"
+                                    % (leg, v.get("mean_norm_mm"), want.get("mean_max")))
+        if "expect_repeat_legs" in scen:
+            got = sorted((meta_ilc.get("repeat_stats") or {}).get("per_leg", {}).keys())
+            want = sorted(scen["expect_repeat_legs"])
+            if got != want:
+                problems.append("repeat_legs=%r expect=%r" % (got, want))
+        if "expect_goto_calls" in scen and bridge.goto_calls != scen["expect_goto_calls"]:
+            problems.append("goto_calls=%d expect=%d"
+                            % (bridge.goto_calls, scen["expect_goto_calls"]))
         detail = "exit=%d expect=%d%s" % (exit_code, expect_exit,
                                           "" if not problems else "; " + "; ".join(problems))
         return (not problems, detail)
@@ -1530,6 +3425,142 @@ def selftest():
         ("kf_off_zone_reject", {"zone": 2, "map_x": 0.0, "map_y": 0.0,
                                 "heading_deg": 180.0,
                                 "kf": {"pair": [4, 5], "rounds": 1}}, 1),
+        # ---- ILC（2D 门；默认 2+10+2=14 轮；4->5 全程不启用、5->4 第 8 轮启用）----
+        ("ilc_14r_clean_ok", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                              "map_y": 2050.0, "heading_deg": 0.0,
+                              "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                      "learn_rounds": 10, "freeze_rounds": 2},
+                              "ilc_legs": {
+                                  "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                           "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                                  "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                           "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                           "enable_from_visit": 16}},
+                              "expect_visits": 28, "expect_goto_calls": 28,
+                              "expect_align_calls": 28, "expect_phase_enforced": True,
+                              "expect_enabled_legs": ["5->4"],
+                              "expect_not_enabled_legs": ["4->5"],
+                              "expect_enabled_first_round": {"5->4": 8},
+                              "expect_protocol_hits": 0}, 0),
+        ("ilc_12r_quick", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                           "map_y": 2050.0, "heading_deg": 0.0,
+                           "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                   "learn_rounds": 8, "freeze_rounds": 2},
+                           "ilc_legs": {
+                               "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                        "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                               "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                        "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                        "enable_from_visit": 16}},
+                           "expect_visits": 24, "expect_goto_calls": 24,
+                           "expect_phase_enforced": True,
+                           "expect_enabled_legs": ["5->4"],
+                           "expect_enabled_first_round": {"5->4": 8}}, 0),
+        ("ilc_calibrate_midrun_invalid",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "ilc_calibrate_at_visit": 10,
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16}},
+          "expect_protocol_hits": 1, "expect_fail_token": "protocol"}, 1),
+        ("ilc_freeze_c_drift", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                                "map_y": 2050.0, "heading_deg": 0.0,
+                                "ilc_freeze_c_drift": 15.0,
+                                "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                        "learn_rounds": 10, "freeze_rounds": 2},
+                                "ilc_legs": {
+                                    "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                             "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                                    "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                             "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                             "enable_from_visit": 16}},
+                                "expect_fail_token": "freeze"}, 1),
+        ("ilc_learn_disabled", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                                "map_y": 2050.0, "heading_deg": 0.0,
+                                "ilc_disable_learning": True,
+                                "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                        "learn_rounds": 10, "freeze_rounds": 2},
+                                "ilc_legs": {
+                                    "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                             "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                                    "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                             "sigma_x_mm": 3.0, "sigma_y_mm": 3.0}},
+                                "expect_enabled_legs": [],
+                                "expect_fail_token": "learn"}, 1),
+        ("ilc_16_fail", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                         "map_y": 2050.0, "heading_deg": 0.0,
+                         "align_codes": [1],
+                         "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                 "learn_rounds": 10, "freeze_rounds": 2},
+                         "ilc_legs": {
+                             "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                      "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                             "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                      "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                      "enable_from_visit": 16}},
+                         "expect_fail_token": "ilc_16"}, 1),
+        ("ilc_measurement_only_no_switch",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "ilc_no_switch": True,
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0}},
+          "expect_phase_enforced": False,
+          "expect_warning_token": "ilc_phase"}, 0),
+        ("ilc_repeat_6r", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                           "map_y": 2050.0, "heading_deg": 0.0, "ilc_repeat": True,
+                           "ilc": {"pair": [4, 5], "repeat_rounds": 6},
+                           "ilc_legs": {
+                               "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                        "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                               "5->4": {"bias_landing_mm": [20.0, 12.0],
+                                        "sigma_x_mm": 3.0, "sigma_y_mm": 3.0}},
+                           "expect_visits": 12, "expect_goto_calls": 12,
+                           "expect_repeat_legs": ["4->5", "5->4"]}, 0),
+        ("ilc_post_mean_pass", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                                 "map_y": 2050.0, "heading_deg": 0.0,
+                                 "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                         "learn_rounds": 10, "freeze_rounds": 2},
+                                 "ilc_legs": {
+                                     "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                              "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                                     "5->4": {"bias_landing_mm": [16.0, 10.0],
+                                              "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                              "enable_from_visit": 16}},
+                                 "expect_phase_enforced": True,
+                                 "expect_enabled_legs": ["5->4"],
+                                 "expect_post_enable": {"5->4": {"n_min": 4,
+                                                                "mean_max": 20.0}}}, 0),
+        ("ilc_post_mean_fail", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                                 "map_y": 2050.0, "heading_deg": 0.0,
+                                 "ilc_comp_scale": 0.2,
+                                 "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                         "learn_rounds": 10, "freeze_rounds": 2},
+                                 "ilc_legs": {
+                                     "4->5": {"bias_landing_mm": [0.5, -0.5],
+                                              "sigma_x_mm": 3.0, "sigma_y_mm": 3.0},
+                                     "5->4": {"bias_landing_mm": [40.0, 30.0],
+                                              "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
+                                              "enable_from_visit": 16}},
+                                 "expect_fail_token": "learn"}, 1),
+        ("ilc_dry_run_14", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
+                            "map_y": 2050.0, "heading_deg": 0.0,
+                            "ilc_dry_run": {"pair": [4, 5], "baseline_rounds": 2,
+                                            "learn_rounds": 10, "freeze_rounds": 2},
+                            "expect_goto_calls": 0, "expect_visits": 0}, 0),
+        ("ilc_start_not_in_pair", {"zone": 2, "start_mode": "zone",
+                                   "map_x": 2250.0, "map_y": 2250.0,
+                                   "heading_deg": 180.0,
+                                   "ilc": {"pair": [4, 5], "baseline_rounds": 2,
+                                           "learn_rounds": 10, "freeze_rounds": 2}}, 2),
     ]
     fails = []
     for name, scen, expect in scenarios:
@@ -1540,6 +3571,63 @@ def selftest():
         print("  [%s] %s (%s)" % ("PASS" if ok else "FAIL", name, detail))
         if not ok:
             fails.append(name)
+    # ── shared_vectors.json：2D 门复现固件期望（4->5 全程不启用；5->4 第 8 个样本起启用）──
+    try:
+        vec = ilc_load_shared_vectors()
+        if not vec.get("legs"):
+            fails.append("shared_vectors_missing")
+            print("  [FAIL] shared_vectors_missing (%s)" % ILC_SHARED_VECTORS_PATH)
+        else:
+            for leg_name, exp in (vec.get("expected") or {}).items():
+                w = ((vec.get("legs") or {}).get(leg_name) or {}).get("w") or []
+                samples, c = [], [0.0, 0.0]
+                en = []
+                for wxy in w:
+                    samples.append((wxy[0] + c[0], wxy[1] + c[1]))
+                    ok, info = ilc_gate_2d(samples)
+                    en.append(1 if ok else 0)
+                    if ok:
+                        n = len(samples)
+                        mx = sum(q[0] for q in samples) / n
+                        my = sum(q[1] for q in samples) / n
+                        c = [mx, my]
+                want = exp.get("en_2d")
+                if en != want:
+                    fails.append("shared_vector_%s" % leg_name)
+                    print("  [FAIL] shared_vector %s en=%r expect=%r"
+                          % (leg_name, en, want))
+                else:
+                    print("  [PASS] shared_vector %s en=%r" % (leg_name, en))
+            rv = vec.get("per_axis_false_enable_reverse") or {}
+            ws = rv.get("samples") or rv.get("w") or []
+            samples = [(float(q[0]), float(q[1])) for q in ws]
+            ok2d, info2d = ilc_gate_2d(samples)
+            okax, infoax = ilc_gate_per_axis(samples)
+            if ok2d or not okax:
+                fails.append("per_axis_reverse_case")
+                print("  [FAIL] per_axis_reverse 2d=%r (%r) axis=%r (%r)"
+                      % (ok2d, info2d, okax, infoax))
+            else:
+                print("  [PASS] per_axis_reverse 2D=%r axis=%r（逐轴会误启用，2D 不启用）"
+                      % (ok2d, okax))
+        # 纯噪声 200 腿误启用率（pooled sd_2D; N>=8, t_2D>=3；要求 <=5%）
+        rng = random.Random(20261027)
+        false_en = 0
+        for _ in range(200):
+            smp = [(rng.gauss(0.0, 30.0), rng.gauss(0.0, 30.0)) for _k in range(8)]
+            okg, _info = ilc_gate_2d(smp)
+            if okg:
+                false_en += 1
+        rate = false_en / 200.0
+        if rate > 0.05:
+            fails.append("noise_false_enable_rate")
+            print("  [FAIL] noise_false_enable rate=%.3f (>0.05)" % rate)
+        else:
+            print("  [PASS] noise_false_enable rate=%.3f (<=0.05)" % rate)
+    except Exception as exc:
+        fails.append("shared_vectors_exception")
+        print("  [FAIL] shared_vectors_exception %r" % (exc,))
+
     if fails:
         print("SELFTEST: FAIL (%d/%d)" % (len(fails), len(scenarios)))
         return 1
@@ -1571,6 +3659,10 @@ def parse_stations(spec):
 
 
 def main(argv=None):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     ap = argparse.ArgumentParser(
         description="生产验收 v2：0x1A 站级链路（唯一生产/验收通路；/run 为调试通路）")
     ap.add_argument("--selftest", action="store_true", help="mock bridge 自证（确定性，不碰设备）")
@@ -1594,6 +3686,27 @@ def main(argv=None):
                     help="KF 测量往返回合数（每回合 2 次 0x16）")
     ap.add_argument("--warmup", type=int, default=1,
                     help="KF 测量 warm-up 回合数（数据保留、记录 warmup_rounds；分析侧剔除，默认 1）")
+    ap.add_argument("--ilc", action="store_true",
+                    help="ILC 重复测量：pair 往返 baseline->learn->freeze（默认 2+10+2=14 轮；"
+                         "快速 12 轮用 --baseline-rounds 2 --learn-rounds 8 --freeze-rounds 2）")
+    ap.add_argument("--ilc-repeat", action="store_true",
+                    help="重复性测量模式：同一上电/固件、不学习、默认 6 轮，输出会话内 std")
+    ap.add_argument("--repeat-rounds", type=int, default=6,
+                    help="重复性测量回合数（默认 6）")
+    ap.add_argument("--baseline-rounds", type=int, default=2,
+                    help="ILC 基线回合数（默认 2，不学习/不补偿）")
+    ap.add_argument("--learn-rounds", type=int, default=10,
+                    help="ILC 学习回合数（默认 10；快速 12 轮用 8）")
+    ap.add_argument("--freeze-rounds", type=int, default=2,
+                    help="ILC 冻结回合数（默认 2，补偿但不学习）")
+    ap.add_argument("--ilc-rolling-window", type=int, default=ILC_ROLLING_WINDOW,
+                    help="滚动均值窗口（默认 3）")
+    ap.add_argument("--ilc-boot-iters", type=int, default=ILC_BOOT_ITERS,
+                    help="bootstrap 重采样次数（默认 2000）")
+    ap.add_argument("--ilc-alpha", type=float, default=ILC_BOOT_ALPHA,
+                    help="bootstrap 置信水平（默认 0.05=95%% 区间）")
+    ap.add_argument("--ilc-skip-first-leg", type=int, default=ILC_SKIP_FIRST_LEG,
+                    help="剔除会话首 N 条腿样本（人工摆放/3参calibrate 后首腿，默认 1）")
     ap.add_argument("--station-timeout", type=float, default=STATION_TIMEOUT_S)
     ap.add_argument("--align-timeout", type=float, default=ALIGN_TIMEOUT_S)
     args = ap.parse_args(argv)
@@ -1610,6 +3723,26 @@ def main(argv=None):
         except Exception as exc:
             print("ANALYZE: FAIL 读取证据失败：%r" % (exc,))
             return 2
+        schema = str(ev.get("schema") or "")
+        if schema.startswith("ilc/"):
+            ok, checks, warnings, fails = analyze_ilc_evidence(ev)
+            ev["analysis"] = {
+                "ok": bool(ok), "pass": sum(1 for c in checks if c["pass"] is True),
+                "fail": sum(1 for c in checks if c["pass"] is False),
+                "na": sum(1 for c in checks if c["pass"] is None),
+                "checks": checks, "warnings": warnings, "violations": fails,
+            }
+            print_ilc_report(ev)
+            print("ANALYZE: %s  pass=%d fail=%d na=%d warnings=%d evidence=%s" % (
+                "PASS" if ok else "FAIL",
+                sum(1 for c in checks if c["pass"] is True),
+                sum(1 for c in checks if c["pass"] is False),
+                sum(1 for c in checks if c["pass"] is None),
+                len(warnings), os.path.abspath(args.analyze)))
+            for c in checks:
+                if c["pass"] is False:
+                    print("  FAIL %s %s value=%r" % (c["criterion"], c["name"], c["value"]))
+            return 0 if ok else 1
         ok, checks, warnings, fails = analyze_evidence(ev)
         print("ANALYZE: %s  pass=%d fail=%d na=%d warnings=%d evidence=%s" % (
             "PASS" if ok else "FAIL",
@@ -1628,8 +3761,13 @@ def main(argv=None):
         print("ERROR: %s" % exc)
         return 2
     if args.zone is None:
-        print("ERROR: 必须显式给 --zone 1|2（不从不可信 Map 位姿推断）")
-        return 2
+        if args.ilc:
+            args.zone = 2
+            print("[accept_1a] ILC 模式未给 --zone：证据字段记 zone=2（仅元数据；"
+                  "起点门按站点声明区/--pair 判定）")
+        else:
+            print("ERROR: 必须显式给 --zone 1|2（不从不可信 Map 位姿推断）")
+            return 2
     if subset:
         print("[accept_1a] 单步/子集模式：stations=%s（fail-fast，从 dock%d 起步）"
               % (subset, args.zone))
@@ -1653,6 +3791,51 @@ def main(argv=None):
             return 2
         print("[accept_1a] KF 测量模式：pair=%s rounds=%d（每回合 2 次 0x16，速度=%d）"
               % (kf_pair, args.rounds, args.speed))
+    ilc_pair = None
+    ilc_repeat = bool(args.ilc_repeat)
+    if args.ilc or ilc_repeat:
+        if args.kf_loop:
+            print("ERROR: --ilc/--ilc-repeat 与 --kf-loop 不能同时使用")
+            return 2
+        if args.ilc and ilc_repeat:
+            print("ERROR: --ilc 与 --ilc-repeat 不能同时使用")
+            return 2
+        if subset:
+            print("ERROR: --ilc/--ilc-repeat 与 --stations 不能同时使用")
+            return 2
+        try:
+            ilc_pair = parse_stations(args.pair)
+        except ValueError as exc:
+            print("ERROR: %s" % exc)
+            return 2
+        bad = [x for x in (ilc_pair or []) if x not in bparams.ALIGN_STATION_IDS]
+        if not ilc_pair or len(ilc_pair) != 2 or bad:
+            print("ERROR: ILC 需要且仅需要 2 个站点（默认 --pair 4,5；必须都在 ALIGN_STATION_IDS=%s）"
+                  "，得到 %r" % (list(bparams.ALIGN_STATION_IDS), ilc_pair))
+            return 2
+        if not ilc_repeat:
+            for _name, _val in (("--baseline-rounds", args.baseline_rounds),
+                                ("--learn-rounds", args.learn_rounds),
+                                ("--freeze-rounds", args.freeze_rounds)):
+                if int(_val) < 1:
+                    print("ERROR: %s 需 >=1（得到 %r）" % (_name, _val))
+                    return 2
+            _total = (int(args.baseline_rounds) + int(args.learn_rounds)
+                      + int(args.freeze_rounds))
+            print("[accept_1a] ILC 重复测量：pair=%s 序列=%d+%d+%d=%d 轮 visits=%d 速度=%d"
+                  % (ilc_pair, args.baseline_rounds, args.learn_rounds,
+                     args.freeze_rounds, _total, 2 * _total, args.speed))
+            if _total not in (14, 12):
+                print("[accept_1a] 注意：总轮数 %d 非标准（14 标准 / 12 快速），"
+                      "统计类判据可能因样本不足记 N/A" % _total)
+        else:
+            if int(args.repeat_rounds) < 1:
+                print("ERROR: --repeat-rounds 需 >=1")
+                return 2
+            print("[accept_1a] 重复性测量：pair=%s rounds=%d 速度=%d（不学习；同一上电/固件）"
+                  % (ilc_pair, args.repeat_rounds, args.speed))
+        print("[accept_1a] 起点需在 pair 站点声明区内；会话开头一次性完成校准/摆放；"
+              "期间禁止 0x06/0x11/0x12（会清统计）；阶段开关协议见文件头")
     if args.dry_run and args.yes:
         print("ERROR: --dry-run 与 --yes 不能同时使用")
         return 2
@@ -1670,7 +3853,7 @@ def main(argv=None):
     ev, pf_checks, pf_warn, pf_viol = preflight(
         client, args.zone, probe_arm=bool(args.yes) and not args.dry_run,
         start_station=args.start_station,
-        start_mode="zone" if args.kf_loop else "dock")
+        start_mode="zone" if (args.kf_loop or args.ilc) else "dock")
     ev["mode"] = "dry_run" if args.dry_run else "real"
     ev["speed"] = args.speed
     ev["subset"] = subset
@@ -1766,6 +3949,150 @@ def main(argv=None):
             finish_evidence(ev, False, pf_checks, pf_warn, pf_viol + ["SIGINT"], 0.0)
             path = write_kf_evidence(ev)
             print("[accept_1a kf] exit=130 SIGINT；部分证据：%s" % path)
+            return 130
+        finally:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+    if args.ilc or ilc_repeat:
+        ev["schema"] = ILC_SCHEMA
+        ev["mode"] = ("repeat" if ilc_repeat else "ilc")
+        ev["pair"] = list(ilc_pair)
+        ev["ilc_config"] = {
+            "pair": list(ilc_pair), "speed": args.speed,
+            "mode": ev["mode"],
+            "baseline_rounds": int(args.baseline_rounds),
+            "learn_rounds": int(args.learn_rounds),
+            "freeze_rounds": int(args.freeze_rounds),
+            "repeat_rounds": int(args.repeat_rounds),
+            "skip_first_leg": int(args.ilc_skip_first_leg),
+            "e_convention": ILC_E_CONVENTION,
+            "forbidden_cmds": ["0x06", "0x11", "0x12"],
+            "shared_vectors": ILC_SHARED_VECTORS_PATH,
+            "switch_protocol": {"status_key": ILC_STATUS_KEY, "ctrl_path": ILC_CTRL_PATH,
+                                "ops": {"off": 0, "learn": 1, "freeze": 2, "reset": 3},
+                                "note": "建议协议（待 Lead 批准）；固件未提供即降级为纯测量+计划阶段标注"},
+        }
+        start_sid = ilc_detect_start_sid(client)
+        ev["start_zone"] = {"station_id": start_sid,
+                            "pair_ok": (start_sid in ilc_pair) if start_sid is not None else False,
+                            "note": "起点门按站点声明区（工具不 0x06 重播种）"}
+        if start_sid is None or start_sid not in ilc_pair:
+            pf_viol = list(pf_viol) + [
+                "ilc_start: 起点最近站=%r 不在 --pair %s 的站点声明区内；先人工把车摆到 %s 或 %s"
+                "（工具不做 0x06 重播种）" % (start_sid, list(ilc_pair), ilc_pair[0], ilc_pair[1])]
+            ev["visits"] = []
+            if args.dry_run:
+                ev["requests_summary"] = ilc_requests_summary(client)
+                finish_evidence(ev, False, pf_checks, pf_warn, pf_viol, 0.0)
+                paths = write_ilc_evidence(ev)
+                print("[accept_1a ilc-dry-run] exit=1 preflight 违例=%d evidence=%s"
+                      % (len(pf_viol), paths["json"]))
+                return 1
+            os.makedirs(EVID_DIR, exist_ok=True)
+            finish_evidence(ev, False, pf_checks, pf_warn, pf_viol, 0.0)
+            paths = write_ilc_evidence(ev)
+            print("[accept_1a ilc] exit=1 preflight 违例=%d evidence=%s"
+                  % (len(pf_viol), paths["json"]))
+            return 1
+        if args.dry_run:
+            if ilc_repeat:
+                visits_plan, rounds_plan, plan_warn = ilc_build_plan(
+                    ilc_pair, start_sid, 0, int(args.repeat_rounds), 0, repeat_mode=True)
+                meta = {"schema": ILC_SCHEMA, "mode": "repeat_dry_run", "speed": args.speed,
+                        "plan": {"pair": list(ilc_pair), "start_sid": start_sid,
+                                 "rounds": int(args.repeat_rounds),
+                                 "visits": visits_plan, "rounds_plan": rounds_plan},
+                        "switch": {"available": None}, "stats_config": {},
+                        "elapsed_s": 0.0}
+                ok, checks, warnings, viol = True, [], list(plan_warn), []
+                print("[accept_1a ilc-repeat-dry-run] pair=%s rounds=%d visits=%d"
+                      % (ilc_pair, args.repeat_rounds, len(visits_plan)))
+                for v in visits_plan:
+                    print("  visit %2d round %2d %-8s %s" % (v["i"], v["round"],
+                                                             v["phase"], v["leg"]))
+            else:
+                ok, checks, warnings, viol, meta = run_ilc_dry_run(
+                    client, ilc_pair, args.baseline_rounds, args.learn_rounds,
+                    args.freeze_rounds, args.speed, start_sid,
+                    args.ilc_rolling_window, args.ilc_boot_iters, args.ilc_alpha,
+                    args.ilc_skip_first_leg)
+            ev["ilc"] = meta
+            ev["visits"] = []
+            ev["requests_summary"] = ilc_requests_summary(client)
+            finish_evidence(ev, ok, pf_checks + checks, pf_warn + warnings, pf_viol + viol, 0.0)
+            paths = write_ilc_evidence(ev)
+            print("[accept_1a ilc-dry-run] exit=%d pair=%s visits=%d evidence=%s"
+                  % (0 if ok else 1, ilc_pair,
+                     len((meta.get("plan") or {}).get("visits") or []), paths["json"]))
+            return 0 if ok else 1
+        os.makedirs(EVID_DIR, exist_ok=True)
+        lock_path = os.path.join(EVID_DIR, ".accept_1a.lock")
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+        except FileExistsError:
+            print("ERROR: 已有另一个 accept_1a 采集在运行（%s 存在）；并发会污染证据" % lock_path)
+            return 2
+        try:
+            if ilc_repeat:
+                ok, checks, warnings, viol, elapsed, visits, meta = run_ilc_repeat(
+                    client, ev, ilc_pair, args.repeat_rounds, args.speed,
+                    args.station_timeout, args.align_timeout, start_sid,
+                    args.ilc_rolling_window, args.ilc_skip_first_leg)
+            else:
+                ok, checks, warnings, viol, elapsed, visits, meta = run_ilc_loop(
+                    client, ev, ilc_pair, args.baseline_rounds, args.learn_rounds,
+                    args.freeze_rounds, args.speed, args.station_timeout,
+                    args.align_timeout, start_sid, args.ilc_rolling_window,
+                    args.ilc_boot_iters, args.ilc_alpha, args.ilc_skip_first_leg)
+            ev["visits"] = visits
+            ev["ilc"] = meta
+            context_after(client, ev)
+            ev["requests_summary"] = ilc_requests_summary(client)
+            finish_evidence(ev, ok, pf_checks + checks, pf_warn + warnings, pf_viol + viol, elapsed)
+            paths = write_ilc_evidence(ev)
+            print_ilc_report(ev, paths)
+            print("[accept_1a %s] exit=%d pair=%s visits=%d pass=%d fail=%d na=%d "
+                  "elapsed=%.2fs evidence=%s"
+                  % ("ilc-repeat" if ilc_repeat else "ilc", 0 if ok else 1, ilc_pair,
+                     len(visits),
+                     sum(1 for c in checks if c["pass"] is True),
+                     sum(1 for c in checks if c["pass"] is False),
+                     sum(1 for c in checks if c["pass"] is None), elapsed, paths["json"]))
+            return 0 if ok else 1
+        except ExecError as exc:
+            d = exc.detail if isinstance(exc.detail, dict) else {}
+            ev["exec_error"] = {"kind": exc.kind, "message": str(exc),
+                                "detail": d.get("visit") or exc.detail}
+            ev["visits"] = d.get("visits") or ev.get("visits") or []
+            rows = [ilc_visit_row(v, args.ilc_skip_first_leg) for v in ev["visits"]]
+            meta = ev.setdefault("ilc", {})
+            meta.update({"schema": ILC_SCHEMA, "mode": ev.get("mode") or "ilc",
+                         "rows": rows, "stage_stats": ilc_stage_stats(rows),
+                         "leg_analysis": ilc_leg_analysis(rows),
+                         "state_consistency": {"available": False},
+                         "protocol_hits": ilc_scan_calibrate(rows),
+                         "phase_enforced": False, "speed": args.speed,
+                         "e_convention": ILC_E_CONVENTION})
+            finish_evidence(ev, False, pf_checks,
+                            pf_warn + ["ilc_exec_error: %s" % exc],
+                            pf_viol + [str(exc)], 0.0)
+            try:
+                context_after(client, ev)
+            except Exception:
+                pass
+            paths = write_ilc_evidence(ev)
+            print("[accept_1a ilc] exit=2 执行失败(%s)：%s evidence=%s"
+                  % (exc.kind, exc, paths["json"]))
+            return 2
+        except KeyboardInterrupt:
+            ev["interrupted"] = True
+            finish_evidence(ev, False, pf_checks, pf_warn, pf_viol + ["SIGINT"], 0.0)
+            paths = write_ilc_evidence(ev)
+            print("[accept_1a ilc] exit=130 SIGINT；部分证据：%s" % paths["json"])
             return 130
         finally:
             try:
