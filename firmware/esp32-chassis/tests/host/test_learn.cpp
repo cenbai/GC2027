@@ -216,10 +216,15 @@ static void test_2d_gate_rejects_single_axis(void) {
     }
 }
 
-// ══ 5) 只学不用：apply=0 时 GetComp 返回 0，但 PeekComp 能看到学习结果 ═══════
+// ══ 5) apply 开关：默认开启；手动置 0 时"只学不用"（GetComp 返回 0，PeekComp 仍可查）══
+// 默认值 = LEARN_APPLY_DEFAULT_ENABLE（当前为 1：不新增协议帧，施加与否由门槛自动决定）。
 static void test_apply_gate(void) {
     arm_anchor();
-    Chassis_Learn_SetApplyEnable(0);          // 默认（配置）就是 0
+    // 默认必须是开启（Lead 裁决：门槛本身决定何时补偿，前 7 轮天然无补偿即基线）
+    Chassis_Learn_SetApplyEnable(LEARN_APPLY_DEFAULT_ENABLE);
+    CHECK(Chassis_Learn_GetApplyEnable() == 1u);
+    // 手动关闭：验证"只学不用"这条路径仍然可用（留给以后 formal 控制）
+    Chassis_Learn_SetApplyEnable(0);
     CHECK(Chassis_Learn_GetApplyEnable() == 0u);
     const float h = 0.0f;
     for (int i = 0; i < 8; ++i) Chassis_Learn_AddSample(3, 4, 45.0f, 20.0f, h);
@@ -282,6 +287,83 @@ static void test_anchor_gate(void) {
     // 非法锚定值按 NONE 处理
     Chassis_Learn_SetAnchor(99);
     CHECK(Chassis_Learn_GetAnchor() == (uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
+}
+
+// ══ 7b) 视觉航向锚：0x17 → 0x06 的衔接标志 ═══════════════════════════════════
+// 每站链路：0x20 action=8 → 0x17(量测得 h_true) → 0x06(x,y,h_true) → 0x08 摆正 → 0x16 位置重锚。
+// 关键行为：视觉驱动的 0x06 **不清**学习统计（否则每站一次会把 ILC 每轮清零）；
+// 人工 0x06（无有效标志）仍按原语义清统计 + 首腿不学。
+// 本用例直接验证标志的三个判据：同站、时间窗内、只能消费一次。
+static void test_visual_heading_anchor(void) {
+    const uint32_t T0 = 100000u;
+    const uint32_t WIN = CHASSIS_LEARN_VIS_HEADING_WINDOW_MS;   // 60s
+
+    // ── A) 视觉驱动：有标志 ⇒ 保留统计、锚定合法 ──
+    arm_anchor();
+    for (int i = 0; i < 10; ++i) Chassis_Learn_AddSample(5, 4, 40.0f, 30.0f, 0.0f);
+    const uint16_t n_before = Chassis_Learn_Samples(5, 4);
+    CHECK(n_before == 10u);
+    float c_before_x = 0.0f, c_before_y = 0.0f;
+    Chassis_Learn_PeekComp(5, 4, &c_before_x, &c_before_y);
+
+    Chassis_Learn_NoteVisualHeading(5, T0);           // 0x17 量测成功
+    CHECK(Chassis_Learn_VisualHeadingValid(5, T0));
+    CHECK(Chassis_Learn_ConsumeVisualHeading(5, T0)); // main 的视觉分支：消费 ⇒ 保留统计
+    Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_STATION);
+    CHECK(Chassis_Learn_Samples(5, 4) == n_before);   // 统计**未**被清
+    {
+        float cx = 0.0f, cy = 0.0f;
+        Chassis_Learn_PeekComp(5, 4, &cx, &cy);
+        CHECK_NEAR(cx, c_before_x, 1e-6);
+        CHECK_NEAR(cy, c_before_y, 1e-6);
+    }
+    CHECK(Chassis_Learn_GetAnchor() == (uint8_t)CHASSIS_LEARN_ANCHOR_STATION);
+
+    // ── B) 标志只能消费一次 ──
+    CHECK(!Chassis_Learn_ConsumeVisualHeading(5, T0));
+    CHECK(!Chassis_Learn_VisualHeadingValid(5, T0));
+
+    // ── C) 人工 0x06（无标志）⇒ 清统计、保留补偿 ──
+    Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
+    Chassis_Learn_ClearStatsAll();
+    CHECK(Chassis_Learn_Samples(5, 4) == 0u);
+    {
+        float cx = 0.0f, cy = 0.0f;
+        Chassis_Learn_PeekComp(5, 4, &cx, &cy);
+        CHECK_NEAR(cx, c_before_x, 1e-6);
+    }
+
+    // ── D) 跨站不认 ──
+    arm_anchor();
+    Chassis_Learn_NoteVisualHeading(4, T0);           // 记在 4 号站
+    CHECK(!Chassis_Learn_VisualHeadingValid(5, T0));
+    CHECK(!Chassis_Learn_ConsumeVisualHeading(5, T0));
+    CHECK(Chassis_Learn_VisualHeadingValid(4, T0));   // 原标志仍在（没被错站消费掉）
+    CHECK(Chassis_Learn_ConsumeVisualHeading(4, T0));
+
+    // ── E) 超时（>60s）不认；超时不算消费，后续新量测可覆盖 ──
+    arm_anchor();
+    Chassis_Learn_NoteVisualHeading(5, T0);
+    CHECK(Chassis_Learn_VisualHeadingValid(5, T0 + WIN));         // 边界内
+    CHECK(!Chassis_Learn_VisualHeadingValid(5, T0 + WIN + 1u));   // 超时 1ms
+    CHECK(!Chassis_Learn_ConsumeVisualHeading(5, T0 + WIN + 1u));
+    Chassis_Learn_NoteVisualHeading(5, T0 + WIN + 5000u);
+    CHECK(Chassis_Learn_VisualHeadingValid(5, T0 + WIN + 5000u));
+
+    // ── F) Reset 清掉标志 ──
+    Chassis_Learn_Reset();
+    CHECK(!Chassis_Learn_VisualHeadingValid(5, T0 + WIN + 5000u));
+
+    // ── G) 量测合理性口径 |h_true − Map_h| ≤ 30°（双重防线；不改 0x17 公式）──
+    // 正常偏差（工具侧也已把关）⇒ 认为可用于视觉重锚
+    CHECK(Chassis_Learn_VisualHeadingConsistent(90.0f, 90.0f));
+    CHECK(Chassis_Learn_VisualHeadingConsistent(90.0f, 60.0f));      // 差 30°（边界，含等号）
+    CHECK(Chassis_Learn_VisualHeadingConsistent(60.0f, 90.0f));      // 反向 30°
+    CHECK(Chassis_Learn_VisualHeadingConsistent(-179.0f, 179.0f));   // 跨 ±180 只差 2°
+    // 异常偏差 ⇒ 判不合理（ref_psi 跨站失效 / 三环 180° 翻转的典型形态）
+    CHECK(!Chassis_Learn_VisualHeadingConsistent(90.0f, 90.0f + 31.0f));
+    CHECK(!Chassis_Learn_VisualHeadingConsistent(90.0f, -90.0f));    // 180° 翻转
+    CHECK(!Chassis_Learn_VisualHeadingConsistent(0.0f, 179.0f));
 }
 
 // ══ 8) frozen：连续 2 次异常才 latch；复位事件可解除且保留补偿 ═══════════════
@@ -375,6 +457,7 @@ int main(void) {
     test_apply_gate();
     test_comp_cap();
     test_anchor_gate();
+    test_visual_heading_anchor();
     test_frozen_latch_and_release();
     test_bad_input();
     test_directional();

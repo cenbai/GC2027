@@ -59,6 +59,35 @@ typedef enum {
 void Chassis_Learn_SetAnchor(uint8_t anchor_kind);
 uint8_t Chassis_Learn_GetAnchor(void);
 
+// ── 视觉航向锚（0x17 → 0x06 的衔接标志）──────────────────────────────────
+// 用途：每站"0x20 action=8 → 0x17 量测 → 0x06 声明真值 → 0x08 摆正 → 0x16 位置重锚"
+// 这条链里，0x06 是**由视觉量测驱动**的（不是人工摆放）。此时它不应像人工 0x06 那样
+// 清学习统计（那等于每站把 ILC 打回原点），而应保留统计、只把锚定标为合法并消费标志。
+//
+// 有效期判据（三个都要满足，否则视为无效、按人工 0x06 处理）：
+//   · 有未消费的标志；
+//   · 站号与本次 0x06 所属站一致（跨站不认）；
+//   · 距标记时刻 ≤ CHASSIS_LEARN_VIS_HEADING_WINDOW_MS（超时不认）。
+// 标志**只能消费一次**：消费即清，避免后续人工 0x06 被误判成视觉重锚。
+#define CHASSIS_LEARN_VIS_HEADING_WINDOW_MS 60000u   // 视觉航向锚有效期（ms）
+// 量测合理性口径：|h_true − 当前 Map 航向| 超过该值 ⇒ 认为本次 0x17 量测不可用于视觉重锚
+// （典型成因：ref_psi 跨站失效、三环顺序被 180° 翻转）。工具侧也用它做同一判断，
+// 固件这里再做一次是**双重防线**——它只决定"这次重锚算不算视觉驱动"，不是进度/配额判据：
+// 超限时按人工 0x06 语义处理（清统计 + 首腿不学），本条动作照常执行完毕。
+#define CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG 30.0f
+
+// 0x17 量测成功后调用：记录"该站的视觉航向锚"（站号 + 时间戳）。
+void Chassis_Learn_NoteVisualHeading(uint8_t station_id, uint32_t now_ms);
+// 查询是否存在**有效**的视觉航向锚（站号匹配且未超时）。不清标志。
+bool Chassis_Learn_VisualHeadingValid(uint8_t station_id, uint32_t now_ms);
+// 消费视觉航向锚：返回 true = 本次 0x06 是视觉驱动的（调用方应保留统计）；
+// 并把标志清掉（只能消费一次）。站号不匹配/超时/无标志 ⇒ false（且不清标志，让调用方
+// 按人工语义处理；超时标志会在下一次 NoteVisualHeading 时被覆盖）。
+bool Chassis_Learn_ConsumeVisualHeading(uint8_t station_id, uint32_t now_ms);
+// 量测合理性：|h_true − Map_h| ≤ CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG 才认为该量测
+// 适合用于视觉重锚（超限时调用方按人工 0x06 语义处理）。不改 0x17 的量测公式。
+bool Chassis_Learn_VisualHeadingConsistent(float h_true_deg, float map_h_deg);
+
 // 应用开关：1 = 把已学补偿真正加进规划目标；0 = "只学不用"（学习照常，规划用名义目标）。
 // 默认值见 Chassis_Config.h 的 LEARN_APPLY_DEFAULT_ENABLE（与共享向量对齐前默认关）。
 void Chassis_Learn_SetApplyEnable(uint8_t on);

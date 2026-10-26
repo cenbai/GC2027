@@ -226,15 +226,42 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
+            // 判定"本次三参数重锚是不是视觉驱动的"：若刚做过 0x17 量测（同站、时间窗内），
+            // 这次 0x06 只是把视觉测到的真值写进基准，**不是**人工摆放 ⇒ 学习统计必须保留
+            // （否则每站一次的视觉重锚会把 ILC 每轮清零，永远学不出来）。
+            // 标志消费一次即清；跨站/超时/无标志 ⇒ 按人工语义（清统计 + 首腿不学）。
+            const int st_sid = Map_StationTarget();
+            const bool vis_anchor = (st_sid >= 0) &&
+                Chassis_Learn_ConsumeVisualHeading((uint8_t)st_sid, (uint32_t)millis());
             Map_CalibrateHeading((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]),
                                  heading_deg);
             Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
             Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
-            Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
-            Chassis_Learn_ClearStatsAll();
-            Serial.println("[ILC] 0x06 三参数重播种：清统计、保留已验证 c_comp、首腿不学");
+            // 量测合理性（双重防线）：工具侧已按 |h_true − Map_h| ≤ 30° 把关后才发本次
+            // 0x06；固件这里再看一次，防止工具漏判时把明显错误的航向真值写进基准。
+            // 超限 ⇒ 退化为人工语义（清统计）；本次 0x06 本身照常执行，不是失败判据。
+            const float map_h_before = Map_HeadingDeg();
+            const float dev_deg = Chassis_Wrap180(heading_deg - map_h_before);
+            const bool dev_ok = Chassis_Learn_VisualHeadingConsistent(heading_deg, map_h_before);
+            if (vis_anchor && !dev_ok) {
+                Serial.printf("[ILC] 0x06 视觉锚被判不合理 dev=%.2f° > %.1f°"
+                              "（按人工语义处理）\n",
+                              (double)dev_deg, (double)CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG);
+            }
+            if (vis_anchor && dev_ok) {
+                // 视觉重锚：基准来自视觉量测而非人工 ⇒ 历史残差仍可比，统计保留。
+                Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_STATION);
+                Serial.printf("[ILC] 0x06 visual_reanchor sid=%d h=%.2f map_h=%.2f dev=%.2f"
+                              "（保留统计）\n",
+                              st_sid, (double)heading_deg, (double)map_h_before,
+                              (double)dev_deg);
+            } else {
+                Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
+                Chassis_Learn_ClearStatsAll();
+                Serial.println("[ILC] 0x06 三参数重播种（人工）：清统计、保留已验证 c_comp、首腿不学");
+            }
             link_ack(1);
         } else link_ack(0);
         break;
@@ -610,6 +637,17 @@ static void handle_command(const cmd_item_t *cmd) {
         const float e_deg = Station_Heading_Error(&s_station_heading, psi);
         const float h_true = Chassis_Wrap180(target_deg + e_deg);
         Map_NoteStationHeading(h_true);          // 0x17 的唯一职责：KF 航向量测
+        // 记录"该站的视觉航向锚"：紧随其后的 0x06（带 h_true 声明真值）据此判定本次重锚
+        // 是**视觉驱动**的，从而不清 ILC 统计（每站都清的 ILC 永远学不出来；而人工摆放
+        // 的 0x06 必须清——基准是人给的，历史证据不再可比）。标志只能消费一次、带站号与
+        // 时间窗（CHASSIS_LEARN_VIS_HEADING_WINDOW_MS），跨站/超时都按人工 0x06 处理。
+        // 量测语义不变：仍然不动车、不写航向基准（基准唯一写点是 0x06 带航向）。
+        {
+            const int vis_sid = Map_StationTarget();
+            if (vis_sid >= 0) {
+                Chassis_Learn_NoteVisualHeading((uint8_t)vis_sid, (uint32_t)millis());
+            }
+        }
         // 量测结果上报（复用 0x3E：dpsi:=e、dx/dy:=环心距、rmse:=共线残差；flags bit1 = 0x17 来源）。
         // **不写航向基准、不动车**：基准唯一写点是 0x06 带航向（整机 odom 重置），物理纠偏
         // 由桥在声明之后发 0x08 TURN_TO —— 见 docs/KF航向量测口径决策.md 方案 A。
@@ -618,9 +656,17 @@ static void handle_command(const cmd_item_t *cmd) {
                                  (int16_t)lroundf(p21 * 10.0f),
                                  (int16_t)lroundf(coll * 10.0f),
                                  0x03);   // bit0=量测有效 bit1=来源 0x17
-        Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f（纯量测）\n",
-                      (double)psi, (double)s_station_heading.ref_psi_deg,
-                      (double)e_deg, (double)h_true, (double)target_deg);
+        // [ST] 同时打印 h_true 与当前 Map 航向及其差值：工具/复核据此判断该量测是否可用于
+        // 视觉重锚（口径 |dev| ≤ CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG，双重防线见 0x06）。
+        {
+            const float map_h = Map_HeadingDeg();
+            const float dev = Chassis_Wrap180(h_true - map_h);
+            Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f "
+                          "map_h=%.2f dev=%.2f（纯量测）\n",
+                          (double)psi, (double)s_station_heading.ref_psi_deg,
+                          (double)e_deg, (double)h_true, (double)target_deg,
+                          (double)map_h, (double)dev);
+        }
         send_arrived(0);   // 量测完成（reason=0）：不动车、不改基准
         break;
     }

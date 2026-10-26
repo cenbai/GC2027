@@ -90,7 +90,14 @@ ILC_PHASE_MODE = {"baseline": 0, "learn": 1, "freeze": 2}
 ILC_MODE_NAME = {0: "off", 1: "learn", 2: "freeze"}
 ILC_STATUS_KEY = "ilc"
 ILC_CTRL_PATH = "/ilc_control"
-ILC_ALLOWED_POST_PATHS = tuple(ALLOWED_POST_PATHS) + ("/arm_observe", ILC_CTRL_PATH)
+ILC_ALLOWED_POST_PATHS = tuple(ALLOWED_POST_PATHS) + (
+    "/arm_observe", ILC_CTRL_PATH, "/locate_start", "/station_heading",
+    "/calibrate", "/turn")
+HEADING_LOCATE_TIMEOUT_S = 60.0   # 0x20 action=8 三环定位完成等待上限
+HEADING_MEAS_TIMEOUT_S = 30.0     # 0x17 航向量测完成等待上限
+HEADING_MEAS_ARRIVED_TIMEOUT_S = 10.0
+HEADING_TURN_TIMEOUT_S = 30.0     # 0x08 TURN_TO 完成等待上限
+HEADING_SANITY_MAX_DEG = 30.0     # 0x17 h_true 与 Map 航向合理性门（>30° 判 invalid，非看门狗）
 ILC_ROLLING_WINDOW = 3          # 滚动均值窗口（样本）
 ILC_BOOT_ITERS = 2000           # bootstrap 重采样次数
 ILC_BOOT_ALPHA = 0.05           # 95% 区间
@@ -426,7 +433,8 @@ def map_snapshot(client):
         return {"error": repr(exc)[:120]}
 
 
-VISIT_MATCH = ("[R]", "[R!]", "[SA]", "[KF]", "[ILC]", "[M] 0x16 站点重锚",
+VISIT_MATCH = ("[R]", "[R!]", "[SA]", "[KF]", "[ILC]", "[ST]", "[ST!]",
+               "[M] 0x16 站点重锚",
                "[M] Map calibrate pos", "[M] Map calibrate pos+heading", "[M!]")
 RAWLOG_WINDOW_MARGIN_S = 0.3   # visit 窗口时间容差（mock 快速场景在 selftest 里临时调小）
 
@@ -452,8 +460,9 @@ def read_rawlog_window(client, t0, t1=None, tokens=VISIT_MATCH):
         if ts < t0 - RAWLOG_WINDOW_MARGIN_S or ts > t1 + RAWLOG_WINDOW_MARGIN_S:
             continue
         if any(tok in text for tok in tokens):
-            out.append({"age_s": age, "text": text[:240]})
-    out.sort(key=lambda x: -float(x.get("age_s") or 0.0))
+            out.append({"age_s": age, "text": text[:240],
+                        "ts": round(float(ts), 4)})
+    out.sort(key=lambda x: float(x.get("ts") or 0.0))
     return out
 
 
@@ -964,6 +973,7 @@ def run_kf_loop(client, ev, pair, rounds, speed, station_timeout, align_timeout)
                "leg_in_round": 1 if i % 2 == 1 else 2}
         req = {"station_id": sid, "speed": speed}
         visit_t0 = time.time()
+        rec["t0"] = visit_t0
         t0 = time.time()
         try:
             resp = client.post("/goto_station", req, timeout=station_timeout)
@@ -1399,22 +1409,104 @@ def ilc_switch_try(client, phase, support):
     return res
 
 
-def ilc_scan_calibrate(rows, raw_preflight_lines=None):
-    """扫描期间 calibrate 痕迹（0x06/0x11/0x12）：命中即判本会话协议无效。
+def ilc_scan_protocol(rows):
+    """扫描期间 0x06/0x11/0x12 合法性（[ST] 行佐证；不伪造）。
 
-    只在**会话内**判定：逐 visit 的 rawlog_matched 窗口 + 结束时 rawlog 尾部；
-    会话开始前的校准/摆放不计（由调用方在首个 goto 之前完成）。
+    每条 rawlog 行按**绝对时间戳归属**到唯一 visit（最大 t0<=ts 的 visit），
+    避免相邻 visit 的 0.3s 窗口重叠导致同一行被重复计数（也避免把上一站
+    的 [ST] 误配给下一站的 0x06）。
+    合法 0x06：紧跟同站 0x17 成功（[ST] psi/ref/e/h_true → "Map calibrate pos+heading"
+    且 heading≈h_true）或 [ILC] 0x06 紧跟 [ST]；0x16 硬重锚的
+    "Map calibrate pos (x,y)" 以 "[M] 0x16 站点重锚" 为合法佐证。
+    其余 0x06（无 [ST] 佐证 / 仅位置 / 不同站）与 0x11/0x12 判协议无效。
     """
-    hits = []
+    info = {"hits": [], "legal_06": 0, "st_ok": 0, "st_fail": 0,
+            "expected_legal_06": len(rows), "events": 0}
+    t0s = []
     for r in rows:
+        t0 = _ilc_num(r.get("t0")) if isinstance(r, dict) else None
+        t0s.append(t0)
+    # 归属：ts 落在 [t0_i, t0_{i+1}) 的行属于 visit i；无 t0 时退回按行自身窗口。
+    order = [i for i, t in enumerate(t0s) if t is not None]
+    order.sort(key=lambda i: t0s[i])
+    def owner(ts):
+        if ts is None or not order:
+            return None
+        lo, hi = 0, len(order) - 1
+        best = None
+        for idx in order:
+            if t0s[idx] <= ts:
+                best = idx
+            else:
+                break
+        return best
+    assigned = {i: [] for i in range(len(rows))}
+    for i, r in enumerate(rows):
         for ln in r.get("rawlog_matched") or []:
-            text = ln.get("text") if isinstance(ln, dict) else str(ln)
-            for mk in ILC_PROTOCOL_VIOLATION_MARKERS:
-                if mk in (text or ""):
-                    hits.append({"visit": r.get("i"), "marker": mk,
-                                 "line": (text or "")[:200]})
-                    break
-    return hits
+            text = (ln.get("text") if isinstance(ln, dict) else str(ln)) or ""
+            ts = ln.get("ts") if isinstance(ln, dict) else None
+            if not text:
+                continue
+            ow = owner(ts if isinstance(ts, (int, float)) else None)
+            if ow is None:
+                ow = i
+            assigned.setdefault(ow, []).append(
+                {"visit": rows[ow].get("i") if ow < len(rows) else r.get("i"),
+                 "text": text, "ts": ts})
+    for i in sorted(assigned.keys()):
+        evs = sorted(assigned[i], key=lambda e: (e["ts"] is None, e["ts"] or 0.0))
+        # 同一 visit 的 rawlog 行会随相邻窗口重叠被读多次（时间戳只差请求抖动）：
+        # 按文本去重（协议标记每 visit 至多一条），避免把合法 0x06/[ST] 重复计数。
+        deduped, seen_text = [], set()
+        for ev in evs:
+            if ev["text"] in seen_text:
+                continue
+            seen_text.add(ev["text"])
+            deduped.append(ev)
+        evs = deduped
+        st_recent = None
+        for k, ev in enumerate(evs):
+            text = ev["text"]
+            prev = evs[k - 1]["text"] if k > 0 else ""
+            nxt = evs[k + 1]["text"] if k + 1 < len(evs) else ""
+            if "[ST]" in text and "h_true=" in text:
+                parsed = _ilc_parse_st_line(text)
+                if parsed:
+                    st_recent = parsed["h_true_deg"]
+                    info["st_ok"] += 1
+            elif "[ST!]" in text:
+                info["st_fail"] += 1
+            elif ("[M] Map calibrate pos+heading" in text
+                  or "[ILC] 0x06" in text):
+                hm = re.search(r"pos\+heading \((-?[\d.]+), (-?[\d.]+), (-?[\d.]+) deg\)",
+                               text)
+                same_st = True
+                if hm and st_recent is not None:
+                    same_st = abs(norm180(float(hm.group(3)) - st_recent)) <= 0.1
+                if st_recent is not None and same_st:
+                    info["legal_06"] += 1
+                    st_recent = None
+                else:
+                    info["hits"].append({"visit": ev["visit"],
+                                         "type": "0x06_without_0x17_success",
+                                         "line": text[:200]})
+            elif "[M] Map calibrate pos (" in text:
+                reanchor_ok = ("[M] 0x16 站点重锚" in prev
+                               or "[M] 0x16 站点重锚" in nxt)
+                if not reanchor_ok:
+                    info["hits"].append({"visit": ev["visit"],
+                                         "type": "0x06_position_only_without_0x17",
+                                         "line": text[:200]})
+            for mk in ("[ILC] 0x11", "[ILC] 0x12", "[I] GYRO SCALE",
+                       "[I] IMU 官方校准完成"):
+                if mk in text:
+                    info["hits"].append({"visit": ev["visit"], "type": mk,
+                                         "line": text[:200]})
+        info["events"] += len(evs)
+    return info
+
+
+
 def ilc_visit_row(rec, skip_first_leg=1):
     g = rec.get("goto") or {}
     resp = g.get("response") or {}
@@ -1438,13 +1530,18 @@ def ilc_visit_row(rec, skip_first_leg=1):
     align_ok = bool(code == 0 and df0 is not None and dr0 is not None
                     and abs(df0) <= ALIGN_DF_LIMIT_MM and abs(dr0) <= ALIGN_DF_LIMIT_MM)
     post = al.get("post_residual_mm")
+    hc = rec.get("heading_calib") or {}
     excluded = bool(int(skip_first_leg) > 0 and rec.get("i") <= int(skip_first_leg))
     raw_lines = []
     for ln in rec.get("rawlog_matched") or []:
-        text = ln.get("text") if isinstance(ln, dict) else str(ln)
-        raw_lines.append((text or "")[:240])
+        text = (ln.get("text") if isinstance(ln, dict) else str(ln)) or ""
+        ts = ln.get("ts") if isinstance(ln, dict) else None
+        raw_lines.append({"text": text[:240],
+                          "ts": (round(float(ts), 4)
+                                 if isinstance(ts, (int, float)) else None)})
     return {
-        "i": rec.get("i"), "round": rec.get("round"), "phase": rec.get("phase"),
+        "i": rec.get("i"), "t0": rec.get("t0"),
+        "round": rec.get("round"), "phase": rec.get("phase"),
         "leg": rec.get("leg"), "from_sid": rec.get("from_sid"),
         "to_sid": rec.get("station_id"), "station_name": rec.get("name"),
         "goto_http": g.get("http_status"), "goto_tx_ok": bool(g.get("ok")),
@@ -1470,6 +1567,22 @@ def ilc_visit_row(rec, skip_first_leg=1):
         "ilc_lines": rec.get("ilc_lines") or [],
         "ilc_state": (rec.get("ilc_state") or {}).get("state"),
         "rawlog_matched": raw_lines,
+        "heading_measure_ok": bool(hc.get("measure_ok")),
+        "heading_e_deg": hc.get("e_deg"),
+        "h_true_deg": hc.get("h_true_deg"),
+        "heading_after_deg": hc.get("heading_after_deg"),
+        "heading_after_err_deg": hc.get("heading_after_err_deg"),
+        "heading_correct_ok": bool(hc.get("ok")),
+        "heading_locate_ok": bool((hc.get("locate") or {}).get("ok")),
+        "heading_sanity_ok": (None if hc.get("sanity_err_deg") is None
+                              else bool(hc.get("sanity_err_deg") is not None
+                                        and abs(hc["sanity_err_deg"])
+                                        <= HEADING_SANITY_MAX_DEG)),
+        "heading_sanity_err_deg": hc.get("sanity_err_deg"),
+        "heading_map_deg": hc.get("map_heading_deg"),
+        "heading_invalid": bool(hc.get("invalid")),
+        "heading_fail_reason": hc.get("error"),
+        "heading_st_line": hc.get("st_line"),
         "excluded_sample": excluded,
         "exclude_reason": ("first_leg_after_placement" if excluded else None),
         "valid": bool(align_ok and not excluded),
@@ -1812,7 +1925,7 @@ def ilc_state_consistency(rows, initial_state):
                        "learn_e_mm": ILC_LEARN_E_LIMIT_MM,
                        "c_mean_tol_mm": ILC_STATE_MISMATCH_MM}}
 def ilc_checks(rows, visits_plan, support, phase_enforced, leg_analysis, stage_stats,
-               state_consistency, protocol_hits, ev=None):
+               state_consistency, protocol_info, ev=None):
     checks, warnings, violations = [], [], []
     for row in rows:
         i = row["i"]
@@ -1838,6 +1951,36 @@ def ilc_checks(rows, visits_plan, support, phase_enforced, leg_analysis, stage_s
                                 bool(row["reanchor_found"]),
                                 "每 visit 重锚行 [M] 0x16 站点重锚（code=0 必须出现）",
                                 {"found": row["reanchor_found"]}))
+        hc_ok = bool(row.get("heading_measure_ok"))
+        checks.append(check("ilc.11", "visit%d.heading_measure" % i, hc_ok,
+                            "0x20 action=8 + 0x17 航向量测（[ST] e/h_true，不伪造）",
+                            {"locate_ok": row.get("heading_locate_ok"),
+                             "e_deg": row.get("heading_e_deg"),
+                             "h_true_deg": row.get("h_true_deg"),
+                             "error": row.get("heading_fail_reason")}))
+        if hc_ok:
+            checks.append(check("ilc.12", "visit%d.heading_correct" % i,
+                                bool(row.get("heading_correct_ok")),
+                                "0x06(h_true)→0x08 后 heading=名义±%.1f°" % HEADING_TOL_DEG,
+                                {"e_deg": row.get("heading_e_deg"),
+                                 "h_true_deg": row.get("h_true_deg"),
+                                 "heading_after_deg": row.get("heading_after_deg"),
+                                 "after_err_deg": row.get("heading_after_err_deg")}))
+        else:
+            checks.append(check("ilc.12", "visit%d.heading_correct" % i, None,
+                                "0x17 未成功 ⇒ 不发 0x06/0x08（N/A）", "N/A"))
+        if row.get("heading_invalid"):
+            checks.append(check("ilc.13", "visit%d.heading_sanity" % i, False,
+                                "声明前自检 |h_true−Map_h|<=%.0f°（超差判 heading_meas_invalid，"
+                                "不发 0x06、中止 visit）" % HEADING_SANITY_MAX_DEG,
+                                {"h_true_deg": row.get("h_true_deg"),
+                                 "sanity_err_deg": row.get("heading_sanity_err_deg"),
+                                 "map_heading_deg": row.get("heading_map_deg")}))
+        elif row.get("heading_sanity_ok") is not None:
+            checks.append(check("ilc.13", "visit%d.heading_sanity" % i,
+                                bool(row.get("heading_sanity_ok")),
+                                "声明前自检 |h_true−Map_h|<=%.0f°" % HEADING_SANITY_MAX_DEG,
+                                {"sanity_err_deg": row.get("heading_sanity_err_deg")}))
     calls = support.get("calls") or []
     switch_ok = bool(calls) and all(c.get("applied") for c in calls)
     if not phase_enforced:
@@ -2013,13 +2156,30 @@ def ilc_checks(rows, visits_plan, support, phase_enforced, leg_analysis, stage_s
                             {"failed": fc_bad, "insufficient": fc_na,
                              "per_leg": {k: {"freeze_c_delta_mm": v.get("freeze_c_delta_mm")}
                                          for k, v in leg_analysis.items()}}))
-    checks.append(check("ilc.7", "ilc_protocol_no_calibrate", (not protocol_hits) if
-                        (phase_enforced or rows) else None,
-                        "期间禁止 0x06/0x11/0x12（会清统计/破坏 ILC 协议）",
-                        {"hits": protocol_hits}))
-    if protocol_hits:
-        warnings.append("ilc_protocol_invalid: 检测到会话内 calibrate 痕迹 %d 条（0x06/0x11/0x12）；"
-                        "本次 ILC 验收协议无效" % len(protocol_hits))
+    pinfo = protocol_info or {"hits": [], "legal_06": 0, "st_ok": 0, "st_fail": 0}
+    n_meas = sum(1 for r in rows if r.get("heading_measure_ok"))
+    legal_06 = pinfo.get("legal_06", 0)
+    checks.append(check("ilc.7", "ilc_protocol_heading_06",
+                        (not pinfo.get("hits")) if rows else None,
+                        "期间 0x06 只能紧跟同站 0x17 成功（[ST] 佐证）；"
+                        "其余 0x06/0x11/0x12 判协议无效",
+                        {"invalid_hits": pinfo.get("hits") or [],
+                         "legal_06": legal_06, "measured_visits": n_meas,
+                         "st_ok": pinfo.get("st_ok"), "st_fail": pinfo.get("st_fail")}))
+    if pinfo.get("hits"):
+        warnings.append("ilc_protocol_invalid: 检测到非法 calibrate %d 条（0x06 无 0x17 佐证/"
+                        "0x11/0x12）；本次 ILC 验收协议无效：%s"
+                        % (len(pinfo["hits"]),
+                           json.dumps(pinfo["hits"][:3], ensure_ascii=False)))
+    n_meas_rows = sum(1 for r in rows if r.get("heading_measure_ok"))
+    checks.append(check("ilc.7b", "ilc_06_sequence",
+                        (legal_06 == n_meas_rows) if rows else None,
+                        "每个 0x17 成功的 visit 应有且仅有一次合法 0x06（紧跟 h_true）",
+                        {"legal_06": legal_06, "measured_visits": n_meas_rows,
+                         "st_ok": pinfo.get("st_ok")}))
+    if rows and legal_06 != n_meas_rows:
+        warnings.append("ilc_06_sequence_incomplete: 合法 0x06=%d，0x17 成功 visit=%d"
+                        % (legal_06, n_meas_rows))
     if state_consistency.get("available"):
         checks.append(check("ilc.8", "ilc_learning_state",
                             bool(state_consistency.get("ok")),
@@ -2070,6 +2230,232 @@ def ilc_checks(rows, visits_plan, support, phase_enforced, leg_analysis, stage_s
     return checks, warnings, violations
 
 
+
+def _ilc_event_sig(v):
+    if not isinstance(v, dict):
+        return None
+    return (v.get("at"), v.get("reason"), v.get("result"), v.get("dpsi_cdeg"),
+            v.get("valid"), v.get("action"), v.get("x"), v.get("y"), v.get("yaw_deg"))
+
+
+def _ilc_get_status(client):
+    try:
+        r = client.get("/status", timeout=STATUS_TIMEOUT_S)
+    except ExecError:
+        return {}
+    return r.get("json") or {}
+
+
+def _ilc_wait_event(client, key, before, timeout):
+    """等待 /status.<key> 的新事件（按 at/内容签名变化）；返回 (value, dt)。"""
+    t0 = time.time()
+    before_sig = _ilc_event_sig(before)
+    while True:
+        st = _ilc_get_status(client)
+        val = st.get(key)
+        if val is not None and _ilc_event_sig(val) != before_sig:
+            return val, time.time() - t0
+        if time.time() - t0 >= timeout:
+            return None, time.time() - t0
+        time.sleep(0.05)
+
+
+def _ilc_parse_st_line(text):
+    """解析固件 [ST] 行：psi/ref/e/h_true/target。返回 dict 或 None。"""
+    m = re.search(r"\[ST\]\s*psi=(-?[\d.]+)\s+ref=(-?[\d.]+)\s+e=(-?[\d.]+)"
+                  r"\s+h_true=(-?[\d.]+)\s+target=(-?[\d.]+)", text or "")
+    if not m:
+        return None
+    return {"psi_deg": float(m.group(1)), "ref_deg": float(m.group(2)),
+            "e_deg": float(m.group(3)), "h_true_deg": float(m.group(4)),
+            "target_deg": float(m.group(5)), "line": (text or "")[:240]}
+
+
+def _ilc_read_last_st_line(client, max_age_s=10.0):
+    """读 rawlog 里最近一条 [ST]/[ST!] 行（0x17 结果的真值证据；不伪造）。"""
+    try:
+        _, raw = read_rawlog(client)
+    except Exception:
+        return None
+    lines = raw.get("lines") or []
+    # age_s 小 = 新：按 age 升序取最新一条 [ST]（勿倒序，否则会读到上一站的旧行）
+    order = sorted(range(len(lines)), key=lambda i: lines[i].get("age_s", 1e9))
+    for idx in order:
+        text = lines[idx].get("text") or ""
+        age = lines[idx].get("age_s")
+        if isinstance(age, (int, float)) and age > max_age_s:
+            continue
+        if "[ST]" in text:
+            parsed = _ilc_parse_st_line(text)
+            if parsed:
+                return parsed
+        if "[ST!]" in text:
+            return {"fail": True, "line": text[:240]}
+    return None
+
+
+def ilc_locate_rings(client, timeout):
+    """0x20 MANIP_ACTION action=8（LOCATE_RINGS）：一次扫描交付三环位姿；等 0x29 结果。"""
+    out = {"ok": False, "http": None, "action": 8, "error": None, "dt_s": None,
+           "result": None}
+    st = _ilc_get_status(client)
+    before = st.get("action_result")
+    try:
+        r = client.post("/locate_start", {"ring_no": 0, "action": 8},
+                        timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        out["error"] = "http: %r" % (exc,)
+        return out
+    out["http"] = r["status"]
+    js = r.get("json") or {}
+    if r["status"] != 200 or not (js.get("ok") is True or js.get("acked") is True):
+        out["error"] = (js.get("error") or ("http_%s" % r["status"]))[:160]
+        return out
+    ev, dt = _ilc_wait_event(client, "action_result", before, timeout)
+    out["dt_s"] = round(dt, 3)
+    out["result"] = ev
+    out["ok"] = bool(isinstance(ev, dict) and ev.get("action") == 8
+                     and ev.get("result") == 0)
+    if not out["ok"]:
+        out["error"] = "0x29 action=8 结果=%r（期望 0）" % (
+            None if not isinstance(ev, dict) else ev.get("result"))
+    return out
+
+
+def ilc_heading_measure(client, sid, timeout):
+    """0x17 STATION_HEADING：target=站点名义航向，读 [ST] e/h_true（纯量测，不动车）。"""
+    nominal = float(bparams.STATION_ARRIVAL_HEADING_DEG[int(sid)])
+    out = {"ok": False, "target_deg": nominal, "http": None, "error": None,
+           "e_deg": None, "h_true_deg": None, "st_line": None, "st_fail_line": None,
+           "turnmeas": None, "arrived": None, "wait_dt_s": None}
+    st = _ilc_get_status(client)
+    tm_before = st.get("turnmeas")
+    arr_before = st.get("last_arrived")
+    t0 = time.time()
+    try:
+        r = client.post("/station_heading", {"heading_deg": nominal},
+                        timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        out["error"] = "http: %r" % (exc,)
+        return out
+    out["http"] = r["status"]
+    js = r.get("json") or {}
+    if r["status"] != 200 or not (js.get("ok") is True or js.get("acked") is True):
+        out["error"] = (js.get("error") or ("http_%s" % r["status"]))[:160]
+        return out
+    arr, dt = _ilc_wait_event(client, "last_arrived", arr_before,
+                              min(timeout, HEADING_MEAS_ARRIVED_TIMEOUT_S))
+    out["arrived"] = arr
+    tm, tm_dt = _ilc_wait_event(client, "turnmeas", tm_before, timeout)
+    out["turnmeas"] = tm
+    out["wait_dt_s"] = round(time.time() - t0, 3)
+    if isinstance(tm, dict):
+        out["e_deg"] = tm.get("dpsi_deg")
+    if isinstance(arr, dict) and arr.get("reason") != 0:
+        out["error"] = "0x17 ARRIVED reason=%r（未量测）" % arr.get("reason")
+    st_line = _ilc_read_last_st_line(client, max_age_s=max(5.0, out["wait_dt_s"] + 2.0))
+    if isinstance(st_line, dict) and st_line.get("fail"):
+        out["st_fail_line"] = st_line.get("line")
+        out["error"] = out["error"] or "0x17 [ST!] 量测失败"
+    elif isinstance(st_line, dict):
+        out["st_line"] = st_line.get("line")
+        out["e_deg"] = st_line.get("e_deg")
+        out["h_true_deg"] = st_line.get("h_true_deg")
+    else:
+        out["error"] = out["error"] or "0x17 无 [ST] 行（不伪造航向）"
+    tm_valid = bool(isinstance(tm, dict) and (tm.get("valid") is True
+                                              or tm.get("flags", 0) & 1))
+    out["ok"] = bool(isinstance(arr, dict) and arr.get("reason") == 0
+                     and out["e_deg"] is not None and out["h_true_deg"] is not None
+                     and (tm_valid or out["st_line"] is not None))
+    # ── 声明前自检（Lead 2026-10-27 必加）：ref_psi 只在粗加工 target=0 标定过，
+    # 跨站/三环端点识别反 180° 时环心距/共线门拦不住 ⇒ 比较 h_true 与当前 Map 航向。
+    # >30° 判 heading_meas_invalid：不发 0x06、不做航向重锚，如实记录并中止该 visit。
+    # 正常累积漂移 <15°，30° 只挡"量测明显不可信"，不是看门狗/配额。
+    if out["ok"]:
+        st_map = _ilc_get_status(client)
+        map_h = _ilc_num(st_map.get("heading_deg"))
+        out["map_heading_deg"] = map_h
+        if map_h is None:
+            out["ok"] = False
+            out["error"] = "声明前自检：/status.heading_deg 缺失"
+        else:
+            san = norm180(float(out["h_true_deg"]) - float(map_h))
+            out["sanity_err_deg"] = round(san, 3)
+            out["sanity_ok"] = bool(abs(san) <= HEADING_SANITY_MAX_DEG)
+            if not out["sanity_ok"]:
+                out["invalid"] = True
+                out["ok"] = False
+                out["error"] = ("heading_meas_invalid: |h_true−Map_h|=%.2f° > %.0f°"
+                                "（0x17 量测不可信；不发 0x06/不重锚，中止本次 visit）"
+                                % (san, HEADING_SANITY_MAX_DEG))
+    return out
+
+
+def ilc_heading_correct(client, sid, h_true_deg, timeout):
+    """0x06(当前 Map x,y,h_true) → 0x08 TURN_TO(名义航向) → 读矫正后 heading。
+
+    只在 0x17 成功后才调用；h_true 来自 [ST] 行（绝不伪造）。
+    """
+    nominal = float(bparams.STATION_ARRIVAL_HEADING_DEG[int(sid)])
+    out = {"ok": False, "calibrate_ok": False, "turn_ok": False,
+           "h_true_deg": h_true_deg, "target_deg": nominal,
+           "calibrate_http": None, "turn_http": None,
+           "heading_after_deg": None, "heading_after_err_deg": None,
+           "heading_after_ok": False, "error": None, "turn_dt_s": None}
+    st = _ilc_get_status(client)
+    x, y = _ilc_num(st.get("x")), _ilc_num(st.get("y"))
+    if x is None or y is None:
+        out["error"] = "0x06 前置：/status 位姿缺失"
+        return out
+    try:
+        r = client.post("/calibrate", {"x": int(round(x)), "y": int(round(y)),
+                                       "heading_deg": float(h_true_deg)},
+                        timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        out["error"] = "0x06 http: %r" % (exc,)
+        return out
+    out["calibrate_http"] = r["status"]
+    js = r.get("json") or {}
+    out["calibrate_ok"] = bool(r["status"] == 200
+                               and (js.get("ok") is True or js.get("acked") is True))
+    if not out["calibrate_ok"]:
+        out["error"] = "0x06 失败（%s）" % ((js.get("error") or r["status"]),)
+        return out
+    arr_before = _ilc_get_status(client).get("last_arrived")
+    t0 = time.time()
+    try:
+        r = client.post("/turn", {"heading_deg": nominal}, timeout=STATUS_TIMEOUT_S)
+    except ExecError as exc:
+        out["error"] = "0x08 http: %r" % (exc,)
+        return out
+    out["turn_http"] = r["status"]
+    js = r.get("json") or {}
+    if r["status"] != 200 or not (js.get("ok") is True or js.get("acked") is True):
+        out["error"] = "0x08 失败（%s）" % ((js.get("error") or r["status"]),)
+        return out
+    arr, dt = _ilc_wait_event(client, "last_arrived", arr_before, timeout)
+    out["turn_dt_s"] = round(dt, 3)
+    out["turn_ok"] = bool(isinstance(arr, dict) and arr.get("reason") == 1)
+    if not out["turn_ok"]:
+        out["error"] = "0x08 未完成（ARRIVED reason=%r）" % (
+            None if not isinstance(arr, dict) else arr.get("reason"))
+        return out
+    st2 = _ilc_get_status(client)
+    h_after = _ilc_num(st2.get("heading_deg"))
+    out["heading_after_deg"] = h_after
+    if h_after is None:
+        out["error"] = "0x08 后 /status.heading_deg 缺失"
+        return out
+    err = norm180(h_after - nominal)
+    out["heading_after_err_deg"] = round(err, 3)
+    out["heading_after_ok"] = bool(abs(err) <= HEADING_TOL_DEG)
+    if not out["heading_after_ok"]:
+        out["error"] = "矫正后 heading 偏差 %.2f° > %.1f°" % (err, HEADING_TOL_DEG)
+    out["ok"] = bool(out["heading_after_ok"])
+    return out
+
+
 def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                         station_timeout, align_timeout):
     visits, warnings = [], []
@@ -2081,16 +2467,24 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                "phase": pv["phase"], "leg": pv["leg"], "from_sid": pv["from_sid"],
                "leg_in_round": pv["leg_in_round"]}
         if pv["phase"] != active_phase:
-            sw = ilc_switch_try(client, pv["phase"], support)
-            sw["visit"] = i
-            support["calls"].append(sw)
-            if sw.get("applied"):
+            if support.get("available") is not True:
+                # 固件无 /status.ilc（无阶段开关）：不发未定义协议；相位按轮次窗口观测
+                if phase_enforced:
+                    phase_enforced = False
+                    warnings.append("ilc_phase_not_enforced: 固件未提供 ILC 阶段状态/开关；"
+                                    "不发 /ilc_control，baseline/learn/freeze 按轮次窗口观测")
                 active_phase = pv["phase"]
-            elif phase_enforced:
-                phase_enforced = False
-                warnings.append("ilc_phase_switch_failed: 阶段 %s 未生效（%s）；"
-                                "本趟降级为纯测量，统计类判据记 N/A"
-                                % (pv["phase"], sw.get("error")))
+            else:
+                sw = ilc_switch_try(client, pv["phase"], support)
+                sw["visit"] = i
+                support["calls"].append(sw)
+                if sw.get("applied"):
+                    active_phase = pv["phase"]
+                elif phase_enforced:
+                    phase_enforced = False
+                    warnings.append("ilc_phase_switch_failed: 阶段 %s 未生效（%s）；"
+                                    "本趟降级为纯测量，统计类判据记 N/A"
+                                    % (pv["phase"], sw.get("error")))
         req = {"station_id": sid, "speed": speed}
         visit_t0 = time.time()
         t0 = time.time()
@@ -2122,6 +2516,8 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                 % (rec["goto"]["rawlog_error_line"] or "")[:160]), visits, rec)
         if not goto_ok:
             rec["align"] = {"skipped": True, "reason": "goto_not_ok_no_align"}
+            rec["heading_calib"] = {"ok": False, "measure_ok": False,
+                                    "error": "goto_not_ok（未执行航向量测）"}
             warnings.append("visit%d(%s): goto 未成功；按到站门不发 0x16，继续本轮" % (i, name))
             rec["ilc_state"] = ilc_read_state(client)
             rec["ilc_lines"] = ilc_read_lines(client)
@@ -2130,9 +2526,74 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                                                     rec["rawlog_matched"], sid)
             if (rec.get("ilc_state") or {}).get("state") is None:
                 rec["ilc_state"] = {"source": "rawlog[ILC]",
-                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
+                                    "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
             visits.append(rec)
             continue
+        # ── 每站航向量测+矫正（按 Lead：0x20 action=8 → 0x17 → 0x06(h_true) → 0x08 → 0x16）──
+        # 与桥 routine.py 既有站点序列同语义（ROUND_TRIP :85 的 LOCATE→STOW→HEADING→
+        # ARM→ALIGN→CALIB；_heading_correct :518-545 的 0x17→turnmeas→_calib(x,y,h_true)
+        # →_turn_to）。此处经 HTTP 端点复用同一协议序列与 turnmeas/h_true 口径，不另立
+        # 符号；仅补验收侧 30° 量测合理性自检与报表字段。
+        hc = {"target_deg": float(bparams.STATION_ARRIVAL_HEADING_DEG[sid]),
+              "ok": False, "measure_ok": False}
+        rec["heading_calib"] = hc
+        loc = ilc_locate_rings(client, HEADING_LOCATE_TIMEOUT_S)
+        hc["locate"] = loc
+        if not loc.get("ok"):
+            hc["error"] = "0x20 action=8 定位失败：%s" % loc.get("error")
+            warnings.append("visit%d(%s): 0x20 action=8 失败（%s）；跳过 0x17/0x06/0x08，"
+                            "不发 0x06、不伪造航向" % (i, name, loc.get("error")))
+        else:
+            meas = ilc_heading_measure(client, sid, HEADING_MEAS_TIMEOUT_S)
+            hc["measure"] = meas
+            hc.update({"measure_ok": bool(meas.get("ok")),
+                       "e_deg": meas.get("e_deg"),
+                       "h_true_deg": meas.get("h_true_deg"),
+                       "st_line": meas.get("st_line"),
+                       "st_fail_line": meas.get("st_fail_line"),
+                       "measure_wait_s": meas.get("wait_dt_s")})
+            if not meas.get("ok"):
+                hc["error"] = "0x17 航向量测失败：%s" % meas.get("error")
+                hc["invalid"] = bool(meas.get("invalid"))
+                hc["sanity_err_deg"] = meas.get("sanity_err_deg")
+                hc["map_heading_deg"] = meas.get("map_heading_deg")
+                if hc["invalid"]:
+                    warnings.append("visit%d(%s): heading_meas_invalid（%s）；"
+                                    "不发 0x06、不做航向重锚，中止本次 visit（不伪造航向）"
+                                    % (i, name, meas.get("error")))
+                    rec["align"] = {"skipped": True,
+                                    "reason": "heading_meas_invalid_abort_visit"}
+                    rec["ilc_state"] = ilc_read_state(client)
+                    rec["ilc_lines"] = ilc_read_lines(client)
+                    rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
+                    rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
+                                                            rec["rawlog_matched"], sid)
+                    if (rec.get("ilc_state") or {}).get("state") is None:
+                        rec["ilc_state"] = {"source": "rawlog[ILC]",
+                                            "state": ilc_state_from_log_lines(
+                                                rec["rawlog_matched"])}
+                    visits.append(rec)
+                    continue
+                warnings.append("visit%d(%s): 0x17 失败（%s）；跳过 0x06/0x08，"
+                                "继续 0x16（不伪造航向）" % (i, name, meas.get("error")))
+            else:
+                corr = ilc_heading_correct(client, sid, hc["h_true_deg"],
+                                           HEADING_TURN_TIMEOUT_S)
+                hc["correct"] = corr
+                hc.update({"calibrate_ok": bool(corr.get("calibrate_ok")),
+                           "turn_ok": bool(corr.get("turn_ok")),
+                           "heading_after_deg": corr.get("heading_after_deg"),
+                           "heading_after_err_deg": corr.get("heading_after_err_deg"),
+                           "heading_after_ok": bool(corr.get("heading_after_ok")),
+                           "ok": bool(corr.get("ok"))})
+                if not hc["ok"]:
+                    hc["error"] = "航向矫正失败：%s" % corr.get("error")
+                    warnings.append("visit%d(%s): 航向矫正失败（%s）；继续 0x16（如实记录）"
+                                    % (i, name, corr.get("error")))
+                else:
+                    hc["error"] = None
+        if not hc.get("measure_ok"):
+            hc["ok"] = False
         try:
             obs = arm_observe(client)
         except ExecError as exc:
@@ -2149,7 +2610,7 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                                                     rec["rawlog_matched"], sid)
             if (rec.get("ilc_state") or {}).get("state") is None:
                 rec["ilc_state"] = {"source": "rawlog[ILC]",
-                                "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
+                                    "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
             visits.append(rec)
             continue
         before = read_station_align(client)
@@ -2210,13 +2671,14 @@ def run_ilc_loop(client, ev, pair, baseline_rounds, learn_rounds, freeze_rounds,
         client, visits_plan, support, phase_enforced, speed, station_timeout, align_timeout)
     elapsed = time.time() - t_all
     rows = [ilc_visit_row(v, skip_first_leg) for v in visits]
-    protocol_hits = ilc_scan_calibrate(rows)
+    protocol_info = ilc_scan_protocol(rows)
+    protocol_hits = protocol_info["hits"]
     leg_analysis = ilc_leg_analysis(rows, rolling_window, boot_iters, alpha)
     stage_stats = ilc_stage_stats(rows, rolling_window)
     state_consistency = ilc_state_consistency(rows, initial_state)
     checks, extra_warn, violations = ilc_checks(
         rows, visits_plan, support, phase_enforced, leg_analysis, stage_stats,
-        state_consistency, protocol_hits, ev)
+        state_consistency, protocol_info, ev)
     warnings = list(plan_warn) + list(loop_warn) + list(extra_warn)
     if int(baseline_rounds) + int(learn_rounds) + int(freeze_rounds) == 12:
         warnings.append("ilc_quick_12r: 12 轮仅作定性快检（统计验收建议 14 轮；"
@@ -2238,6 +2700,7 @@ def run_ilc_loop(client, ev, pair, baseline_rounds, learn_rounds, freeze_rounds,
         "phase_enforced": bool(phase_enforced),
         "rows": rows, "leg_analysis": leg_analysis, "stage_stats": stage_stats,
         "state_consistency": state_consistency, "protocol_hits": protocol_hits,
+        "protocol_info": protocol_info,
         "stats_config": {"rolling_window": int(rolling_window),
                          "boot_iters": int(boot_iters), "alpha": float(alpha),
                          "bias_sigmas": ILC_BIAS_SIGMAS,
@@ -2445,7 +2908,8 @@ def write_ilc_evidence(ev):
         ["visit", "round", "phase", "leg", "from_sid", "to_sid", "station", "align_code",
          "df0_mm", "dr0_mm", "e_abs_mm", "e_landing_x_mm", "e_landing_y_mm",
          "c_comp_x_mm", "c_comp_y_mm", "heading_deg", "wait_dt_s", "excluded_sample",
-         "valid"],
+         "valid", "heading_measure_ok", "heading_e_deg", "h_true_deg",
+         "heading_after_deg", "heading_after_err_deg", "heading_correct_ok"],
         [[r.get("i"), r.get("round"), r.get("phase"), r.get("leg"), r.get("from_sid"),
           r.get("to_sid"), r.get("station_name"), r.get("align_code"),
           _csv_num(r.get("df0_mm")), _csv_num(r.get("dr0_mm")),
@@ -2453,7 +2917,11 @@ def write_ilc_evidence(ev):
           _csv_num(r.get("e_landing_y_mm")), _csv_num(r.get("c_comp_x_mm")),
           _csv_num(r.get("c_comp_y_mm")), _csv_num(r.get("heading_deg")),
           _csv_num(r.get("wait_dt_s")), int(bool(r.get("excluded_sample"))),
-          int(bool(r.get("valid")))] for r in rows])
+          int(bool(r.get("valid"))), int(bool(r.get("heading_measure_ok"))),
+          _csv_num(r.get("heading_e_deg")), _csv_num(r.get("h_true_deg")),
+          _csv_num(r.get("heading_after_deg")),
+          _csv_num(r.get("heading_after_err_deg")),
+          int(bool(r.get("heading_correct_ok")))] for r in rows])
     rounds = {}
     for r in rows:
         rounds.setdefault(r.get("round"), []).append(r)
@@ -2593,9 +3061,11 @@ def print_ilc_report(ev, paths=None):
                      "NOT-enforced(measurement-only)",
                      cfg.get("rolling_window"), cfg.get("boot_iters")))
         print("[ilc] 逐站记录（单次 |e| 只记录；e_landing=−Rot(h)(df0,dr0)；c_comp=+Rot(h)(df0,dr0)）")
-        print("  visit round phase    leg    code  df0_mm  dr0_mm  |e|mm  e_landing(x,y)  c_comp(x,y)")
+        print("  visit round phase    leg    code  df0_mm  dr0_mm  |e|mm  e_landing(x,y)  "
+              "c_comp(x,y)  e_hdg  h_true  hdg_after  hdg_err")
         for r in rows:
-            print("  %5s %5s %-8s %-6s %4s  %7s %7s %6s  (%s,%s)  (%s,%s)%s"
+            print("  %5s %5s %-8s %-6s %4s  %7s %7s %6s  (%s,%s)  (%s,%s)  "
+                  "%6s %7s %9s %7s%s"
                   % (r.get("i"), r.get("round"), r.get("phase"), r.get("leg"),
                      r.get("align_code"), _csv_num(r.get("df0_mm"), 1),
                      _csv_num(r.get("dr0_mm"), 1), _csv_num(r.get("e_abs_mm"), 1),
@@ -2603,6 +3073,10 @@ def print_ilc_report(ev, paths=None):
                      _csv_num(r.get("e_landing_y_mm"), 1),
                      _csv_num(r.get("c_comp_x_mm"), 1),
                      _csv_num(r.get("c_comp_y_mm"), 1),
+                     _csv_num(r.get("heading_e_deg"), 2),
+                     _csv_num(r.get("h_true_deg"), 2),
+                     _csv_num(r.get("heading_after_deg"), 2),
+                     _csv_num(r.get("heading_after_err_deg"), 2),
                      "  [首腿剔除]" if r.get("excluded_sample") else ""))
         print("[ilc] 每有向腿：N/mean/sd/滚动均值/c/显著性与判据")
         for leg, la in legs.items():
@@ -2636,6 +3110,18 @@ def print_ilc_report(ev, paths=None):
         a16 = stage.get("align_16") or {}
         print("[ilc] 0x16 成功率 %s/%s (rate=%s)" %
               (a16.get("success"), a16.get("visits"), a16.get("rate")))
+        hm = [r for r in rows if r.get("heading_measure_ok")]
+        hc_ok = [r for r in hm if r.get("heading_correct_ok")]
+        e_vals = [abs(r.get("heading_e_deg")) for r in hm
+                  if r.get("heading_e_deg") is not None]
+        after_vals = [abs(r.get("heading_after_err_deg")) for r in hc_ok
+                      if r.get("heading_after_err_deg") is not None]
+        print("[ilc] 航向：0x17 量测成功 %d/%d；矫正后回到名义 %d/%d；"
+              "|e| 最大=%s°；矫正后|err| 最大=%s°（容差 %.1f°）"
+              % (len(hm), len(rows), len(hc_ok), len(hm),
+                 _csv_num(max(e_vals) if e_vals else None, 2),
+                 _csv_num(max(after_vals) if after_vals else None, 2),
+                 HEADING_TOL_DEG))
         print("[ilc] 三段统计（e_landing 均值向量模；单次|e|仅参考）")
         print("  phase     n   mean_norm  sd_comb  t      mean|e|  max|e|  剔除")
         for ph in ("baseline", "learn", "freeze"):
@@ -2646,9 +3132,12 @@ def print_ilc_report(ev, paths=None):
                      _csv_num(st.get("sd_comb_mm")), _csv_num(st.get("t")),
                      _csv_num(ea.get("mean")), _csv_num(ea.get("max")),
                      st.get("excluded", "")))
-        hits = ilc.get("protocol_hits") or []
-        print("[ilc] 协议：期间 calibrate 痕迹=%d（0x06/0x11/0x12 禁止）%s"
-              % (len(hits), "" if not hits else " -> 协议无效"))
+        pinfo = ilc.get("protocol_info") or {}
+        phits = pinfo.get("hits") or []
+        print("[ilc] 协议：合法 0x06=%s（0x17 成功 visit=%s）；非法 calibrate=%d%s"
+              % (pinfo.get("legal_06"),
+                 sum(1 for r in rows if r.get("heading_measure_ok")),
+                 len(phits), "" if not phits else " -> 协议无效"))
     analysis = ev.get("analysis") or {}
     print("[ilc] 判据: pass=%s fail=%s na=%s"
           % (analysis.get("pass"), analysis.get("fail"), analysis.get("na")))
@@ -2686,15 +3175,16 @@ def analyze_ilc_evidence(ev):
                                     cfg.get("boot_iters", ILC_BOOT_ITERS),
                                     cfg.get("alpha", ILC_BOOT_ALPHA))
     state_consistency = ilc_state_consistency(rows, ilc.get("initial_state"))
-    protocol_hits = ilc.get("protocol_hits")
-    if protocol_hits is None:
-        protocol_hits = ilc_scan_calibrate(rows)
+    protocol_info = ilc.get("protocol_info")
+    if not isinstance(protocol_info, dict):
+        protocol_info = ilc_scan_protocol(rows)
     checks, warnings, violations = ilc_checks(
         rows, plan.get("visits") or [], support, phase_enforced, leg_analysis, stage,
-        state_consistency, protocol_hits, ev)
+        state_consistency, protocol_info, ev)
     ilc["leg_analysis"] = leg_analysis
     ilc["state_consistency"] = state_consistency
-    ilc["protocol_hits"] = protocol_hits
+    ilc["protocol_info"] = protocol_info
+    ilc["protocol_hits"] = protocol_info.get("hits") or []
     ev["ilc"] = ilc
     return (all(c["pass"] is not False for c in checks), checks, warnings, violations)
 
@@ -2879,6 +3369,18 @@ class Mock1ABridge(object):
         self.ilc_comp_scale = float(scen.get("ilc_comp_scale", 1.0))
         self.ilc_calibrate_at_visit = scen.get("ilc_calibrate_at_visit")
         self.ilc_align_idx = 0
+        self.arrived = None
+        self.action_result = None
+        self.turnmeas = None
+        self.station_heading_actual = None
+        self.ilc_heading_fail_at = list(scen.get("ilc_heading_fail_at") or [])
+        self.ilc_heading_invalid_at = list(scen.get("ilc_heading_invalid_at") or [])
+        self.calibrate_calls = 0
+        self.ilc_locate_fail_at = list(scen.get("ilc_locate_fail_at") or [])
+        self.ilc_stray_calibrate_at = scen.get("ilc_stray_calibrate_at")
+        self.ilc_heading_physics = bool(scen.get("ilc") or scen.get("ilc_repeat")
+                                         or scen.get("ilc_dry_run") is not None
+                                         or scen.get("ilc_legs"))
         self.ilc_rnd = random.Random(int(scen.get("ilc_seed", 20261027)))
         self.ilc_legs = {}
         leg_cfg = scen.get("ilc_legs") or {}
@@ -2901,14 +3403,20 @@ class Mock1ABridge(object):
 
     def status(self):
         with self.lock:
-            h = float(self.scen.get("heading_deg", 180.0 + float(self.scen.get("heading_off", 0.0))))
+            if self.ilc_heading_physics and self.station_heading_actual is not None:
+                h = float(self.station_heading_actual)
+            else:
+                h = float(self.scen.get("heading_deg", 180.0 + float(self.scen.get("heading_off", 0.0))))
             st = {
                 "x": self.map_x, "y": self.map_y,
                 "heading_deg": h, "calibrated": not self.scen.get("uncalibrated"),
                 "moving": False,
                 "serial": {"open": True, "frame_age_s": 0.02, "frames": 1000},
                 "cmds": {"sent": 10, "acked": 10, "timeouts": 0},
-                "last_arrived": None, "station_align": dict(self.station_align) if self.station_align else None,
+                "last_arrived": dict(self.arrived) if self.arrived else None,
+                "action_result": dict(self.action_result) if self.action_result else None,
+                "turnmeas": dict(self.turnmeas) if self.turnmeas else None,
+                "station_align": dict(self.station_align) if self.station_align else None,
                 "arm_pos": ({"axis": self.last_arm_axis, "present": self.arm_present,
                              "busy": False, "failed": False, "calibrated": True, "pos": 0,
                              "pos_mm": (self.lift_mm if self.last_arm_axis == 0 else self.retract_mm)}
@@ -3018,13 +3526,90 @@ class MockHandler(BaseHTTPRequestHandler):
                     "mode": b.ilc_mode,
                     "mode_name": ILC_MODE_NAME.get(b.ilc_mode, "?"),
                     "legs": legs, "reset_count": b.ilc_reset_count}})
+        if self.path.startswith("/locate_start"):
+            with b.lock:
+                result = 0
+                if b.goto_calls in b.ilc_locate_fail_at:
+                    result = 1
+                b.action_result = {"action": 8, "result": result, "at": time.time()}
+                try:
+                    b.add_log("[T] LOC_END action=8 rings=3 result=%d" % result)
+                except Exception:
+                    pass
+                return self._send(200, {"ok": True, "acked": True,
+                                        "action": 8, "result": result})
+        if self.path.startswith("/station_heading"):
+            with b.lock:
+                try:
+                    target = float(body.get("heading_deg"))
+                except Exception:
+                    return self._send(400, {"ok": False, "error": "bad heading"})
+                visit = b.goto_calls
+                actual = (b.station_heading_actual
+                          if b.station_heading_actual is not None
+                          else float(b.scen.get("heading_deg", 180.0)))
+                e_deg = norm180(actual - target)
+                h_true = norm180(target + e_deg)
+                if visit in b.ilc_heading_fail_at:
+                    b.turnmeas = {"kind": "turnmeas", "valid": False, "flags": 0,
+                                  "dpsi_deg": None, "at": time.time()}
+                    b.add_log("[ST!] 三环定位不足：1/3（不量测）")
+                    b.arrived = {"reason": 2, "x": 0.0, "y": 0.0, "yaw_deg": actual,
+                                 "at": time.time()}
+                    return self._send(200, {"ok": True, "acked": True,
+                                            "note": "mock 0x17 失败"})
+                if visit in b.ilc_heading_invalid_at:
+                    e_deg = 180.0   # mock：三环端点识别反 180°（应被 30° 自检拦下）
+                    h_true = norm180(target + e_deg)
+                b.turnmeas = {"kind": "turnmeas", "dpsi_cdeg": int(round(e_deg * 100)),
+                              "dpsi_deg": e_deg, "dx_dmm": 0, "dy_dmm": 0,
+                              "rmse_dmm": 0, "valid": True, "flags": 3,
+                              "at": time.time()}
+                b.add_log("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f（纯量测）"
+                          % (0.0, 0.0, e_deg, h_true, target))
+                b.arrived = {"reason": 0, "x": 0.0, "y": 0.0, "yaw_deg": h_true,
+                             "at": time.time()}
+                return self._send(200, {"ok": True, "acked": True,
+                                        "heading_deg": target})
+        if self.path.startswith("/calibrate"):
+            with b.lock:
+                try:
+                    cx = int(round(float(body["x"])))
+                    cy = int(round(float(body["y"])))
+                    ch = float(body["heading_deg"])
+                except Exception:
+                    return self._send(400, {"ok": False, "error": "bad calibrate body"})
+                b.calibrate_calls += 1
+                b.map_x, b.map_y = float(cx), float(cy)
+                if b.ilc_heading_physics:
+                    b.station_heading_actual = norm180(ch)
+                b.add_log("[M] Map calibrate pos+heading (%d.0, %d.0, %.2f deg)"
+                          % (cx, cy, ch))
+                if (b.ilc_stray_calibrate_at is not None
+                        and b.goto_calls == int(b.ilc_stray_calibrate_at)):
+                    b.add_log("[M] Map calibrate pos+heading (1200.0, 600.0, 12.30 deg)"
+                              "   # mock 无 0x17 佐证的 0x06（应判协议无效）")
+                return self._send(200, {"ok": True, "acked": True, "written": True,
+                                        "calibrated": True})
+        if self.path.startswith("/turn"):
+            with b.lock:
+                try:
+                    target = float(body.get("heading_deg"))
+                except Exception:
+                    return self._send(400, {"ok": False, "error": "bad turn body"})
+                if b.ilc_heading_physics:
+                    b.station_heading_actual = norm180(target)
+                    b.arrived = {"reason": 1, "x": 0.0, "y": 0.0,
+                                 "yaw_deg": b.station_heading_actual, "at": time.time()}
+                return self._send(200, {"ok": True, "acked": True, "written": True,
+                                        "heading_deg": target})
         if self.path.startswith("/goto_station"):
             with b.lock:
                 idx = b.goto_calls
                 b.goto_calls += 1
                 sid = int(body.get("station_id"))
                 b.current_sid = sid
-                time.sleep(0.08)   # mock 模拟真实访问耗时，保证 per-visit rawlog 窗口不重叠
+                time.sleep(0.005 if b.ilc_heading_physics else 0.08)   # ILC 场景加速；非 ILC 保持隔离
                 if b.scen.get("goto_delay"):
                     time.sleep(b.scen["goto_delay"])
                 if b.scen.get("goto_timeout") and idx == b.scen.get("goto_timeout_idx", 2):
@@ -3039,6 +3624,11 @@ class MockHandler(BaseHTTPRequestHandler):
                               "start_in_zone=1 offset=0.0,0.0,0.01° legalize=0.0mm" % (sid, 2.5))
                     b.add_log("[R] leg1 n_wp=2 end_h=90.0 tail=129.4 w0=0.000 w1=0.950 spd=1000")
                     b.add_log("[KF] x=1200.0 y=1200.0 h=90.0 b=0.0 sig=(5.0,5.0,0.3,0.1) n=12")
+                if b.ilc_heading_physics:
+                    b.station_heading_actual = (float(bparams.STATION_ARRIVAL_HEADING_DEG[sid])
+                                                + float(b.scen.get("heading_off", 0.0)))
+                    b.arrived = {"reason": reason, "x": 0.0, "y": 0.0,
+                                 "yaw_deg": b.station_heading_actual, "at": time.time()}
                 arrived = {"reason": reason, "x": 0.0, "y": 0.0, "heading_deg": hdg}
                 return self._send(200, {"ok": reason == 0, "mode": "goto_station",
                                         "station_id": sid, "station": "mock",
@@ -3170,7 +3760,7 @@ class MockHandler(BaseHTTPRequestHandler):
                         and b.goto_calls == int(b.ilc_calibrate_at_visit)):
                     b.add_log("[ILC] 0x06 重播种：清统计、保留已验证 c_comp、首腿不学"
                               "   # mock 非法 calibrate")
-                time.sleep(0.05)   # mock 模拟 0x16 收尾耗时，隔离相邻 visit 的日志窗口            return self._send(200, {"ok": True, "op": 0, "note": "ACK"})
+                time.sleep(0.002 if b.ilc_heading_physics else 0.05)   # ILC 场景加速；非 ILC 隔离            return self._send(200, {"ok": True, "op": 0, "note": "ACK"})
         return self._send(404, {"error": "not found"})
 
 
@@ -3195,7 +3785,10 @@ def run_mock_scenario(name, scen, expect_exit):
     global RAWLOG_WINDOW_MARGIN_S
     srv = None
     old_margin = RAWLOG_WINDOW_MARGIN_S
-    RAWLOG_WINDOW_MARGIN_S = 0.02   # mock 访问快（goto 80ms），窗口容差调小以隔离 visit
+    RAWLOG_WINDOW_MARGIN_S = (0.002
+                              if (scen.get("ilc") or scen.get("ilc_repeat")
+                                  or scen.get("ilc_dry_run") is not None)
+                              else 0.02)   # ILC mock 访问更快（~5ms），用更小容差隔离 visit
     try:
         srv, port, bridge, th = start_mock(scen)
         client = Client("127.0.0.1", port)
@@ -3345,6 +3938,31 @@ def run_mock_scenario(name, scen, expect_exit):
                         want.get("mean_max", 1e9)):
                     problems.append("%s post_enable_mean=%r expect<=%r"
                                     % (leg, v.get("mean_norm_mm"), want.get("mean_max")))
+        if "expect_heading_measure_all" in scen or "expect_heading_ok_all" in scen \
+                or "expect_heading_e_abs_min" in scen:
+            hrows = meta_ilc.get("rows") or []
+            if "expect_heading_measure_all" in scen:
+                bad = [r.get("i") for r in hrows if not r.get("heading_measure_ok")]
+                if bool(scen["expect_heading_measure_all"]) != (not bad):
+                    problems.append("heading_measure_all bad_visits=%r" % bad)
+            if "expect_heading_ok_all" in scen:
+                bad = [r.get("i") for r in hrows
+                       if not (r.get("heading_measure_ok")
+                               and r.get("heading_correct_ok"))]
+                if bool(scen["expect_heading_ok_all"]) != (not bad):
+                    problems.append("heading_ok_all bad_visits=%r" % bad)
+            if "expect_heading_e_abs_min" in scen:
+                vals = [abs(r.get("heading_e_deg")) for r in hrows
+                        if r.get("heading_e_deg") is not None]
+                if not vals or min(vals) < float(scen["expect_heading_e_abs_min"]):
+                    problems.append("heading_e_abs_min=%r expect>=%r"
+                                    % (min(vals) if vals else None,
+                                       scen["expect_heading_e_abs_min"]))
+        if "expect_calibrate_calls" in scen:
+            got = bridge.calibrate_calls
+            if got != int(scen["expect_calibrate_calls"]):
+                problems.append("calibrate_calls=%d expect=%d"
+                                % (got, int(scen["expect_calibrate_calls"])))
         if "expect_repeat_legs" in scen:
             got = sorted((meta_ilc.get("repeat_stats") or {}).get("per_leg", {}).keys())
             want = sorted(scen["expect_repeat_legs"])
@@ -3441,7 +4059,9 @@ def selftest():
                               "expect_enabled_legs": ["5->4"],
                               "expect_not_enabled_legs": ["4->5"],
                               "expect_enabled_first_round": {"5->4": 8},
-                              "expect_protocol_hits": 0}, 0),
+                              "expect_protocol_hits": 0,
+                              "expect_calibrate_calls": 28,
+                              "expect_heading_ok_all": True}, 0),
         ("ilc_12r_quick", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
                            "map_y": 2050.0, "heading_deg": 0.0,
                            "ilc": {"pair": [4, 5], "baseline_rounds": 2,
@@ -3551,6 +4171,54 @@ def selftest():
                                               "sigma_x_mm": 3.0, "sigma_y_mm": 3.0,
                                               "enable_from_visit": 16}},
                                  "expect_fail_token": "learn"}, 1),
+        ("ilc_heading_stray_06_invalid",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "ilc_stray_calibrate_at": 7,
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16}},
+          "expect_protocol_hits": 1, "expect_calibrate_calls": 28,
+          "expect_fail_token": "protocol"}, 1),
+        ("ilc_heading_err_over_tol",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "heading_off": 2.5,
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16}},
+          "expect_heading_e_abs_min": 2.0,
+          "expect_heading_ok_all": True,
+          "expect_calibrate_calls": 28}, 1),
+        ("ilc_heading_sanity_invalid",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "ilc_heading_invalid_at": [10, 20],
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16}},
+          "expect_calibrate_calls": 26, "expect_align_calls": 26,
+          "expect_fail_token": "heading_sanity"}, 1),
+        ("ilc_heading_measure_fail",
+         {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
+          "heading_deg": 0.0, "ilc_heading_fail_at": [5],
+          "ilc": {"pair": [4, 5], "baseline_rounds": 2, "learn_rounds": 10,
+                  "freeze_rounds": 2},
+          "ilc_legs": {
+              "4->5": {"bias_landing_mm": [0.5, -0.5], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16},
+              "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
+                       "sigma_y_mm": 3.0, "enable_from_visit": 16}},
+          "expect_calibrate_calls": 27, "expect_fail_token": "heading_measure"}, 1),
         ("ilc_dry_run_14", {"zone": 2, "start_mode": "zone", "map_x": 1200.0,
                             "map_y": 2050.0, "heading_deg": 0.0,
                             "ilc_dry_run": {"pair": [4, 5], "baseline_rounds": 2,
@@ -4074,7 +4742,7 @@ def main(argv=None):
                          "rows": rows, "stage_stats": ilc_stage_stats(rows),
                          "leg_analysis": ilc_leg_analysis(rows),
                          "state_consistency": {"available": False},
-                         "protocol_hits": ilc_scan_calibrate(rows),
+                         "protocol_info": ilc_scan_protocol(rows),
                          "phase_enforced": False, "speed": args.speed,
                          "e_convention": ILC_E_CONVENTION})
             finish_evidence(ev, False, pf_checks,

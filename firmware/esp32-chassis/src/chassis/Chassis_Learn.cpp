@@ -36,6 +36,17 @@ static uint8_t s_anchor_kind = (uint8_t)CHASSIS_LEARN_ANCHOR_NONE;
 // 应用开关：与 traj-analyst 共享向量对齐前默认"只学不用"（Lead 裁决）。
 static uint8_t s_apply_enable = (uint8_t)LEARN_APPLY_DEFAULT_ENABLE;
 
+// ── 视觉航向锚：0x17 成功 → 紧随的 0x06 判断"这次重锚是视觉驱动的" ────────────
+// 只存站号 + 时刻（航向真值走 0x06 参数，本模块只管"来源类型"）。
+// 为什么需要：视觉驱动的 0x06 每站都会发生，若按人工 0x06 语义清统计，ILC 永远学不出来；
+// 而人工摆放/三参数 calibrate 的 0x06 必须清（基准是人给的，历史证据不再可比）。
+typedef struct {
+    uint8_t  valid;   // 1 = 有未消费的标志
+    uint8_t  sid;     // 标记时的站点号
+    uint32_t t_ms;    // 标记时刻（millis）
+} learn_vis_heading_t;
+static learn_vis_heading_t s_vis_h = {0u, 0u, 0u};
+
 // 有向腿 → 槽位（同站/越界返回 -1）。
 static int learn_idx(uint8_t from_sid, uint8_t to_sid) {
     if (from_sid >= CHASSIS_LEARN_N || to_sid >= CHASSIS_LEARN_N) return -1;
@@ -110,6 +121,39 @@ static void learn_clamp_comp(float *cx, float *cy) {
     }
 }
 
+// ── 视觉航向锚：记录 / 校验 / 消费 ────────────────────────────────────────
+void Chassis_Learn_NoteVisualHeading(uint8_t station_id, uint32_t now_ms) {
+    // 直接覆盖旧标志：只关心"最近一次 0x17 量测"，旧的未消费标志没有保留价值
+    // （它对应的是更早的站/更早的时刻，本来就会被站号或时间窗判为无效）。
+    s_vis_h.valid = 1u;
+    s_vis_h.sid = station_id;
+    s_vis_h.t_ms = now_ms;
+}
+
+bool Chassis_Learn_VisualHeadingValid(uint8_t station_id, uint32_t now_ms) {
+    if (!s_vis_h.valid) return false;
+    if (s_vis_h.sid != station_id) return false;                 // 跨站不认
+    if ((uint32_t)(now_ms - s_vis_h.t_ms) > CHASSIS_LEARN_VIS_HEADING_WINDOW_MS)
+        return false;                                            // 超时不认
+    return true;
+}
+
+bool Chassis_Learn_ConsumeVisualHeading(uint8_t station_id, uint32_t now_ms) {
+    if (!Chassis_Learn_VisualHeadingValid(station_id, now_ms)) return false;
+    s_vis_h.valid = 0u;   // 只能消费一次：消费即清，后续人工 0x06 不会被误判
+    return true;
+}
+
+// ── 量测合理性（双重防线；不改变 0x17 的量测公式）──────────────────────────
+// |h_true − Map_h| 超限 ⇒ 该量测不适合用于"视觉重锚"（ref_psi 跨站失效 / 三环 180° 翻转
+// 都会给出这种结果）。工具侧已用同一口径把关；固件这里再判一次，防止工具漏判时把
+// 一个明显错误的航向真值写进基准并让 ILC 统计继续累积。
+// 注意：这不是"失败/放弃"判据——本次 0x06 照常执行，只是按人工语义（清统计）处理。
+bool Chassis_Learn_VisualHeadingConsistent(float h_true_deg, float map_h_deg) {
+    const float dev = fabsf(Chassis_Path_Wrap180(h_true_deg - map_h_deg));
+    return dev <= CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG;
+}
+
 void Chassis_Learn_SetAnchor(uint8_t anchor_kind) {
     s_anchor_kind = (anchor_kind == (uint8_t)CHASSIS_LEARN_ANCHOR_STATION)
                         ? (uint8_t)CHASSIS_LEARN_ANCHOR_STATION
@@ -126,6 +170,9 @@ uint8_t Chassis_Learn_GetApplyEnable(void) { return s_apply_enable; }
 
 void Chassis_Learn_Reset(void) {
     s_anchor_kind = (uint8_t)CHASSIS_LEARN_ANCHOR_NONE;
+    s_vis_h.valid = 0u;
+    s_vis_h.sid = 0u;
+    s_vis_h.t_ms = 0u;
     for (int i = 0; i < CHASSIS_LEARN_SLOTS; ++i) {
         s_tab[i].n = 0;
         s_tab[i].n_axis_x = s_tab[i].n_axis_y = 0;
