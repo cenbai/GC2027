@@ -76,6 +76,14 @@ static bool s_delta_ready;
 static bool s_odom_valid;            // 四轮基准已锁存（首组读数只作基准，不积分）
 static int32_t s_prev_counts[WHEEL_COUNT];
 
+// 多消费者增量环：Map 位姿任务与路径执行器各持一个 cursor，互不吞数据。
+// 20ms 一组、保留最新 64 组（1.28s）；消费者每拍读取，正常不会落后。
+#define MECANUM_DELTA_RING 64u
+static float    s_ring_dx[MECANUM_DELTA_RING];
+static float    s_ring_dy[MECANUM_DELTA_RING];
+static uint32_t s_ring_seq[MECANUM_DELTA_RING];   // 槽内数据的绝对序号（覆盖校验）
+static uint32_t s_delta_seq;                      // 已产生的增量组数（最新序号）
+
 static void mecanum_odom_task(void *arg) {
     (void)arg;
     const float mm_per_count =
@@ -104,12 +112,20 @@ static void mecanum_odom_task(void *arg) {
         memcpy(s_prev_counts, counts, sizeof s_prev_counts);
         // 车体系 +X/+Y 增量：与逆解同一套取反/极性（命令与反馈同源同号）。
         // dx_f 按前进标度 MOVE_GAIN_F、dy_l 按横向标度 MOVE_GAIN_L 修正（卷尺 A/B 定标）。
-        s_pending_dx_mm += -(w[0] + w[1] + w[2] + w[3]) / 4.0f * MOVE_GAIN_F;
-        s_pending_dy_mm += -(w[0] - w[1] - w[2] + w[3]) / 4.0f * MOVE_GAIN_L;
+        const float dx_f = -(w[0] + w[1] + w[2] + w[3]) / 4.0f * MOVE_GAIN_F;
+        const float dy_l = -(w[0] - w[1] - w[2] + w[3]) / 4.0f * MOVE_GAIN_L;
+        s_pending_dx_mm += dx_f;
+        s_pending_dy_mm += dy_l;
         // 轮速航向：逆解里旋转项是 ±rot_mm_s ⇒ 旋转分量位移 = (−w0+w1−w2+w3)/4。
         // 平移增益 MOVE_GAIN_F/L 只标定平移，旋转通道不套（R 的有效值由实测定，见 docs/实测）。
         s_enc_yaw_rad += ((-w[0] + w[1] - w[2] + w[3]) / 4.0f) / TURN_RADIUS_MM;
         s_delta_ready = true;
+        // 多消费者环：每组增量带绝对序号写入（仅供 seq/cursor 接口读取）
+        ++s_delta_seq;
+        const uint32_t slot = s_delta_seq % MECANUM_DELTA_RING;
+        s_ring_dx[slot] = dx_f;
+        s_ring_dy[slot] = dy_l;
+        s_ring_seq[slot] = s_delta_seq;
         portEXIT_CRITICAL(&s_odom_mux);
     }
 }
@@ -126,13 +142,47 @@ bool Mecanum_Init(void) {
     s_enc_yaw_rad = 0.0f;
     s_delta_ready = false;
     s_odom_valid = false;
+    s_delta_seq = 0;
     memset(s_prev_counts, 0, sizeof s_prev_counts);
+    memset(s_ring_seq, 0, sizeof s_ring_seq);
     portEXIT_CRITICAL(&s_odom_mux);
 
     // 20ms 编码器轮询/积分任务：位置反馈周期决定末端逼近的过冲量（实机 100ms 滞后致 ~50mm 过冲）。
     s_task_started = xTaskCreatePinnedToCore(mecanum_odom_task, "mecanum_odom", 4096,
                                              NULL, 3, NULL, 1) == pdPASS;
     return s_task_started;
+}
+
+uint32_t Mecanum_DeltaSeq(void) {
+    uint32_t v;
+    portENTER_CRITICAL(&s_odom_mux);
+    v = s_delta_seq;
+    portEXIT_CRITICAL(&s_odom_mux);
+    return v;
+}
+
+bool Mecanum_ReadDelta(uint32_t *cursor, float *dx_f_mm, float *dy_l_mm) {
+    if (cursor == NULL) return false;
+    float sx = 0.0f, sy = 0.0f;
+    bool any = false;
+    portENTER_CRITICAL(&s_odom_mux);
+    uint32_t cur = *cursor;
+    if (cur > s_delta_seq) cur = s_delta_seq;                  // 重置/回退（cursor 比序列新）
+    const uint32_t oldest = (s_delta_seq > MECANUM_DELTA_RING)
+                                ? (s_delta_seq - MECANUM_DELTA_RING) : 0u;
+    if (cur < oldest) cur = oldest;                            // 落后超容量：如实丢最旧
+    for (uint32_t q = cur + 1; q <= s_delta_seq; ++q) {
+        const uint32_t slot = q % MECANUM_DELTA_RING;
+        if (s_ring_seq[slot] != q) continue;                   // 该槽已被更新的数据覆盖
+        sx += s_ring_dx[slot];
+        sy += s_ring_dy[slot];
+        any = true;
+    }
+    *cursor = s_delta_seq;
+    portEXIT_CRITICAL(&s_odom_mux);
+    if (dx_f_mm) *dx_f_mm = sx;
+    if (dy_l_mm) *dy_l_mm = sy;
+    return any;
 }
 
 bool Mecanum_TakeDelta(float *dx_f_mm, float *dy_l_mm) {
@@ -163,5 +213,7 @@ void Mecanum_ResetOdom(void) {
     s_enc_yaw_rad = 0.0f;
     s_delta_ready = false;
     s_odom_valid = false;   // 下一组四轮读数重新锁存为基准（重置时刻的位姿锚点）
+    s_delta_seq = 0;        // 重置后序号归零（消费端 cursor 自动回退）
+    memset(s_ring_seq, 0, sizeof s_ring_seq);
     portEXIT_CRITICAL(&s_odom_mux);
 }

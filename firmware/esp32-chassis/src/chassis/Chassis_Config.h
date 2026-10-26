@@ -64,6 +64,7 @@
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
+#define ODOM_STALE_ABORT_MS 500      // 里程增量停止更新 > 此值 ⇒ 腿内闭环完成判据不可能成立（编码器/CAN 故障）
 #define ALIGN_FRAME_TIMEOUT_MS 2500  // 精定位测量窗内无新视觉帧（相机/链路故障）
 
 // ── 站点精定位（0x16；参考 zpclyn Chassis_SeHuanOrientate 的"测→动→再测"）──
@@ -109,6 +110,18 @@
 // 注意跟踪残差 ≠ 验收口径：1 点腿的计划末段方向可被 Map 起点漂移带偏（几何项，P1 不修）。0x1A 腿带显式 w0/w1。
 // 该默认窗口服务当前验收/过渡期生产通路（桥 /run → 0x0C PATH_LEG），不是仅调试。
 #define PATH_RUN_TAIL_FRAC      0.05f   // 腿末恒航向尾段占弧长比例（5%）。10% 会压缩大转角腿的旋转窗口、把 ω_pk 顶高（leg5 180° 腿实测 -41.69°/819mm 失控），禁止增大
+
+// ── 连续路径执行闭环（腿内轨迹跟踪；用户 2026-10-26 裁决"轨迹必须闭环"）──────
+// 语义：位置闭环在**本腿里程**上（腿起点为原点的车体系位移经实测航向旋到场地轴向），
+// 不读 Map 绝对位姿；闭环量 = 沿程弧长 s 与横向误差（由里程位置投影路径得到）。
+// 完成判据 = 里程位置到达计划终点（位置判据），而不是墙钟到点即停。
+#define PATH_TRACK_LOOKAHEAD_MM 60.0f   // 纯追踪前视距离（沿路径切线方向量）
+#define PATH_TRACK_END_TOL_MM   1.5f    // 到达计划终点的判据（里程位置距终点）
+#define PATH_TRACK_CREEP_MM_S   120.0f  // 计划时长走完后若尚未到达：末端爬行速度上限
+#define PATH_TRACK_CREEP_GAIN   2.5f    // 末端爬行速度 = 增益 × 距终点距离（mm/s per mm）
+#define PATH_TRACK_CREEP_MIN_MM_S 25.0f // 末端最小爬行速度（抵消静摩擦；不是稳定窗/到位复核）
+#define PATH_TRACK_CURV_LA_FRAC 0.35f   // 前视距离随曲率缩短：la ≤ 该值/|κ|（0.35 rad 弧长）
+#define PATH_TRACK_LA_MIN_MM    15.0f   // 前视距离下限（过短会随里程噪声左右摆）
 
 
 // ── 站点声明区（0x1A 起点接受模型；见 temp/design/STATION_OFFSET_PLAN.md）──────────

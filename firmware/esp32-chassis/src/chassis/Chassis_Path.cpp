@@ -756,3 +756,15 @@ void Chassis_Path_At(const chassis_path_t *plan, float t_s, chassis_path_out_t *
 float Chassis_Path_Duration(const chassis_path_t *plan) {
     return (plan && plan->built) ? plan->total_s : 0.0f;
 }
+
+void Chassis_Path_GeomAtS(const chassis_path_t *plan, float s_mm, float *tan_deg, float *kappa_1_mm) {
+    float t = 0.0f, k = 0.0f;
+    if (plan && plan->built && plan->n_piece > 0) {
+        path_geom_at(plan, s_mm, &t, &k);
+    } else if (plan) {
+        t = plan->tan_start_deg;
+    }
+    if (tan_deg) *tan_deg = t;
+    if (kappa_1_mm) *kappa_1_mm = k;
+}
+

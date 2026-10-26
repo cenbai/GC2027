@@ -136,6 +136,11 @@ typedef struct {
 void  Chassis_Path_At(const chassis_path_t *plan, float t_s, chassis_path_out_t *out);
 float Chassis_Path_Duration(const chassis_path_t *plan);
 
+// ── 弧长几何查询（执行端腿内轨迹闭环用；只读、确定性）──────────────────
+// 弧长 s → (切向角 deg, 曲率 1/mm)，s 越界按端点处理。切向角为**未归一**的
+// tan_start_deg + ∫κ ds（只保证 cos/sin 正确；不要直接做角度比较/平均）。
+void  Chassis_Path_GeomAtS(const chassis_path_t *plan, float s_mm, float *tan_deg, float *kappa_1_mm);
+
 // 角度归一到 (-180, 180]（本模块与 Chassis 共用同一约定）。
 static inline float Chassis_Path_Wrap180(float d) {
     while (d > 180.0f) d -= 360.0f;

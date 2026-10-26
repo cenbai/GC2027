@@ -279,11 +279,14 @@ bool Chassis_TurnBy(float delta_deg) {
     return Chassis_TurnTo(Chassis_Wrap180(s_heading_hold_deg + delta_deg));
 }
 
-// ══ 连续路径执行（0x0C PATH_LEG）：一条腿 ═════════════════════════════
-// 阻塞：点位序列（场地系 mm，不含起点）→ Chassis_Path 编译成时间参数化计划
-// （C2 连续路径：折线 + 内点 κ 连续圆角；航向与平移解耦的梯形 ω）→ 按 micros 墙钟逐拍查表下发：
-//   每拍 Chassis_Path_At(t) → Chassis_SetPathSetpoint(世界系速度, 参考航向, 航向速率前馈)。
-// 腿内不停车、无到位判定；计划退化/几何不可执行（点位重合、折返尖点、圆角放不下等）时不动作，返回 2。
+// ══ 连续路径执行（0x0C PATH_LEG）：一条腿（腿内轨迹闭环）══════════════════
+// 阻塞：点位序列（场地系 mm，不含起点）→ Chassis_Path 编译成 C2 连续路径 + 时间速度剖面。
+// 执行闭环（用户 2026-10-26 裁决"轨迹必须闭环"）：位置反馈用**本腿里程**（腿起点为原点、
+// 车体系位移经实测航向旋到场地轴向；不读 Map 绝对位姿），把里程位置投影到编译路径得到
+// 弧长 s 与横向误差，速度方向 = "前视点 − 里程位置"（纯追踪），速度大小取计划时间剖面前馈；
+// 计划时长走完后按距终点距离爬行收口。完成判据 = 里程位置到达计划终点（位置判据），
+// 不再是"墙钟到点即停"——计划欠交付时车会继续走完这条腿。
+// 腿内不停车；计划退化/几何不可执行时不动作，返回 2。
 // 终点：先零速停平移，再保**到站航向** MOVE_SETTLE_MS（让车头收稳），最后停表（目标保留）。
 // 返回 0=走完；1=被用户 STOP 中止；2=无法执行（几何退化 / IMU 样本停更）。
 // 控制任务全程照常运行；任何返回路径都保证电机已停。
@@ -323,25 +326,122 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
     static float diag_hcmd_deg[CHASSIS_RUNPATH_DIAG_N];
     static float diag_vx_mm_s[CHASSIS_RUNPATH_DIAG_N];
     static float diag_vy_mm_s[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_s_mm[CHASSIS_RUNPATH_DIAG_N];     // 里程投影弧长 s
+    static float diag_et_mm[CHASSIS_RUNPATH_DIAG_N];    // 横向误差 e_t
+    static float diag_de_mm[CHASSIS_RUNPATH_DIAG_N];    // 里程位置距计划终点
     uint8_t diag_n = 0;
     uint16_t diag_next_ms = 0;
 
-    // 墙钟推进（与 MoveOnce 同理：micros 而不是数拍，vTaskDelay 抖动不影响时间剖面）。
+    // 腿终点（相对起点、腿坐标）：编译契约保证起点/末点精确 ⇒ 直接取协议末点差。
+    const float end_rel_x = wps[n - 1].x_mm - sx_mm;
+    const float end_rel_y = wps[n - 1].y_mm - sy_mm;
+
+    // ── 腿内轨迹闭环（位置反馈 = 本腿里程；不读 Map 绝对位姿）──────────
     const uint32_t t0_us = micros();
+    uint32_t odom_cursor = Mecanum_DeltaSeq();
+    uint32_t odom_last_ms = millis();      // 最近一次收到里程增量组的时刻（故障检测口径同 IMU）
+    float px = 0.0f, py = 0.0f;            // 里程位置（腿坐标：起点原点、场地轴向）
+    float path_x = 0.0f, path_y = 0.0f;    // 投影到弧长 s 的路径参考点（腿坐标）
+    float s_track = 0.0f;                  // 已走弧长（里程投影，单调）
+    float et_mm = 0.0f;                    // 横向误差（诊断；同时隐含在纯追踪方向里）
+    float de_mm = hypotf(end_rel_x, end_rel_y);  // 里程位置距计划终点
+    float t_loop_s = 0.0f;                 // 腿内闭环实际耗时（诊断：验收按收口律复算预算用）
+    float de0_mm = de_mm;                  // 收口开始时的里程残余（收口律输入）
+    uint8_t exit_branch = 0;               // 退出分支：0=距终点判据 1=弧长到腿末（诊断）
     chassis_path_out_t out;
     for (;;) {
         if (action_tick()) { Chassis_Stop(); return 1; }       // 2ms 一拍，兼查 STOP
-        // IMU 停更 = 传感器故障：Map 航向冻结后继续按前馈走会方向错乱，
-        // 与 TurnTo 同一判据（真实故障才中止，不是"等太久/没进展"）。
+        // IMU 停更 = 传感器故障：航向冻结后继续下发速度方向不可信（真实故障才中止）。
         if ((uint32_t)(millis() - Imu_LastSampleMs()) > (uint32_t)IMU_STALE_ABORT_MS) {
             Chassis_Stop();
             return 2;
         }
         const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
-        if (t_s >= total_s) break;
+
+        // 1) 新增里程 → 腿坐标位置（与 Map 同一套航向旋转换算；只用航向，不读场地位置）
+        float dxf = 0.0f, dyl = 0.0f;
+        const bool has_delta = Mecanum_ReadDelta(&odom_cursor, &dxf, &dyl);
+        float fx = 0.0f, fy = 0.0f;
+        if (has_delta) {
+            odom_last_ms = millis();
+            const float h = Map_HeadingDeg() * CH_DEG2RAD;
+            const float c = cosf(h), sn = sinf(h);
+            fx = dxf * c + dyl * sn;
+            fy = dxf * sn - dyl * c;
+            px += fx;
+            py += fy;
+        }
+        // 里程传感器停更 = 真实故障（与 IMU_STALE_ABORT_MS 同口径）：CAN/轮询无应答时
+        // 完成判据永远不成立，继续按原方向走会跑飞；如实中止并上报 ARRIVED(2)。
+        // 这不是"进度/配额"判据——只有传感器确实无数据才触发。
+        if ((uint32_t)(millis() - odom_last_ms) > (uint32_t)ODOM_STALE_ABORT_MS) {
+            Chassis_Stop();
+            Serial.printf("[D] 里程增量停更 > %dms：中止本腿（传感器故障）\n", (int)ODOM_STALE_ABORT_MS);
+            return 2;
+        }
+
+        // 2) 投影到路径：沿切向推进弧长 s；路径点按中点切向推进；法向差 = 横向误差
+        float tan_deg = 0.0f, kappa = 0.0f;
+        Chassis_Path_GeomAtS(&plan, s_track, &tan_deg, &kappa);
+        const float tr = tan_deg * CH_DEG2RAD;
+        const float tx = cosf(tr), ty = sinf(tr);
+        const float nx = -ty, ny = tx;
+        float ds = has_delta ? (fx * tx + fy * ty) : 0.0f;
+        if (ds < 0.0f) ds = 0.0f;               // 弧长单调（不倒推）
+        if (ds > 0.0f) {
+            float s_new = s_track + ds;
+            if (s_new > plan.len_mm) s_new = plan.len_mm;
+            float th_mid = 0.0f, k_mid = 0.0f;
+            Chassis_Path_GeomAtS(&plan, 0.5f * (s_track + s_new), &th_mid, &k_mid);
+            const float tmr = th_mid * CH_DEG2RAD;
+            path_x += (s_new - s_track) * cosf(tmr);
+            path_y += (s_new - s_track) * sinf(tmr);
+            s_track = s_new;
+        }
+        et_mm = (px - path_x) * nx + (py - path_y) * ny;
+        de_mm = hypotf(end_rel_x - px, end_rel_y - py);
+
+        // 3) 前视点：路径点沿切线前移 la；末段直接用真实终点。
+        // la 随曲率缩短（la ≈ 0.35/|κ|，下限 PATH_TRACK_LA_MIN_MM）：半径越小前视越短，
+        // 否则纯追踪在弯道会显著切内角（实测 60mm 前视在 R≈99mm 弯 ~11mm 切角）。
+        float la = PATH_TRACK_LOOKAHEAD_MM;
+        if (kappa > 1.0e-6f || kappa < -1.0e-6f) {
+            const float la_k = PATH_TRACK_CURV_LA_FRAC / fabsf(kappa);
+            if (la_k < la) la = la_k;
+        }
+        if (la < PATH_TRACK_LA_MIN_MM) la = PATH_TRACK_LA_MIN_MM;
+        float tgt_x = end_rel_x, tgt_y = end_rel_y;
+        if (plan.len_mm - s_track > la) {
+            float th1 = 0.0f, k1 = 0.0f;
+            Chassis_Path_GeomAtS(&plan, s_track + la, &th1, &k1);
+            const float thm = 0.5f * (tan_deg + th1) * CH_DEG2RAD;
+            tgt_x = path_x + la * cosf(thm);
+            tgt_y = path_y + la * sinf(thm);
+        }
+        float dirx = tgt_x - px, diry = tgt_y - py;
+        const float dl = hypotf(dirx, diry);
+        if (dl > 1.0e-3f) { dirx /= dl; diry /= dl; }
+        else { dirx = tx; diry = ty; }
+
+        // 4) 速度大小：计划时间剖面（前馈）；计划时长走完 / 接近终点时按距离爬行（闭环收口）
         Chassis_Path_At(&plan, t_s, &out);
-        Chassis_SetPathSetpoint(out.vx_field_mm_s, out.vy_field_mm_s,
+        float v_cmd = hypotf(out.vx_field_mm_s, out.vy_field_mm_s);
+        if (t_s >= total_s) {
+            float v_creep = PATH_TRACK_CREEP_GAIN * de_mm;
+            if (v_creep > PATH_TRACK_CREEP_MM_S) v_creep = PATH_TRACK_CREEP_MM_S;
+            if (v_creep < PATH_TRACK_CREEP_MIN_MM_S) v_creep = PATH_TRACK_CREEP_MIN_MM_S;
+            v_cmd = v_creep;
+        } else if (de_mm < PATH_TRACK_CREEP_MM_S / PATH_TRACK_CREEP_GAIN) {
+            float v_creep = PATH_TRACK_CREEP_GAIN * de_mm;
+            if (v_creep > PATH_TRACK_CREEP_MM_S) v_creep = PATH_TRACK_CREEP_MM_S;
+            if (v_cmd < v_creep) v_cmd = v_creep;
+        }
+        if (v_cmd < 0.0f) v_cmd = 0.0f;
+
+        // 5) 下发：方向 = 闭环前视方向；航向 = 计划航向（时间域，含梯形 ω 前馈）
+        Chassis_SetPathSetpoint(v_cmd * dirx, v_cmd * diry,
                                 out.heading_deg, out.heading_rate_dps);
+
         // 只读诊断采样（约 100ms 一点；<=96 点，覆盖最长腿）
         if (diag_n < CHASSIS_RUNPATH_DIAG_N && (uint16_t)(t_s * 1000.0f) >= diag_next_ms) {
             float mx = 0.0f, my = 0.0f, mh = 0.0f;
@@ -351,10 +451,23 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
             diag_y_mm[diag_n] = my;
             diag_h_deg[diag_n] = mh;
             diag_hcmd_deg[diag_n] = out.heading_deg;
-            diag_vx_mm_s[diag_n] = out.vx_field_mm_s;
-            diag_vy_mm_s[diag_n] = out.vy_field_mm_s;
+            diag_vx_mm_s[diag_n] = v_cmd * dirx;
+            diag_vy_mm_s[diag_n] = v_cmd * diry;
+            diag_s_mm[diag_n] = s_track;
+            diag_et_mm[diag_n] = et_mm;
+            diag_de_mm[diag_n] = de_mm;
             ++diag_n;
             diag_next_ms = (uint16_t)(diag_next_ms + 100u);
+        }
+
+        // 6) 完成判据：里程位置到达计划终点（位置判据）。
+        // 只在计划时长走完后生效：防止里程过报时在巡航段提前急停；此时若弧长已到腿末
+        // 但位置仍差（航向/标度残差），继续按爬行律收口，不因"弧长到点"提前结束。
+        t_loop_s = t_s;
+        de0_mm = de_mm;
+        if (t_s >= total_s && de_mm <= PATH_TRACK_END_TOL_MM) {
+            exit_branch = 0u;
+            break;
         }
     }
 
@@ -374,18 +487,19 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
     {
         float mx = 0.0f, my = 0.0f, mh = 0.0f;
         Map_Pose(&mx, &my, &mh);
-        Serial.printf("[D] runpath end: total=%.2fs n=%u start=(%.0f,%.0f,%.1f) end=(%.0f,%.0f,%.1f) "
+        Serial.printf("[D] runpath end: total=%.2fs t_loop=%.2fs de0=%.1fmm brk=%u n=%u start=(%.0f,%.0f,%.1f) end=(%.0f,%.0f,%.1f) "
                       "end_h=%.1f tail=%.0f w0=%.3f w1=%.3f n_wp=%u spd=%u\n",
-                      (double)total_s, (unsigned)diag_n,
+                      (double)total_s, (double)t_loop_s, (double)de0_mm, (unsigned)exit_branch, (unsigned)diag_n,
                       (double)sx_mm, (double)sy_mm, (double)sh_deg,
                       (double)mx, (double)my, (double)mh,
                       (double)end_h_deg, (double)tail_mm, (double)w0, (double)w1,
                       (unsigned)n, (unsigned)speed_mm_s);
         for (uint8_t i = 0; i < diag_n; ++i) {
-            Serial.printf("[D] t=%u x=%.0f y=%.0f h=%.1f hc=%.1f vx=%.0f vy=%.0f\n",
+            Serial.printf("[D] t=%u x=%.0f y=%.0f h=%.1f hc=%.1f vx=%.0f vy=%.0f s=%.0f et=%.1f de=%.1f\n",
                           (unsigned)diag_t_ms[i], (double)diag_x_mm[i], (double)diag_y_mm[i],
                           (double)diag_h_deg[i], (double)diag_hcmd_deg[i],
-                          (double)diag_vx_mm_s[i], (double)diag_vy_mm_s[i]);
+                          (double)diag_vx_mm_s[i], (double)diag_vy_mm_s[i],
+                          (double)diag_s_mm[i], (double)diag_et_mm[i], (double)diag_de_mm[i]);
         }
         Serial.flush();
     }

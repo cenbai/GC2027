@@ -2,6 +2,7 @@
 #define CHASSIS_MECANUM_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 // ══ 麦轮：逆解 + 轮编码器里程计（对应参考队 CarBody/Mecanum.c）══
 // 车体系：+X=车头前、+Y=车体左；ω_ccw 逆时针为正。
@@ -15,9 +16,15 @@ bool Mecanum_Init(void);
 void Mecanum_Drive(float vx_f_mm_s, float vy_l_mm_s, float omega_ccw_dps);
 void Mecanum_Stop(void);
 
-// 取车体系位移增量（mm）：四轮新编码器读数齐后累加，取走即清零。
-// 无新数据返回 false。
+// 取车体系位移增量（mm）：四轮新编码器读数齐后累加，取走即清零（单消费者口径）。
+// 无新数据返回 false。多消费者请用下面的 seq/cursor 接口。
 bool Mecanum_TakeDelta(float *dx_f_mm, float *dy_l_mm);
+
+// 增量序列号：每产生一组新里程增量 +1。多消费者各持自己的 cursor，互不吞数据。
+uint32_t Mecanum_DeltaSeq(void);
+// 读取 cursor 之后的所有增量并聚合（mm，车体系 +X 前 / +Y 左），cursor 推进到当前 seq。
+// 返回 true = 有新增量；cursor 落后超过环形缓冲容量（64 组）时只保留最新 64 组（如实丢最旧）。
+bool Mecanum_ReadDelta(uint32_t *cursor, float *dx_f_mm, float *dy_l_mm);
 
 // 清里程计（四轮位置基准重新锁存；位姿重锚时由 Map 调用）。轮速航向同时清零。
 void Mecanum_ResetOdom(void);

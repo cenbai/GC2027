@@ -35,6 +35,36 @@ void Mecanum_Drive(float vx_f_mm_s, float vy_l_mm_s, float omega_ccw_dps) {
     g_drive.push_back({vx_f_mm_s, vy_l_mm_s, omega_ccw_dps});
 }
 void Mecanum_Stop(void) { ++g_mecanum_stops; }
+
+// ── 里程替身：轨迹闭环执行器读"本腿里程增量"；测试用可参数化 plant 生成 ──────
+// gain < 1 = 轮速欠交付（旧开环会按时间少走，闭环必须仍然走完）；
+// heading_lag = 位移方向相对指令的偏转（模拟旋转跟踪滞后造成的横向漂移）。
+static std::vector<float> g_odom_dx, g_odom_dy;
+static float g_plant_gain = 1.0f;             // 轮速交付比例（车实际走 = 指令 × gain）
+static float g_plant_heading_lag_deg = 0.0f;   // 位移方向相对指令的偏转（旋转跟踪滞后）
+static float g_plant_odom_scale = 1.0f;        // 里程尺度误差：odom 报 = 物理 × scale
+static float g_phys_x = 0.0f, g_phys_y = 0.0f; // 物理真值（腿坐标）——执行器看不见
+static int g_odom_stop_ticks = -1;             // >0: 再推进 N 组后停发里程（传感器故障模拟）
+
+uint32_t Mecanum_DeltaSeq(void) { return (uint32_t)g_odom_dx.size(); }
+
+bool Mecanum_ReadDelta(uint32_t *cursor, float *dx_f_mm, float *dy_l_mm) {
+    if (!cursor) return false;
+    const uint32_t head = (uint32_t)g_odom_dx.size();
+    uint32_t c = *cursor;
+    if (c > head) c = head;
+    float ax = 0.0f, ay = 0.0f;
+    bool any = false;
+    for (uint32_t i = c; i < head; ++i) {
+        ax += g_odom_dx[i];
+        ay += g_odom_dy[i];
+        any = true;
+    }
+    *cursor = head;
+    if (dx_f_mm) *dx_f_mm = ax;
+    if (dy_l_mm) *dy_l_mm = ay;
+    return any;
+}
 void StepMotor_BrakeNow(void) {}   // 执行器层替身（主机测试不跑 CAN）
 
 // 臂端相机替身：vision 计数由 host_on_tick 钩子推进，模拟 2ms 一拍到达新帧。
@@ -77,6 +107,43 @@ static void sample_hook(void) {
     g_samp_vy.push_back((float)s_vy_field_mm_s);
     g_samp_w.push_back(0.0f);
 }
+// 闭环路径测试用 plant：每 2ms 把"当前生效控制量"积分成里程增量（车体系），并同步 Map 替身。
+static void run_path_plant_hook(void) {
+    // 里程停发（传感器故障模拟）：计数到 0 后不再产生增量组
+    if (g_odom_stop_ticks == 0) return;
+    if (g_odom_stop_ticks > 0 && --g_odom_stop_ticks == 0) return;
+
+    const float dt = 0.002f;
+    const float h = g_map_h_deg * (float)M_PI / 180.0f;
+    const float c = std::cos(h), s = std::sin(h);
+    const float vx_f = (float)s_vx_field_mm_s * c + (float)s_vy_field_mm_s * s;
+    const float vy_l = (float)s_vx_field_mm_s * s - (float)s_vy_field_mm_s * c;
+    float dx = vx_f * dt * g_plant_gain;   // 车轮实际转过的车体位移
+    float dy = vy_l * dt * g_plant_gain;
+    if (g_plant_heading_lag_deg != 0.0f) {
+        const float lag = g_plant_heading_lag_deg * (float)M_PI / 180.0f;
+        const float cl = std::cos(lag), sl = std::sin(lag);
+        const float dx2 = dx * cl - dy * sl;
+        const float dy2 = dx * sl + dy * cl;
+        dx = dx2;
+        dy = dy2;
+    }
+    // 物理真值（执行器看不见）
+    g_phys_x += dx * c + dy * s;
+    g_phys_y += dx * s - dy * c;
+    // 编码器口径：odom 报 = 物理 × 尺度误差
+    const float odx = dx * g_plant_odom_scale;
+    const float ody = dy * g_plant_odom_scale;
+    g_odom_dx.push_back(odx);
+    g_odom_dy.push_back(ody);
+    const float fx = odx * c + ody * s;
+    const float fy = odx * s - ody * c;
+    g_map_x += fx;
+    g_map_y += fy;
+    g_samp_vx.push_back((float)s_vx_field_mm_s);
+    g_samp_vy.push_back((float)s_vy_field_mm_s);
+}
+
 static void align_frame_hook(void) {
     if (g_vision_enabled) ++g_camstats.vision;
     // 同时采样控制量：精定位里唯一一次修正移动的指令方向由它观察
@@ -100,6 +167,12 @@ static void reset_all(void) {
     g_drive.clear();
     g_mecanum_stops = 0;
     g_samp_vx.clear(); g_samp_vy.clear(); g_samp_w.clear();
+    g_odom_dx.clear(); g_odom_dy.clear();
+    g_plant_gain = 1.0f;
+    g_plant_heading_lag_deg = 0.0f;
+    g_plant_odom_scale = 1.0f;
+    g_phys_x = 0.0f; g_phys_y = 0.0f;
+    g_odom_stop_ticks = -1;
     g_camstats = arm_cam_stats_t{};
     g_items_n = 0;
     g_vision_enabled = true;
@@ -398,8 +471,8 @@ static void test_path_setpoint_feedforward(void) {
 // ══ 9) Chassis_RunPath：时间推进、距离积分、航向速率采样、STOP/退化 ═══════
 static int run_path_call(const chassis_wp_t *wps, uint8_t n, uint16_t speed) {
     host_vtask_calls = 0;
-    host_vtask_limit = 20000;
-    host_on_tick = sample_hook;
+    host_vtask_limit = 40000;
+    host_on_tick = run_path_plant_hook;
     const int ret = Chassis_RunPath(wps, n, speed);
     host_on_tick = nullptr;
     return ret;
@@ -418,9 +491,16 @@ static void test_run_path_straight(void) {
     const chassis_wp_t wps[1] = {{200.0f, 0.0f}};
     const int ret = run_path_call(wps, 1, 300);
     CHECK(ret == 0);
-    CHECK_NEAR((double)host_us / 1000.0, 1041.67 + MOVE_SETTLE_MS, 8.0);   // 计划 + 腿末 settle
-    CHECK_NEAR(sampled_distance(), 200.0, 2.0);                             // 时间剖面积分=几何长度
-    CHECK(g_samp_vx.size() > 500);
+    // 闭环完成判据 = 里程位置到计划终点（PATH_TRACK_END_TOL_MM），因此腿内耗时 = 计划时长
+    // 减去终点容差对应的减速尾段，再加腿末 settle；不再按墙钟到点即停。
+    const double plan_ms = 1041.67;
+    CHECK((double)host_us / 1000.0 > plan_ms - 100.0);
+    CHECK((double)host_us / 1000.0 < plan_ms + (double)MOVE_SETTLE_MS + 120.0);
+    CHECK_NEAR(sampled_distance(), 200.0, 2.5);
+    // 关键：里程上真的走到了计划终点（旧开环在欠交付时停在中途）
+    CHECK_NEAR(g_map_x, 200.0, 2.5);
+    CHECK_NEAR(g_map_y, 0.0, 0.5);
+    CHECK(g_samp_vx.size() > 400);
     CHECK_NEAR(s_vx_field_mm_s, 0.0, 1e-6);   // 腿末清零
     CHECK_NEAR(s_vy_field_mm_s, 0.0, 1e-6);
     CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);
@@ -443,7 +523,13 @@ static void test_run_path_l_shape(void) {
     const bool built_ref = Chassis_Path_BuildToW(&plan_ref, wps, 2, 300.0f,
                                                  0.0f, 0.0f, 0.0f, NAN, 0.0f, 0.0f, 1.0f);
     CHECK(built_ref);
-    CHECK_NEAR(sampled_distance(), (double)plan_ref.len_mm, 2.0);
+    // 闭环下纯追踪会切内角：走过的弧长介于"起点-终点弦长"和"计划弧长"之间；
+    // 真正的不变式是**终点到达**（里程位置≈计划终点）。
+    const double chord = std::hypot(100.0, 100.0);
+    CHECK(sampled_distance() >= chord - 3.0);
+    CHECK(sampled_distance() <= (double)plan_ref.len_mm + 3.0);
+    CHECK_NEAR(g_map_x, 100.0, 3.0);
+    CHECK_NEAR(g_map_y, 100.0, 3.0);
     // 腿末目标 = 末段切线 90°；Chassis_Stop 不覆写目标（停止不是重锚事件）
     CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);            // 前馈已清
     CHECK_NEAR(s_heading_hold_deg, 90.0, 1.0);            // 目标保持计划末段航向
@@ -458,6 +544,7 @@ static void test_run_path_heading_rate_sample(void) {
     static std::vector<float> s_heads;
     s_rates.clear(); s_heads.clear();
     host_on_tick = []() {
+        run_path_plant_hook();   // 里程闭环需要 plant 推进里程（否则执行器无法判到达）
         s_rates.push_back((float)s_heading_rate_dps);
         s_heads.push_back((float)s_heading_hold_deg);
     };
@@ -475,6 +562,55 @@ static void test_run_path_heading_rate_sample(void) {
     for (float h : s_heads) { min_head = std::fmin(min_head, h); max_head = std::fmax(max_head, h); }
     CHECK_NEAR(min_head, 0.0, 1.0);
     CHECK_NEAR(max_head, 90.0, 1.0);                     // 航向目标 0°→90° 单调
+}
+
+// 闭环关键性质 1：轮速欠交付（只走 80%）时仍要走到计划终点（旧开环按时间停→少走 20%）
+static void test_run_path_under_delivery(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    g_plant_gain = 0.8f;
+    const chassis_wp_t wps[1] = {{300.0f, 0.0f}};
+    host_vtask_calls = 0;
+    host_vtask_limit = 40000;
+    host_on_tick = run_path_plant_hook;
+    const int ret = Chassis_RunPath(wps, 1, 300);
+    host_on_tick = nullptr;
+    CHECK(ret == 0);
+    CHECK_NEAR(g_phys_x, 300.0, 3.0);          // 物理也到终点（里程=物理，gain 只影响耗时）
+    CHECK_NEAR(g_map_x, 300.0, 3.0);
+    CHECK((double)host_us / 1000.0 > 1400.0);  // 耗时明显长于理想计划（≈1375ms）
+}
+
+// 闭环关键性质 2：里程过报（编码器尺度 +2%）时不许在巡航段急停，且物理终点偏短符合尺度
+static void test_run_path_odom_overreport(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    g_plant_odom_scale = 1.02f;
+    const chassis_wp_t wps[1] = {{300.0f, 0.0f}};
+    host_vtask_calls = 0;
+    host_vtask_limit = 40000;
+    host_on_tick = run_path_plant_hook;
+    const int ret = Chassis_RunPath(wps, 1, 300);
+    host_on_tick = nullptr;
+    CHECK(ret == 0);
+    CHECK_NEAR(g_map_x, 300.0, 3.0);                    // odom 到达终点
+    CHECK_NEAR(g_phys_x, 300.0 / 1.02, 5.0);            // 物理按尺度偏短（≈294mm）
+}
+
+// 闭环关键性质 3：里程增量停发 = 传感器故障（不是进度判据）⇒ 中止并返回 2
+static void test_run_path_odom_stale_aborts(void) {
+    reset_all();
+    g_map_x = g_map_y = g_map_h_deg = 0.0f;
+    g_odom_stop_ticks = 100;                   // 约 200ms 后停发里程
+    const chassis_wp_t wps[1] = {{1000.0f, 0.0f}};
+    host_vtask_calls = 0;
+    host_vtask_limit = 40000;
+    host_on_tick = run_path_plant_hook;
+    const int ret = Chassis_RunPath(wps, 1, 300);
+    host_on_tick = nullptr;
+    CHECK(ret == 2);
+    CHECK(g_phys_x < 300.0);                   // 停发后不再继续跑飞
+    CHECK((double)host_us / 1000.0 < 1500.0);
 }
 
 static void test_run_path_stop(void) {
@@ -568,6 +704,9 @@ int main(void) {
     test_run_path_straight();
     test_run_path_l_shape();
     test_run_path_heading_rate_sample();
+    test_run_path_under_delivery();
+    test_run_path_odom_overreport();
+    test_run_path_odom_stale_aborts();
     test_run_path_stop();
     test_run_path_degenerate_reports_failure();
     test_run_path_imu_stale();

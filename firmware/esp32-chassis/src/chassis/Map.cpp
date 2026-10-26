@@ -80,9 +80,10 @@ static void log_kf_state(void) {
 // 这是接线第一步的"输入符号/时基对拍"——KF 状态应与 /status 位姿同步漂移。
 static void pose_task(void *) {
     const TickType_t period = pdMS_TO_TICKS(ODOM_PERIOD_MS);
+    static uint32_t odom_cursor = 0;   // 位姿任务是里程增量的消费者之一（执行器持另一 cursor）
     for (;;) {
         float dx_f = 0.0f, dy_l = 0.0f;
-        const bool moved = Mecanum_TakeDelta(&dx_f, &dy_l);
+        const bool moved = Mecanum_ReadDelta(&odom_cursor, &dx_f, &dy_l);
         const uint32_t now_ms = millis();
         const float yaw_rad = Imu_YawRad();
         // 航向增量与 Map 积分同源：heading = 基准 − yaw ⇒ Δheading = −Δyaw。
