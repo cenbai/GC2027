@@ -119,6 +119,17 @@ typedef struct {
     float       goal_offset_shift_mm;   // 软钳实际挪动量（诊断；0 = 未挪动）
 } route_plan_t;
 
+// ── 路线选择（测量专线）──────────────────────────────────────────────────
+// AUTO  = 赛时选路（默认；与既有行为逐字相同：自由枚举候选、按代价选最优）
+// OUTER = 测量专线：4↔5 强制走同一条西侧外廊折线，使往返几何恒定、0x16 残差可比。
+//         这条折线**仍经完整扫掠/可行性复核**：被真障碍堵住就如实返回不可行，
+//         绝不静默改道、绝不无视障碍。
+// 做成显式参数而不是全局开关：赛时路径一字不动，测量走独立的一条路，互不影响。
+typedef enum {
+    ROUTE_ROAD_AUTO = 0,
+    ROUTE_ROAD_OUTER = 1
+} route_road_t;
+
 // 站点表查询（越界返回 false）。
 bool    Chassis_Route_Station(uint8_t station_id, route_station_t *out);
 // 站点声明区查询（越界返回 false）：停靠点 ± ROUTE_ST_ZONE_MM 的轴对齐方形（场地系 mm）。
@@ -134,6 +145,13 @@ bool Chassis_Route_PlanWithOffset(uint8_t station_id, float sx_mm, float sy_mm, 
                                   const route_obst_t *obs, uint8_t n_obs,
                                   uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
                                   route_plan_t *out);
+
+// 同上，另指定**路线**（测量专线）。road=AUTO 与 Chassis_Route_PlanWithOffset 等价；
+// road=OUTER 时 4↔5 走固定外廊折线（仍经完整扫掠复核，不可行如实返回 false）。
+bool Chassis_Route_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
+                          const route_obst_t *obs, uint8_t n_obs, uint16_t speed_mm_s,
+                          float goal_dx_mm, float goal_dy_mm, uint8_t road,
+                          route_plan_t *out);
 
 // 目标点补偿（场地系 mm）是**显式入参**，不经静态状态：Chassis_Route_Plan 保持纯函数契约
 // （同样入参 ⇒ 同样输出，与调用顺序/历史无关）。0,0 = 名义目标（原行为）。

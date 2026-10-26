@@ -399,6 +399,112 @@ static void test_already_there(void) {
     }
 }
 
+// ── 测量专线（4↔5 外廊唯一性）：几何恒定 + 反序共用 + 确定性 + 障碍如实拒绝 ──────
+// 背景（用户实测）：同一对 4↔5 往返出现两种路径（外廊 vs 内廊经中间十字），两者长度
+// 几乎相同（1730 vs ~1700mm）⇒ 代价并列，雷达点/起点抖动会让规划器来回切换，滑移历程
+// 混杂、0x16 残差不可比。专线只对 4↔5 固定一组外廊经由点（反向共用），仍走完整扫掠；
+// 赛时 AUTO 一字不动。
+static bool leg_points_equal(const route_plan_t &a, const route_plan_t &b) {
+    if (a.n_leg != b.n_leg) return false;
+    for (uint8_t L = 0; L < a.n_leg; ++L) {
+        if (a.leg[L].n_wp != b.leg[L].n_wp) return false;
+        for (uint8_t i = 0; i < a.leg[L].n_wp; ++i) {
+            if (std::fabs((double)a.leg[L].wp[i].x_mm - (double)b.leg[L].wp[i].x_mm) > 1e-6)
+                return false;
+            if (std::fabs((double)a.leg[L].wp[i].y_mm - (double)b.leg[L].wp[i].y_mm) > 1e-6)
+                return false;
+        }
+    }
+    return true;
+}
+
+// "走外廊"判定：所有航点都不在中央十字内部，且至少一个点靠近外廊中线 x。
+static bool plan_is_outer_corridor(const route_plan_t &p) {
+    const double vx = (double)ROUTE_LOCK_OUTER_X_MM;
+    bool saw_outer = false;
+    for (uint8_t L = 0; L < p.n_leg; ++L) {
+        for (uint8_t i = 0; i < p.leg[L].n_wp; ++i) {
+            const double x = (double)p.leg[L].wp[i].x_mm;
+            const double y = (double)p.leg[L].wp[i].y_mm;
+            if (x > 1100.0 && x < 1300.0 && y > 1100.0 && y < 1900.0) return false;
+            if (std::fabs(x - vx) <= 60.0) saw_outer = true;
+        }
+    }
+    return saw_outer;
+}
+
+static void test_measure_road_outer(void) {
+    std::printf("== 测量专线：4↔5 外廊几何锁定 ==\n");
+    route_plan_t fwd, rev, fwd2;
+    CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0, 1000,
+                               0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &fwd));
+    CHECK(fwd.feasible);
+    CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_ROUGH, 350.0f, 1200.0f, 90.0f, NULL, 0, 1000,
+                               0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &rev));
+    CHECK(rev.feasible);
+
+    // ① 两个方向都走外廊、都不进中央十字
+    CHECK(plan_is_outer_corridor(fwd));
+    CHECK(plan_is_outer_corridor(rev));
+    std::printf("   4→5 n_leg=%u len=%.0f :", (unsigned)fwd.n_leg, (double)fwd.est_len_mm);
+    for (uint8_t L = 0; L < fwd.n_leg; ++L)
+        for (uint8_t i = 0; i < fwd.leg[L].n_wp; ++i)
+            std::printf(" (%.0f,%.0f)", (double)fwd.leg[L].wp[i].x_mm,
+                        (double)fwd.leg[L].wp[i].y_mm);
+    std::printf("\n   5→4 n_leg=%u len=%.0f :", (unsigned)rev.n_leg, (double)rev.est_len_mm);
+    for (uint8_t L = 0; L < rev.n_leg; ++L)
+        for (uint8_t i = 0; i < rev.leg[L].n_wp; ++i)
+            std::printf(" (%.0f,%.0f)", (double)rev.leg[L].wp[i].x_mm,
+                        (double)rev.leg[L].wp[i].y_mm);
+    std::printf("\n");
+
+    // ② 反序共用同一个外廊拐点
+    {
+        const double vx = (double)ROUTE_LOCK_OUTER_X_MM;
+        const double vy = (double)ROUTE_LOCK_OUTER_Y_MM;
+        bool fwd_has = false, rev_has = false;
+        for (uint8_t L = 0; L < fwd.n_leg; ++L)
+            for (uint8_t i = 0; i < fwd.leg[L].n_wp; ++i)
+                if (std::fabs((double)fwd.leg[L].wp[i].x_mm - vx) < 1.0 &&
+                    std::fabs((double)fwd.leg[L].wp[i].y_mm - vy) < 1.0) fwd_has = true;
+        for (uint8_t L = 0; L < rev.n_leg; ++L)
+            for (uint8_t i = 0; i < rev.leg[L].n_wp; ++i)
+                if (std::fabs((double)rev.leg[L].wp[i].x_mm - vx) < 1.0 &&
+                    std::fabs((double)rev.leg[L].wp[i].y_mm - vy) < 1.0) rev_has = true;
+        CHECK(fwd_has);
+        CHECK(rev_has);
+    }
+
+    // ③ 确定性：同输入多次规划，路径点逐点相同
+    for (int rep = 0; rep < 3; ++rep) {
+        CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0,
+                                   1000, 0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &fwd2));
+        CHECK(leg_points_equal(fwd, fwd2));
+    }
+
+    // ④ 外廊被真障碍堵住 ⇒ 如实不可行（不改道、不无视障碍）
+    {
+        route_obst_t o[1];
+        o[0].x_mm = (float)ROUTE_LOCK_OUTER_X_MM;
+        o[0].y_mm = (float)ROUTE_LOCK_OUTER_Y_MM;
+        route_plan_t blocked;
+        const bool ok = Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f,
+                                             o, 1, 1000, 0.0f, 0.0f,
+                                             (uint8_t)ROUTE_ROAD_OUTER, &blocked);
+        CHECK(!ok);
+        CHECK(!blocked.feasible);
+    }
+
+    // ⑤ 赛时 AUTO 不受影响
+    {
+        route_plan_t autoP;
+        CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0,
+                                 1000, &autoP));
+        CHECK(autoP.feasible);
+        std::printf("   AUTO 4→5（赛时不变）len=%.0f\n", (double)autoP.est_len_mm);
+    }
+}
+
 // ── 目标点补偿（有向腿迭代学习）：只位移终点，几何/扫掠照常重跑 ──────────────
 // 验证：① 补偿真的作用在腿末点上；② 回归 0,0 完全恢复名义（per-plan 状态不残留）；
 // ③ 超大补偿必然不可行 ⇒ 如实 false（回退由调用方做，这里不兜底）。
@@ -1205,6 +1311,7 @@ int main(void) {
     test_zone_obstacle_strict();
     test_zone_legalize_deadband();
     test_goal_offset();
+    test_measure_road_outer();
     test_wheel_acc_budget();
     test_mission_chain();
     test_plan_timing();   // 计时单独最后跑

@@ -1205,6 +1205,10 @@ static bool rt_emit_fixed(rt_cand_t *c, const rt_poly_t *p, double sx, double sy
 //    沿 4 个轴向找最长 S 内段 R→R2，用 T 的 cell 距离排序，取前 3 名真实构造。
 // ─────────────────────────────────────────────────────────────────────────
 static rt_poly_t g_pMain, g_pRing, g_pA, g_pB, g_pTmp;
+// 测量专线的固定折线（4↔5 外廊；见 Chassis_Config.h 的 ROUTE_MEASURE_ROAD_OUTER）。
+static rt_poly_t g_pLock;
+// 本次规划是否已由测量专线定案（true ⇒ 跳过全部自由选路候选）。
+static bool g_measure_only = false;
 // cell 链原始折线（未经直线可视性 shortcut）：沿 cell 中心/门点走，转向需求的站对靠它把
 // 转向窗口留在 S 宽区（shortcut 会把走廊斜切成贴墙直线，反而丢掉 S 区）。
 static rt_poly_t g_pRaw, g_pRawRing;
@@ -1518,7 +1522,7 @@ static double rt_cand_score(const rt_cand_t *c) {
 // ─────────────────────────────────────────────────────────────────────────
 static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
                        double speed, const route_obst_t *obs, uint8_t n_obs,
-                       double goal_dx, double goal_dy, route_plan_t *out) {
+                       double goal_dx, double goal_dy, uint8_t road, route_plan_t *out) {
     // 目标点 = 站点标称 + 本次规划的有向腿补偿（显式入参，0 = 名义目标 = 原行为）。
     // 只位移"这次要去哪儿"，站点表/名义坐标/声明区/起点接受全部不动。
     const double gx = (double)RT_ST[sid].x_mm + goal_dx;
@@ -1707,6 +1711,9 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
     rt_cand_reset(&g_best);
     double best_score = 1.0e30;
     uint8_t reason_if_none = 4;
+    g_measure_only = false;
+
+
 
     RT_TRACE("[route] sid=%u from=(%.0f,%.0f,%.0f) goal=(%.0f,%.0f,%.0f) dh=%.1f main_n=%d"
              " trace:", (unsigned)sid, sx_p, sy_p, sh, gx_p, gy_p, gh, dh, g_pMain.n);
@@ -1723,6 +1730,69 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
         } else { RT_TRACE("   [--] %-18s stage=%d why=%d\n", (tag), g_rt_stage, g_rt_why); } \
         rt_cand_reset(&g_try); \
     } while (0)
+
+    // ── 测量专线（road = OUTER）：4↔5 只走一条固定的西侧外廊折线 ──────────────
+    // 这是**独立于赛时选路的一条路**：赛时（road = AUTO，默认）根本不进这个分支，
+    // 行为与原来逐字相同；只有测量时（main 用 ROUTE_MEASURE_ROAD_OUTER 选择）才走。
+    //
+    // 为什么要它：4↔5 的外廊与内廊（经中间十字）**长度几乎相同**（实测 1730 vs ~1700mm），
+    // 代价并列 ⇒ 雷达点障碍/起点抖动会让规划器在两者间来回切换，同一对腿的滑移历程
+    // 混杂、0x16 残差不可比（ILC 的前提就被破坏）。专线把这一对钉死到同一条几何上。
+    //
+    // 安全性：固定折线**照样过完整扫掠/可行性复核**（实体障碍 + 雷达点 + G1/G8 窗口）。
+    // 外廊被真障碍堵住 ⇒ 这里返回 false（out->reason 给出原因），main 如实报 ARRIVED(2)；
+    // **绝不静默改道、也绝不无视障碍硬走**。
+    if (road == (uint8_t)ROUTE_ROAD_OUTER) {
+        const int f_sid = out->start_zone_sid;
+        const bool is_pair =
+            ((f_sid == ROUTE_LOCK_FROM_SID && sid == ROUTE_LOCK_TO_SID) ||
+             (f_sid == ROUTE_LOCK_TO_SID && sid == ROUTE_LOCK_FROM_SID));
+        if (is_pair) {
+            // 固定几何 = 外廊 L 形：起点 → (外廊中线 x, 起点 y) → (外廊中线 x, 目标 y) → 目标。
+            // 两条有向腿共用同一组点的**集合**（顺序相反）⇒ 几何完全同一、方向相反。
+            // 顺序由"起点 → 目标"自动决定，所以取点顺序按 y 方向排序，避免折返。
+            // 拐点用**规范值**（不取实测起点），保证两条有向腿的折线点集完全一致：
+            //   (外廊中线 x, 起点站 y) 与 (外廊中线 x, 目标站 y)。
+            // 起点/终点本身仍用实际位姿（执行端从哪出发是事实）。
+            const double vx = (double)ROUTE_LOCK_OUTER_X_MM;
+            const double vy = (double)ROUTE_LOCK_OUTER_Y_MM;
+            g_pLock.n = 0;
+            rt_poly_add(&g_pLock, sx_p, sy_p);
+            rt_poly_add(&g_pLock, vx, vy);      // 唯一拐点（固定常量）
+            rt_poly_add(&g_pLock, gx_p, gy_p);
+            {
+                rt_poly_t tmp = g_pLock;
+                g_pLock.n = 0;
+                for (int i = 0; i < tmp.n; ++i) {
+                    if (i > 0 &&
+                        hypot(tmp.x[i] - tmp.x[i - 1], tmp.y[i] - tmp.y[i - 1]) < 1.0)
+                        continue;
+                    rt_poly_add(&g_pLock, tmp.x[i], tmp.y[i]);
+                }
+            }
+            if (g_pLock.n < 2) { out->reason = 4; return false; }
+            // **只锁几何、不锁策略**：把这个固定折线当成"唯一的折线来源"交给既有候选
+            // 流水线（单腿 / 拆腿 / 先转后平移都照常尝试），于是：
+            //   · 走廊几何恒定（不会跑到中间十字去）⇒ 滑移历程可比；
+            //   · 规划器仍保留全部可行性手段（同一折线不同拆法/窗口），不会因为
+            //     "只许单腿"而误报不可行（实测 5→4 单腿会撞 G1 |dκ/ds|）。
+            // 扫掠/可行性复核完全照旧；全都不行 ⇒ 如实返回不可行，绝不改道。
+            // **注意**：外圈/中间十字的自由选路必须整体禁用，否则障碍一出现规划器就会
+            // 绕回内廊（实测 obs(275,1600) 时退回 3 腿经 (1200,1200)），专线就白设了。
+            // 关掉 g_pRing/have_ring + 跳过"绕到 S 区"与"贴边进站"等自由骨架，
+            // 只在这条折线上做拆腿/窗口等**形态**选择。
+            g_pMain = g_pLock;
+            g_pRaw = g_pLock;
+            g_pRawRing = g_pLock;
+            g_pRing = g_pLock;
+            have_ring = false;
+            g_measure_only = true;
+            RT_TRACE("   [lock] 外廊专线几何 n=%d:", g_pLock.n);
+            for (int i = 0; i < g_pLock.n; ++i)
+                RT_TRACE(" (%.0f,%.0f)", g_pLock.x[i], g_pLock.y[i]);
+            RT_TRACE("\n");
+        }
+    }
 
     // ① 单腿：整条主折线一条腿（转向窗自动落在 S 安全区；装不下就限速，时长体现在 est）
     if (!rt_cand_single(&g_try, &g_pMain, sx_p, sy_p, sh, gh, speed, obs, n_obs))
@@ -1743,6 +1813,7 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
     }
 
     // ①b 外圈优先单腿（路线把转向摊到 S 宽区，窗口够长就不用限速）
+    // 测量专线：have_ring 已被置 false ⇒ 本段自然跳过（几何由专线钉死）。
     if (have_ring && fabs(dh) >= RT_ROT_MIN_DEG) {
         if (!rt_cand_single(&g_try, &g_pRing, sx_p, sy_p, sh, gh, speed, obs, n_obs))
             rt_cand_reset(&g_try);
@@ -1777,7 +1848,7 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
         const rt_legsel_t *l = &g_best.leg[i];
         if (l->rot_w_pk_dps != 0.0 && l->win_s_min < (double)ROUTE_WIN_S_MIN_MM) need_wide = true;
     }
-    if (need_wide && fabs(dh) >= RT_ROT_MIN_DEG &&
+    if (!g_measure_only && need_wide && fabs(dh) >= RT_ROT_MIN_DEG &&
         (gy < RT_ROT_HALF + RT_HALF + 60.0 || gy > RT_FIELD - (RT_ROT_HALF + RT_HALF + 60.0))) {
         const rt_poly_t *base = (g_pRing.n >= 2) ? &g_pRing
                               : ((g_pRaw.n >= 2) ? &g_pRaw : &g_pMain);
@@ -1798,7 +1869,19 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
     }
 
     // ② 需要转向：试"绕到 S 区再转"的多腿骨架（合并成 1/2/3 条腿都试，取最省时）
-    if (!early_ok && fabs(dh) >= RT_ROT_MIN_DEG) {
+    // 测量专线：rt_find_rot 会自己找旋转点另造折线（= 换路），所以专线下**不找新折线**；
+    // 但仍允许在这条专线折线上**拆腿**（5→4 的 90° 转角单腿会撞 G1 |dκ/ds|，
+    // AUTO 靠拆腿解决；专线必须保留同样的形态手段，否则会误报不可行）。
+    // 专线形态补充：单腿已成功的折线不再拆（拆腿只是备选形态，不能覆盖更好的解）。
+    // 只有当目前还没有任何可行候选时才试拆腿——5→4 的 90° 转角在单腿下可能撞 G1，
+    // 这时才需要"在拐点切腿"。
+    if (g_measure_only && fabs(dh) >= RT_ROT_MIN_DEG && g_best.n_leg == 0) {
+        if (!rt_emit_fixed(&g_try, &g_pMain, sx_p, sy_p, sh, speed, obs, n_obs) ||
+            g_try.n_leg == 0)
+            rt_cand_reset(&g_try);
+        RT_CONSIDER("measure-fixed");
+    }
+    if (!g_measure_only && !early_ok && fabs(dh) >= RT_ROT_MIN_DEG) {
         if (rt_find_rot(sx_p, sy_p, gx_p, gy_p, dh, gh, speed, obs, n_obs, cs, cg)) {
             RT_TRACE("   [rot] R=(%.0f,%.0f) R2=(%.0f,%.0f) pA=%d pB=%d\n",
                      g_Rx, g_Ry, g_R2x, g_R2y, g_pA.n, g_pB.n);
@@ -1821,6 +1904,7 @@ static bool rt_ts_plan(uint8_t sid, double sx, double sy, double sh,
     }
 
     // ③ 定航向拆腿（不需要转向时；作为单腿的更省时替代也参与择优）
+    // 专线下仍允许（它只拆 g_pMain 即专线折线，不改几何）。
     if (!early_ok && fabs(dh) < RT_ROT_MIN_DEG) {
         if (!(rt_emit_fixed(&g_try, &g_pMain, sx_p, sy_p, sh, speed, obs, n_obs)
               && g_try.n_leg > 0))
@@ -1917,12 +2001,20 @@ bool Chassis_Route_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_d
                                         speed_mm_s, 0.0f, 0.0f, out);
 }
 
-// 目标点补偿走**显式入参**：Chassis_Route_Plan* 仍是纯函数（同样入参 ⇒ 同样输出），
-// 不依赖任何"上次设置"的静态状态，也就不会被调用顺序影响。
 bool Chassis_Route_PlanWithOffset(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
                                   const route_obst_t *obs, uint8_t n_obs,
                                   uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
                                   route_plan_t *out) {
+    return Chassis_Route_PlanEx(station_id, sx_mm, sy_mm, sh_deg, obs, n_obs, speed_mm_s,
+                                goal_dx_mm, goal_dy_mm, (uint8_t)ROUTE_ROAD_AUTO, out);
+}
+
+// 目标点补偿与路线都是**显式入参**：Plan* 保持纯函数（同样入参 ⇒ 同样输出），
+// 不依赖任何"上次设置"的静态状态，也就不会被调用顺序影响。
+bool Chassis_Route_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
+                          const route_obst_t *obs, uint8_t n_obs, uint16_t speed_mm_s,
+                          float goal_dx_mm, float goal_dy_mm, uint8_t road,
+                          route_plan_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->reason = 1;
@@ -1964,7 +2056,7 @@ bool Chassis_Route_PlanWithOffset(uint8_t station_id, float sx_mm, float sy_mm, 
     const double gdx = isfinite(goal_dx_mm) ? (double)goal_dx_mm : 0.0;
     const double gdy = isfinite(goal_dy_mm) ? (double)goal_dy_mm : 0.0;
     return rt_ts_plan(station_id, (double)sx_mm, (double)sy_mm, (double)sh_deg,
-                      speed, obs, n_obs, gdx, gdy, out);
+                      speed, obs, n_obs, gdx, gdy, road, out);
 }
 
 bool Chassis_Route_Station(uint8_t station_id, route_station_t *out) {

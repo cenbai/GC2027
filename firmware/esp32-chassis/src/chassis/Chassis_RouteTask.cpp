@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "Chassis_Route.h"
+#include "Chassis_Config.h"   // ROUTE_MEASURE_ROAD_OUTER（测量专线开关）
 
 #define ROUTE_TASK_CORE      0      // core0 = 后台域（core1 是实时运动域）
 #define ROUTE_TASK_PRIO      2      // 与雷达/状态帧同级：耐抖动、不与运动域抢核
@@ -33,6 +34,7 @@ static route_obst_t   s_req_obs[16];
 static uint8_t        s_req_n_obs;
 static uint16_t       s_req_speed;
 static float          s_req_gdx, s_req_gdy;   // 目标点补偿（有向腿学习；0,0 = 名义）
+static uint8_t        s_req_road;            // 路线（AUTO/OUTER；测量专线用）
 
 static route_plan_t   s_route_res;           // 结果槽
 static bool           s_route_res_ok;
@@ -54,6 +56,7 @@ static void route_task(void *) {
             uint8_t n_obs;
             uint16_t spd;
             float gdx, gdy;
+            uint8_t road;
             const uint32_t seq = s_req_seq;
             taskENTER_CRITICAL(&s_route_mux);
             sid = s_req_station;
@@ -65,12 +68,13 @@ static void route_task(void *) {
             spd = s_req_speed;
             gdx = s_req_gdx;
             gdy = s_req_gdy;
+            road = s_req_road;
             taskEXIT_CRITICAL(&s_route_mux);
 
             route_plan_t plan;
             // 目标点补偿是显式入参（纯函数契约，无静态状态）⇒ 在哪个线程算都一样。
-            const bool ok = Chassis_Route_PlanWithOffset(sid, sx, sy, sh, obs, n_obs, spd,
-                                                          gdx, gdy, &plan);
+            const bool ok = Chassis_Route_PlanEx(sid, sx, sy, sh, obs, n_obs, spd,
+                                                 gdx, gdy, road, &plan);
 
             taskENTER_CRITICAL(&s_route_mux);
             s_route_res = plan;
@@ -125,6 +129,8 @@ bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, floa
     s_req_speed = speed_mm_s;
     s_req_gdx = goal_dx_mm;
     s_req_gdy = goal_dy_mm;
+    // 测量专线开关：编译期常量（不新增协议帧）。0 = 赛时自由选路（默认）。
+    s_req_road = (uint8_t)(ROUTE_MEASURE_ROAD_OUTER ? ROUTE_ROAD_OUTER : ROUTE_ROAD_AUTO);
     ++s_req_seq;
     const uint32_t want = s_req_seq;
     taskEXIT_CRITICAL(&s_route_mux);
