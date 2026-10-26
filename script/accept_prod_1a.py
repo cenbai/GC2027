@@ -1581,6 +1581,7 @@ def ilc_visit_row(rec, skip_first_leg=1):
         "heading_sanity_err_deg": hc.get("sanity_err_deg"),
         "heading_map_deg": hc.get("map_heading_deg"),
         "heading_invalid": bool(hc.get("invalid")),
+        "heading_aborted": bool(hc.get("aborted")),
         "heading_fail_reason": hc.get("error"),
         "heading_st_line": hc.get("st_line"),
         "excluded_sample": excluded,
@@ -2487,6 +2488,7 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                                     % (pv["phase"], sw.get("error")))
         req = {"station_id": sid, "speed": speed}
         visit_t0 = time.time()
+        rec["t0"] = visit_t0
         t0 = time.time()
         try:
             resp = client.post("/goto_station", req, timeout=station_timeout)
@@ -2517,7 +2519,7 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
         if not goto_ok:
             rec["align"] = {"skipped": True, "reason": "goto_not_ok_no_align"}
             rec["heading_calib"] = {"ok": False, "measure_ok": False,
-                                    "error": "goto_not_ok（未执行航向量测）"}
+                                    "error": "goto_not_ok（未执行位置/航向步骤）"}
             warnings.append("visit%d(%s): goto 未成功；按到站门不发 0x16，继续本轮" % (i, name))
             rec["ilc_state"] = ilc_read_state(client)
             rec["ilc_lines"] = ilc_read_lines(client)
@@ -2529,71 +2531,9 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                                     "state": ilc_state_from_log_lines(rec["rawlog_matched"])}
             visits.append(rec)
             continue
-        # ── 每站航向量测+矫正（按 Lead：0x20 action=8 → 0x17 → 0x06(h_true) → 0x08 → 0x16）──
-        # 与桥 routine.py 既有站点序列同语义（ROUND_TRIP :85 的 LOCATE→STOW→HEADING→
-        # ARM→ALIGN→CALIB；_heading_correct :518-545 的 0x17→turnmeas→_calib(x,y,h_true)
-        # →_turn_to）。此处经 HTTP 端点复用同一协议序列与 turnmeas/h_true 口径，不另立
-        # 符号；仅补验收侧 30° 量测合理性自检与报表字段。
-        hc = {"target_deg": float(bparams.STATION_ARRIVAL_HEADING_DEG[sid]),
-              "ok": False, "measure_ok": False}
-        rec["heading_calib"] = hc
-        loc = ilc_locate_rings(client, HEADING_LOCATE_TIMEOUT_S)
-        hc["locate"] = loc
-        if not loc.get("ok"):
-            hc["error"] = "0x20 action=8 定位失败：%s" % loc.get("error")
-            warnings.append("visit%d(%s): 0x20 action=8 失败（%s）；跳过 0x17/0x06/0x08，"
-                            "不发 0x06、不伪造航向" % (i, name, loc.get("error")))
-        else:
-            meas = ilc_heading_measure(client, sid, HEADING_MEAS_TIMEOUT_S)
-            hc["measure"] = meas
-            hc.update({"measure_ok": bool(meas.get("ok")),
-                       "e_deg": meas.get("e_deg"),
-                       "h_true_deg": meas.get("h_true_deg"),
-                       "st_line": meas.get("st_line"),
-                       "st_fail_line": meas.get("st_fail_line"),
-                       "measure_wait_s": meas.get("wait_dt_s")})
-            if not meas.get("ok"):
-                hc["error"] = "0x17 航向量测失败：%s" % meas.get("error")
-                hc["invalid"] = bool(meas.get("invalid"))
-                hc["sanity_err_deg"] = meas.get("sanity_err_deg")
-                hc["map_heading_deg"] = meas.get("map_heading_deg")
-                if hc["invalid"]:
-                    warnings.append("visit%d(%s): heading_meas_invalid（%s）；"
-                                    "不发 0x06、不做航向重锚，中止本次 visit（不伪造航向）"
-                                    % (i, name, meas.get("error")))
-                    rec["align"] = {"skipped": True,
-                                    "reason": "heading_meas_invalid_abort_visit"}
-                    rec["ilc_state"] = ilc_read_state(client)
-                    rec["ilc_lines"] = ilc_read_lines(client)
-                    rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
-                    rec["reanchor"] = build_reanchor_record(rec.get("align") or {},
-                                                            rec["rawlog_matched"], sid)
-                    if (rec.get("ilc_state") or {}).get("state") is None:
-                        rec["ilc_state"] = {"source": "rawlog[ILC]",
-                                            "state": ilc_state_from_log_lines(
-                                                rec["rawlog_matched"])}
-                    visits.append(rec)
-                    continue
-                warnings.append("visit%d(%s): 0x17 失败（%s）；跳过 0x06/0x08，"
-                                "继续 0x16（不伪造航向）" % (i, name, meas.get("error")))
-            else:
-                corr = ilc_heading_correct(client, sid, hc["h_true_deg"],
-                                           HEADING_TURN_TIMEOUT_S)
-                hc["correct"] = corr
-                hc.update({"calibrate_ok": bool(corr.get("calibrate_ok")),
-                           "turn_ok": bool(corr.get("turn_ok")),
-                           "heading_after_deg": corr.get("heading_after_deg"),
-                           "heading_after_err_deg": corr.get("heading_after_err_deg"),
-                           "heading_after_ok": bool(corr.get("heading_after_ok")),
-                           "ok": bool(corr.get("ok"))})
-                if not hc["ok"]:
-                    hc["error"] = "航向矫正失败：%s" % corr.get("error")
-                    warnings.append("visit%d(%s): 航向矫正失败（%s）；继续 0x16（如实记录）"
-                                    % (i, name, corr.get("error")))
-                else:
-                    hc["error"] = None
-        if not hc.get("measure_ok"):
-            hc["ok"] = False
+        # ── 先位置对齐：arm_observe → 0x16（位置精定位+位置重锚）──
+        # 顺序（Lead 2026-10-27 重排）：位置没对齐时三环可能扫不到/线角失真，且先转航向
+        # 会把车带离环位 ⇒ 先 0x16 把车拉回站点精确位姿，再做三环航向量测/矫正。
         try:
             obs = arm_observe(client)
         except ExecError as exc:
@@ -2602,6 +2542,8 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
         if not obs.get("ok"):
             rec["align"]["skipped"] = True
             rec["align"]["reason"] = "arm_observe_failed"
+            rec["heading_calib"] = {"ok": False, "measure_ok": False,
+                                    "error": "arm_observe_failed（未执行位置/航向步骤）"}
             warnings.append("visit%d(%s): arm_observe 失败；不发 0x16，继续本轮" % (i, name))
             rec["ilc_state"] = ilc_read_state(client)
             rec["ilc_lines"] = ilc_read_lines(client)
@@ -2640,6 +2582,61 @@ def _ilc_execute_visits(client, visits_plan, support, phase_enforced, speed,
                 if rec["align"]["reanchor"] is None:
                     warnings.append("visit%d(%s): 0x16 code=0 但未找到 [M] 0x16 站点重锚 行"
                                     "（固件版本/日志丢失；只记 warning）" % (i, name))
+        # ── 位置已对齐：0x20 action=8 → 0x17 → 30° 自检 → 0x06(h_true) → 0x08 ──
+        # 与桥 routine.py 既有站点序列同语义（ROUND_TRIP :85 的 LOCATE→STOW→HEADING→
+        # ARM→ALIGN→CALIB；_heading_correct :518-545 的 0x17→turnmeas→_calib(x,y,h_true)
+        # →_turn_to）。此处经 HTTP 端点复用同一协议序列与 turnmeas/h_true 口径，不另立
+        # 符号；仅补验收侧 30° 量测合理性自检与报表字段。
+        hc = {"target_deg": float(bparams.STATION_ARRIVAL_HEADING_DEG[sid]),
+              "ok": False, "measure_ok": False}
+        rec["heading_calib"] = hc
+        loc = ilc_locate_rings(client, HEADING_LOCATE_TIMEOUT_S)
+        hc["locate"] = loc
+        if not loc.get("ok"):
+            hc["error"] = "0x20 action=8 定位失败：%s" % loc.get("error")
+            warnings.append("visit%d(%s): 0x20 action=8 失败（%s）；跳过 0x17/0x06/0x08，"
+                            "不发 0x06、不伪造航向（位置对齐已完成）"
+                            % (i, name, loc.get("error")))
+        else:
+            meas = ilc_heading_measure(client, sid, HEADING_MEAS_TIMEOUT_S)
+            hc["measure"] = meas
+            hc.update({"measure_ok": bool(meas.get("ok")),
+                       "e_deg": meas.get("e_deg"),
+                       "h_true_deg": meas.get("h_true_deg"),
+                       "st_line": meas.get("st_line"),
+                       "st_fail_line": meas.get("st_fail_line"),
+                       "measure_wait_s": meas.get("wait_dt_s")})
+            if not meas.get("ok"):
+                hc["error"] = "0x17 航向量测失败：%s" % meas.get("error")
+                hc["invalid"] = bool(meas.get("invalid"))
+                hc["sanity_err_deg"] = meas.get("sanity_err_deg")
+                hc["map_heading_deg"] = meas.get("map_heading_deg")
+                if hc["invalid"]:
+                    hc["aborted"] = True
+                    warnings.append("visit%d(%s): heading_meas_invalid（%s）；"
+                                    "不发 0x06、不做航向重锚，标记 heading_aborted（位置对齐结果保留）"
+                                    % (i, name, meas.get("error")))
+                else:
+                    warnings.append("visit%d(%s): 0x17 失败（%s）；跳过 0x06/0x08（位置对齐已完成）"
+                                    % (i, name, meas.get("error")))
+            else:
+                corr = ilc_heading_correct(client, sid, hc["h_true_deg"],
+                                           HEADING_TURN_TIMEOUT_S)
+                hc["correct"] = corr
+                hc.update({"calibrate_ok": bool(corr.get("calibrate_ok")),
+                           "turn_ok": bool(corr.get("turn_ok")),
+                           "heading_after_deg": corr.get("heading_after_deg"),
+                           "heading_after_err_deg": corr.get("heading_after_err_deg"),
+                           "heading_after_ok": bool(corr.get("heading_after_ok")),
+                           "ok": bool(corr.get("ok"))})
+                if not hc["ok"]:
+                    hc["error"] = "航向矫正失败：%s" % corr.get("error")
+                    warnings.append("visit%d(%s): 航向矫正失败（%s）；如实记录（位置对齐已完成）"
+                                    % (i, name, corr.get("error")))
+                else:
+                    hc["error"] = None
+        if not hc.get("measure_ok"):
+            hc["ok"] = False
         rec["ilc_state"] = ilc_read_state(client)
         rec["ilc_lines"] = ilc_read_lines(client)
         rec["rawlog_matched"] = read_rawlog_window(client, visit_t0)
@@ -2909,7 +2906,8 @@ def write_ilc_evidence(ev):
          "df0_mm", "dr0_mm", "e_abs_mm", "e_landing_x_mm", "e_landing_y_mm",
          "c_comp_x_mm", "c_comp_y_mm", "heading_deg", "wait_dt_s", "excluded_sample",
          "valid", "heading_measure_ok", "heading_e_deg", "h_true_deg",
-         "heading_after_deg", "heading_after_err_deg", "heading_correct_ok"],
+         "heading_after_deg", "heading_after_err_deg", "heading_correct_ok",
+         "heading_aborted"],
         [[r.get("i"), r.get("round"), r.get("phase"), r.get("leg"), r.get("from_sid"),
           r.get("to_sid"), r.get("station_name"), r.get("align_code"),
           _csv_num(r.get("df0_mm")), _csv_num(r.get("dr0_mm")),
@@ -2921,7 +2919,8 @@ def write_ilc_evidence(ev):
           _csv_num(r.get("heading_e_deg")), _csv_num(r.get("h_true_deg")),
           _csv_num(r.get("heading_after_deg")),
           _csv_num(r.get("heading_after_err_deg")),
-          int(bool(r.get("heading_correct_ok")))] for r in rows])
+          int(bool(r.get("heading_correct_ok"))),
+          int(bool(r.get("heading_aborted")))] for r in rows])
     rounds = {}
     for r in rows:
         rounds.setdefault(r.get("round"), []).append(r)
@@ -3077,7 +3076,8 @@ def print_ilc_report(ev, paths=None):
                      _csv_num(r.get("h_true_deg"), 2),
                      _csv_num(r.get("heading_after_deg"), 2),
                      _csv_num(r.get("heading_after_err_deg"), 2),
-                     "  [首腿剔除]" if r.get("excluded_sample") else ""))
+                     ("  [首腿剔除]" if r.get("excluded_sample") else "")
+                     + ("  [航向中止]" if r.get("heading_aborted") else "")))
         print("[ilc] 每有向腿：N/mean/sd/滚动均值/c/显著性与判据")
         for leg, la in legs.items():
             pre = la.get("pre_enable") or {}
@@ -4206,7 +4206,7 @@ def selftest():
                        "sigma_y_mm": 3.0},
               "5->4": {"bias_landing_mm": [20.0, 12.0], "sigma_x_mm": 3.0,
                        "sigma_y_mm": 3.0, "enable_from_visit": 16}},
-          "expect_calibrate_calls": 26, "expect_align_calls": 26,
+          "expect_calibrate_calls": 26, "expect_align_calls": 28,
           "expect_fail_token": "heading_sanity"}, 1),
         ("ilc_heading_measure_fail",
          {"zone": 2, "start_mode": "zone", "map_x": 1200.0, "map_y": 2050.0,
