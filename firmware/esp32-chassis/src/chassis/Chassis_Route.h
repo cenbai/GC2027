@@ -37,14 +37,14 @@
 //     由 main.cpp 既有"TurnTo + MoveTo"尾巴收尾。
 // 禁止：运行时安全网、重试、超时判据、按位姿复核到位；规划失败如实返回 false。
 
-// ── 站点 ID（唯一来源；桥 app/params.py 的 STATIONS 表必须同值）──
+// ── 站点 ID（唯一来源；桥 app/params.py 的 STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG 必须同值）──
 typedef enum {
     ROUTE_ST_DOCK1 = 0,   // 启停区1 (2250,150)  航向 180
     ROUTE_ST_DOCK2 = 1,   // 启停区2 (2250,2250) 航向 180
-    ROUTE_ST_QR    = 2,   // 二维码  (2200,1200) 航向 0
+    ROUTE_ST_QR    = 2,   // 二维码  (2200,1200) 航向 90（朝南；用户事实 2026-10-25）
     ROUTE_ST_RAW   = 3,   // 原料区  (1200,180)  航向 180
-    ROUTE_ST_ROUGH = 4,   // 粗加工  (1200,2100) 航向 0
-    ROUTE_ST_TEMP  = 5,   // 暂存区  (260,1200)  航向 90
+    ROUTE_ST_ROUGH = 4,   // 粗加工  (1200,2050) 航向 0（用户事实 2026-10-26）
+    ROUTE_ST_TEMP  = 5,   // 暂存区  (350,1200)  航向 90（用户事实 2026-10-26）
     ROUTE_ST_COUNT
 } route_station_id_t;
 
@@ -56,9 +56,16 @@ typedef enum {
 #define ROUTE_OBST_R_MM     75.0f    // 点障碍膨胀余量（R_OBJ 25 + R_SIGMA 25 + R_SAFE 25）
 #define ROUTE_STATION_OK_MM 40.0f    // 起点距站点的"已在站内"判据（只用于省掉空腿）
 #define ROUTE_ST_SOFT_MM    20.0f    // 站点落在雷达软余量内的容差：超出即判不可达（与独立真值 20mm 栅格同量级）
+// 旋转窗口 S 空间余量下限（Lead 2026-10-26 / path-geom 孪生实测）：窗口内 45° 包络余量必须
+// ≥该值，否则换窗/换腿。标称链最紧 +0.52mm（回启停区2）；实机 Map 漂移/雷达点会继续吃掉余量。
+#define ROUTE_WIN_S_MIN_MM  2.0f
 
 typedef struct { float x_mm, y_mm, heading_deg; } route_station_t;
 typedef struct { float x_mm, y_mm; } route_obst_t;   // 场地系点障碍（雷达）
+// 站点声明区（起点接受模型）：停靠点 ± ROUTE_ST_ZONE_MM（= 车体半宽）的轴对齐方形。
+// 为什么把它作为接口暴露：起点接受/诊断是**声明区**层面的几何，测试与台架要能独立复核
+// "区外是否严格"，不能只靠路线层内部常量。依据见 temp/design/STATION_OFFSET_PLAN.md。
+typedef struct { float x0_mm, y0_mm, x1_mm, y1_mm; } route_zone_t;
 
 typedef struct {
     uint8_t      n_wp;                            // 2..CHASSIS_PATH_MAX_WP（不产出 1 点腿）
@@ -71,6 +78,14 @@ typedef struct {
     float        w0;                              // 转向窗口起点（占该腿**弧长**比例，合同 §3.1）
     float        w1;                              // 转向窗口终点（占该腿**弧长**比例）
     float        tail_mm;                         // 末段直线入位长度（该段内航向恒定）
+    // 轮加速度预算诊断（path 层保证 ≤1；route 透传给 host 回归/台架；0 = 该腿无旋转）
+    float        wheel_acc_ratio;
+    // 旋转 ω 峰值诊断（°/s，有符号；0 = 无旋转）。到站腿要求 |ω_pk| ≤ PATH_ROT_W_TRACK_MAX_DPS。
+    float        rot_w_pk_dps;
+    // 旋转窗口的 45° 包络最小余量（mm；G8 口径，0 = 无旋转）。验收/台架按当次 plan 核 G8 用。
+    float        win_s_min_mm;
+    // 旋转窗口弧长（mm；0 = 无旋转）。对应 w0/w1 之间的实际弧长。
+    float        win_len_mm;
 } route_leg_t;
 
 typedef struct {
@@ -82,10 +97,27 @@ typedef struct {
     float       est_s;       // 逐腿 Chassis_Path_Build 求和的时间估计（mm/s 口径下）
     float       est_len_mm;  // 折线总长
     float       min_margin_mm;  // 折线（含圆弧采样）对静态/雷达障碍的最小扫掠余量，负 = 侵入
+    // ── 起点偏移诊断（只读输出；供任务层/台架判断是否需要视觉量测 + 0x06 重锚）──
+    // 真实到站位姿 = 站点标称 + 执行残差（台架实测 23~120mm / ≤0.46°）。规划器按"站点声明区"
+    // 接受容差内的起始状态（区内不算障碍余量、区外严格），绝不写 Map、绝不改位姿基准。
+    uint8_t     start_zone_sid;   // 最近站点 ID（0..5）；无站点关联 = 0xFF
+    uint8_t     start_in_zone;    // 1 = 以该站点声明区接受（容差内的真实起始状态）
+    float       start_dx_mm;      // 起点相对该站点标称的偏移（场地系，估算值；无站点时 = 0）
+    float       start_dy_mm;
+    float       start_dh_deg;     // 航向偏移（Wrap180，deg）
+    // 起点可行化位移（mm，0 = 起点本身严格可行）：真实起点在该航向不可行时，规划起点被移到
+    // 最近可行点 P（≤ 站点声明区容差 / 自由起点软余量），本字段 = |P − 实际起点|。
+    // 执行端仍从 Map 实际位姿出发（首腿首段略有偏移，属起态残差，偏差 ≤ 本字段）；
+    // **扫掠复核从 P 起严格**——P 是这条计划被验证的起点。
+    float       start_legalize_mm;
+    float       start_plan_x_mm;  // 规划起点 P（可行化后；= 实际起点时与入参相同）
+    float       start_plan_y_mm;
 } route_plan_t;
 
 // 站点表查询（越界返回 false）。
 bool    Chassis_Route_Station(uint8_t station_id, route_station_t *out);
+// 站点声明区查询（越界返回 false）：停靠点 ± ROUTE_ST_ZONE_MM 的轴对齐方形（场地系 mm）。
+bool    Chassis_Route_StationZone(uint8_t station_id, route_zone_t *out);
 // 生成"当前位姿 → 目标站点"的腿序列。speed_mm_s=0 用 PATH_SPEED_DEFAULT_MM_S。
 // 返回 false = 不可行（out->reason 给原因）；不许兜底重试。
 bool Chassis_Route_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,

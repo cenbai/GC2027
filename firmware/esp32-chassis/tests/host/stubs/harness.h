@@ -51,6 +51,12 @@ inline BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *, uint
     (void)fn;
     return pdPASS;   // 主机测试不真起任务：测试直接调用任务函数并用 host_vtask_limit 截断
 }
+// 无绑定版本（Map.cpp 的 20ms 位姿任务用）：主机测试同样只记不跑。
+inline BaseType_t xTaskCreate(void (*fn)(void *), const char *, uint32_t, void *,
+                              unsigned, void *) {
+    (void)fn;
+    return pdPASS;
+}
 
 // 串口替身：printf 进日志、write 进 tx 缓冲（协议帧测试用）------------------
 struct HostSerial {

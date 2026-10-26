@@ -20,6 +20,12 @@
     margin-bottom: 8px;
   }
   h1 { margin: 0; font-size: 17px; font-weight: 700; }
+  .hostbar { display: flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: #aeb3b8; }
+  .hostbar input {
+    width: 210px; min-height: 28px; padding: 3px 7px;
+    border: 1px solid #565b62; border-radius: 5px;
+    background: #30343a; color: #f7f7f7; font: inherit;
+  }
   button {
     min-height: 30px;
     padding: 4px 11px;
@@ -176,6 +182,13 @@
 <main class="page">
   <div class="topbar">
     <h1>智能搬运底盘调试地图</h1>
+    <div class="hostbar">
+      <span>桥地址</span>
+      <input id="hostInput" type="text" placeholder="maixcam-714d.local:8080"
+        aria-label="底盘调试桥地址（主机:端口，可用设备名或 IP）"
+        title="底盘 MaixCAM 调试桥的 主机:端口：设备名（mDNS）或 IP 均可；回车即连接">
+      <button id="hostBtn" type="button" title="按输入框的地址重连桥">连接</button>
+    </div>
     <span id="conn" class="badge warn">未连接</span>
   </div>
   <div class="layout">
@@ -346,9 +359,30 @@
 <script>
 "use strict";
 
-// 桥地址：MaixCAM 调试桥 app 的 IP:端口（默认只是一个常用地址，
-// 换设备/换网段用 ?host=IP:端口 覆盖，例如 index.html?host=192.168.43.8:8080）
-const API = "http://" + (new URLSearchParams(location.search).get("host") || "192.168.43.8:8080");
+// 桥地址：底盘相机 MaixCAM 调试桥 app 的 主机:端口。
+// 解析顺序：?host=主机:端口 > localStorage 上次填过的 > 设备名 maixcam-714d.local:8080。
+// 用设备名（mDNS）而不是写死 IP：桥的 IP 随 DHCP 漂移，设备名固定不变（与 deploy.py、
+// esp32-chassis/tools/arm_debug.html 同一口径）。换设备/换网段仍可 ?host=IP:8080 覆盖。
+const DEFAULT_HOST = "maixcam-714d.local:8080";
+const HOST_KEY = "gc2027.chassis.host";
+function normalizeHost(v) {
+  v = (v || "").trim();
+  if (v.indexOf("http://") === 0) v = v.slice(7);
+  if (v.indexOf("https://") === 0) v = v.slice(8);
+  while (v.length > 1 && v.charAt(v.length - 1) === "/") v = v.slice(0, -1);
+  return v;
+}
+function resolveHost() {
+  let fromUrl = "";
+  try { fromUrl = new URLSearchParams(location.search).get("host") || ""; } catch (e) { fromUrl = ""; }
+  let saved = "";
+  try { saved = localStorage.getItem(HOST_KEY) || ""; } catch (e) { saved = ""; }
+  const h = normalizeHost(fromUrl || saved) || DEFAULT_HOST;
+  if (fromUrl) { try { localStorage.setItem(HOST_KEY, h); } catch (e) { /* 忽略 */ } }
+  else if (!saved) { try { localStorage.setItem(HOST_KEY, h); } catch (e) { /* 忽略 */ } }
+  return h;
+}
+let API = "http://" + resolveHost();
 const FIELD = 2400;
 const SCALE = 0.5;
 const PADDING = 88;
@@ -2091,10 +2125,33 @@ document.querySelectorAll("details[data-persist]").forEach((d) => {
   d.addEventListener("toggle", () => localStorage.setItem(key, d.open ? "1" : "0"));
 });
 
+// ── 桥地址：输入框回车/点「连接」即切到新地址（与 esp32-chassis/tools/arm_debug.html 同口径）──
+function applyHost() {
+  const h = normalizeHost(document.getElementById("hostInput").value) || DEFAULT_HOST;
+  document.getElementById("hostInput").value = h;
+  API = "http://" + h;
+  try { localStorage.setItem(HOST_KEY, h); } catch (e) { /* localStorage 不可用时忽略 */ }
+  // 切地址 = 换一条链路：旧快照/旧计划全部作废，避免"拿上一台车的位姿发车"
+  car.connected = false;
+  curPlan = null;
+  curPlanAt = -1e9;
+  stopSim();
+  setPlanMsg("桥地址已切换为 " + API + "，正在重连…");
+  pollStatus();
+  replan("桥地址切换");
+}
+function initHost() {
+  const input = document.getElementById("hostInput");
+  input.value = API.replace(/^http:\/\//, "");
+  document.getElementById("hostBtn").addEventListener("click", applyHost);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") applyHost(); });
+}
+
 gsRenderHist();
 gsRenderLive();
 gsSyncZoneLabel();
 planInit();
+initHost();
 
 // 轮询：/status 500ms（设计 §1.1 现状），/plan 1000ms（只读零动作；比状态慢一档即可，
 // 计划的身份由 plan_id 决定，抖动已被桥量化到 25mm）。

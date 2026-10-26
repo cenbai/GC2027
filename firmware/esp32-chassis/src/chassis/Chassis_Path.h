@@ -74,7 +74,12 @@ typedef struct {
     float   rot_t0_s, rot_t1_s;
     float   rot_w_pk_dps;          // 峰值角速率（有符号）
     float   rot_w_ramp_s;          // 单侧斜坡时长（0 = 不转）
-    float   rot_dh_deg;            // 有符号总转角（wrap180 最短方向）
+    float   rot_dh_deg;            // 有符号总转角（wrap180 最短方向；±180 统一固定 +180）
+    // 轮加速度预算（Lead 2026-10-25 裁决）：旋转斜坡期需求 = 窗口内线性加速度 + |ω̇|·216mm，
+    // 必须 ≤ PATH_WHEEL_ACC_MM_S2（否则 Mecanum 逆解被限幅 → 单侧截断 → 沿程短走）。
+    float   rot_w_dot_dps2;          // 实际采用的 ω̇（预算不足时会从 PATH_W_DOT_TARGET 下调）
+    float   wheel_acc_demand_mm_s2;  // 旋转期轮加速度需求峰值（无旋转 = 0）
+    float   wheel_acc_ratio;         // 需求 / PATH_WHEEL_ACC_MM_S2（≤1 = 不触发限幅）
     // 诊断（不进控制；供 host 回归/独立复核记录）
     float   kappa_slope_max_1_mm2; // 实际最大 |dκ/ds|（G1 = 5mm 采样 max|Δκ| ≈ 5·该值）
     float   kappa_peak_1_mm;       // 峰值 |κ|
@@ -91,6 +96,10 @@ typedef struct {
 // 编译一条腿：wps 为场地系点位（不含起点），起点 = (sx_mm, sy_mm, sh_deg)。
 // speed_cap_mm_s <= 0 时用 PATH_SPEED_DEFAULT_MM_S；返回 false = 退化输入/几何不可执行。
 // 腿末航向 = 末段方向（末段直线的方向）。
+// 旋转时长下界（秒，含 path 层 0.2% 余量）：给定 |Δψ|°，返回按 PATH_W_DOT_TARGET/PATH_ROT_W_MAX_DPS
+// 的梯形 ω 最短时长。route 层用它判断"窗口裁到匀速段后是否仍装得下转角"（选窗决策）。
+float Chassis_Path_RotDurDeg(float dh_abs_deg);
+
 bool Chassis_Path_Build(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
                         float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg);
 

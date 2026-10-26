@@ -181,7 +181,7 @@ def pack_path_leg(points, speed_mm_s):
     - speed = 腿内速度上限 mm/s（u16；0 表示用固件 PATH_SPEED_DEFAULT_MM_S）。
     - 完成事件：腿末停稳后固件回 0x09 ARRIVED(reason=0)；被 0x02 STOP 中止不发。
     - 腿内几何（C2 圆角 / 航向与翻译解耦）全在固件；桥内 0x0C 调试通路只用
-      planner 的 CORNER_R_MM 做保守圆弧近似复核（固件无对应常量，见 app/params.py）。
+      planner 的 CORNER_R_MM（与固件 κ 连续圆角等效的圆弧半径，见 app/params.py）复核。
 
     ⚠ 这里只做**协议结构性**校验（点数/坐标 i16/speed u16）；几何可行性在 planner。
     """

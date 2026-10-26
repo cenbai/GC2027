@@ -35,7 +35,8 @@ sequence.run_sequence()，不走 HTTP；前端只显示 + 播预演 + 触发。
 2) PLAN_EXPIRE_S 本模块取 B §8 / A §5.2 的 **1.0s**；app/params.py 现值 3.0（另一份桥侧
    常量）。二者需由 Lead 统一，否则"雷达过期"门限在桥内不一致。以设计文档为准。
 3) 本模块只额外 import 同包 app/params.py 的 **CORNER_R_MM**（桥内 0x0C 调试通路的
-   圆弧近似半径，纯数值、无硬件依赖；固件无对应常量，见 §4.4b 保守复核），其余常量仍在本文件，保证 planner
+   圆弧复核半径，纯数值、无硬件依赖；按"与固件 κ 连续圆角 90° 最大内切深度 38.9mm 等效"
+   定标为 94mm，不是固件常量，见 §4.4b），其余常量仍在本文件，保证 planner
    纯标准库、可离线导入；不 import bridge/protocol，也不发起任何串口/网络动作（零动作）。
 
 坐标/单位：场地系 x 右为正、y 下为正，原点=场地左上角；长度为 mm；航向为度
@@ -47,7 +48,7 @@ import math
 import time
 from collections import deque
 
-from . import params       # 只取 CORNER_R_MM（桥内 0x0C 调试通路近似半径，见文件头差异 2/3）
+from . import params       # 只取 CORNER_R_MM（桥内 0x0C 圆弧复核半径，与固件 κ 连续圆角等效，见 §4.4b）
 
 # ══════════════════ §8 参数总表（初值；集中此处，勿散落逻辑里）══════════════════
 # ── 几何 ──
@@ -88,12 +89,19 @@ STOP_ON_CORRIDOR_HIT = True     # T5 走廊被侵入 → 0x02 STOP（挂起·未
 # ── 开关 ──
 PLANNER_REORDER_EN = False      # L2 任务顺序重排（默认关，比赛强制物料顺序）
 PLANNER_DYNAMIC_EN = False      # 动态障碍假设（挂起·未实现，见上 K8）
-GRAPH_VERSION = 3               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
+GRAPH_VERSION = 6               # 节点图 + 判据版本号（判据变化必须 +1 ⇒ plan_id 全变）
                                 # 3 = 加入 0x0C 圆弧切角走廊复核（§4.4b），与 v2 相比判据更严
+                                # 4 = 圆弧半径改与固件 κ 连续圆角等效（R=94，90° inset 38.9mm）；
+                                #     修 R=200 把合法路径误判成 ARC_CORRIDOR_BLOCKED（§4.4b）
+                                # 5 = 静态块内雷达点去重（STATIC_BLOCKS 内的平面反射点不再二次计账，
+                                #     见 _dedupe_static_block_obstacles；Lead 2026-10-25 裁决）
+                                # 6 = 去重边界扩为块面反射带（矩形外扩 R_SIGMA=25mm，雷达位置噪声同口径；
+                                #     实测 (1854,757) 块外 4mm 反射点曾把 4,1 封掉）
 
-# ── 0x0C 调试通路的拐角半径（桥内私有，固件无对应常量）──
-# 固件连续路径已改为 κ 连续圆角（PATH_KAPPA_DOT_TARGET），桥这边仍用 R 圆弧近似做
-# 走廊复核——比固件真实圆角更保守，只服务调试通路；唯一事实源 = app/params.py。
+# ── 0x0C 调试通路的圆弧复核半径（与固件 κ 连续圆角等效；唯一事实源 = app/params.py）──
+# 固件走 κ 连续圆角（90° inset 38.9mm、T 185.1mm）；桥这边用恒半径圆弧近似做走廊复核，
+# 半径按"最大内切深度相等"定标 = 94mm（inset 38.9mm）。旧值 200（inset 82.8mm）会把
+# 合法路径误判成 ARC_CORRIDOR_BLOCKED（任务链车道中心距四角块 CSO 仅 50mm）。
 CORNER_R_MM = float(params.CORNER_R_MM)
 
 # ── plan_id ──
@@ -444,6 +452,50 @@ def _public_step(s):
     return {"turn": s["turn"]}
 
 
+# ── 1 点直腿"名义插入点"（Lead 2026-10-25 裁决：50%→85%）──────────────────────
+# 1 点直腿下发 0x0C 只有 1 个点，固件从当前 Map 位姿出发 ⇒ 末段方向 = Map 起点→目标，
+# Map 漂移直接变成几何航向项。沿名义直线插入一个**名义点**后，末段方向由"插入点→目标"
+# 两个名义点决定，与 Map 漂移解耦；方向残差与插入位置 f 无关，f 只影响时长代价：
+#   孪生敏感性（temp/twin_sim/out_replay_real/p2_insert_sensitivity.md）：
+#     f=50% → +0.418s/整跑（ΔL3 +0.166 / ΔL6 +0.252，超 ≤+0.05s/腿）
+#     f=85% → **+0.016s/整跑**（ΔL3 0.000 / ΔL6 +0.020，满足）；f=90% ≈0
+#   方向残差各 f 同级（全跑 pre-turn max 0.52~0.55°）；终点 f=85% 期望 125.8mm
+#   （优于 50% 的 127.9mm）。Lead 改判取 f=85%。
+NOMINAL_INSERT_FRAC = 0.85
+# 插入点→目标的最小末段长：不够则回退 50%（再退化则跳过插点），避免末段过短迫使 C2
+# 圆角/尾段装不下（尖角/降速）或插入点与端点重合。
+# 孪生真实 Chassis_Path 实测（path-geom，tail=129.4、end_h=0/90）：末段 ≤~129mm 时 BuildToW
+# built=0（85% 对应 L≤~863mm）⇒ 阈值 200mm 留了 70mm 余量。
+NOMINAL_INSERT_MIN_TAIL_MM = 200.0
+# 插入点距名义起点的最小距离：保证插入点落在**实际起点之后**（Map 漂移 ≤120mm 时也不会
+# 出现"插入点在车后面"⇒ 首段反向/零长，固件 built=0）。
+NOMINAL_INSERT_MIN_HEAD_MM = 150.0
+
+
+def _nominal_insert_point(p0, p1):
+    """1 点直腿的名义插入点：沿 p0→p1 直线取 85%，末段 <200mm 时回退 50%。
+
+    p0 = 腿的名义起点（合并后折线的前一点），p1 = 目标。返回 (x, y) 或 None
+    （None = 腿太短/退化：不插点，保持原 1 点腿，由固件端兜底）。
+    """
+    dx, dy = float(p1[0] - p0[0]), float(p1[1] - p0[1])
+    length = math.hypot(dx, dy)
+    if length < 4.0:
+        return None
+    # 按名义长度判断：末段（1−f)·L 必须 ≥ MIN_TAIL（否则 C2 尾段装不下，built=0），
+    # 插入点距起点 f·L 必须 ≥ MIN_HEAD（否则漂移可能把插入点推到车后）。
+    for f in (NOMINAL_INSERT_FRAC, 0.5):
+        if (1.0 - f) * length < NOMINAL_INSERT_MIN_TAIL_MM:
+            continue
+        if f * length < NOMINAL_INSERT_MIN_HEAD_MM:
+            continue
+        q = (int(round(p0[0] + f * dx)), int(round(p0[1] + f * dy)))
+        if q == (int(p0[0]), int(p0[1])) or q == (int(p1[0]), int(p1[1])):
+            continue                # 退化（插入点与端点重合）→ 不插
+        return q
+    return None                     # 回退 50% 后仍不满足（L<400mm）⇒ 跳过插点
+
+
 def build_exec(route, start_key, targets=None, origin=None):
     """§3.9 / web buildExec（:955-999）：折线 + 共线合并 + 转向对准行进方向。
 
@@ -501,7 +553,8 @@ def build_exec(route, start_key, targets=None, origin=None):
             steps.append({"turn": h})
             heading = h
         steps.append({"move": [int(round(b[0])), int(round(b[1]))],
-                      "speed": ROUTE_SPEED, "_mark": b[2]})
+                      "speed": ROUTE_SPEED, "_mark": b[2],
+                      "_from": (a[0], a[1])})   # 名义起点（补"1 点直腿中点"用；_public_step 会剥掉）
     if heading != dock["heading"]:
         steps.append({"turn": dock["heading"]})
     # 按"到达任务点的 move"切段；末尾的收尾转向并入最后一段
@@ -517,6 +570,34 @@ def build_exec(route, start_key, targets=None, origin=None):
             legs[-1]["steps"].extend(cur)
         else:
             legs.append({"label": "?", "steps": cur})
+    # ── 1 点直腿补"名义插入点"（Lead 2026-10-25 裁决，f=85%）────────────────
+    # 单段（leg 里只有 1 个 move、无 turn）的腿下发 0x0C 时只有 1 个点：固件从**当前 Map 位姿**
+    # 出发，末段方向 = Map 起点 → 目标 ⇒ Map 漂移直接变成几何航向项（实测 L3 −0.55°、L6 +1.52°，
+    # 合计使验收 5.1.5 超 1°）。沿名义直线插入一个名义点后，末段方向由"插入点 → 目标"两个
+    # 名义点决定，与 Map 漂移解耦：
+    #   · 不新增腿（腿数/停走次数不变）、不改速度、不改 steps（逐 step 通路与走廊复核口径不变）；
+    #   · 插入点在腿的**名义起点**（合并后折线的前一点）与目标的连线上，故共线、路径长度不变；
+    #   · 只影响 legs（0x0C 连续路径下发），不影响 steps / plan_id / 可行性判据。
+    # 位置 f=85%（Lead 改判；原 50% 方案 +0.42s/整跑，85% 仅 +0.016s/整跑且方向残差同级）：
+    #   L3 Δ0.000s / L6 +0.020s（满足 ≤+0.05s/腿），终点 Map 期望 125.8mm（优于 50% 的 127.9）。
+    # 退化保护：插入点→目标 <200mm 的短腿回退 50%；再退化（<4mm 或与端点重合）则不插点。
+    for L in legs:
+        st = L["steps"]
+        midx = [i for i, s in enumerate(st) if isinstance(s, dict) and "move" in s]
+        if len(midx) != 1:
+            continue
+        i = midx[0]
+        s = st[i]
+        src = s.get("_from")
+        if not src:
+            continue
+        p0 = (int(round(src[0])), int(round(src[1])))
+        p1 = (int(round(s["move"][0])), int(round(s["move"][1])))
+        q = _nominal_insert_point(p0, p1)
+        if q is None:
+            continue
+        st.insert(i, {"move": [q[0], q[1]], "speed": s.get("speed", ROUTE_SPEED),
+                      "_mark": None, "_from": (src[0], src[1])})
     out_steps = [_public_step(s) for s in steps]
     out_legs = [{"label": L["label"], "steps": [_public_step(s) for s in L["steps"]]}
                 for L in legs]
@@ -571,10 +652,14 @@ def check_corridor(steps, obstacles, r=None, start=None):
 
 # ══════════════════ §4.4b 圆弧走廊复核（0x0C 调试通路）══════════════
 # 固件把腿内折线编译成 κ 连续圆角（C2，无曲率阶跃），车真正走出的几何不是 sharp 折线。
-# 本段是**桥内调试通路的保守近似**：用 R=CORNER_R_MM 的圆弧内切折线再采样，
+# 本段是桥内对该几何的**等效近似复核**：把腿折线按 R=CORNER_R_MM 的圆弧内切再采样，
 # 做与 validate_steps 同源的 CSO 相交复核；违例 ⇒ 该计划判不可行。
-# 注意：R=200 的切角比固件真实圆角更大（更保守），且固件赛时主通路 0x1A 不经过本段
-# （固件内部用自己的真实编译路径逐拍扫掠复核）。
+# 半径口径（唯一事实源 = app/params.py 的 CORNER_R_MM = 94mm）：固件 90° 圆角的最大
+# 内切深度 inset=38.9mm，恒半径圆弧按 inset=R(sec45°−1) 反解 R≈94mm —— **最大内切深度
+# 对齐**，故不再像旧 R=200（inset 82.8mm）那样切进静态块 CSO 造成假拒绝；两模型切点长
+# 不同（固件 T=185.1mm、圆弧 T=94mm），按 5mm 采样的几何偏差量级 1~2mm（远小于
+# R_OBST=75 的余量）。短段（段长 < 2·R·tan(θ/2)）由 arc_polyline 退化为 sharp 折线复核。
+# 固件赛时主通路 0x1A 不经过本段（固件内部用自己的真实编译路径逐拍扫掠复核）。
 # 本段只算"会不会撞"，不改变 steps/legs 的格式与内容（下发几何仍由固件生成）。
 ARC_CORNER_SAMPLES = 6      # 每段圆弧的采样点数（不含两端切点；规格 5~8 点/弧）
 ARC_COLLINEAR_EPS = 1e-3    # 共线判定（rad）：偏转角小于它按直线处理
@@ -594,8 +679,9 @@ def arc_polyline(points, r=None, samples=ARC_CORNER_SAMPLES):
     圆弧从入射切点扫到出射切点，采样 samples 个内点。采样点集即固件腿内实际
     走过的几何近似——复核 CSO 时用线段连接这些点。
     - 共线顶点不产生圆弧（前后切点/端点由直线隐式相连）；
-    - 相邻直段短于切点距 t（放不下该圆弧）或 180° 折返（无相切解）时退化为尖角：
-      这类退化几何由 validate_steps（sharp 折线）覆盖，这里不重复判。
+    - 相邻直段短于切点距 t（段长 < 2t，放不下该圆弧）或 180° 折返（无相切解）时退化为尖角：
+      固件对过紧几何会**加大 λ 缩短切点长**（内切深度随之 ≤38.9mm），几何不可执行时整腿
+      回 ARRIVED(2)；桥侧这里按 sharp 折线复核（不放宽，由 validate_steps 覆盖）。
     """
     r = CORNER_R_MM if r is None else float(r)
     samples = max(1, int(samples))
@@ -618,7 +704,11 @@ def arc_polyline(points, r=None, samples=ARC_CORNER_SAMPLES):
             continue                                # 共线：不产生顶点
         t = r * math.tan(theta / 2.0)
         if theta > math.pi - ARC_COLLINEAR_EPS or t > 0.5 * min(l1, l2):
-            out.append(b)                           # 放不下圆弧：按尖角（直线复核覆盖）
+            # 短段保护（段长 < 2t）：放不下半径为 R 的相切圆弧，或 180° 折返无解 ⇒ 按尖角处理。
+            # 依据：固件对过紧几何会**加大 λ 缩短切点长 T**（内切深度随之 <38.9mm），装不下时
+            # 整腿编译失败并回 ARRIVED(2)；桥侧不在这里退化成"更小半径的圆弧"（无法证明保守），
+            # 而是按 sharp 折线做 CSO 复核（不放宽，与 validate_steps 同一口径覆盖）。
+            out.append(b)
             continue
         t1 = (b[0] - u1[0] * t, b[1] - u1[1] * t)   # 入射切点
         t2 = (b[0] + u2[0] * t, b[1] + u2[1] * t)   # 出射切点
@@ -654,8 +744,9 @@ def _arc_csos(obstacles, r=None):
 def validate_arcs(legs, obstacles, r=None, start=None):
     """圆弧走廊复核：每条腿折线按 CORNER_R_MM 内切后做 CSO 相交测试。
 
+    半径 = 与固件 κ 连续圆角**等效**的 94mm（90° 最大内切深度 38.9mm 对齐；见 §4.4b）。
     判据与 validate_steps 同源（cso_hits_segment，5mm 离散采样，open_far=False），
-    区别只在被检查的几何是固件真正会走的"直线+圆弧"而非 sharp 折线。
+    区别只在被检查的几何是"直线+等效圆弧"而非 sharp 折线。
     腿边界是站点（停车 + 下条腿原地转向起步），所以逐腿独立：第一条腿起点 = start
     （启停区中心 / 车当前位姿），后续腿起点 = 上一条腿的末点位，腿间不连圆弧。
 
@@ -677,7 +768,7 @@ def validate_arcs(legs, obstacles, r=None, start=None):
             if pts:
                 prev = pts[-1]
             continue
-        ap = arc_polyline(pts, CORNER_R_MM)     # 桥内调试通路的保守圆弧近似（固件几何为 κ 连续圆角）
+        ap = arc_polyline(pts, CORNER_R_MM)     # 与固件 κ 连续圆角等效的圆弧近似（90° inset 38.9mm）
         for k in range(len(ap) - 1):
             ax, ay = ap[k]
             bx, by = ap[k + 1]
@@ -960,6 +1051,47 @@ def _filter_obstacles(obstacles):
     return used, ignored
 
 
+# ── 静态块内雷达点去重（Lead 2026-10-25 裁决）──────────────────────────
+# 为什么：STATIC_BLOCKS 里的四角块等是**实体、不可绕行**的结构，静态几何已按车体半宽外扩 150mm
+# 参与封点/断路；雷达扫到这些块时会把"块体表面/内部"的反射点当障碍上报（实测 (748,709) 在块 0 内、
+# (1832,810) 在块 1 内、(1854,757) 在块 1 矩形外 4mm）。这些点若再按 R_OBST=75 二次外扩，会把
+# **块旁本可通行的网格节点**（4,1 / 3,2 / 2,1 等）封掉 —— 同一实体重复计账，导致 legs/plan_id 随雷达批次跳动
+# （2026-10-25 现场 60s 内 4 个 plan_id、3 种 legs，预期时长在 32~42s 间跳；去重边界含 25mm 反射带后稳定为 V0）。
+# 这不是放宽安全：块本身仍在 STATIC_BLOCKS 里（外扩 150mm 照旧），块外点、R_OBST、CO 判据全不动。
+# 判据：点 (x,y) 落在任一 STATIC_BLOCKS 矩形**外扩 R_SIGMA=25mm 的块面反射带**内
+# （与雷达位置噪声同口径，§3.3；实测块面反射点可落在矩形外若干 mm，如 (1854,757) 在块 1 矩形外 4mm）
+# ⇒ 只可能是该块体的块面反射/鬼影。为什么外扩不放宽安全：车心离块面至少 150mm（静态块 CSO），
+# 距块面 ≤25mm 的点不可能是可绕行障碍（车体缝隙也进不去）。
+# Lead 2026-10-25 裁决：去重边界 = 矩形外扩 R_SIGMA（25mm）；R_OBST/CSO/封点/路线选择判据一律不动。
+DEDUPE_STATIC_MARGIN_MM = float(R_SIGMA)     # = 25.0，与雷达位置噪声同口径（唯一来源 = R_SIGMA）
+
+
+def _dedupe_static_block_obstacles(obstacles):
+    """丢弃落在 STATIC_BLOCKS 矩形外扩 R_SIGMA=25mm 的块面反射带内的雷达点；返回 (kept, deduped)。
+
+    deduped 每项 {"x","y","static_block": idx}，只用于 /plan 的 inputs.obstacles_deduped 回显证据，
+    不参与任何几何计算。**只去重**：带外点原样保留、R_OBST 与 blocked/cut 判据语义不变。
+    """
+    kept, deduped = [], []
+    for o in obstacles or ():
+        try:
+            x, y = _ox(o), _oy(o)
+        except (KeyError, IndexError, TypeError, ValueError):
+            kept.append(o)          # 解析失败的上游已计数；这里不静默吞掉
+            continue
+        hit = None
+        for idx, b in enumerate(STATIC_BLOCKS):
+            if (b["x"] - DEDUPE_STATIC_MARGIN_MM <= x <= b["x"] + b["w"] + DEDUPE_STATIC_MARGIN_MM and
+                    b["y"] - DEDUPE_STATIC_MARGIN_MM <= y <= b["y"] + b["h"] + DEDUPE_STATIC_MARGIN_MM):
+                hit = idx
+                break
+        if hit is None:
+            kept.append(o)
+        else:
+            deduped.append({"x": x, "y": y, "static_block": hit})
+    return kept, deduped
+
+
 def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, return_to=None, origin=None):
     """§1.3 / A §12 规划器入口（签名逐字照抄 A §12）。
 
@@ -991,6 +1123,8 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
     targets_t = tuple(TASK_SEQUENCE if targets is None else targets)
     need = tuple(dict.fromkeys(targets_t))
     used, ignored = _filter_obstacles(obs_in)
+    # 静态块内雷达点去重（见 _dedupe_static_block_obstacles；块本身仍按 STATIC_BLOCKS 计账）
+    used, deduped = _dedupe_static_block_obstacles(used)
     sens = _sensor_state(stat)
 
     blocked, cut = obstacle_effect(used, R_OBST)
@@ -1034,8 +1168,8 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
                 reason = REASON_CORRIDOR_BLOCKED
                 steps, legs = [], []                        # 不允许下发"会撞"的折线
             else:
-                # (5) 圆弧切角复核（§4.4b，0x0C 连续路径）：固件腿内拐角走
-                #     R=CORNER_R_MM 的内切圆弧，sharp 折线通过 ≠ 圆弧切角通过。
+                # (5) 圆弧切角复核（§4.4b，0x0C 连续路径）：固件腿内拐角走 κ 连续圆角，
+                #     sharp 折线通过 ≠ 圆角切角通过；按等效 R=CORNER_R_MM 复核。
                 arc_bad = validate_arcs(legs, used, R_OBST, start=corridor_start)
                 if arc_bad:
                     reason = REASON_ARC_CORRIDOR_BLOCKED
@@ -1057,6 +1191,9 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
                 if car_n else None),
         "obstacles_used": [{"x": _ox(o), "y": _oy(o), "r_expand": R_OBST, "source": "radar"}
                            for o in used],
+        # 落在 STATIC_BLOCKS 矩形内、按"同一实体重复计账"丢弃的雷达点（证据；不参与几何）
+        "obstacles_deduped": deduped,
+        "obstacles_deduped_count": len(deduped),
         "static_blocks_used": len(STATIC_BLOCKS),
         "graph_version": GRAPH_VERSION,
         "completed_legs": completed_legs,
@@ -1068,7 +1205,7 @@ def plan(car, obstacles, stat, zone, progress, *, start_key=None, targets=None, 
         "obstacles_ignored": ignored,
         # ── 以下为便于 /plan 回显与排障的附加字段（非 A §4.4.1 必需）──
         "r_obst": R_OBST,
-        "corner_r_mm": CORNER_R_MM,     # 桥内 0x0C 调试通路的保守圆弧近似半径（固件无对应常量）
+        "corner_r_mm": CORNER_R_MM,     # 桥内 0x0C 圆弧复核半径（与固件 κ 连续圆角等效；非固件常量）
         "blocked_nodes": sorted(blocked),
         "cut_edges": sorted(cut),
         "dock_edge_cut": bool(dock_cut),

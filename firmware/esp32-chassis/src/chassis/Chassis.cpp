@@ -288,7 +288,10 @@ bool Chassis_TurnBy(float delta_deg) {
 // 返回 0=走完；1=被用户 STOP 中止；2=无法执行（几何退化 / IMU 样本停更）。
 // 控制任务全程照常运行；任何返回路径都保证电机已停。
 int Chassis_RunPath(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s) {
-    return Chassis_RunPathTo(wps, n, speed_mm_s, NAN, 0.0f, 0.0f, 1.0f);
+    // 0x0C 帧不带 end_h/tail/w0/w1（§十二）⇒ 到站航向 = 末段方向，旋转窗口占整腿弧长。
+    // 腿末留 5% 弧长恒航向（w1=0.95）：减小 ARRIVED 前航向收敛残差；墙钟代价≈0
+    // （旋转仍在窗口内完成，v_scale=1；依据 docs/底盘固件架构与编码规范.md §十二、RUN_HEADING_FIX.md）。
+    return Chassis_RunPathTo(wps, n, speed_mm_s, NAN, 0.0f, 0.0f, 1.0f - PATH_RUN_TAIL_FRAC);
 }
 
 int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
@@ -309,6 +312,20 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
     }
     const float total_s = Chassis_Path_Duration(&plan);
 
+    // ── 只读诊断遥测（0x1A 实机执行偏差定位用；不改任何行为/判据）──────────
+    // 每 100ms 记录一次：t(ms)、Map 位姿、计划航向、计划场地速度；腿末一次性打印。
+    // 为什么放内存环形再打印：串口在运动中途打印会影响 2ms 拍，故运动期间只记录。
+    #define CHASSIS_RUNPATH_DIAG_N 96
+    static uint16_t diag_t_ms[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_x_mm[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_y_mm[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_h_deg[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_hcmd_deg[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_vx_mm_s[CHASSIS_RUNPATH_DIAG_N];
+    static float diag_vy_mm_s[CHASSIS_RUNPATH_DIAG_N];
+    uint8_t diag_n = 0;
+    uint16_t diag_next_ms = 0;
+
     // 墙钟推进（与 MoveOnce 同理：micros 而不是数拍，vTaskDelay 抖动不影响时间剖面）。
     const uint32_t t0_us = micros();
     chassis_path_out_t out;
@@ -325,6 +342,20 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
         Chassis_Path_At(&plan, t_s, &out);
         Chassis_SetPathSetpoint(out.vx_field_mm_s, out.vy_field_mm_s,
                                 out.heading_deg, out.heading_rate_dps);
+        // 只读诊断采样（约 100ms 一点；<=96 点，覆盖最长腿）
+        if (diag_n < CHASSIS_RUNPATH_DIAG_N && (uint16_t)(t_s * 1000.0f) >= diag_next_ms) {
+            float mx = 0.0f, my = 0.0f, mh = 0.0f;
+            Map_Pose(&mx, &my, &mh);
+            diag_t_ms[diag_n] = diag_next_ms;
+            diag_x_mm[diag_n] = mx;
+            diag_y_mm[diag_n] = my;
+            diag_h_deg[diag_n] = mh;
+            diag_hcmd_deg[diag_n] = out.heading_deg;
+            diag_vx_mm_s[diag_n] = out.vx_field_mm_s;
+            diag_vy_mm_s[diag_n] = out.vy_field_mm_s;
+            ++diag_n;
+            diag_next_ms = (uint16_t)(diag_next_ms + 100u);
+        }
     }
 
     Chassis_Stop();                          // 腿末：先停平移
@@ -339,6 +370,25 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
         }
     }
     Chassis_Stop();
+    // 只读诊断：打印本腿计划参数与轨迹（腿末/停稳后，不影响运动时序）
+    {
+        float mx = 0.0f, my = 0.0f, mh = 0.0f;
+        Map_Pose(&mx, &my, &mh);
+        Serial.printf("[D] runpath end: total=%.2fs n=%u start=(%.0f,%.0f,%.1f) end=(%.0f,%.0f,%.1f) "
+                      "end_h=%.1f tail=%.0f w0=%.3f w1=%.3f n_wp=%u spd=%u\n",
+                      (double)total_s, (unsigned)diag_n,
+                      (double)sx_mm, (double)sy_mm, (double)sh_deg,
+                      (double)mx, (double)my, (double)mh,
+                      (double)end_h_deg, (double)tail_mm, (double)w0, (double)w1,
+                      (unsigned)n, (unsigned)speed_mm_s);
+        for (uint8_t i = 0; i < diag_n; ++i) {
+            Serial.printf("[D] t=%u x=%.0f y=%.0f h=%.1f hc=%.1f vx=%.0f vy=%.0f\n",
+                          (unsigned)diag_t_ms[i], (double)diag_x_mm[i], (double)diag_y_mm[i],
+                          (double)diag_h_deg[i], (double)diag_hcmd_deg[i],
+                          (double)diag_vx_mm_s[i], (double)diag_vy_mm_s[i]);
+        }
+        Serial.flush();
+    }
     return 0;
 }
 

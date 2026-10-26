@@ -33,11 +33,13 @@ static float s_heading_origin_deg = MAP_BOOT_HEADING_DEG;  // 航向基准
 static bool  s_calibrated = false;                    // 位姿可信（= 已重锚或已播种）
 
 // ── 位姿误差估计（KF，规范 §十三）────────────────────────────────────
-// 只做估计层：与位姿积分同一份输入同步预测；0x16 精定位成功后的带航向 0x06 提供
-// 一次站点绝对位姿量测。KF 不进入控制环、不作为到位/失败判据、参数未整定。
+// 估计层：与位姿积分同一份输入同步预测；每站 0x16 精定位成功即站点硬重锚
+// （Map_Calibrate：位置/odom 重播种 + KF Reset）；0x17 三环航向量测喂 KF（mask H）。
+// KF 不进入控制环、不作为到位/失败判据、不写回 Map（只做站间预测与诊断）。
 static chassis_kf_t s_kf;
 static bool  s_kf_ready = false;
-static bool  s_station_meas_pending = false;   // 0x16 成功 → 下一次带航向 0x06 是一次量测
+static int   s_station_target = -1;      // 最近一次 0x1A 正常到站站号（-1=无；只命令任务读写）
+
 static float s_last_yaw_rad = 0.0f;            // 上一拍陀螺积分角（只在本任务写）
 static uint32_t s_last_kf_ms = 0;              // 上一拍时间（dt 用实际节拍）
 static uint32_t s_last_kf_log_ms = 0;          // 1Hz 诊断日志限频
@@ -139,6 +141,7 @@ bool Map_Init(void) {
     taskEXIT_CRITICAL(&s_mux);
 
     // KF 与位姿积分从同一播种位姿起步；参数取 Chassis_Config.h 的 KF_*（占位值，待实机标定）。
+    s_station_target = -1;
     const chassis_kf_params_t kf_params = Chassis_KF_DefaultParams();
     Chassis_KF_Init(&s_kf, &kf_params);
     Chassis_KF_Reset(&s_kf, MAP_BOOT_X_MM, MAP_BOOT_Y_MM, MAP_BOOT_HEADING_DEG);
@@ -166,8 +169,8 @@ void Map_Calibrate(float x_mm, float y_mm) {
     s_calibrated = true;
     taskEXIT_CRITICAL(&s_mux);
     // 重锚同样作用于 KF：位置置为给定值，航向沿用当前基准（两参数不重定义航向）。
-    // 两参数标定不是站点视觉量测，不消费挂起量测。
-    s_station_meas_pending = false;
+    // 硬重锚清站号：声明值已取代旧量测，旧量测不回放。
+    s_station_target = -1;
     const float h = Map_HeadingDeg();
     taskENTER_CRITICAL(&s_mux);
     if (s_kf_ready) Chassis_KF_Reset(&s_kf, x_mm, y_mm, h);
@@ -181,36 +184,9 @@ void Map_Calibrate(float x_mm, float y_mm) {
 // 属于"整机 odom 重置"事件（同时重置位置与 odom）。其他路径不得覆写该基准。
 void Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg) {
     const float yaw_deg = Imu_YawRad() * DEG_PER_RAD;
-    // 站点绝对位姿量测：0x16 精定位成功后，这次带航向 0x06 的标称位姿就是"车此刻
-    // 真实位姿"的一次观测（精定位已把车拉到站点参考位姿）。先更新、再重锚：
-    // 创新 ν = 标称 − 预测 = −(本站里程计漂移)，P 收敛后按 P0 重置（规范 §十三 接线点 2）。
-    if (s_station_meas_pending && s_kf_ready) {
-        float prior_x = 0.0f, prior_y = 0.0f, nu_x = 0.0f, nu_y = 0.0f;
-        float s_xx = 0.0f, s_yy = 0.0f, s_xy = 0.0f;
-        bool updated = false;
-        taskENTER_CRITICAL(&s_mux);
-        prior_x = s_kf.x[0];
-        prior_y = s_kf.x[1];
-        updated = Chassis_KF_UpdateStation(&s_kf, x_mm, y_mm, heading_deg,
-                                           CHASSIS_KF_M_X | CHASSIS_KF_M_Y);
-        nu_x = s_kf.innovation[0];
-        nu_y = s_kf.innovation[1];
-        s_xx = s_kf.S[0][0];
-        s_yy = s_kf.S[1][1];
-        s_xy = s_kf.S[0][1];
-        taskEXIT_CRITICAL(&s_mux);
-        // NIS = νᵀ·S⁻¹·ν（2 自由度；χ² 期望 ≈ 2）。只作一致性诊断，不作判据。
-        const float det_s = s_xx * s_yy - s_xy * s_xy;
-        const float nis = (det_s > 1e-9f)
-            ? (nu_x * nu_x * s_yy - 2.0f * nu_x * nu_y * s_xy + nu_y * nu_y * s_xx) / det_s
-            : -1.0f;
-        Serial.printf("[KF] station meas ok=%d z=(%.1f,%.1f) prior=(%.1f,%.1f) "
-                      "nu=(%.1f,%.1f) S=(%.1f,%.1f,%.1f) nis=%.1f\n",
-                      updated ? 1 : 0, (double)x_mm, (double)y_mm,
-                      (double)prior_x, (double)prior_y, (double)nu_x, (double)nu_y,
-                      (double)s_xx, (double)s_yy, (double)s_xy, (double)nis);
-    }
-    s_station_meas_pending = false;
+    // 0x06 带航向 = 人工硬重锚（信息作废）。站点视觉重锚走 Map_Calibrate（0x16 成功时），
+    // 两者都清站号，旧量测不回放。
+    s_station_target = -1;
 
     Mecanum_ResetOdom();
     taskENTER_CRITICAL(&s_mux);
@@ -288,18 +264,28 @@ bool Map_RadarToField(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx_mm, int32_t
     return true;
 }
 
-// ── 站点量测挂起（0x16 精定位结果 → KF 量测入口）──────────────────────
-// ok=true：下一次带航向 0x06 视为该站点的绝对位姿量测（先更新、再重锚）。
-// ok=false：精定位未进精度带，不是有效量测，清除挂起。本函数不改变位姿、不参与控制。
-void Map_NoteStationAlign(bool ok) {
-    s_station_meas_pending = ok;
+// ── 站点视觉重锚（用户 2026-10-26 裁决）────────────────────────────────
+// 链路：0x1A 正常到站记录站号 → 0x16 成功且站号有效 ⇒ Map_Calibrate(站点标称)：
+//       Map 位姿/odom 重播种到站点标称、KF 同步 Reset（等价旧 0x06 位置重锚语义）。
+// 为什么是硬重锚而不是"KF 量测写回 Map"：后者会把带偏的后验写回，每站残差逐轮累计
+//       （实测 194~240mm/站），连续运行不可用；硬重锚每站清零，KF 只在站间做预测。
+// 红线：不写 heading_origin（航向基准只属 Map_Init / 0x06 带航向）；KF 不进入控制环。
+void Map_NoteStationTarget(uint8_t sid) {
+    // 隐式触发（无协议改动）：只由命令任务的 0x1A 正常到站写；0x06 与运动命令清除。
+    s_station_target = (int)sid;
 }
 
-// ── 站点三环航向量测（0x17）：KF heading 更新（mask H）────────────────
-// 只更新估计、不改位姿/基准；随后由 0x06 重播种（站点事务）。bias 在 heading 被
-// 观测后才可观测（∂θ/∂bias = −dt），创新量就是这一段陀螺累积的航向漂移。
-void Map_NoteStationHeading(float heading_deg) {
-    if (!s_kf_ready) return;
+void Map_ClearStationTarget(void) {
+    s_station_target = -1;
+}
+
+int Map_StationTarget(void) {
+    return s_station_target;
+}
+
+// 站点三环航向量测（0x17）：KF heading 更新（mask H），不改变位姿/基准。
+bool Map_NoteStationHeading(float heading_deg) {
+    if (!s_kf_ready) return false;
     bool updated = false;
     float nu = 0.0f, s_h = 0.0f;
     taskENTER_CRITICAL(&s_mux);
@@ -309,6 +295,21 @@ void Map_NoteStationHeading(float heading_deg) {
     taskEXIT_CRITICAL(&s_mux);
     Serial.printf("[KF] station heading z=%.2f nu=%.2f S=%.2f ok=%d\n",
                   (double)heading_deg, (double)nu, (double)s_h, updated ? 1 : 0);
+    return updated;
+}
+
+// 只读诊断：KF 后验位姿（前 3 维 + 零偏残差）；供主机测试/孪生/后续上报用。
+void Map_KF_Pose(float *x_mm, float *y_mm, float *heading_deg, float *bias_dps) {
+    float x = 0.0f, y = 0.0f, h = 0.0f, b = 0.0f;
+    taskENTER_CRITICAL(&s_mux);
+    if (s_kf_ready) {
+        x = s_kf.x[0]; y = s_kf.x[1]; h = s_kf.x[2]; b = s_kf.x[3];
+    }
+    taskEXIT_CRITICAL(&s_mux);
+    if (x_mm) *x_mm = x;
+    if (y_mm) *y_mm = y;
+    if (heading_deg) *heading_deg = h;
+    if (bias_dps) *bias_dps = b;
 }
 
 // ── KF 航向一致性诊断（1 自由度 NEES）────────────────────────────────

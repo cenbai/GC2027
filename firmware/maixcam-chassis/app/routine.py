@@ -344,6 +344,20 @@ def _arm_observe(bridge):
     _arm_goto(bridge, OBS_PSI_DEG, OBS_RETRACT_MM, OBS_LOWER_MM)
 
 
+def arm_observe(bridge):
+    """HTTP /arm_observe 入口：把臂摆到 0x16 标定观测位姿（0x16 的硬前置）。
+
+    为什么单独暴露：0x16 的 J/参考像素只在 OBS_* 位姿成立，任何调用点在 0x16 之前
+    都必须先摆位姿（2026-10-22 两次踩过；2026-10-26 又因漏摆位姿把车带出场外一次）。
+    把“摆位姿”做成可单独调用的幂等动作，调用方（验收工具/人工）显式先调它，再发 0x16。
+    """
+    _arm_observe(bridge)
+    lift = _arm_pos(bridge, 0) or {}
+    ext = _arm_pos(bridge, 1) or {}
+    return {"psi_deg": OBS_PSI_DEG, "retract_mm": OBS_RETRACT_MM, "lower_mm": OBS_LOWER_MM,
+            "lift_read_mm": lift.get("pos_mm"), "ext_read_mm": ext.get("pos_mm")}
+
+
 def _align_station(bridge, timeout_s=300.0):
     """0x16 站点精定位闭环：固件自己测环心→算修正→动底盘，1~2 步收敛；等 0x3B 结果。
 

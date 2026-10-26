@@ -87,24 +87,38 @@ static double path_trap_rate_d(double dur, double ramp, double wpk, double t) {
     return wpk * ((dur - t) / ramp);
 }
 
-// 已知转角与时长反解梯形峰值角速率（取小根 = 单侧斜坡不超过半程）：
-//   θ = w_pk·(D − w_pk/W_DOT) ⇒ w_pk = W_DOT·(D − √(D² − 4θ/W_DOT))/2
-static double path_trap_peak_d(double dh_abs_deg, double dur_s) {
-    double disc = dur_s * dur_s - 4.0 * dh_abs_deg / (double)PATH_W_DOT_TARGET;
+// 带 ω̇ 参数的旋转时长下界（轮加速度预算不足时会下调 ω̇ 重算；公式同 path_rot_duration_d）。
+static double path_rot_duration_wd(double dh_abs_deg, double w_dot_dps2) {
+    if (!(dh_abs_deg >= (double)PATH_TURN_MIN_DEG) || !(w_dot_dps2 > 0.0)) return 0.0;
+    const double w_cap = (double)PATH_ROT_W_MAX_DPS;
+    const double d_slope = 2.0 * sqrt(dh_abs_deg / w_dot_dps2);
+    const double d_cap = dh_abs_deg / w_cap + w_cap / w_dot_dps2;
+    return (d_slope > d_cap) ? d_slope : d_cap;
+}
+
+// 梯形 ω 最短时长（物理下界：|ω|≤180°/s、|ω̇|≤PATH_W_DOT_TARGET）。route 选窗用该口径；
+// 到站腿的跟踪约束（ω_pk≤PATH_ROT_W_TRACK_MAX_DPS）由 route 层逐腿降速实现（见 rt_make_leg）。
+float Chassis_Path_RotDurDeg(float dh_abs_deg) {
+    const double r = path_rot_duration_wd(fabs((double)dh_abs_deg), (double)PATH_W_DOT_TARGET);
+    return (float)(r * 1.002 + 1.0e-5);
+}
+
+// 带 ω̇ 参数的梯形峰值反解（同 path_trap_peak_d，用于下调 ω̇ 后的场景）。
+static double path_trap_peak_wd(double dh_abs_deg, double dur_s, double w_dot_dps2) {
+    if (!(w_dot_dps2 > 0.0)) return 0.0;
+    double disc = dur_s * dur_s - 4.0 * dh_abs_deg / w_dot_dps2;
     if (!(disc > 0.0)) disc = 0.0;
-    const double w = 0.5 * (double)PATH_W_DOT_TARGET * (dur_s - sqrt(disc));
+    const double w = 0.5 * w_dot_dps2 * (dur_s - sqrt(disc));
     return (w > 0.0) ? w : 0.0;
 }
 
-// 梯形 ω 的时长下界：纯斜率约束 2√(θ/W_DOT)；峰值被 PATH_ROT_W_MAX_DPS 限住时
-// θ/W_CAP + W_CAP/W_DOT。两者都要满足 ⇒ 取大者。（合同：|ω|≤180、|ω̇|≤496）
-static double path_rot_duration_d(double dh_abs_deg) {
-    if (!(dh_abs_deg >= (double)PATH_TURN_MIN_DEG)) return 0.0;
-    const double w_dot = (double)PATH_W_DOT_TARGET;
-    const double w_cap = (double)PATH_ROT_W_MAX_DPS;
-    const double d_slope = 2.0 * sqrt(dh_abs_deg / w_dot);
-    const double d_cap = dh_abs_deg / w_cap + w_cap / w_dot;
-    return (d_slope > d_cap) ? d_slope : d_cap;
+// ±180° 方向确定性（Lead 2026-10-25 裁决）：Wrap180 在正好 180° 返回 +180，但 -179.99° 返回
+// -179.99 ⇒ 0.01° 的起点航向差会把弯曲方向从北侧翻到南侧。这里把"接近 180°"（≤0.05°）统一
+// 固定为 +180°（经北侧）：终点航向误差 ≤0.05°（在 route 0.3° 末航向容差内），弯曲方向确定。
+static float path_dh_rot(float h_end, float sh) {
+    float dh = Chassis_Path_Wrap180(h_end - sh);
+    if (fabsf(fabsf(dh) - 180.0f) <= 0.05f) dh = 180.0f;
+    return dh;
 }
 
 // ── 圆角参考形状（给定 λ 下的对称三角形 κ 剖面回旋线）────────────────────
@@ -529,13 +543,13 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
     float h_end = isfinite(end_h_deg) ? end_h_deg : seg_dir[n - 1];
     plan->h_start_deg = sh_deg;
     plan->h_end_deg = h_end;
-    const float dh = Chassis_Path_Wrap180(h_end - sh_deg);
+    const float dh = path_dh_rot(h_end, sh_deg);
     plan->rot_dh_deg = dh;
     const double dh_abs = fabs((double)dh);
-    // 留 0.2% 余量：梯形峰值反解在"时长恰好=下界"时判别式可能被 float 噪声压成负值，
-    // 会退化成 w_ramp=0 的恒速转（= ω 单拍阶跃，本模块明确禁止）。
-    const double rot_dur = path_rot_duration_d(dh_abs) * 1.002 + 1.0e-5;
     plan->has_rot = 0u;
+    plan->rot_w_dot_dps2 = 0.0f;
+    plan->wheel_acc_demand_mm_s2 = 0.0f;
+    plan->wheel_acc_ratio = 0.0f;
     if (dh_abs >= (double)PATH_TURN_MIN_DEG) {
         float w0 = isfinite(w0_frac) ? w0_frac : 0.0f;
         float w1 = isfinite(w1_frac) ? w1_frac : 1.0f;
@@ -547,41 +561,102 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
         const float s_tail = L - tail_req;
         if (s1 > s_tail) s1 = s_tail;
         if (s0 > s1) s0 = s1;
-        float t0 = path_time_of_s(plan, s0);
-        float t1 = path_time_of_s(plan, s1);
-        float dwin = t1 - t0;
-        if (rot_dur > 0.0 && (double)dwin < rot_dur) {
-            // 窗口时长不够装 Δψ：对**整腿限速**二分（窗口是几何量，不扩窗）。
-            const uint16_t vlo = (uint16_t)floorf(PATH_MIN_V_MM_S * PATH_V_Q);
-            uint16_t lo = vlo, hi = vmax_q;
-            if (!(path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, vlo, cap) > 0.0f))
-                return false;
-            float d_lo = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
-            if (!(d_lo >= (float)rot_dur)) return false;   // 最低速也装不下：如实不可行
-            for (int it = 0; it < 18; ++it) {
-                const uint16_t mid = (uint16_t)(((uint32_t)lo + (uint32_t)hi) / 2u);
-                if (mid <= lo || mid >= hi) break;
-                float tt = path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, mid, cap);
-                if (!(tt > 0.0f)) return false;
-                const float dm = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
-                if ((double)dm >= rot_dur) lo = mid; else hi = mid;
+
+        // 轮加速度预算（Lead 2026-10-25 裁决；证据见 temp/design/ARRIVAL_ALIGN_PLAN.md）：
+        //   旋转斜坡期轮加速度需求 = 窗口内线性加速度 |a_lin| + |ω̇|·216mm ≤ PATH_WHEEL_ACC(1870)。
+        //   旧实现直接按 PATH_W_DOT_TARGET=495.5°/s² 叠加平移加速度 800 ⇒ 2668 > 1870（1.43×）：
+        //   Mecanum 逆解按最大轮 RPM 限幅 → 单侧截断 → 车体速度方向被扭转，沿程短走 0.28~0.49m。
+        // 修法（不动协议/执行端）：
+        //   ① 优先把旋转窗口放进**匀速段**（a_lin=0 ⇒ 需求 = ω̇·216 = 1868 ≤ 1870，恒成立）；
+        //      窗口本身是 route 在 S 空间选的安全区间，**不扩窗**（扩到非 S 区不安全），只降整腿速度
+        //      让 v²/(2a) 落在 s0 之前、v²/(2d) 落在 s1 之后（短腿减速 ⇒ 加减速段变短）。
+        //   ② 匀速窗装不下（极短腿/窗口贴边）⇒ 把 ω̇ 下调到"线性加速叠加"预算允许值
+        //      (1870−800)/216rad，再按窗口时长重试（更长转动时间，装不下就如实失败）。
+        //   ③ v_scale 只是结果，不再作为唯一判据。
+        const uint16_t vlo_q = (uint16_t)floorf(PATH_MIN_V_MM_S * PATH_V_Q);
+        // 候选预算配置（按"成本从低到高"尝试）：
+        //   A. 请求速度下窗口**本来就**落在匀速段（a_lin=0）⇒ 全 ω̇（需求 1868 ≤1870），零代价；
+        //   B. 否则保速度、降 ω̇（需求 = PATH_ACC + ω̇·216 ≤1870），平移时长不变；
+        //   C. B 装不下窗口时，回退全 ω̇ + 强制窗口落在匀速段（降整腿速度，成本最高）。
+        const double budget = (double)PATH_WHEEL_ACC_MM_S2 * 0.995 - (double)PATH_ACC_MM_S2;
+        double wd_budget = budget / ((double)PATH_WHEEL_LEVER_MM * (double)PATH_DEG2RAD);
+        if (wd_budget > (double)PATH_W_DOT_TARGET) wd_budget = (double)PATH_W_DOT_TARGET;
+        const double v_req = (double)vmax_q / PATH_V_Q;
+        const bool cruise_now = (s0 >= v_req * v_req / (2.0 * (double)PATH_ACC_MM_S2)) &&
+                                ((double)(L - s1) >= v_req * v_req / (2.0 * (double)PATH_DEC_MM_S2));
+        struct { double w_dot; double a_lin; bool cruise; } CFG[3];
+        int ncfg = 0;
+        if (cruise_now) {
+            CFG[ncfg].w_dot = (double)PATH_W_DOT_TARGET; CFG[ncfg].a_lin = 0.0;
+            CFG[ncfg].cruise = false; ++ncfg;      // A：窗口本就在匀速段
+        }
+        CFG[ncfg].w_dot = wd_budget; CFG[ncfg].a_lin = (double)PATH_ACC_MM_S2;
+        CFG[ncfg].cruise = false; ++ncfg;           // B：降 ω̇
+        if (!cruise_now) {
+            CFG[ncfg].w_dot = (double)PATH_W_DOT_TARGET; CFG[ncfg].a_lin = 0.0;
+            CFG[ncfg].cruise = true; ++ncfg;        // C：全 ω̇ + 强制匀速窗
+        }
+        double w_dot = (double)PATH_W_DOT_TARGET;
+        double a_lin = 0.0;
+        bool rot_ok = false;
+        float t0 = 0.0f, t1 = 0.0f, dwin = 0.0f;
+        for (int mode = 0; mode < ncfg && !rot_ok; ++mode) {
+            uint16_t vmax_ok = vmax_q;
+            w_dot = CFG[mode].w_dot;
+            a_lin = CFG[mode].a_lin;
+            if (CFG[mode].cruise) {
+                const double v2a = 2.0 * (double)PATH_ACC_MM_S2 * (double)s0;
+                const double v2d = 2.0 * (double)PATH_DEC_MM_S2 * (double)(L - s1);
+                const double v2 = (v2a < v2d) ? v2a : v2d;
+                if (!(v2 > 0.0)) continue;
+                const double v_cruise = sqrt(v2);
+                uint16_t vq = (uint16_t)floorf(v_cruise * PATH_V_Q);
+                if (vq < vmax_ok) vmax_ok = vq;
+                if (vmax_ok < vlo_q) continue;      // 匀速窗不可行 ⇒ 该配置不可用
             }
-            vmax_q = lo;
+            const double rot_dur = path_rot_duration_wd(dh_abs, w_dot) * 1.002 + 1.0e-5;
+            const uint16_t hi = vmax_ok;
+            if (!(path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, hi, cap) > 0.0f)) continue;
+            // 快路径（绝大多数腿）：请求速度下窗口时长已够 ⇒ 不降速、不二分。
+            vmax_q = hi;
+            const double dwin_hi = (double)(path_time_of_s(plan, s1) - path_time_of_s(plan, s0));
+            if (dwin_hi < (double)rot_dur) {
+                const uint16_t lo0 = vlo_q;
+                if (!(path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, lo0, cap) > 0.0f))
+                    continue;
+                const float d_lo = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
+                if (!((double)d_lo >= rot_dur)) continue;   // 最低速也装不下 ⇒ 下一种模式
+                uint16_t lo = lo0, hh = hi;
+                for (int it = 0; it < 18; ++it) {
+                    const uint16_t mid = (uint16_t)(((uint32_t)lo + (uint32_t)hh) / 2u);
+                    if (mid <= lo || mid >= hh) break;
+                    if (!(path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, mid, cap) > 0.0f))
+                        continue;
+                    const float dm = path_time_of_s(plan, s1) - path_time_of_s(plan, s0);
+                    if ((double)dm >= rot_dur) lo = mid; else hh = mid;
+                }
+                vmax_q = lo;
+            }
             total = path_fill_profile(plan->v_samp, plan->t_samp, ns, ds, vmax_q, cap);
-            if (!(total > 0.0f) || !isfinite(total)) return false;
+            if (!(total > 0.0f) || !isfinite(total)) continue;
             t0 = path_time_of_s(plan, s0);
             t1 = path_time_of_s(plan, s1);
             dwin = t1 - t0;
+            rot_ok = (dwin > 0.0f) && ((double)dwin >= rot_dur);
         }
-        if (!(dwin > 0.0f) || !(dwin >= (float)rot_dur)) return false;
-        const double wpk = path_trap_peak_d(dh_abs, (double)dwin);
-        const double wramp = wpk / (double)PATH_W_DOT_TARGET;
+        if (!rot_ok) return false;
+        const double wpk = path_trap_peak_wd(dh_abs, (double)dwin, w_dot);
+        const double wramp = wpk / w_dot;
         if (!(wramp > 0.0) || !isfinite(wramp) || !isfinite(wpk)) return false;
         plan->has_rot = 1u;
         plan->rot_t0_s = t0;
         plan->rot_t1_s = t1;
         plan->rot_w_ramp_s = (float)wramp;
         plan->rot_w_pk_dps = (float)((dh < 0.0f) ? -wpk : wpk);
+        plan->rot_w_dot_dps2 = (float)w_dot;
+        const double demand = a_lin + w_dot * (double)PATH_DEG2RAD * (double)PATH_WHEEL_LEVER_MM;
+        plan->wheel_acc_demand_mm_s2 = (float)demand;
+        plan->wheel_acc_ratio = (float)(demand / (double)PATH_WHEEL_ACC_MM_S2);
     }
     plan->v_scale = ((float)vmax_q / PATH_V_Q) / vmax_req;
     plan->v_max_mm_s = (float)vmax_q / PATH_V_Q;

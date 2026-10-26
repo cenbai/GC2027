@@ -368,16 +368,17 @@ static void test_multi_corner(void) {
     CHECK(regions == 3);
 
     // 更贴近赛场的形态：route-opt 实测最坏腿（qr→raw：947/803，转角 71°，到站航向 180）
-    // 起点 = 二维码 (2200,1200)，起步航向取站点标称 90°（朝南；用户事实 2026-10-25，
-    // 唯一来源 = 固件 RT_ST；此处是合成几何用例，只校验路径层契约）。
+    // 起点 = 二维码名义停靠点 (2200,1200)、起步航向 90°（朝南），取固件 RT_ST 的到站名义值。
     std::vector<chassis_wp_t> wr = {{2000.0f, 275.0f}, {1200.0f, 180.0f}};
     chassis_path_t q = build_leg(wr, 600.0f, 2200.0f, 1200.0f, 90.0f, 180.0f, 200.0f, 0.35f, 1.0f);
     CHECK(q.has_rot == 1);
     check_contract("route-qr-raw", q, 2200, 1200, 1200, 180, 180, 600, 200, 0.35, 1.0);
-    // rough→temp 单腿（转角 ≈83°、到站航向 90）
-    std::vector<chassis_wp_t> wt = {{275.0f, 2000.0f}, {260.0f, 1200.0f}};
-    chassis_path_t r = build_leg(wt, 600.0f, 1200.0f, 2100.0f, 180.0f, 90.0f, 0.0f, 0.3f, 1.0f);
-    check_contract("route-rough-temp", r, 1200, 2100, 260, 1200, 90, 600, 0, 0.3, 1.0);
+    // rough→temp 单腿：起点 = 粗加工名义停靠点 (1200,2050)、终点 = 暂存区名义停靠点 (350,1200)，
+    // 中间点只为构造 ≈83° 转角（本块是合成几何，不做跨腿语义/障碍复核）；站点事实唯一来源 = 固件 RT_ST，
+    // 由 script/check_station_facts.py 校验。
+    std::vector<chassis_wp_t> wt = {{365.0f, 1960.0f}, {350.0f, 1200.0f}};
+    chassis_path_t r = build_leg(wt, 600.0f, 1200.0f, 2050.0f, 180.0f, 90.0f, 0.0f, 0.3f, 1.0f);
+    check_contract("route-rough-temp", r, 1200, 2050, 350, 1200, 90, 600, 0, 0.3, 1.0);
 }
 
 // ══ 5) 180° 航向反转（宽区窗口）：∫ω=180、ω 与 ω̇ 仍受限 ═══════════════════

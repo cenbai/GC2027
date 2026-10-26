@@ -165,6 +165,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint16_t speed = link_read_u16(&d[10]);
         // ACK 先于阻塞动作：桥的 CMD_TIMEOUT_S=1.5s 等不到长动作结束。
         link_ack(1);
+        Map_ClearStationTarget();   // 离开站点后"最近 0x1A 站号"不再成立（0x16 站点重锚触发用）
         if (Chassis_MoveBody(dx_mm, dy_mm, speed)) send_arrived(0);
         break;
     }
@@ -196,6 +197,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 6) { link_ack(0); break; }
         const int32_t delta_deg = link_read_i32(&d[2]);
         link_ack(1);
+        Map_ClearStationTarget();   // 原地/相对动作后不再是 0x1A 到站态
         if (Chassis_TurnBy((float)delta_deg)) send_arrived(1);
         break;
     }
@@ -228,6 +230,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const int32_t ty_mm = link_read_i32(&d[6]);
         const uint16_t speed = link_read_u16(&d[10]);
         link_ack(1);
+        Map_ClearStationTarget();   // 自由移动后不再是 0x1A 到站态
         if (Chassis_MoveTo(tx_mm, ty_mm, speed)) send_arrived(0);
         break;
     }
@@ -236,6 +239,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 6) { link_ack(0); break; }
         const int32_t target_c = link_read_i32(&d[2]);
         link_ack(1);
+        Map_ClearStationTarget();   // 转向后不再是 0x1A 到站态
         if (Chassis_TurnTo((float)target_c / 100.0f)) send_arrived(1);
         break;
     }
@@ -260,6 +264,7 @@ static void handle_command(const cmd_item_t *cmd) {
             wps[i].y_mm = (float)link_read_i16(p); p += 2;
         }
         link_ack(1);
+        Map_ClearStationTarget();   // 0x0C 调试腿移动后不再是 0x1A 到站态
         // 0=走完→ARRIVED(0)；1=STOP→不回（桥按 STOP epoch 收尾）；
         // 2=无法执行（几何退化/IMU 停更）→ARRIVED(2)，桥按本腿失败如实中止。
         const int path_ret = Chassis_RunPath(wps, n, speed);
@@ -276,6 +281,10 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
         link_ack(1);
+
+        // 站号只在正常到站后写、由 0x16 消费；本段若失败/中止，不能让旧站号残留。
+        // 位姿重锚点唯一：0x16 成功时的站点绝对重锚（见 0x16 分支）；入口不再写 Map。
+        Map_ClearStationTarget();
 
         // 规划输入：当前位姿（Map 唯一权威）+ 雷达点障碍（场地系，最多 16 条）。
         // 位姿只作规划输入，不进入控制环（动作仍按"方向+距离+航向"执行）。
@@ -295,14 +304,26 @@ static void handle_command(const cmd_item_t *cmd) {
         route_plan_t plan;
         if (!Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan) || !plan.feasible) {
             // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
-            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u（起点 %.0f,%.0f,%.0f）\n",
-                          (unsigned)sid, (unsigned)plan.reason, (double)sx, (double)sy, (double)sh);
+            // 起点偏移诊断（route_plan_t.start_*）：真实到站位姿 = 站点标称 + 执行残差；
+            // 超容差时这里给出最近站点与偏移，任务层可先做视觉量测（0x16/0x17）；
+            // 跑图期间修正走"每站 0x16 成功即站点硬重锚"（§十三），0x06 只用于开机/搬车；
+            // 规划器绝不写 Map（见 temp/design/STATION_OFFSET_PLAN.md）。
+            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u（起点 %.0f,%.0f,%.0f；"
+                          "最近站=%d 偏移=%.1f,%.1f,%.2f° in_zone=%u）\n",
+                          (unsigned)sid, (unsigned)plan.reason, (double)sx, (double)sy,
+                          (double)sh, (int)plan.start_zone_sid, (double)plan.start_dx_mm,
+                          (double)plan.start_dy_mm, (double)plan.start_dh_deg,
+                          (unsigned)plan.start_in_zone);
             send_arrived(2);
             break;
         }
-        Serial.printf("[R] GOTO_STATION sid=%u legs=%u est=%.2fs len=%.0fmm margin=%.1fmm\n",
+        Serial.printf("[R] GOTO_STATION sid=%u legs=%u est=%.2fs len=%.0fmm margin=%.1fmm "
+                      "start_in_zone=%u offset=%.1f,%.1f,%.2f° legalize=%.1fmm\n",
                       (unsigned)sid, (unsigned)plan.n_leg, (double)plan.est_s,
-                      (double)plan.est_len_mm, (double)plan.min_margin_mm);
+                      (double)plan.est_len_mm, (double)plan.min_margin_mm,
+                      (unsigned)plan.start_in_zone, (double)plan.start_dx_mm,
+                      (double)plan.start_dy_mm, (double)plan.start_dh_deg,
+                      (double)plan.start_legalize_mm);
 
         // 逐腿执行。路线层保证 n_wp>=2（连续路径）；n_wp==1 分支仅是"保持航向纯平移"的兼容
         // 兜底（旧 crab 腿语义，Chassis_RunPath 会把车头转到行进方向，不能用于此语义）。
@@ -311,6 +332,20 @@ static void handle_command(const cmd_item_t *cmd) {
         for (uint8_t L = 0; L < plan.n_leg; ++L) {
             const route_leg_t *leg = &plan.leg[L];
             if (leg->n_wp == 0) continue;
+            {   // 只读诊断：腿参数 + 起点位姿（不改行为）
+                float lx = 0.0f, ly = 0.0f, lh = 0.0f;
+                Map_Pose(&lx, &ly, &lh);
+                // G8 只读诊断：旋转窗口的 45° 包络最小余量（mm）与窗口弧长（mm）、ω 峰值（°/s）。
+                // acceptance/台架按当次 plan 核 G8（win_s ≥ ROUTE_WIN_S_MIN_MM=2mm 为生产要求）。
+                Serial.printf("[R] leg%u n_wp=%u end_h=%.1f tail=%.0f w0=%.3f w1=%.3f spd=%u "
+                              "win_s=%.2fmm win_len=%.0fmm wz=%.1f start=(%.0f,%.0f,%.1f)\n",
+                              (unsigned)(L + 1), (unsigned)leg->n_wp,
+                              (double)leg->end_h_deg, (double)leg->tail_mm,
+                              (double)leg->w0, (double)leg->w1, (unsigned)leg->speed_mm_s,
+                              (double)leg->win_s_min_mm, (double)leg->win_len_mm,
+                              (double)leg->rot_w_pk_dps,
+                              (double)lx, (double)ly, (double)lh);
+            }
             int rc;
             if (leg->n_wp == 1) {
                 // 保持航向平移：MoveTo 语义正是"世界系点到点 + 保持当前航向"。
@@ -320,6 +355,12 @@ static void handle_command(const cmd_item_t *cmd) {
             } else {
                 rc = Chassis_RunPathTo(leg->wp, leg->n_wp, leg->speed_mm_s,
                                        leg->end_h_deg, leg->tail_mm, leg->w0, leg->w1);
+            }
+            {   // 只读诊断：腿结束位姿 + 返回码（不改行为）
+                float ex = 0.0f, ey = 0.0f, eh = 0.0f;
+                Map_Pose(&ex, &ey, &eh);
+                Serial.printf("[R] leg%u rc=%d end=(%.0f,%.0f,%.1f)\n",
+                              (unsigned)(L + 1), rc, (double)ex, (double)ey, (double)eh);
             }
             if (rc != 0) { aborted = true; break; }   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
         }
@@ -340,6 +381,8 @@ static void handle_command(const cmd_item_t *cmd) {
             }
         }
         if (aborted) break;
+        // 正常到站：记录目标站号（隐式量测触发，无协议改动；0x16 成功后用它查标称位姿）。
+        Map_NoteStationTarget(sid);
         send_arrived(0);
         break;
     }
@@ -375,8 +418,25 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);   // ACK 先于阻塞精定位；结果看 0x3B
             chassis_align_result_t res;
             Chassis_AlignRing(&res);
-            // 精定位成功才把后续带航向 0x06 当站点绝对位姿量测（KF 估计层，规范 §十三）。
-            Map_NoteStationAlign(res.code == 0);
+            // 站点绝对重锚（Lead/用户 2026-10-26 裁决）：0x16 成功 = 已视觉对准该站参考位姿，
+            // 直接把 Map 位姿/odom 重播种到站点标称（等价旧 0x06 位置重锚语义，KF 同步 Reset）。
+            // 为什么不用"KF 量测写回 Map"：每站残差会被带回、逐轮累计（实测 194~240mm/站）。
+            // 航向基准不写（唯一写点仍是 Map_Init 与 0x06 带航向）；KF 只在站间做预测。
+            const int meas_sid = Map_StationTarget();
+            if (res.code == 0 && meas_sid >= 0) {
+                route_station_t meas_st;
+                if (Chassis_Route_Station((uint8_t)meas_sid, &meas_st)) {
+                    Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
+                    Serial.printf("[M] 0x16 站点重锚 sid=%d z=(%.1f,%.1f)\n",
+                                  meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
+                } else {
+                    Serial.printf("[M!] 0x16 站号 %d 无效（站点表查不到），不重锚\n", meas_sid);
+                }
+            } else if (res.code != 0) {
+                // 精定位失败不重锚；同时清站号，避免后续误用该站目标（成功路径由 Map_Calibrate 清）。
+                Map_ClearStationTarget();
+                Serial.printf("[M!] 0x16 未成功 code=%u，不重锚（站号已清）\n", (unsigned)res.code);
+            }
             app_send_align_report(res.code, res.iters,
                                           (int16_t)lroundf(res.du_px * 100.0f),
                                           (int16_t)lroundf(res.dv_px * 100.0f),

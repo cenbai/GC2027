@@ -53,6 +53,12 @@ from . import routine as routine_mod
 MANIP_ACTION_PICK_ONBOARD = 6
 MANIP_ACTION_LOCATE_RINGS = 8
 
+# 序列忙时仍放行的 POST（只读/急停）：其余会向固件发帧的 POST 一律 409 + rejected_by=concurrency，
+# 且**不发任何帧**。原因：21:49 跑偏事故中，0x1A 阻塞动作未完成时并发下发 /align_station、/goto_station
+# 等命令；ACK 虽超时，但命令可能已入固件队列，在 0x1A 结束后被依次执行 ⇒ 车被带偏。
+# 本保护只做「忙时拒绝」，不排队、不重试、不改固件语义（急停 /stop 永远放行）。
+_SEQ_BUSY_EXEMPT_POST = ("/stop", "/plan/eval")
+
 
 def make_server(bridge, panel, flash=None):
     # 场景序列执行器（站点精定位闭环验证）：桥本机跑预定义序列，一次触发、本地推进。
@@ -277,6 +283,17 @@ def make_server(bridge, panel, flash=None):
             body = self._body()
             if body is None:
                 self._json({"error": "bad JSON body"}, 400)
+                return
+
+            # ── 序列忙保护（Lead 2026-10-25 事故后裁决）────────────────────────
+            # 序列/长动作执行期间，任何会向固件发帧的 POST 一律 409 + rejected_by=concurrency，
+            # **不发帧、不排队**；只放行 /stop（急停）与 /plan/eval（纯只读模拟，不调用 send）。
+            # 目的：杜绝「0x1A 阻塞动作期间的命令在动作结束后被固件队列依次执行」的跑偏路径。
+            if sequence.is_active() and not any(self.path.startswith(p)
+                                                for p in _SEQ_BUSY_EXEMPT_POST):
+                self._json({"ok": False, "rejected_by": "concurrency",
+                            "error": "桥序列/长动作执行中：并发命令已拒绝（未发任何帧）；"
+                                     "等 ARRIVED/序列结束后再下发"}, 409)
                 return
 
             if self.path.startswith("/plan/eval"):
@@ -772,6 +789,17 @@ def make_server(bridge, panel, flash=None):
                                 {"op": op,
                                  "note": "op=1 的结果看 /status.turnmeas 与 turn_history（0x3E）"},
                                 "ESP32 拒绝转向误差量测（环不足/旧固件）")
+                return
+
+            if self.path.startswith("/arm_observe"):
+                # 0x16 前置：把臂摆到标定观测位姿（J/参考像素只在该位姿成立）。
+                # 单独入口，供验收工具/人工在 0x16 之前显式调用；幂等、从任意位姿进入都安全。
+                try:
+                    info = routine_mod.arm_observe(bridge)
+                except Exception as exc:
+                    self._json({"ok": False, "error": "arm_observe 失败: %s" % exc}, 500)
+                    return
+                self._json({"ok": True, "arm_observe": info})
                 return
 
             if self.path.startswith("/align_station"):

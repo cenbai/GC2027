@@ -8,7 +8,8 @@
 // 与参考队的区别：参考队不建全局位姿；我们必须有——桥的运行时规划器要读 /status 位姿。
 // 定位只用于「规划输入 + 状态上报」，不进入底盘控制环（动作按距离/角度执行）。
 // 积分：车体系增量（Mecanum）用实测航向旋到场地系累加；航向 = 基准 - IMU 积分角。
-// 标定（0x06）：把"此刻位姿"定义为给定值，是唯一的位姿重锚入口。
+// 位姿重锚点只有两类：0x06（人工标定/搬车后）+ 0x16 站点视觉重锚（每站成功精定位后，
+// 把位姿重播种到该站标称；见 Map_Calibrate）。航向基准仍只由 Map_Init / 0x06 带航向写。
 
 bool  Map_Init(void);          // 播种默认位姿（启停区1/朝西）+ 启动 20ms 位姿积分任务
 
@@ -20,13 +21,18 @@ void  Map_Calibrate(float x_mm, float y_mm);
 // 0x06 三参数：锚位置 + 航向基准（把当前车头方向定义为 heading_deg）。
 void  Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg);
 
-// 0x16 精定位结果交给 KF：ok=true 时把"下一次带航向的 0x06"作为该站点的绝对位姿量测
-// （先更新、再重锚）；ok=false 清除挂起。不改变位姿、不参与控制。
-void  Map_NoteStationAlign(bool ok);
+// ── 站点目标站号（0x1A 到站写、0x16 消费；用户 2026-10-26 裁决为“硬重锚”语义）──
+// 0x1A 正常到站后记录目标站号（隐式触发，无协议改动）；0x16 成功后用它查站点标称位姿并
+// 调 Map_Calibrate 把 Map 位姿/odom 重播种到该站标称（每站残差清零，不再逐轮累计）。
+void  Map_NoteStationTarget(uint8_t sid);
+void  Map_ClearStationTarget(void);
+int   Map_StationTarget(void);          // -1 = 无（未正常到站 / 已被运动命令或 0x06 清掉）
 
 // 0x17 站点三环航向量测：把视觉测得的绝对航向喂给 KF（mask H），不改变位姿/基准。
-// 先更新、后由 0x06 重播种（同一站点事务）；KF 只估计、不参与控制。
-void  Map_NoteStationHeading(float heading_deg);
+bool  Map_NoteStationHeading(float heading_deg);
+
+// 只读诊断（主机测试/孪生/后续上报可选）：KF 后验位姿。
+void  Map_KF_Pose(float *x_mm, float *y_mm, float *heading_deg, float *bias_dps);
 
 // KF 航向一致性诊断（1 自由度 NEES = ν²/P_θθ，理论期望 1）：只读，不作判据。
 // 返回 NAN 表示 KF 未就绪/P 退化。量测精度标定靠它——不做"NEES 超限停车"这类动作。
