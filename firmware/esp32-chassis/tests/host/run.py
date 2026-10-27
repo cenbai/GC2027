@@ -9,7 +9,7 @@
   1. test_pid_wrap  : src/chassis/Chassis_PID.cpp + Chassis.h 的 Wrap180
   2. test_chassis   : src/chassis/Chassis.cpp（剖面/控制拍符号/TurnTo/AlignRing J 反解）
   3. test_mecanum   : src/chassis/Mecanum.cpp（逆解/里程计往返/限幅）
-  4. test_kf        : src/est/Chassis_KF.cpp（KF 基础设施：预测/量测/NEES/PlanBound）
+  4. test_kf        : src/est/Chassis_KF.cpp（航向 KF：预测/量测/NEES）
   5. test_station   : src/est/Station_Error.cpp（三点刚体拟合：转角/平移符号/退化拒绝）
   6. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
      真实上报帧 → firmware/maixcam-chassis/app/protocol.py 逐字段回读
@@ -67,10 +67,7 @@ TARGETS = [
     ("test_route", ["test_route.cpp",
                     os.path.join(SRC, "chassis", "Chassis_Route.cpp"),
                     os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
-    ("test_kf", ["test_kf.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
-    # 有向腿 2D 补偿表（迭代学习）：纯逻辑。只编真实 Chassis_Learn.cpp（白盒 include 其
-    # static 符号做符号/限幅复核），不依赖 Route/Chassis 的运动实现。
-    ("test_learn", ["test_learn.cpp"]),
+    ("test_kf", ["test_kf.cpp"]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("test_station", ["test_station.cpp", os.path.join(SRC, "est", "Station_Error.cpp")]),
     ("frame_dump", ["frame_dump.cpp",

@@ -8,7 +8,7 @@
 cd firmware/esp32-chassis && python tests/host/run.py
 ```
 
-预期输出结尾：`==== host regression: 12/12 passed ====`（编译产物在 `tests/host/.build/`，可删）。
+预期输出结尾：`==== host regression: 15/15 passed ====`（编译产物在 `tests/host/.build/`，可删）。
 
 依赖：`g++`（默认取环境变量 `CXX`，可用 `--cxx clang++` 覆盖）、`python3`。**不依赖 PlatformIO**。
 
@@ -18,7 +18,7 @@ cd firmware/esp32-chassis && python tests/host/run.py
 |---|---|---|
 | `test_pid_wrap` | `src/chassis/Chassis_PID.cpp` + `Chassis.h` | 位置式 PID（死区清微分、Kd 作用在每拍误差差、对称限幅、Reset）、Wrap180 值域 (-180,180] |
 | `test_chassis` | `src/chassis/Chassis.cpp`（同 TU `#include`，白盒采样控制量） | MoveOnce 长距梯形剖面（速度积分=dist）、短距三角剖面（峰值 V、无巡航、积分=dist）、STOP 立即中止、TurnTo 收敛判据与无 IMU 数据超时、2ms 控制拍世界→车体旋转与航向环 ω 符号、MoveTo/MoveBody 方向、AlignRing J 反解 = -J⁻¹e 与两个出口 |
-| `test_kf` | `src/est/Chassis_KF.cpp` | KF 预测/站点更新（mask/heading wrap/Joseph/Cholesky 退化）、bias 可观测性、NEES Monte-Carlo、PlanBound（零 Q/3σ 随 Q 单调/U 形/名义路程） |
+| `test_kf` | `src/est/Chassis_KF.cpp` | 仅航向 KF：预测/航向量测（heading wrap/Joseph/Cholesky 退化）、零偏可观测性、航向 NEES Monte-Carlo（1 自由度期望 1）、旧 4 状态实现的逐位参考序列、生命周期（Reset/ResetBias） |
 | `test_mecanum` | `src/chassis/Mecanum.cpp` | 逆解方向/符号表、逆解↔里程计往返（含 MOVE_GAIN_F/L）、纯自转无平移、超轮速上限等比限幅 |
 | `frame_dump` + `test_proto_cross.py` | `src/app/chassis_events.cpp` + `src/link/link.cpp` → 真实 `firmware/maixcam-chassis/app/protocol.py` | 0x05/0x09/0x0A/0x0B/0x3B 真实 15B 帧逐字段回读、日志/帧混流切帧、ACK 提取、命令 pack_* 布局与 main.cpp len 口径 |
 | `test_arm_geometry` | `src/manip/arm/ctrl/safe_geometry.cpp`（经 `ctrl_geometry_ok`）+ `getring/ring_geom.h` | 实测扫掠包络表 14 点逐点/线性插值/未测角段、72/170 两档深度、扫掠区间取最紧点、半径↔伸缩读数严格互逆、环间距锚定自洽 |

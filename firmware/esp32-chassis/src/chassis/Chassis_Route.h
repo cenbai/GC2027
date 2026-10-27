@@ -112,11 +112,6 @@ typedef struct {
     float       start_legalize_mm;
     float       start_plan_x_mm;  // 规划起点 P（可行化后；= 实际起点时与入参相同）
     float       start_plan_y_mm;
-    // ── 目标点补偿（有向腿学习）的应用结果 ──
-    // 1 = 补偿确实落到目标上（或本次未带补偿）；0 = 软钳把目标挪动 > tolerance ⇒ 补偿实际
-    // 未生效，调用方应回退名义目标重规划（只换规划输入，不重试运动）。
-    uint8_t     goal_offset_applied;
-    float       goal_offset_shift_mm;   // 软钳实际挪动量（诊断；0 = 未挪动）
 } route_plan_t;
 
 // ── 路线选择（测量专线）──────────────────────────────────────────────────
@@ -135,29 +130,12 @@ bool    Chassis_Route_Station(uint8_t station_id, route_station_t *out);
 // 站点声明区查询（越界返回 false）：停靠点 ± ROUTE_ST_ZONE_MM 的轴对齐方形（场地系 mm）。
 bool    Chassis_Route_StationZone(uint8_t station_id, route_zone_t *out);
 // 生成"当前位姿 → 目标站点"的腿序列。speed_mm_s=0 用 PATH_SPEED_DEFAULT_MM_S。
+// road 指定**路线**（route_road_t）：AUTO = 赛时自由选路（默认行为）；OUTER = 测量专线
+// （4↔5 走固定外廊折线，仍经完整扫掠复核，不可行如实返回 false）。
 // 返回 false = 不可行（out->reason 给原因）；不许兜底重试。
 bool Chassis_Route_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
                         const route_obst_t *obs, uint8_t n_obs,
-                        uint16_t speed_mm_s, route_plan_t *out);
-
-// 同上，另带**目标点补偿**（场地系 mm；有向腿学习给）。显式入参 ⇒ 仍是纯函数。
-bool Chassis_Route_PlanWithOffset(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                                  const route_obst_t *obs, uint8_t n_obs,
-                                  uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
-                                  route_plan_t *out);
-
-// 同上，另指定**路线**（测量专线）。road=AUTO 与 Chassis_Route_PlanWithOffset 等价；
-// road=OUTER 时 4↔5 走固定外廊折线（仍经完整扫掠复核，不可行如实返回 false）。
-bool Chassis_Route_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                          const route_obst_t *obs, uint8_t n_obs, uint16_t speed_mm_s,
-                          float goal_dx_mm, float goal_dy_mm, uint8_t road,
-                          route_plan_t *out);
-
-// 目标点补偿（场地系 mm）是**显式入参**，不经静态状态：Chassis_Route_Plan 保持纯函数契约
-// （同样入参 ⇒ 同样输出，与调用顺序/历史无关）。0,0 = 名义目标（原行为）。
-// 只位移"这次要去哪儿"：站点表/声明区/起点接受模型一律不动；加偏移后几何与扫掠复核照常
-// 重跑 ⇒ 补偿不可能把车规划进不可行走区域。不可行或未生效（见 goal_offset_applied）
-// 由调用方回退名义目标（main.cpp 0x1A）。
+                        uint16_t speed_mm_s, uint8_t road, route_plan_t *out);
 
 // ══ 规划任务（core0）══
 // 命令任务（core1）投递请求 → 本任务在后台核生成腿序列 → 命令任务取结果。
@@ -168,12 +146,6 @@ bool Chassis_RouteTask_Start(void);
 bool Chassis_RouteTask_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
                             const route_obst_t *obs, uint8_t n_obs,
                             uint16_t speed_mm_s, route_plan_t *out);
-// 同上，另带**目标点补偿**（场地系 mm；有向腿迭代学习给）。补偿交给规划线程设置
-// （Chassis_Route 的 per-plan 状态只在规划线程写），任务串行 ⇒ 设置后立即规划安全。
-bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                              const route_obst_t *obs, uint8_t n_obs,
-                              uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
-                              route_plan_t *out);
 
 
 #endif // CHASSIS_CHASSIS_ROUTE_H

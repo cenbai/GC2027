@@ -6,7 +6,7 @@
 > [2026-10-23 零偏漂移根因](实测/2026-10-23-零偏漂移根因.md)。
 > 本文只做**口径决策**，不改固件/桥、不烧录、不调 KF 数值（实现由 Lead 协调）。
 >
-> **落地状态**：方案 A 已落地。现行口径 = `0x17` 只做航向量测（`Chassis_KF_UpdateStation(mask H)` +
+> **落地状态**：方案 A 已落地。现行口径 = `0x17` 只做航向量测（`Map_NoteStationHeading` → `Chassis_KF_UpdateHeading` +
 > `0x3E` 上报 + `ARRIVED(0)`，不写基准、不动车）；航向基准唯一写点是 **`0x06` 带航向**（整机 odom 重置）；
 > 物理纠偏是桥在声明之后发的 **`0x08 TURN_TO`**。本文 §一「现状链路」与 §1.2 记录的是决策当时的实现
 > （`Map_SetHeadingVision` + `Chassis_TurnTo`），作为论据保留；**现行实现与协议口径以源码与 §〇 为准**。
@@ -15,7 +15,7 @@
 
 ## 〇、结论摘要
 
-1. **推荐方案 A**：`0x17` 退化为**纯量测事件**（只做 `Chassis_KF_UpdateStation(mask H)` + 报告量测值 + 质量），
+1. **推荐方案 A**：`0x17` 退化为**纯量测事件**（只做 `Map_NoteStationHeading` → `Chassis_KF_UpdateHeading` + 报告量测值 + 质量），
    **不再写航向基准、不再 `Chassis_KF_Reset`、不再 `TURN_TO`**；「声明航向基准」的唯一入口回到 §五 的
    `0x06 带航向`（`Map_CalibrateHeading`），物理纠偏改为**两步显式事件**：`0x06 三参数(x_site, y_site, h_测)` 声明真值
    → `0x08 TURN_TO(target)` 转到站点标称航向。
@@ -23,7 +23,7 @@
    不自动解决「零偏可观测」**。零偏是否可观测由两个可测量的量决定：**航向量测真实噪声 `R_head`** 与
    **两次航向声明之间的时间 T**；判据是「创新方差随 T 的斜率」（§七 (1)），不是「NIS≈1」。
 3. 若斜率检验判定不可观测，**不要为此调大 `P0_BIAS`/`Q_BIAS`**（§十三 明令禁止用调参掩盖模型）；
-   此时按方案 D 明确「零偏唯一权威 = `Imu.cpp`，KF 的 x[3] 只作残差诊断」。
+   此时按方案 D 明确「零偏唯一权威 = `Imu.cpp`，KF 的零偏状态只作残差诊断」。
 4. **不得**用 `/status` 的航向读数验收航向纠偏——0x17 自己写基准，是循环论证（实测文档已定案）。
 
 ---
@@ -67,7 +67,7 @@
   也这么写。但 L31–34 同时声明了 `Map_SetHeadingVision`「只重写航向基准」，实现里确实在写（L333）。
   同一文件内自相矛盾，且违反「口径单一来源」。→ 硬约束下**这个写点必须消失**（不能靠给 §五 增列第三行来合法化）。
   方案 A 落地时该写点已随之删除：现在 `Map` 的航向基准只有 `Map_Init`（开机）与 `Map_CalibrateHeading`（0x06 带航向）两处，
-  `0x17` 只剩 `Chassis_KF_UpdateStation`（mask H，只 Update）。
+  `0x17` 只剩 `Chassis_KF_UpdateHeading`（只 Update、不写基准）。
 
 ### 1.3 实机证据（引用原数字，不复述结论）
 
@@ -85,7 +85,7 @@
 | 独立通道验收的现存残差 | 纠偏后 `Δ=−0.26°`（L313）；完整重锚后独立复核 **+0.94°**（L324） | 同上 |
 | 每圈执行散差 | 物理每圈 360.059±0.958（标度修正后）；「剩下的是每圈 **±1° 的执行散差**与残余零偏漂移（≈0.4°/min）」（L91） | 同上 L73–91 |
 | 「多久必须重锚」的实测边界 | 航向漂到 ~15°、位置漂到 ~55mm 时三环已扫不到环 ⇒ 约 **10~15 圈**必须重锚一次 | 同上 L128–138 |
-| 当前 KF 参数 | `Q_ODOM=0.05`、`R_XY=2.0`、`R_HEAD=0.29`、`P0_HEAD=0.33`（由 `ν²=0.730` 反推）、`P0_BIAS=1e-4`、`Q_HEAD=0.003` | [Chassis_Config.h](../firmware/esp32-chassis/src/chassis/Chassis_Config.h) L94–108 |
+| 现行 KF 参数（仅航向） | `Q_HEAD=0.003`、`Q_SCALE=0.0007`、`Q_BIAS=5e-7`、`R_HEAD=0.29`、`P0_HEAD=0.33`（由 `ν²=0.730` 反推）、`P0_BIAS=1e-4`、`P0_HEADING_BOOT=360²/12`（=10800） | [Chassis_Config.h](../firmware/esp32-chassis/src/chassis/Chassis_Config.h) 的 `KF_*` 航向段 |
 | 主机回归里有零偏可观测性用例 | `test_bias_observability`：每 10 拍一次无转向的航向量测 ⇒ `b` 收敛到 2.0±0.05；只有位置量测 ⇒ `x[3]` 恒 0 | [test_kf.cpp](../firmware/esp32-chassis/tests/host/test_kf.cpp) L160–192 |
 
 ### 1.4 事实 / 推断 / 未知
@@ -105,8 +105,9 @@
 - **I3 0.91 线角增益存疑**（L297–298、L327）：实测文档说「线角随车头角同向，增益 ≈0.91」，
   但同一批 `turn_err` 用三环刚体拟合测旋转时，标度修正后 `k_scale=1.00027±0.00073`（15 圈，L80），
   即三环旋转量与 IMU 在 0.03% 内一致。0.91 是「两次不同摆位的小角度差分」，与 0.03% 矛盾 ⇒ 更像伪影，非真实增益。
-- **I4 位置通道是正确模式的现成样例**：`0x16 量测 → 0x06 声明`（量测进 KF mask X|Y、声明硬锚位置），
-  NIS 从 161.5 → 1.04。航向通道应与之同构（量测与声明分事件）。
+- **I4 位置通道是正确模式的现成样例（决策当时口径）**：`0x16 量测 → 0x06 声明`（量测进 KF mask X|Y、声明硬锚位置），
+  NIS 从 161.5 → 1.04。航向通道应与之同构（量测与声明分事件）。**现行架构**：位置不进 KF——
+  `Map` 位置 = 里程计纯积分，`0x16` 成功 = `Map_Calibrate` 站点硬重锚；KF 只有航向状态与 0x17 航向量测。
 
 **未知（不许猜）**：
 
@@ -116,7 +117,7 @@
 - U2 两次**独立 LOCATE** 之间的三环量测重复性（同一位姿 0.036° 是「同一份环表」的重复性；
   插 LOCATE 的样本曾被 ESP 复位污染，[实测 2026-10-22](实测/2026-10-22-转向误差标定.md) L187–189、L213）。
 - U3 `0x16 ALIGN` 是否改变物理航向（其修正是 `df0/dr0` 平移量，L322；但未做过「ALIGN 前后航向对比」）。
-- U4 零偏链修复后，KF 的 x[3] 是否**还有活可干**（残余 ≤0.003 dps，而 `P0_BIAS` σ=0.01 dps）。
+- U4 零偏链修复后，KF 的零偏状态是否**还有活可干**（残余 ≤0.003 dps，而 `P0_BIAS` σ=0.01 dps）。
 
 ---
 
@@ -124,11 +125,11 @@
 
 ### 方案 A（已采纳并落地）：量测与声明彻底分事件——0x17 只量测，声明唯一走 0x06 带航向
 
-- `0x17` = 航向通道的「0x16」：读三环 → 质量校验 → `Map_NoteStationHeading(h_true)`（KF mask H，只 Update 不 Reset）
+- `0x17` = 航向通道的「0x16」：读三环 → 质量校验 → `Map_NoteStationHeading(h_true)`（KF 航向量测 `Chassis_KF_UpdateHeading`，只 Update 不 Reset）
   → **报告 `h_true`（或 `e`）与质量**（帧见 §五）→ **不写基准、不 `Mecanum_ResetOdom`、不 `TURN_TO`** → 回完成事件。
 - 航向基准不存在第三个写点：`Chassis_KF_Reset` 只出现在重锚事件里（§十三 接线点 1 即 0x06 重锚），
   `Map*SetHeadingVision` 之类"用视觉量测直接重写基准"的路径不复活。
-- 声明 = `0x06 三参数 (x_site, y_site, h_测)`（**唯一 base 写点**，且顺带消费 0x16 的位置量测 mask X|Y，现有行为不变）。
+- 声明 = `0x06 三参数 (x_site, y_site, h_测)`（**唯一 base 写点**）。位置重播种不经 KF：`0x16` 成功 = `Map_Calibrate` 站点硬重锚（`Map` 位置 = 里程计纯积分）。
 - 物理纠偏 = 声明之后 `0x08 TURN_TO(target)`：因为声明已把「当前物理朝向」定义为 `h_测`，
   在正确基准上的绝对转到 target 才落在物理 target 上。
 - 站点事务顺序建议保持「先航向后位置」的物理序：`LOCATE → 0x17(量测) → ALIGN(0x16) → 0x06(x,y,h_测) → 0x08 TURN_TO(target)`。
@@ -149,10 +150,10 @@
 - 代价：`0x17` 仍是基准写点（§五 债不还）；站点事务多一条「建参考点集」步骤（且参考点必须在最后一次 0x17/0x06 之后建，L452–453）；
   仅靠 0x18 无法完成站点物理纠偏（纠偏需要一个绝对真值）。
 
-### 方案 D：事件结构不动，把 x[3] 明确降级为「不可观测残差」
+### 方案 D：事件结构不动，把零偏状态（`x[1]`）明确降级为「不可观测残差」
 
 - 零偏唯一权威 = `Imu.cpp`（有效窗 + 在线微调，[静止 yaw 膨胀修复](实测/2026-10-23-静止yaw膨胀修复.md) L42–53）；
-  KF 的 x[3] 只作为「软件零偏之后的残差」诊断量，`Map_KF_HeadingNeES` 保持只读；
+  KF 的零偏状态（`x[1]`）只作为「软件零偏之后的残差」诊断量，`Map_KF_HeadingNeES` 保持只读；
   验收不再以 `b` 为量。
 - 优点：零接口改动、零风险；与 U4 的现实一致。
 - 代价：不解决双重消费与 NIS 自证；「KF 能估零偏」这个设计承诺被撤回。
@@ -173,7 +174,7 @@
 | 维度 | 方案 A（推荐） | 方案 B | 方案 C | 方案 D | 方案 E |
 |---|---|---|---|---|---|
 | §五 航向基准写点 | **回到两处**（`Map_Init`、`Map_CalibrateHeading`）；删掉表外第三写点 | 三处（§五 需改，违反硬约束） | 两处名义 + 0x17 仍是事实写点（债未还） | 现状（债留着） | 两处（不变） |
-| §十三 接线 | 完全吻合：量测走 `UpdateStation`、重锚走 `Reset`；零偏残差由 `ResetBias` 归零 | 吻合但声明落点仍在 0x17 | 吻合（量测源换成 0x18），但 0x17 仍越权写基准 | 吻合 | 偏离接线点 1（重锚不再 Reset） |
+| §十三 接线 | 完全吻合：量测走 `UpdateHeading`、重锚走 `Reset`；零偏残差由 `ResetBias` 归零 | 吻合但声明落点仍在 0x17 | 吻合（量测源换成 0x18），但 0x17 仍越权写基准 | 吻合 | 偏离接线点 1（重锚不再 Reset） |
 | 红线（无门限/互锁/监视器；估计不进控制环） | 不新增任何门；KF 只估计 | 同 | 同 | 同 | 不新增门，但「区分搬车/站点」会诱导加状态判据 |
 | 零偏可观性 | **必要条件成立**（量测不再被同一事件硬赋值吃掉；P/ν 可作判据）；充分性取决于 `R_head` 与 T（见 §七） | 与现状同（同事件内双吃仍在） | **最好**（区间量测、可跨声明） | 放弃估计（如实标注不可观测） | 若成立则最好（协方差跨站累积） |
 | 与重锚链的关系 | 重锚链不变（0x06 = 唯一声明/重锚）；航向量测变成重锚链的**输入**而不是它的一部分 | 重锚链不变，但 0x17 仍是链内一步 | 重锚链不变，量测移出链外 | 重锚链不变 | **改变重锚语义**（Reset → 软锚） |
@@ -220,9 +221,9 @@
 | 位置 | 现行形态 |
 |---|---|
 | [main.cpp](../firmware/esp32-chassis/src/main.cpp) `case 0x17` | 质量校验 + `Map_NoteStationHeading(h_true)` + `0x3E` 上报量测，完成后回 `ARRIVED(0)`；不转车、不写基准 |
-| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) `Map_NoteStationHeading` | 唯一动作 = `Chassis_KF_UpdateStation`（mask H）：只 Update、不写基准、不动位姿 |
+| [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) `Map_NoteStationHeading` | 唯一动作 = `Chassis_KF_UpdateHeading`：只 Update 航向、不写基准、不动位姿 |
 | [Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) / [Map.h](../firmware/esp32-chassis/src/chassis/Map.h) | 航向基准无第三个写点：只有 `Map_Init`（开机）与 `Map_CalibrateHeading`（0x06 带航向）；`Map_NoteStationHeading` 打印含创新 `ν`/`S` 的 `[KF] station heading` 行（只打印不作判据） |
-| [Chassis_KF.h](../firmware/esp32-chassis/src/est/Chassis_KF.h) | 契约注释写死：**`UpdateStation` 只被量测事件调用；`Reset` 只被重锚/声明事件调用；同一物理量测不得既 Update 又用 Reset 进状态** |
+| [Chassis_KF.h](../firmware/esp32-chassis/src/est/Chassis_KF.h) | 契约注释写死：**`UpdateHeading` 只被量测事件调用；`Reset` 只被重锚/声明事件调用；同一物理量测不得既 Update 又用 Reset 进状态** |
 | [Station_Heading.h](../firmware/esp32-chassis/src/est/Station_Heading.h)/[.cpp](../firmware/esp32-chassis/src/est/Station_Heading.cpp) | 不改（`STATION_HEADING_REF_PSI_DEG` 仍是唯一基准来源） |
 | `main.cpp` 0x06 | 逻辑不变：带航向 = 唯一声明事件（整机 odom 重置），其值可以是量测真值（站点）或操作者断言（搬车） |
 
@@ -268,7 +269,7 @@
 1. `IMU yaw` 零位只在开机；运行时不重置/不重采零位（§五）。
 2. 航向基准 `heading_origin` 的写入点只有 `Map_Init` 与 `Map_CalibrateHeading`（§五）。
 3. 航向目标只由开机/动作命令/`0x06 带航向`（命令值）写；动作结束、停车、`0x11/0x12` 不得用实测航向重定义目标（§五）。
-4. 零偏的运行态唯一权威 = `Imu.cpp`（有效窗 + 在线微调）；KF 的 x[3] 是**其后的残差**，
+4. 零偏的运行态唯一权威 = `Imu.cpp`（有效窗 + 在线微调）；KF 的零偏状态（`x[1]`）是**其后的残差**，
    `Imu_BiasGeneration` 变化必须触发 `Chassis_KF_ResetBias`（现状已接，别丢）。
 5. KF 只估计、不进控制环；位姿只作规划输入与上报；KF 不作到位/失败/放弃判据；不因协方差大而停车（§十三）。
 6. 一个物理量测只允许进入估计器一次（不得 Update 之后再用同一 z 做 R=0 硬赋值）。
@@ -279,7 +280,7 @@
 **风险**
 
 - **R1 系统误差被误当零偏**：U1 的 `ref_psi` 绝对真值（手摆位一次标定）与 I2 的 `R_head` 高估，
-  都会让 KF 的 x[3] 变成一个「装系统误差的桶」。缓解：b 只与 `Imu_BiasDps()` 残差同量级才接受（§七 (3)），
+  都会让 KF 的零偏状态变成一个「装系统误差的桶」。缓解：b 只与 `Imu_BiasDps()` 残差同量级才接受（§七 (3)），
   并用 0x18 的差分旋转（与 ref 偏移无关）做交叉判读。
 - **R2 报告帧丢失**：A 依赖桥拿到 `h_测` 才能声明。若丢帧，桥会用旧值声明。
   处置：用现有请求-响应/ARRIVED 时序发现（与现在对 `0x06 静默不生效` 的处置同构），
@@ -289,8 +290,8 @@
 - **R4 事务变长**：若最终需要 `ALIGN` 后重新 `LOCATE` 才能保证环表新鲜，每站多 ~10s；
   这是「量测必须独立于被它纠正的动作」的必要成本，不接受用「复用旧环表」来省（实测已证明两次 0x17 之间不插
   LOCATE 时两次 z 完全相同，[实测 2026-10-22](实测/2026-10-22-转向误差标定.md) L187–189）。
-- **R5 事务顺序与 `s_station_meas_pending` 耦合**：位置量测挂起会被 `0x06 两参数`清除（[Map.cpp](../firmware/esp32-chassis/src/chassis/Map.cpp) L167）。
-  桥必须保证「`0x16` 之后的下一条 `0x06` 是三参数」，否则位置量测被静默吃掉。
+- **R5 站点事务顺序**：位置不进 KF（`0x16` 成功 = `Map_Calibrate` 站点硬重锚）；航向真值由随后的 `0x06` 三参数声明进基准。
+  桥必须保证「`0x16` 之后的下一条 `0x06` 是三参数」的事务顺序（[routine.py](../firmware/maixcam-chassis/app/routine.py)），否则航向真值不会被声明。
 
 ---
 
@@ -302,7 +303,7 @@
 **(0) 口径自洽（改动的第一道门，日志即可判）**
 
 - 每个 `[KF] station heading` 行后**不得**再出现同一 `h_true` 的 `[M] Map set heading(vision)` 行；
-- 该事件的 `x[2]` 变化必须≈`K[2]·ν`，且事件后 `P[2][2]` 等于 Joseph 更新值（**不再**跳回 `P0_HEAD`）；
+- 该事件的 `x[0]`（航向）变化必须≈`K[0]·ν`，且事件后 `P[0][0]` 等于 Joseph 更新值（**不再**跳回 `P0_HEADING_DEG2`）；
 - 判据：同一 h_true 不得在日志里出现「量测 + 声明」两次（现为 `nu=...` + `Map set heading(vision)`）。
 
 **(1) 斜率检验（核心，决定零偏是否可观测）**
@@ -338,16 +339,17 @@
 目标 ≤1°（现存基线：纠后 −0.26°、完整重锚复核 +0.94°），
 **禁止**用 `/status` 的航向自证（0 是它自己写的，[实测 2026-10-22](实测/2026-10-22-转向误差标定.md) L242）。
 
-**(5) 位置通道不得回归**
+**(5) 位置通道不经过 KF**
 
-位置量测仍走 `0x06` 的 mask X|Y；NIS 保持 ≈1~2（基线 1.04，n=7）。
+位置不进 KF：`Map` 位置 = 里程计纯积分，`0x16` 成功 = `Map_Calibrate` 站点硬重锚；
+历史基线（KF 位置 NIS 1.04，n=7）只作旧口径对照，不是现行验收量。
 
 **(6) 构建与主机回归**
 
-`(cd firmware/esp32-chassis && pio run)`、`python tests/host/run.py`（含
-[test_kf.cpp](../firmware/esp32-chassis/tests/host/test_kf.cpp) L160–192 的零偏可观测性用例）。
-注意：该用例是「每 10 拍一次、无转向、无硬锚」的航向量测，与实机「每站一次 + 硬锚」**不同构**，
-**不能拿它替代 (1)(3)**；如需覆盖新口径，应新增一个「量测与硬锚分事件」的主机用例。
+`(cd firmware/esp32-chassis && pio run)`、`python tests/host/run.py`（航向 KF 用例见
+[test_kf.cpp](../firmware/esp32-chassis/tests/host/test_kf.cpp)，覆盖 Predict/UpdateHeading/Reset/ResetBias 与 ±180° wrap 的参考值）。
+注意：主机用例与实机「每站一次 + 硬锚」**不同构**，**不能拿它替代 (1)(3)**；
+「量测与硬锚分事件」只能在实机按 §七 采集。
 
 ---
 
@@ -366,4 +368,4 @@
 | X2 | 线角增益是否真为 1（I3，0.91 存疑） | 多个已知相对转角（±5/10/20°）下 `psi` 差分 vs 0x18 `dpsi_arm` 差分 |
 | X3 | `ALIGN` 是否改航向（U3） | `ALIGN` 前后各读一次 `/status.heading_deg` + 一次 0x18 op=1 |
 | X4 | 三环量测的独立重复性（U2） | 同上 §七 (2) 组 1 |
-| X5 | 是否需要把 x[3] 留在状态里（U4） | §七 (1) 斜率检验；若不可观测则按方案 D 收口 |
+| X5 | 是否需要把零偏状态留在状态里（U4） | §七 (1) 斜率检验；若不可观测则按方案 D 收口 |

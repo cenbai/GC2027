@@ -28,11 +28,11 @@ void  Map_NoteStationTarget(uint8_t sid);
 void  Map_ClearStationTarget(void);
 int   Map_StationTarget(void);          // -1 = 无（未正常到站 / 已被运动命令或 0x06 清掉）
 
-// 0x17 站点三环航向量测：把视觉测得的绝对航向喂给 KF（mask H），不改变位姿/基准。
+// 0x17 站点三环航向量测：把视觉测得的绝对航向喂给 KF（航向唯一量测），不改变位姿/基准。
 bool  Map_NoteStationHeading(float heading_deg);
 
-// 只读诊断（主机测试/孪生/后续上报可选）：KF 后验位姿。
-void  Map_KF_Pose(float *x_mm, float *y_mm, float *heading_deg, float *bias_dps);
+// 只读诊断（主机测试/孪生/0x18 日志）：KF 后验航向与陀螺零偏残差。
+void  Map_KF_HeadingEstimate(float *heading_deg, float *bias_dps);
 
 // KF 航向一致性诊断（1 自由度 NEES = ν²/P_θθ，理论期望 1）：只读，不作判据。
 // 返回 NAN 表示 KF 未就绪/P 退化。量测精度标定靠它——不做"NEES 超限停车"这类动作。

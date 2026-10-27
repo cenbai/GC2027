@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""最小 ILC 测量脚本（单文件、无框架）：每站 goto→arm_observe→0x16→0x20→0x17→0x06→0x08。
+"""站点误差测量脚本（单文件、无框架）：每站 goto→arm_observe→0x16→0x20→0x17→0x06→0x08。
 
 只记录每站 6 类字段：0x16 残差(df0/dr0)、0x17 航向 e/h_true、矫正后 heading、时间。
 失败如实打印并继续下一站；不做任何重试/配额/中断判据。
-用法：python script/ilc_min.py --host 192.168.100.101 --visits 5,4 --rounds 14
+用法：python script/measure.py --host 192.168.100.101 --visits 5,4 --rounds 14
 """
 import argparse, json, re, sys, time, urllib.request, urllib.error, io, os
 
@@ -281,7 +281,7 @@ def main():
     dup = io.open(os.devnull, "w", encoding="utf-8")
 
     def log(msg):
-        line = "[ilc_min] " + msg
+        line = "[measure] " + msg
         print(line, flush=True)
 
     log("visits=%s rounds=%d speed=%d" % (order, a.rounds, a.speed))
@@ -296,7 +296,7 @@ def main():
                 log("FATAL %s" % rec["fatal"])
             rec["round"] = r
             rows.append(rec)
-    out = a.out or ("temp/landing/evidence/ilc_min_%s.json" % time.strftime("%Y%m%dT%H%M%S"))
+    out = a.out or ("temp/landing/evidence/measure_%s.json" % time.strftime("%Y%m%dT%H%M%S"))
     os.makedirs(os.path.dirname(out), exist_ok=True)
     io.open(out, "w", encoding="utf-8").write(json.dumps(rows, ensure_ascii=False, indent=1))
     log("saved %s (%d visits)" % (out, len(rows)))

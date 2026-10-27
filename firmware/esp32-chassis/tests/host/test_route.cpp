@@ -378,13 +378,13 @@ static void test_station_table(void) {
 static void test_invalid(void) {
     std::printf("== 非法输入 ==\n");
     route_plan_t p;
-    CHECK(!Chassis_Route_Plan((uint8_t)ROUTE_ST_COUNT, 100.0f, 100.0f, 0.0f, NULL, 0, 600, &p));
+    CHECK(!Chassis_Route_Plan((uint8_t)ROUTE_ST_COUNT, 100.0f, 100.0f, 0.0f, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p));
     CHECK(p.reason == 3);
-    CHECK(!Chassis_Route_Plan(0, NAN, 100.0f, 0.0f, NULL, 0, 600, &p));
+    CHECK(!Chassis_Route_Plan(0, NAN, 100.0f, 0.0f, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p));
     CHECK(p.reason == 2);
-    CHECK(!Chassis_Route_Plan(0, -10.0f, 100.0f, 0.0f, NULL, 0, 600, &p));
+    CHECK(!Chassis_Route_Plan(0, -10.0f, 100.0f, 0.0f, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p));
     CHECK(p.reason == 2);
-    CHECK(!Chassis_Route_Plan(0, 100.0f, 100.0f, 0.0f, NULL, 0, 600, NULL));
+    CHECK(!Chassis_Route_Plan(0, 100.0f, 100.0f, 0.0f, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, NULL));
 }
 
 static void test_already_there(void) {
@@ -393,7 +393,7 @@ static void test_already_there(void) {
     route_plan_t p;
     for (uint8_t i = 0; i < 6; ++i) {
         CHECK(Chassis_Route_Station(i, &st));
-        CHECK(Chassis_Route_Plan(i, st.x_mm, st.y_mm, st.heading_deg, NULL, 0, 600, &p));
+        CHECK(Chassis_Route_Plan(i, st.x_mm, st.y_mm, st.heading_deg, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p));
         CHECK(p.feasible);
         CHECK(p.n_leg == 0);
     }
@@ -436,11 +436,11 @@ static bool plan_is_outer_corridor(const route_plan_t &p) {
 static void test_measure_road_outer(void) {
     std::printf("== 测量专线：4↔5 外廊几何锁定 ==\n");
     route_plan_t fwd, rev, fwd2;
-    CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0, 1000,
-                               0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &fwd));
+    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0, 1000,
+                             (uint8_t)ROUTE_ROAD_OUTER, &fwd));
     CHECK(fwd.feasible);
-    CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_ROUGH, 350.0f, 1200.0f, 90.0f, NULL, 0, 1000,
-                               0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &rev));
+    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_ROUGH, 350.0f, 1200.0f, 90.0f, NULL, 0, 1000,
+                             (uint8_t)ROUTE_ROAD_OUTER, &rev));
     CHECK(rev.feasible);
 
     // ① 两个方向都走外廊、都不进中央十字
@@ -477,8 +477,8 @@ static void test_measure_road_outer(void) {
 
     // ③ 确定性：同输入多次规划，路径点逐点相同
     for (int rep = 0; rep < 3; ++rep) {
-        CHECK(Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0,
-                                   1000, 0.0f, 0.0f, (uint8_t)ROUTE_ROAD_OUTER, &fwd2));
+        CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0,
+                                 1000, (uint8_t)ROUTE_ROAD_OUTER, &fwd2));
         CHECK(leg_points_equal(fwd, fwd2));
     }
 
@@ -488,9 +488,8 @@ static void test_measure_road_outer(void) {
         o[0].x_mm = (float)ROUTE_LOCK_OUTER_X_MM;
         o[0].y_mm = (float)ROUTE_LOCK_OUTER_Y_MM;
         route_plan_t blocked;
-        const bool ok = Chassis_Route_PlanEx((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f,
-                                             o, 1, 1000, 0.0f, 0.0f,
-                                             (uint8_t)ROUTE_ROAD_OUTER, &blocked);
+        const bool ok = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f,
+                                           o, 1, 1000, (uint8_t)ROUTE_ROAD_OUTER, &blocked);
         CHECK(!ok);
         CHECK(!blocked.feasible);
     }
@@ -499,60 +498,10 @@ static void test_measure_road_outer(void) {
     {
         route_plan_t autoP;
         CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 1200.0f, 2050.0f, 0.0f, NULL, 0,
-                                 1000, &autoP));
+                                 1000, (uint8_t)ROUTE_ROAD_AUTO, &autoP));
         CHECK(autoP.feasible);
         std::printf("   AUTO 4→5（赛时不变）len=%.0f\n", (double)autoP.est_len_mm);
     }
-}
-
-// ── 目标点补偿（有向腿迭代学习）：只位移终点，几何/扫掠照常重跑 ──────────────
-// 验证：① 补偿真的作用在腿末点上；② 回归 0,0 完全恢复名义（per-plan 状态不残留）；
-// ③ 超大补偿必然不可行 ⇒ 如实 false（回退由调用方做，这里不兜底）。
-static void test_goal_offset(void) {
-    std::printf("== 目标点补偿（SetGoalOffset）==\n");
-    route_station_t st;
-    CHECK(Chassis_Route_Station((uint8_t)ROUTE_ST_RAW, &st));
-
-    const float sx = 1200.0f, sy = 700.0f, sh = 90.0f;   // 远离站点的自由起点，必生成腿
-    route_plan_t nom, off;
-    // 补偿是显式入参（纯函数）：同入参 ⇒ 同输出，不依赖调用顺序。
-    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600, &nom));
-    CHECK(nom.feasible);
-    CHECK(nom.n_leg >= 1);
-    CHECK(nom.goal_offset_applied == 1u);          // 无补偿 ⇒ 恒"已应用"
-    const route_leg_t *nl = &nom.leg[nom.n_leg - 1];
-    const chassis_wp_t *ne = &nl->wp[nl->n_wp - 1];
-
-    CHECK(Chassis_Route_PlanWithOffset((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600,
-                                       25.0f, -15.0f, &off));
-    CHECK(off.feasible);
-    const route_leg_t *ol = &off.leg[off.n_leg - 1];
-    const chassis_wp_t *oe = &ol->wp[ol->n_wp - 1];
-    const double mvx = (double)oe->x_mm - (double)ne->x_mm;
-    const double mvy = (double)oe->y_mm - (double)ne->y_mm;
-    std::printf("   offset (25,-15) → end moved (%.1f,%.1f) applied=%u shift=%.2f\n",
-                mvx, mvy, (unsigned)off.goal_offset_applied, (double)off.goal_offset_shift_mm);
-    CHECK(std::fabs(mvx - 25.0) <= 2.0);
-    CHECK(std::fabs(mvy + 15.0) <= 2.0);
-    CHECK(off.goal_offset_applied == 1u);          // 补偿确实落到目标上
-
-    // 纯函数性：重新用 0,0 规划必须与首次逐点一致（无残留状态）
-    route_plan_t back;
-    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600, &back));
-    CHECK(back.feasible);
-    CHECK(back.n_leg == nom.n_leg);
-    {
-        const route_leg_t *bl = &back.leg[back.n_leg - 1];
-        const chassis_wp_t *be = &bl->wp[bl->n_wp - 1];
-        CHECK(std::fabs((double)be->x_mm - (double)ne->x_mm) <= 1e-3);
-        CHECK(std::fabs((double)be->y_mm - (double)ne->y_mm) <= 1e-3);
-    }
-
-    // 补偿让目标跑到场外 ⇒ 必然不可行（调用方据此回退名义目标，这里不兜底）
-    route_plan_t bad;
-    CHECK(!Chassis_Route_PlanWithOffset((uint8_t)ROUTE_ST_RAW, sx, sy, sh, NULL, 0, 600,
-                                        2000.0f, 0.0f, &bad));
-    CHECK(!bad.feasible);
 }
 
 // ── 场景矩阵：四分类判定（分母 = 物理可达）+ 执行重放 ────────────────────
@@ -583,7 +532,7 @@ static void test_scenario_matrix(bool do_replay) {
             const bool okc = Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm,
                                                 st[f].heading_deg,
                                                 obs_fw.empty() ? NULL : obs_fw.data(),
-                                                (uint8_t)obs_fw.size(), 600, &p);
+                                                (uint8_t)obs_fw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
             const bool feas = okc && p.feasible;
             if (can && feas) { ++sv.rec; tot_legs += p.n_leg; }
             else if (can && !feas) ++sv.miss;
@@ -623,7 +572,7 @@ static void test_case_nail(void) {
     route_obst_t o[1];
     o[0].x_mm = 2125.0f; o[0].y_mm = 525.0f;
     route_plan_t p;
-    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_QR, 2125.0f, 275.0f, 180.0f, o, 1, 600, &p));
+    CHECK(Chassis_Route_Plan((uint8_t)ROUTE_ST_QR, 2125.0f, 275.0f, 180.0f, o, 1, 600, (uint8_t)ROUTE_ROAD_AUTO, &p));
     CHECK(p.feasible);
     route_station_t st;
     Chassis_Route_Station((uint8_t)ROUTE_ST_QR, &st);
@@ -635,7 +584,7 @@ static void test_case_nail(void) {
     for (uint8_t t = 0; t < 6; ++t) {
         if (t == (uint8_t)ROUTE_ST_QR) continue;
         route_plan_t q;
-        CHECK(Chassis_Route_Plan(t, 2125.0f, 275.0f, 180.0f, o, 1, 600, &q));
+        CHECK(Chassis_Route_Plan(t, 2125.0f, 275.0f, 180.0f, o, 1, 600, (uint8_t)ROUTE_ROAD_AUTO, &q));
         CHECK(q.feasible);
     }
 }
@@ -653,9 +602,9 @@ static void test_determinism(void) {
         if (f == t) continue;
         route_plan_t a, b;
         const bool oa = Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm,
-                                           st[f].heading_deg, o, 2, 600, &a);
+                                           st[f].heading_deg, o, 2, 600, (uint8_t)ROUTE_ROAD_AUTO, &a);
         const bool ob = Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm,
-                                           st[f].heading_deg, o, 2, 600, &b);
+                                           st[f].heading_deg, o, 2, 600, (uint8_t)ROUTE_ROAD_AUTO, &b);
         if (oa != ob || a.feasible != b.feasible) { ++diff; continue; }
         if (!a.feasible) continue;
         if (a.n_leg != b.n_leg) { ++diff; continue; }
@@ -691,7 +640,7 @@ static void run_mission_chain(uint8_t start_sid, const char *name, double max_to
     for (int s = 0; s < n; ++s) {
         route_plan_t p;
         const bool ok = Chassis_Route_Plan(chain[s], cur.x_mm, cur.y_mm, cur.heading_deg,
-                                           NULL, 0, 600, &p);
+                                           NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         if (!(ok && p.feasible)) {
             std::printf("  FAIL %s 第 %d 段不可行 reason=%u\n", name, s + 1, (unsigned)p.reason);
             ++g_fail;
@@ -822,7 +771,7 @@ static void pert_block(const char *name, double pos_mm, double dh_deg) {
                     route_plan_t p;
                     ++tot;
                     const bool r = Chassis_Route_Plan((uint8_t)t, (float)px, (float)py,
-                                                      (float)ph, NULL, 0, 600, &p);
+                                                      (float)ph, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
                     if (!(r && p.feasible)) {
                         std::printf("  %s 不可行: start=%d target=%d d=(%.1f,%.1f,%.2f°) reason=%u\n",
                                     name, s, t, UI[i] * pos_mm, UJ[i] * pos_mm,
@@ -914,7 +863,7 @@ static void test_perturbed_start(void) {
                                           (float)((double)st.x_mm + rej[i].dx),
                                           (float)((double)st.y_mm + rej[i].dy),
                                           (float)((double)st.heading_deg + rej[i].dh),
-                                          NULL, 0, 600, &p);
+                                          NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(!(r && p.feasible));
         CHECK(p.reason == 2);                       // BAD_START
         CHECK(p.start_zone_sid == rej[i].s);        // 最近站点如实
@@ -927,7 +876,7 @@ static void test_perturbed_start(void) {
     {
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_QR, 1200.0f, 1200.0f, 0.0f,
-                                          NULL, 0, 600, &p);
+                                          NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(r && p.feasible);
         CHECK(p.n_leg >= 1);
         CHECK(p.start_in_zone == 0);   // 场地中点距各站点都 >150mm：不是声明区起点，按自由起点严格规划
@@ -950,7 +899,7 @@ static void test_zone_obstacle_strict(void) {
         route_obst_t o0; o0.x_mm = 2000.0f; o0.y_mm = 150.0f; ofw.push_back(o0);
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2250.0f, 150.0f, 180.0f,
-                                          ofw.data(), (uint8_t)ofw.size(), 600, &p);
+                                          ofw.data(), (uint8_t)ofw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         if (r && p.feasible) {
             double mo = 1e30, mb = 1e30;
             const double m_all = replay_decl(p, 2250.0, 150.0, 180.0, obs, z, &mo, &mb);
@@ -970,7 +919,7 @@ static void test_zone_obstacle_strict(void) {
         route_obst_t o1; o1.x_mm = 2250.0f; o1.y_mm = 390.0f; ofw.push_back(o1);
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2250.0f, 150.0f, 180.0f,
-                                          ofw.data(), (uint8_t)ofw.size(), 600, &p);
+                                          ofw.data(), (uint8_t)ofw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         std::printf("   两点封死离区：%s reason=%u\n",
                     (r && p.feasible) ? "仍规划成功（可疑）" : "如实不可行",
                     (unsigned)p.reason);
@@ -985,7 +934,7 @@ static void test_zone_obstacle_strict(void) {
         route_obst_t o0; o0.x_mm = 2250.0f; o0.y_mm = 390.0f; ofw.push_back(o0);
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2250.0f, 170.0f, 180.0f,
-                                          ofw.data(), (uint8_t)ofw.size(), 600, &p);
+                                          ofw.data(), (uint8_t)ofw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(!(r && p.feasible));
         CHECK(p.reason == 2);
         CHECK(p.start_zone_sid == (uint8_t)ROUTE_ST_DOCK1);
@@ -998,7 +947,7 @@ static void test_zone_obstacle_strict(void) {
     {
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2270.0f, 150.0f, 180.0f,
-                                          NULL, 0, 600, &p);
+                                          NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(r && p.feasible);
         CHECK(p.start_in_zone == 1);
         CHECK(p.start_legalize_mm > 5.0f);
@@ -1015,7 +964,7 @@ static void test_zone_obstacle_strict(void) {
         route_obst_t o0; o0.x_mm = 1200.0f; o0.y_mm = 1850.0f; ofw.push_back(o0);
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_QR, 1200.0f, 2050.0f, 0.0f,
-                                          ofw.data(), (uint8_t)ofw.size(), 600, &p);
+                                          ofw.data(), (uint8_t)ofw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(!(r && p.feasible));
         CHECK(p.reason == 2);
         std::printf("   站点标称被障碍占住：如实拒绝 reason=%u（偏移诊断 %.1f,%.1f）\n",
@@ -1043,7 +992,7 @@ static void test_zone_legalize_deadband(void) {
             const double sy = (dir == 0) ? 150.0 : (150.0 - g);
             route_plan_t p;
             const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, (float)sx, (float)sy,
-                                              180.0f, NULL, 0, 600, &p);
+                                              180.0f, NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
             const bool feas = r && p.feasible;
             if (!feas) {
                 ++bad;
@@ -1071,7 +1020,7 @@ static void test_zone_legalize_deadband(void) {
     {
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2250.0f, 150.0f, 180.0f,
-                                          NULL, 0, 600, &p);
+                                          NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(r && p.feasible);
         CHECK(p.start_in_zone == 1);
         CHECK(p.start_legalize_mm == 0.0f);
@@ -1082,7 +1031,7 @@ static void test_zone_legalize_deadband(void) {
     {
         route_plan_t p;
         const bool r = Chassis_Route_Plan((uint8_t)ROUTE_ST_TEMP, 2250.0f, 150.0f, 185.0f,
-                                          NULL, 0, 600, &p);
+                                          NULL, 0, 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(!(r && p.feasible));
         CHECK(p.reason == 2);
         CHECK(p.start_in_zone == 0);
@@ -1130,7 +1079,7 @@ static void test_random_layouts(void) {
             route_plan_t p;
             const bool okc = Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm,
                                                 st[f].heading_deg, obs_fw.data(),
-                                                (uint8_t)obs_fw.size(), 600, &p);
+                                                (uint8_t)obs_fw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
             const bool feas = okc && p.feasible;
             if (can && feas) ++rec;
             else if (can && !feas) {
@@ -1173,7 +1122,7 @@ static void test_wheel_acc_budget(void) {
                                                (float)((double)st[s].x_mm + DRIFT[di][0]),
                                                (float)((double)st[s].y_mm + DRIFT[di][1]),
                                                (float)((double)st[s].heading_deg + DH[hi]),
-                                               NULL, 0, spd, &p);
+                                               NULL, 0, spd, (uint8_t)ROUTE_ROAD_AUTO, &p);
             if (!(ok && p.feasible)) continue;
             ++nplan;
             for (uint8_t l = 0; l < p.n_leg; ++l) {
@@ -1233,7 +1182,7 @@ static void test_wheel_acc_budget(void) {
     for (int k = 0; k < 3; ++k) {
         const uint16_t spd = SPD3[k];
         route_plan_t p;
-        const bool ok = Chassis_Route_Plan(4, 2250.0f, 2250.0f, 180.0f, NULL, 0, spd, &p);
+        const bool ok = Chassis_Route_Plan(4, 2250.0f, 2250.0f, 180.0f, NULL, 0, spd, (uint8_t)ROUTE_ROAD_AUTO, &p);
         CHECK(ok && p.feasible);
         CHECK(p.n_leg == 1);                       // plan 稳定性：固定 1 腿
         CHECK(p.leg[0].n_wp == 2);
@@ -1270,7 +1219,7 @@ static void test_plan_timing(void) {
             route_plan_t p;
             (void)Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm, st[f].heading_deg,
                                      obs_fw.empty() ? NULL : obs_fw.data(),
-                                     (uint8_t)obs_fw.size(), 600, &p);   // 预热
+                                     (uint8_t)obs_fw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);   // 预热
             double dt_min = 1.0e30;
             for (int rep = 0; rep < 7; ++rep) {
                 std::this_thread::yield();
@@ -1278,7 +1227,7 @@ static void test_plan_timing(void) {
                 (void)Chassis_Route_Plan((uint8_t)t, st[f].x_mm, st[f].y_mm,
                                          st[f].heading_deg,
                                          obs_fw.empty() ? NULL : obs_fw.data(),
-                                         (uint8_t)obs_fw.size(), 600, &p);
+                                         (uint8_t)obs_fw.size(), 600, (uint8_t)ROUTE_ROAD_AUTO, &p);
                 const auto t1 = std::chrono::steady_clock::now();
                 const double dt = std::chrono::duration<double, std::milli>(t1 - t0).count();
                 if (dt < dt_min) dt_min = dt;
@@ -1310,7 +1259,6 @@ int main(void) {
     test_perturbed_start();
     test_zone_obstacle_strict();
     test_zone_legalize_deadband();
-    test_goal_offset();
     test_measure_road_outer();
     test_wheel_acc_budget();
     test_mission_chain();

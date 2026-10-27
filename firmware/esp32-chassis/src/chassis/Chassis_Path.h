@@ -62,7 +62,6 @@ typedef struct {
     uint8_t n_piece;               // 路径段数
     uint8_t n_samp;                // 速度剖面弧长网格区间数 N（s_j = j·L/N）
     uint8_t has_rot;               // 是否有航向旋转（= 1 时 rot_* 有效）
-    uint8_t n_ph;                  // 兼容字段：built ⇒ 1（Chassis_KF_PlanBound 只用它判"计划可用"）
     float   total_s;               // 整腿时长
     float   len_mm;                // 整腿弧长 L
     float   v_scale;               // 实际限速 / 请求限速（<1 = 为装下航向窗对整腿降速）
@@ -89,8 +88,6 @@ typedef struct {
     // 速度剖面：统一弧长网格 s_j = j·L/n_samp；段内 v(t) 线性、∫v dt = ds 严格
     float    t_samp[CHASSIS_PATH_MAX_SAMP + 1];   // 节点累计时间
     uint16_t v_samp[CHASSIS_PATH_MAX_SAMP + 1];   // 节点速度（mm/s，整数）
-    // 兼容字段（Chassis_KF_PlanBound 读 ph[0].h0_deg 作名义起点航向）：新代码不要用。
-    struct { float h0_deg; } ph[1];
 } chassis_path_t;
 
 // 编译一条腿：wps 为场地系点位（不含起点），起点 = (sx_mm, sy_mm, sh_deg)。

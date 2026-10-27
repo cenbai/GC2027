@@ -531,17 +531,14 @@ static void test_wrappers_and_determinism(void) {
     CHECK_NEAR((double)Chassis_Path_Duration(&f), 0.0, 0.0);
 }
 
-// ══ 10) Chassis_KF 兼容字段 + 结构体预算 ══════════════════════════════════
-static void test_compat_and_size(void) {
+// ══ 10) 结构体预算 + 起点航向字段 ════════════════════════════════════════
+static void test_struct_budget(void) {
     std::printf("  sizeof(chassis_path_t) = %zu B（工程预算 ≤1536，合同上限 2048）\n",
                 sizeof(chassis_path_t));
     CHECK(sizeof(chassis_path_t) <= 1536);
     std::vector<chassis_wp_t> wps = {{600.0f, 0.0f}};
     chassis_path_t p;
     CHECK(Chassis_Path_Build(&p, wps.data(), 1, 600.0f, 120.0f, 340.0f, 42.0f));
-    // Chassis_KF_PlanBound 读 plan->n_ph（判"计划可用"）与 plan->ph[0].h0_deg（名义起点航向）
-    CHECK(p.n_ph == 1);
-    CHECK_NEAR((double)p.ph[0].h0_deg, 42.0, 1e-5);
     CHECK_NEAR((double)p.h_start_deg, 42.0, 1e-5);
 }
 
@@ -558,7 +555,7 @@ int main(void) {
     test_tail();
     test_degenerate();
     test_wrappers_and_determinism();
-    test_compat_and_size();
+    test_struct_budget();
     if (g_fail == 0) { std::printf("PASS test_path\n"); return 0; }
     std::printf("FAIL test_path: %d assertion(s)\n", g_fail);
     return 1;

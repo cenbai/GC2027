@@ -33,8 +33,6 @@ static float          s_req_sx, s_req_sy, s_req_sh;
 static route_obst_t   s_req_obs[16];
 static uint8_t        s_req_n_obs;
 static uint16_t       s_req_speed;
-static float          s_req_gdx, s_req_gdy;   // 目标点补偿（有向腿学习；0,0 = 名义）
-static uint8_t        s_req_road;            // 路线（AUTO/OUTER；测量专线用）
 
 static route_plan_t   s_route_res;           // 结果槽
 static bool           s_route_res_ok;
@@ -55,8 +53,6 @@ static void route_task(void *) {
             route_obst_t obs[16];
             uint8_t n_obs;
             uint16_t spd;
-            float gdx, gdy;
-            uint8_t road;
             const uint32_t seq = s_req_seq;
             taskENTER_CRITICAL(&s_route_mux);
             sid = s_req_station;
@@ -66,15 +62,14 @@ static void route_task(void *) {
             n_obs = s_req_n_obs;
             memcpy(obs, s_req_obs, sizeof(route_obst_t) * (size_t)n_obs);
             spd = s_req_speed;
-            gdx = s_req_gdx;
-            gdy = s_req_gdy;
-            road = s_req_road;
             taskEXIT_CRITICAL(&s_route_mux);
 
             route_plan_t plan;
-            // 目标点补偿是显式入参（纯函数契约，无静态状态）⇒ 在哪个线程算都一样。
-            const bool ok = Chassis_Route_PlanEx(sid, sx, sy, sh, obs, n_obs, spd,
-                                                 gdx, gdy, road, &plan);
+            // 测量专线开关：编译期常量（不新增协议帧）。0 = 赛时自由选路（默认）。
+            const bool ok = Chassis_Route_Plan(
+                sid, sx, sy, sh, obs, n_obs, spd,
+                (uint8_t)(ROUTE_MEASURE_ROAD_OUTER ? ROUTE_ROAD_OUTER : ROUTE_ROAD_AUTO),
+                &plan);
 
             taskENTER_CRITICAL(&s_route_mux);
             s_route_res = plan;
@@ -101,10 +96,9 @@ bool Chassis_RouteTask_Start(void) {
     return true;
 }
 
-bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                              const route_obst_t *obs, uint8_t n_obs,
-                              uint16_t speed_mm_s, float goal_dx_mm, float goal_dy_mm,
-                              route_plan_t *out) {
+bool Chassis_RouteTask_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
+                            const route_obst_t *obs, uint8_t n_obs,
+                            uint16_t speed_mm_s, route_plan_t *out) {
     if (!out) return false;
     if (!s_task_started) {
         // 任务没起来 = 初始化顺序错了（setup 里 Chassis_RouteTask_Start 必须在命令链路前）。
@@ -115,8 +109,6 @@ bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, floa
     }
     if (n_obs > 16) n_obs = 16;
     if (!obs) n_obs = 0;
-    if (!isfinite(goal_dx_mm)) goal_dx_mm = 0.0f;
-    if (!isfinite(goal_dy_mm)) goal_dy_mm = 0.0f;
 
     // 填请求槽 → 递增序号（发布点）。命令任务是唯一生产者，所以不需要 CAS。
     taskENTER_CRITICAL(&s_route_mux);
@@ -127,10 +119,6 @@ bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, floa
     s_req_n_obs = n_obs;
     if (n_obs) memcpy(s_req_obs, obs, sizeof(route_obst_t) * (size_t)n_obs);
     s_req_speed = speed_mm_s;
-    s_req_gdx = goal_dx_mm;
-    s_req_gdy = goal_dy_mm;
-    // 测量专线开关：编译期常量（不新增协议帧）。0 = 赛时自由选路（默认）。
-    s_req_road = (uint8_t)(ROUTE_MEASURE_ROAD_OUTER ? ROUTE_ROAD_OUTER : ROUTE_ROAD_AUTO);
     ++s_req_seq;
     const uint32_t want = s_req_seq;
     taskEXIT_CRITICAL(&s_route_mux);
@@ -144,12 +132,4 @@ bool Chassis_RouteTask_PlanEx(uint8_t station_id, float sx_mm, float sy_mm, floa
     const bool ok = s_route_res_ok;
     taskEXIT_CRITICAL(&s_route_mux);
     return ok;
-}
-
-// 兼容入口：无目标补偿（名义目标）。学习表为空时行为与原调用完全一致。
-bool Chassis_RouteTask_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                            const route_obst_t *obs, uint8_t n_obs,
-                            uint16_t speed_mm_s, route_plan_t *out) {
-    return Chassis_RouteTask_PlanEx(station_id, sx_mm, sy_mm, sh_deg, obs, n_obs,
-                                    speed_mm_s, 0.0f, 0.0f, out);
 }

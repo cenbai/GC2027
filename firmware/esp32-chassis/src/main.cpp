@@ -11,7 +11,6 @@
 #include "chassis/Chassis.h"
 #include "chassis/Chassis_Config.h"
 #include "chassis/Chassis_Route.h"   // 0x1A 站间规划（core0 规划任务 + 站点表）
-#include "chassis/Chassis_Learn.h"   // 有向腿 2D 补偿（0x16 样本 → 0x1A 目标偏移）
 #include "chassis/Imu.h"
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
@@ -88,15 +87,6 @@ static station_err_ref_t s_station_err_ref;
 static float s_err_ref_yaw_imu;
 static float s_err_ref_yaw_enc;
 static float s_err_ref_heading;
-
-// 有向腿补偿的"本腿来源站"（0x1A 设置、随后那次 0x16 消费）。
-// 为什么需要它：0x16 只知道"到的是哪个站"，要归到 A→B 这条**有向**腿上必须知道从哪来。
-// 自由起点（不在任何站点声明区内）时 valid=false，该样本丢弃（学习表只覆盖站点对）。
-static uint8_t s_learn_from_sid = 0;
-static bool    s_learn_from_valid = false;
-// 最近一次 0x1A 的目标站号：**不随 0x16 重锚清除**（Map_StationTarget 会被重锚清成 -1），
-// 供 0x17 记视觉航向锚与 0x06 视觉重锚判定使用（否则每站 0x06 都被当人工重播种、ILC 统计被清空）。
-static int s_last_goto_sid = -1;
 
 // 读 arm action=8 交付的三条已验证环位姿（臂系平面坐标 mm）。返回条数（0..3）。
 // 0x17/0x18 共用：几何换算只在 arm 门面内，本文件不复制半径公式。
@@ -221,51 +211,15 @@ static void handle_command(const cmd_item_t *cmd) {
             Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             Imu_BiasRestart();          // 0x06 车静止：重采软件零偏长窗（唯一权威；不写模块寄存器）
-            // 位姿基准由人给出 ⇒ 此后首腿的 0x16 残差混着摆放误差，不能作为学习样本；
-            // 同时清统计（保留已验证补偿），该腿需重新积累证据。
-            Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
-            Chassis_Learn_ClearStatsAll();
-            Serial.println("[ILC] 0x06 重播种：清统计、保留已验证 c_comp、首腿不学");
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
-            // 判定"本次三参数重锚是不是视觉驱动的"：若刚做过 0x17 量测（同站、时间窗内），
-            // 这次 0x06 只是把视觉测到的真值写进基准，**不是**人工摆放 ⇒ 学习统计必须保留
-            // （否则每站一次的视觉重锚会把 ILC 每轮清零，永远学不出来）。
-            // 标志消费一次即清；跨站/超时/无标志 ⇒ 按人工语义（清统计 + 首腿不学）。
-            int st_sid = Map_StationTarget();
-            if (st_sid < 0) st_sid = s_last_goto_sid;   // 0x16 重锚已清站号时回退到最近 0x1A 目标站
-            const bool vis_anchor = (st_sid >= 0) &&
-                Chassis_Learn_ConsumeVisualHeading((uint8_t)st_sid, (uint32_t)millis());
             Map_CalibrateHeading((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]),
                                  heading_deg);
             Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
             Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
-            // 量测合理性（双重防线）：工具侧已按 |h_true − Map_h| ≤ 30° 把关后才发本次
-            // 0x06；固件这里再看一次，防止工具漏判时把明显错误的航向真值写进基准。
-            // 超限 ⇒ 退化为人工语义（清统计）；本次 0x06 本身照常执行，不是失败判据。
-            const float map_h_before = Map_HeadingDeg();
-            const float dev_deg = Chassis_Wrap180(heading_deg - map_h_before);
-            const bool dev_ok = Chassis_Learn_VisualHeadingConsistent(heading_deg, map_h_before);
-            if (vis_anchor && !dev_ok) {
-                Serial.printf("[ILC] 0x06 视觉锚被判不合理 dev=%.2f° > %.1f°"
-                              "（按人工语义处理）\n",
-                              (double)dev_deg, (double)CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG);
-            }
-            if (vis_anchor && dev_ok) {
-                // 视觉重锚：基准来自视觉量测而非人工 ⇒ 历史残差仍可比，统计保留。
-                Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_STATION);
-                Serial.printf("[ILC] 0x06 visual_reanchor sid=%d h=%.2f map_h=%.2f dev=%.2f"
-                              "（保留统计）\n",
-                              st_sid, (double)heading_deg, (double)map_h_before,
-                              (double)dev_deg);
-            } else {
-                Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
-                Chassis_Learn_ClearStatsAll();
-                Serial.println("[ILC] 0x06 三参数重播种（人工）：清统计、保留已验证 c_comp、首腿不学");
-            }
             link_ack(1);
         } else link_ack(0);
         break;
@@ -326,7 +280,6 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
-        s_last_goto_sid = (int)sid;   // 到站态站号：0x16 重锚不清，供 0x17/0x06 视觉锚判定
         link_ack(1);
 
         // 站号只在正常到站后写、由 0x16 消费；本段若失败/中止，不能让旧站号残留。
@@ -348,63 +301,8 @@ static void handle_command(const cmd_item_t *cmd) {
             ++n_obs;
         }
 
-        // ── 有向腿补偿（迭代学习；0x16 样本 → 本腿目标偏移）────────────────
-        // 出发站 = 本车当前所在站：按站点声明区口径找最近的站（与规划器的起点接受模型同一
-        // 判据），查不到（远离所有站/自由起点）就不补偿——学习表本身也只有站点对。
-        // 补偿纯前馈；规划仍按补偿后的目标跑全部几何与扫掠复核，**不可行立即回退名义目标**
-        // （绝不因为补偿而拒跑本腿）。
-        int from_sid = -1;
-        {
-            float bd = (float)ROUTE_ST_ZONE_MM;
-            int bs = -1;
-            for (int s = 0; s < (int)ROUTE_ST_COUNT; ++s) {
-                route_station_t rs;
-                if (!Chassis_Route_Station((uint8_t)s, &rs)) continue;
-                const float d = hypotf(sx - rs.x_mm, sy - rs.y_mm);
-                if (d <= bd) { bd = d; bs = s; }
-            }
-            from_sid = bs;
-        }
-        // 记住"本腿从哪来"，供随后那次 0x16 把样本归到正确的有向腿上（A→B ≠ B→A）。
-        if (from_sid >= 0) {
-            s_learn_from_sid = (uint8_t)from_sid;
-            s_learn_from_valid = true;
-        } else {
-            s_learn_from_valid = false;   // 自由起点：0x16 样本无法归腿，丢弃
-        }
-        float learn_cx = 0.0f, learn_cy = 0.0f;
-        const bool learn_have = (from_sid >= 0) &&
-            Chassis_Learn_GetComp((uint8_t)from_sid, sid, &learn_cx, &learn_cy);
-        if (!learn_have) { learn_cx = 0.0f; learn_cy = 0.0f; }
-
         route_plan_t plan;
-        bool plan_ok = Chassis_RouteTask_PlanEx(sid, sx, sy, sh, obs, n_obs, spd,
-                                                learn_cx, learn_cy, &plan) && plan.feasible;
-        // 补偿未真正落到目标上（软钳挪动过大）⇒ 等价于没补偿，回退名义目标。
-        if (plan_ok && learn_have && plan.goal_offset_applied == 0u) {
-            Serial.printf("[ILC] sid=%u 补偿未应用（软钳挪动 %.1fmm > %.1fmm），回退名义目标\n",
-                          (unsigned)sid, (double)plan.goal_offset_shift_mm,
-                          (double)LEARN_TARGET_SHIFT_TOL_MM);
-            plan_ok = false;
-        }
-        if (!plan_ok && learn_have) {
-            // 补偿后不可行 ⇒ 回退名义目标重规划（补偿是优化项，不是执行前提）。
-            // 只换规划输入，不重试运动。
-            Serial.printf("[ILC] sid=%d→%d c_comp=(%.1f,%.1f) 未采用（reason=%u），回退名义目标\n",
-                          from_sid, (int)sid, (double)learn_cx, (double)learn_cy,
-                          (unsigned)plan.reason);
-            learn_cx = 0.0f;
-            learn_cy = 0.0f;
-            plan_ok = Chassis_RouteTask_PlanEx(sid, sx, sy, sh, obs, n_obs, spd,
-                                               0.0f, 0.0f, &plan) && plan.feasible;
-        }
-        // 补偿（含回退结果）记进本次请求，供入库尾巴使用：
-        // 尾巴必须跟随**同一个目标**，否则每轮 MoveTo(名义) 会把补偿抵消掉。
-        float tail_dx = learn_cx, tail_dy = learn_cy;
-        if (!plan_ok) {
-            tail_dx = tail_dy = 0.0f;
-        }
-        if (!plan_ok) {
+        if (!Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan) || !plan.feasible) {
             // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
             // 起点偏移诊断（route_plan_t.start_*）：真实到站位姿 = 站点标称 + 执行残差；
             // 超容差时这里给出最近站点与偏移，任务层可先做视觉量测（0x16/0x17）；
@@ -474,21 +372,13 @@ static void handle_command(const cmd_item_t *cmd) {
         // 这样到站航向仍然成立，且车停下时车头已是到站航向（下一趟可直接发车）。
         route_station_t st;
         if (plan.n_leg > 0 && Chassis_Route_Station(sid, &st)) {
-            // 尾巴目标必须**跟随本次补偿**：dest = 站点标称 + c_comp。
-            // 否则每轮尾巴都 MoveTo(名义站点)，把规划阶段刚加的补偿又抵消回去（ILC 永远无效）。
-            // 航向仍用到站航向（补偿只补位置；站点名义航向不被学习改变）。
-            const float dest_x = st.x_mm + tail_dx;
-            const float dest_y = st.y_mm + tail_dy;
             const route_leg_t *last = &plan.leg[plan.n_leg - 1];
             const chassis_wp_t *lp = &last->wp[last->n_wp - 1];
-            if (hypotf(lp->x_mm - dest_x, lp->y_mm - dest_y) > 1.0f) {
+            if (hypotf(lp->x_mm - st.x_mm, lp->y_mm - st.y_mm) > 1.0f) {
                 if (!Chassis_TurnTo(st.heading_deg)) aborted = true;
-                else if (!Chassis_MoveTo((int32_t)lroundf(dest_x), (int32_t)lroundf(dest_y),
+                else if (!Chassis_MoveTo((int32_t)lroundf(st.x_mm), (int32_t)lroundf(st.y_mm),
                                          spd ? spd : (uint16_t)PATH_SPEED_DEFAULT_MM_S)) aborted = true;
             }
-            Serial.printf("[ILC] sid=%u dest=(%.1f,%.1f) c_comp=(%.1f,%.1f)\n",
-                          (unsigned)sid, (double)dest_x, (double)dest_y,
-                          (double)tail_dx, (double)tail_dy);
         }
         if (aborted) break;
         // 正常到站：记录目标站号（隐式量测触发，无协议改动；0x16 成功后用它查标称位姿）。
@@ -501,10 +391,6 @@ static void handle_command(const cmd_item_t *cmd) {
         // 只改传感器零偏模型，不覆写航向基准/目标（它们只属于开机与 0x06 带航向事件）。
         // 校准后若要让航向与场地重新对齐，必须走 0x06 带航向的整机 odom 重置。
         link_ack(Imu_CalibrateGyro() ? 1 : 0);
-        // 陀螺模型变了 ⇒ 到站残差的可比性受影响：清统计、保留已验证补偿、首腿不学。
-        Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
-        Chassis_Learn_ClearStatsAll();
-        Serial.println("[ILC] 0x11 陀螺校准：清统计、保留已验证 c_comp、首腿不学");
         break;
 
     case 0x12: // SET_GYRO_SCALE [scale_i16 ×10000] —— 单值新格式（旧三参数废弃）
@@ -513,10 +399,6 @@ static void handle_command(const cmd_item_t *cmd) {
             // 标度只改传感器积分模型，不覆写航向基准/目标；重新对齐仍走 0x06 带航向重置。
             Imu_SetScale(scale);
             Serial.printf("[I] GYRO SCALE = %.4f（RAM，复位回宏值）\n", (double)scale);
-            // 标度变了 ⇒ 历史残差不与当前可比：清统计、保留已验证补偿、首腿不学。
-            Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_NONE);
-            Chassis_Learn_ClearStatsAll();
-            Serial.println("[ILC] 0x12 陀螺标度：清统计、保留已验证 c_comp、首腿不学");
             app_send_gyro_scale_report();   // 立刻回读真值
             link_ack(1);
         } else link_ack(0);
@@ -545,8 +427,6 @@ static void handle_command(const cmd_item_t *cmd) {
                 route_station_t meas_st;
                 if (Chassis_Route_Station((uint8_t)meas_sid, &meas_st)) {
                     Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
-                    // 站点视觉重锚 = 合法锚定：从此以后的腿，0x16 残差可作学习样本。
-                    Chassis_Learn_SetAnchor((uint8_t)CHASSIS_LEARN_ANCHOR_STATION);
                     Serial.printf("[M] 0x16 站点重锚 sid=%d z=(%.1f,%.1f)\n",
                                   meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
                 } else {
@@ -557,36 +437,6 @@ static void handle_command(const cmd_item_t *cmd) {
                 Map_ClearStationTarget();
                 Serial.printf("[M!] 0x16 未成功 code=%u，不重锚（站号已清）\n", (unsigned)res.code);
             }
-            // ── 有向腿补偿样本（迭代学习；只在 code=0 时提交）────────────────
-            // df0/dr0 是"从实际落点到参考位姿"的首步修正量（车体系）；本模块把它换算成
-            // 场地系残差并累进 A→B 的补偿（符号唯一转换点在 Chassis_Learn.cpp）。
-            // 注意：重锚已把 Map 归零，所以这份残差是**纯物理**偏差，正是要学的对象。
-            // 本提交不设任何"收敛/重试/配额"判据：样本不足则补偿为 0（=原行为）。
-            if (res.code == 0 && s_learn_from_valid && meas_sid >= 0) {
-                const uint8_t f_sid = s_learn_from_sid;
-                const uint8_t t_sid = (uint8_t)meas_sid;
-                const float h_arrive = Map_HeadingDeg();
-                const chassis_learn_rc_t lrc =
-                    Chassis_Learn_AddSample(f_sid, t_sid, res.df0_mm, res.dr0_mm, h_arrive);
-                // [ILC] 两个量分名打：e_landing = −c_comp（验收侧只认 e_landing）
-                float ccx = 0.0f, ccy = 0.0f, ttx = 0.0f, tty = 0.0f;
-                (void)Chassis_Learn_PeekComp(f_sid, t_sid, &ccx, &ccy);
-                (void)Chassis_Learn_TStat(f_sid, t_sid, &ttx, &tty);
-                float tt2 = 0.0f;
-                (void)Chassis_Learn_TStat2D(f_sid, t_sid, &tt2);
-                Serial.printf("[ILC] %u→%u df0=%.1f dr0=%.1f h=%.1f rc=%u n=%u "
-                              "c_comp=(%.1f,%.1f) e_landing=(%.1f,%.1f) "
-                              "t=(%.2f,%.2f) t2=%.2f en2D=%u fz=%u apply=%u\n",
-                              (unsigned)f_sid, (unsigned)t_sid,
-                              (double)res.df0_mm, (double)res.dr0_mm, (double)h_arrive,
-                              (unsigned)lrc, (unsigned)Chassis_Learn_Samples(f_sid, t_sid),
-                              (double)ccx, (double)ccy, (double)-ccx, (double)-ccy,
-                              (double)ttx, (double)tty, (double)tt2,
-                              (unsigned)Chassis_Learn_Enabled(f_sid, t_sid),
-                              (unsigned)Chassis_Learn_Frozen(f_sid, t_sid),
-                              (unsigned)Chassis_Learn_GetApplyEnable());
-            }
-            s_learn_from_valid = false;   // 一条腿的样本只用一次（下次 0x1A 重新置）
             app_send_align_report(res.code, res.iters,
                                           (int16_t)lroundf(res.du_px * 100.0f),
                                           (int16_t)lroundf(res.dv_px * 100.0f),
@@ -642,18 +492,6 @@ static void handle_command(const cmd_item_t *cmd) {
         const float e_deg = Station_Heading_Error(&s_station_heading, psi);
         const float h_true = Chassis_Wrap180(target_deg + e_deg);
         Map_NoteStationHeading(h_true);          // 0x17 的唯一职责：KF 航向量测
-        // 记录"该站的视觉航向锚"：紧随其后的 0x06（带 h_true 声明真值）据此判定本次重锚
-        // 是**视觉驱动**的，从而不清 ILC 统计（每站都清的 ILC 永远学不出来；而人工摆放
-        // 的 0x06 必须清——基准是人给的，历史证据不再可比）。标志只能消费一次、带站号与
-        // 时间窗（CHASSIS_LEARN_VIS_HEADING_WINDOW_MS），跨站/超时都按人工 0x06 处理。
-        // 量测语义不变：仍然不动车、不写航向基准（基准唯一写点是 0x06 带航向）。
-        {
-            int vis_sid = Map_StationTarget();
-            if (vis_sid < 0) vis_sid = s_last_goto_sid;   // 0x16 重锚已清站号
-            if (vis_sid >= 0) {
-                Chassis_Learn_NoteVisualHeading((uint8_t)vis_sid, (uint32_t)millis());
-            }
-        }
         // 量测结果上报（复用 0x3E：dpsi:=e、dx/dy:=环心距、rmse:=共线残差；flags bit1 = 0x17 来源）。
         // **不写航向基准、不动车**：基准唯一写点是 0x06 带航向（整机 odom 重置），物理纠偏
         // 由桥在声明之后发 0x08 TURN_TO —— 见 docs/KF航向量测口径决策.md 方案 A。
@@ -662,17 +500,9 @@ static void handle_command(const cmd_item_t *cmd) {
                                  (int16_t)lroundf(p21 * 10.0f),
                                  (int16_t)lroundf(coll * 10.0f),
                                  0x03);   // bit0=量测有效 bit1=来源 0x17
-        // [ST] 同时打印 h_true 与当前 Map 航向及其差值：工具/复核据此判断该量测是否可用于
-        // 视觉重锚（口径 |dev| ≤ CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG，双重防线见 0x06）。
-        {
-            const float map_h = Map_HeadingDeg();
-            const float dev = Chassis_Wrap180(h_true - map_h);
-            Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f "
-                          "map_h=%.2f dev=%.2f（纯量测）\n",
-                          (double)psi, (double)s_station_heading.ref_psi_deg,
-                          (double)e_deg, (double)h_true, (double)target_deg,
-                          (double)map_h, (double)dev);
-        }
+        Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f（纯量测）\n",
+                      (double)psi, (double)s_station_heading.ref_psi_deg,
+                      (double)e_deg, (double)h_true, (double)target_deg);
         send_arrived(0);   // 量测完成（reason=0）：不动车、不改基准
         break;
     }
@@ -718,17 +548,20 @@ static void handle_command(const cmd_item_t *cmd) {
             const float nees_h = Map_KF_HeadingNeES(h_true);
             float kx = 0.0f, ky = 0.0f, kh = 0.0f;
             Map_Pose(&kx, &ky, &kh);
+            float kf_h = 0.0f, kf_b = 0.0f;
+            Map_KF_HeadingEstimate(&kf_h, &kf_b);
             app_send_turnmeas_report((int16_t)lroundf(dpsi * 100.0f),
                                      (int16_t)lroundf(dx * 10.0f),
                                      (int16_t)lroundf(dy * 10.0f),
                                      (int16_t)lroundf(rmse * 10.0f),
                                      ok ? 0x01u : 0x00u);
             Serial.printf("[TE] dpsi_arm=%.2f dpsi_imu=%.2f dpsi_enc=%.2f "
-                          "dx=%.1f dy=%.1f rmse=%.1f | kf=(%.1f,%.1f,%.2f) "
-                          "h_true=%.2f nees_h=%.2f\n",
+                          "dx=%.1f dy=%.1f rmse=%.1f | map=(%.1f,%.1f,%.2f) "
+                          "kf_h=%.2f kf_b=%.4f h_true=%.2f nees_h=%.2f\n",
                           (double)dpsi, (double)dpsi_imu, (double)dpsi_enc,
                           (double)dx, (double)dy, (double)rmse,
                           (double)kx, (double)ky, (double)kh,
+                          (double)kf_h, (double)kf_b,
                           (double)h_true, (double)nees_h);
             link_ack(ok ? 1 : 0);
             break;
@@ -845,8 +678,6 @@ void setup() {
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）
     Chassis_Init();
-    // 有向腿补偿表：RAM，复位移位清零（不落 flash ⇒ 每次上电从 0 开始学）。
-    Chassis_Learn_Reset();
 
     // 4b) 站间规划任务（core0）：0x1A 要用。必须在命令链路前起好——
     //     Chassis_RouteTask_Plan 只投递/取结果，任务没起来就如实返回失败（不在 core1 偷算）。

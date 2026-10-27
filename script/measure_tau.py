@@ -13,7 +13,7 @@
                且每个 τ 重复 5 次结果逐位相同；
             2) 虚拟时钟 plant 走「采集→拟合」同一代码路径（固定 dt/种子，τ=40ms 恢复）；
             3) 故障路径（timeout / 非 JSON / HTTP500 / ok=false）：分类退出码正确且只发一次 POST。
-            注：HTTP/mock bridge 层面的自证在 accept_prod_run.py --selftest。
+            注：本脚本只做离线/虚拟时钟自证，不含 HTTP/mock bridge 层回归。
 
 硬约束：实跑只发**一个** POST /run（一条 2 点腿），不发 /calibrate、/goto_station、
 /move、/turn；无固定 sleep（轮询为有界循环）；超时/断连写部分证据、退出码 2，不重发。
@@ -220,8 +220,7 @@ def fit_tau(samples, v_nominal_mm_s, tau_range=None, td_range=None):
 
 
 # 注：selftest 的端到端用「虚拟时钟 plant」在进程内重放（见 _virtual_plant_track），
-# 采样点数/噪声/时刻全固定 ⇒ 输出逐字节可复现；HTTP/mock bridge 层由 accept_prod_run.py
-# 的 --selftest 覆盖（同一数据面：GET /status、POST /run）。
+# 采样点数/噪声/时刻全固定 ⇒ 输出逐字节可复现；本脚本不含 HTTP/mock bridge 层回归。
 
 
 # ── 采集 ───────────────────────────────────────────────────────────────────

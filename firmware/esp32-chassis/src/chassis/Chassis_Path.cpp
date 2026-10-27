@@ -662,8 +662,6 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
     plan->v_max_mm_s = (float)vmax_q / PATH_V_Q;
     plan->total_s = total;
     plan->n_wp = n;
-    plan->n_ph = 1u;                          // 兼容字段（Chassis_KF_PlanBound 判"计划可用"）
-    plan->ph[0].h0_deg = sh_deg;              // 兼容字段（名义起点航向）
     plan->built = true;
     return true;
     #undef PATH_T_OF
