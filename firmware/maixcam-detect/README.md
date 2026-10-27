@@ -1,12 +1,14 @@
 # maixcam-detect — 臂端 MaixCAM 圆环检测
 
 臂端俯视视觉 app：相机读帧 → 检测圆环与环心数字 → 画框上屏。
-环定位与环号检测由 **V4 两级 YOLO 模型**承担（检测 ring/ball/num → 裁 num 框分类读环号）。
+现役模型 = **V5-3 单模型**（ring / ball / material，运行时 LAB 定色），已上板运行。
+V4 两级（ring/ball/num + 分类器）保留在 `ring_detector_v4.py` 作为回退。
+实测见 [上板实测](../../docs/实测/2026-10-28-V5-3融合检测模型上板实测.md)。
 
 ```
-camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器读环号(1/2/3)
-                → 抖动滤波(几何中值 + 环号多数投票) → 画框 + 环号 → 屏幕
-                  环 = 绿框 + 圆心红点 + 环号    物料(ball) = 蓝框
+camera(320x320) → YOLO 检测器(ring/ball/material) → 裁 ball 数字区 → 分类器读环号(1/2/3)
+                → 物料读 LAB 定色 → 抖动滤波 → 画框 + 环号 + 颜色 → 屏幕
+                  环 = 绿框 + 圆心红点 + 环号   环心白盘 = 蓝框   物料 = 黄框 + 颜色名
 ```
 
 ## 文件
@@ -14,30 +16,35 @@ camera(320x320) → YOLO 检测器(ring/ball/num) → 裁 num 框 → 分类器�
 | 文件 | 作用 |
 |---|---|
 | `main.py` | MaixVision 部署入口，`runpy` 起 `app` 包 |
-| `app/ring_detector_v4.py` | V4 两级检测器：加载模型、推理、num→环 配对 |
+| `app/ring_detector_v5.py` | **现役** V5-3 单模型检测器：ring/ball/material + 二级读号 + 运行时定色 |
+| `app/material_color.py` | 定色模块（LAB `get_statistics`，阈值可覆盖） |
+| `app/ring_detector_v4.py` | V4 两级检测器（回退用，当前未被 detect_stream 引用） |
 | `app/smoother.py` | 极简防抖：就近配对 + EMA 位置平滑（无确认帧/无抑制） |
 | `app/detect_stream.py` | DetectOnly 组件：相机 → 检测 → 画框 → 屏幕 |
 | `app/params.py` | 全部可调参数（置信度/双缓冲/配对半径等） |
-| `models/` | 两个 cvimodel + .mud（入库，4.6 MB），见 `models/README.md` |
+| `models/` | 4 个 cvimodel + .mud（入库，7.8 MB），见 `models/README.md` |
 | `deploy.py` | 部署工具：推代码+模型，launcher 启动，实时日志 |
 | `fw/` | 与 streaming 同源的组件框架（Channel/Component/Runtime） |
 
 ## 输出契约
 
-`RingDigitDetector.detect(img)` 返回 `(rings, balls, ms)`，两个列表元素均为 6 元组：
+`RingMaterialDetector.detect(img)` 返回 `(rings, balls, mats, ms)`：
 
 ```
-(x, y, w, h, score, ring_no)
+rings = [(x, y, w, h, score, ring_no), ...]      # ring_no 为 1/2/3 或 None
+balls = [(x, y, w, h, score, None), ...]         # 环心白盘，无环号
+mats  = [(x, y, w, h, score, color), ...]        # color 为颜色名或 None
 ```
 
-`x/y/w/h` 是**外接框**（YOLO 原样输出，不做圆形拟合），圆心 = `(x+w/2, y+h/2)`。
-`rings` 的 `ring_no` 为 1/2/3，读不出时为 `None`；`balls`（环心物料块）无环号，
-末位恒为 `None`（只为与 rings 同构，便于共用 `SimpleSmoother`）。
+`x/y/w/h` 是**外接框**（YOLO 原样输出，不做圆形拟合），中心 = `(x+w/2, y+h/2)`。
+
+⚠ **`ball` 是环心白盘，不是物料**（名字继承自更早的 Steel_ball 项目）。
+物料是 `material` 类。`ball` 的用途是圈出数字所在处，供二级分类器读环号。
 
 绘制在 `detect_stream.draw_result()`：环 = **绿框 + 圆心红点 + 右侧环号**，
-物料 = **蓝框**。
+环心白盘 = **蓝框**，物料 = **黄框 + 颜色名**。
 
-两者是否过 `SimpleSmoother` 防抖由 `params.DET_SMOOTH_ENABLE` 控制（默认开）。
+三者是否过 `SimpleSmoother` 防抖由 `params.DET_SMOOTH_ENABLE` 控制（默认开）。
 它只做"与上一帧就近配对 + EMA 位置平滑"：新目标立即出现、模型报什么画什么、
 环号直接取当前帧读数。`DET_SMOOTH_ALPHA` 控制平滑强度（0.5 约 1 帧收敛）。
 
@@ -113,9 +120,9 @@ app 装在 `/maixapp/apps/ring-detect/`，
 
 ## 尚未做
 
-- 检测结果**没有接出去**：目前只上屏，未按 `docs/03 §二` 的
-  `扫描圆环(环号) → (圆心x,y)` / `验证放置(期望环号) → (实际环号,偏移量)`
-  经 UART/WiFi 回传底盘 MaixCAM。`balls`（物料框）已检出并上屏，但还没参与
-  放置偏移量计算。
-- 未做全视频回归：PC 上 48 帧手标基准（准确率 83.3%）没在板上重跑。
-- `v4-3`(416) 未上板，当前用 `v4-2`(320)。
+- **定色未接任务码**：`params.DET_EXPECTED_COLORS` 现在是空列表（单物料独立判色 93.8%）。
+  填上本批 3 个颜色名后走排列配对，赛题场景实测 100%。等任务码解析做完就填。
+- **定色阈值未接 `/params`**：阈值在 `material_color.DEFAULT_TH`，可用
+  `ColorAssigner(th=...)` / `set_thresholds()` 覆盖，但还没有桥侧调参入口。
+  命题明示现场物料有色差，这些阈值不能烧死。
+- 全视频回归只在 PC 上做过（48 帧手标基准 83.3%），没在板上重跑。

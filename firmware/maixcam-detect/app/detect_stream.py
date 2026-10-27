@@ -11,7 +11,7 @@ from fw import Component
 from . import arm_uart, params
 from .smoother import SimpleSmoother
 from .vision_trace import VisionTrace
-from .ring_detector_v4 import RingDigitDetector
+from .ring_detector_v5 import RingMaterialDetector
 
 
 # ── 快照口 ────────────────────────────────────────────────────────────
@@ -22,18 +22,27 @@ SNAP_REQ = "/maixapp/tmp/snap.req"
 SNAP_JPG = "/maixapp/tmp/snap.jpg"
 
 
-def draw_result(img, rings, balls, im):
-    """把检测结果画到 img 上：环（绿框 + 圆心红点 + 环号）+ 物料（蓝框）。
+def draw_result(img, rings, balls, mats, im):
+    """把检测结果画到 img 上。
 
+    环（绿框 + 圆心红点 + 环号）、环心白盘（蓝框）、物料（黄框 + 颜色名）。
     抽成纯函数是为了设备端能直接调真实绘制代码做验证（不必复制一份而漂移）。
     im 是 maix.image 模块（Color/Format 从这里取，便于桌面复用）。
+
+    mats 元素 = (x, y, w, h, score, color)；color 为颜色名或 None。
     """
     green = im.Color(0, 255, 0, format=im.Format.FMT_RGB888)
     red = im.Color(255, 0, 0, format=im.Format.FMT_RGB888)
     yellow = im.Color(255, 255, 0, format=im.Format.FMT_RGB888)
     blue = im.Color(0, 0, 255, format=im.Format.FMT_RGB888)
     W, H = img.width(), img.height()
-    # 先画物料再画环：环是主目标，重叠时压在上层
+    # 绘制顺序 = 视觉层级：物料在最下、环心白盘居中、环在最上（环是主目标）
+    for (x, y, w, h, _score, color) in mats:
+        img.draw_rect(x, y, w, h, yellow, 2)
+        if color:
+            tx = min(max(0, x), W - 30)
+            ty = min(max(0, y - 12), H - 14)
+            img.draw_string(tx, ty, str(color)[:3], yellow, scale=1.0)
     for (x, y, w, h, _score, _no) in balls:
         img.draw_rect(x, y, w, h, blue, 2)
     for (x, y, w, h, _score, ring_no) in rings:
@@ -57,12 +66,19 @@ class DetectOnly(Component):
         self._cam = None
         self._disp = None
         self._im = None
-        self._detector = RingDigitDetector(
+        self._detector = RingMaterialDetector(
             dual_buff=params.DET_DUAL_BUFF,
             conf_th=params.DET_CONF_TH,
             iou_th=params.DET_IOU_TH,
             assoc_frac=params.DET_ASSOC_FRAC,
-            classify_no=params.DET_CLASSIFY_RING_NO)
+            classify_no=params.DET_CLASSIFY_RING_NO,
+            color_enabled=params.DET_COLOR_ENABLE,
+            expected_colors=params.DET_EXPECTED_COLORS,
+            digit_roi=params.DET_DIGIT_ROI,
+            digit_margin=params.DET_DIGIT_MARGIN,
+            mat_min_side=params.DET_MAT_MIN_SIDE,
+            mat_min_area=params.DET_MAT_MIN_AREA,
+            mat_max_aspect=params.DET_MAT_MAX_ASPECT)
         self._detector_ready = False
         self._next_model_retry = 0.0
         self._next_link_retry = 0.0
@@ -79,6 +95,8 @@ class DetectOnly(Component):
                                       max_move=params.DET_SMOOTH_MAX_MOVE)
         self._smooth_ball = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
                                            max_move=params.DET_SMOOTH_MAX_MOVE)
+        self._smooth_mat = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
+                                          max_move=params.DET_SMOOTH_MAX_MOVE)
         self._touch_ts = None
         self._touch_was_pressed = False
         self._touch_debug = False
@@ -179,7 +197,16 @@ class DetectOnly(Component):
         try:
             self._detector.load()
             self._detector_ready = True
-            print("[detect] V4 模型加载完成 labels=%s" % self._detector.labels, flush=True)
+            print("[detect] V5-3 模型加载完成 labels=%s" % self._detector.labels, flush=True)
+            # 首次 forward 有一次性 ~7.5s 的 shared memory 分配，加载后立刻预热；
+            # 不预热会让上线后第一帧卡住，并可能被误当成"相机不稳"。
+            try:
+                from maix import image as _img
+                warm = _img.Image(self._w, self._h)
+                self._detector.warmup(warm)
+                print("[detect] 预热完成", flush=True)
+            except Exception as exc:
+                print("[detect] 预热跳过（不影响后续）: %r" % (exc,), flush=True)
         except Exception as exc:
             print("[detect] 模型不可用，保留预览并等待重试: %r" % (exc,), flush=True)
 
@@ -244,8 +271,12 @@ class DetectOnly(Component):
         self._last_vsync = now
         self._uart.send(arm_uart.MSG_VSYNC, bytes([self._cap_mode & 0xFF]))
 
-    def _upload(self, rings, balls):
-        """按模式/节流上行一帧 VISION_RESULT（§7.3：最多 6 项，环优先按面积排序）。"""
+    def _upload(self, rings, balls, mats=()):
+        """按模式/节流上行一帧 VISION_RESULT（§7.3：最多 6 项，环优先按面积排序）。
+
+        名额顺序 = 环 → 环心白盘 → 物料。环是主目标、白盘是环号裁切源，
+        物料只吃剩余名额（转盘 3 环 + 3 物料刚好 6 项用满）。
+        """
         if self._uart is None:
             return
         now = time.monotonic()
@@ -269,6 +300,17 @@ class DetectOnly(Component):
                 0,int(ring_no) if ring_no else 0,fl,center_q4=True))
         for (x, y, bw, bh, score, _no) in sorted(
                 balls, key=lambda b: b[2] * b[3], reverse=True):
+            if len(items) >= arm_uart.MAX_ITEMS:
+                break
+            items.append(arm_uart.pack_item(
+                x + bw // 2, y + bh // 2, bw, bh,
+                int(round(float(score) * 100.0)), 0, 0,
+                arm_uart.IF_VALID | arm_uart.IF_IS_BALL, center_q4=True))
+        # 物料（v5-3 新增）：同样打 IF_IS_BALL，语义 = "这不是环，别拿它做几何"。
+        # ESP32 侧 5 处 continue 复用的就是这条剔除语义，不需要改固件。
+        # target_slot 目前填 0（未知）：物料颜色与槽位对应关系由任务码在别处解析。
+        for (x, y, bw, bh, score, _color) in sorted(
+                mats, key=lambda b: b[2] * b[3], reverse=True):
             if len(items) >= arm_uart.MAX_ITEMS:
                 break
             items.append(arm_uart.pack_item(
@@ -330,14 +372,16 @@ class DetectOnly(Component):
         img = self._read_frame()
         if img is None:
             return
-        rings, balls = [], []
+        rings, balls, mats = [], [], []
         if self._detector_ready:
             try:
-                rings, balls, ms = self._detector.detect(img)
+                rings, balls, mats, ms = self._detector.detect(img)
                 raw_rings = list(rings)
                 if params.DET_SMOOTH_ENABLE:
                     rings = self._smooth.update(rings)
                     balls = self._smooth_ball.update(balls)
+                    # 物料也过一遍平滑：key 用颜色名，避免不同颜色互相套位置
+                    mats = self._smooth_mat.update(mats)
                     self._ring_centers=self._smooth.centers()
                 else:
                     self._ring_centers=[(r[0]+r[2]*0.5,r[1]+r[3]*0.5) for r in rings]
@@ -345,7 +389,7 @@ class DetectOnly(Component):
                 self._detect_ms = ms
                 self._detect_n = len(rings)
                 if uplink:
-                    self._upload(rings, balls)
+                    self._upload(rings, balls, mats)
             except Exception as exc:
                 self._det_err += 1
                 print(f"[detect] 检测失败 #{self._det_err}: {exc!r}", flush=True)
@@ -365,7 +409,7 @@ class DetectOnly(Component):
         if disp_due or snap_want:
             # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
             # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
-            draw_result(img, rings, balls, self._im)
+            draw_result(img, rings, balls, mats, self._im)
             # 退出按钮（参考 Steel_ball：左上角红框 + 退出文字）
             img.draw_rect(self.BTN_X, self.BTN_Y, self.BTN_W, self.BTN_H,
                           self._im.COLOR_RED, 2)
@@ -393,12 +437,13 @@ class DetectOnly(Component):
         if now - self._last_log >= 2.0:
             info = [(x, y, w, h, no) for (x, y, w, h, s, no) in rings]
             binfo = [(x, y, w, h) for (x, y, w, h, s, no) in balls]
+            minfo = [(x, y, w, h, c) for (x, y, w, h, s, c) in mats]
             link = ""
             if self._uart is not None:
                 link = (" | uart tx=%d rx=%d crc=%d drop=%d mode=%d"
                         % (self._uart.tx_frames, self._uart.rx_frames,
                            self._uart.rx_crc_err, self._uart.rx_drops, self._cap_mode))
-            print(f"[detect] {self._detect_ms:.0f}ms 环={info} 物料={binfo}{link}",
+            print(f"[detect] {self._detect_ms:.0f}ms 环={info} 白盘={binfo} 物料={minfo}{link}",
                   flush=True)
             self._last_log = now
 

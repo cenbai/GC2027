@@ -71,6 +71,11 @@ PRODUCTION_FILES = frozenset({
     'app/arm_uart.py',
     'app/smoother.py',
     'app/ring_detector_v4.py',
+    # V5-3 融合检测器与运行时定色（已上板验证，未接进 detect_stream）。
+    # 列进清单是为了「换模型」变成只改 detect_stream 的 import 与构造一处，
+    # 不必再动部署脚本；不列会让换模型那天设备缺文件、app 在 import 时炸。
+    'app/ring_detector_v5.py',
+    'app/material_color.py',
     'fw/__init__.py',
     'fw/channel.py',
     'fw/component.py',
@@ -79,6 +84,8 @@ PRODUCTION_FILES = frozenset({
     'models/v4-2_int8.cvimodel',
     'models/v4-2-cls-ls.mud',
     'models/v4-2-cls-ls_int8.cvimodel',
+    'models/v5-3.mud',
+    'models/v5-3_int8.cvimodel',
 })
 
 MODEL_FILES = frozenset(f for f in PRODUCTION_FILES if f.startswith('models/'))
