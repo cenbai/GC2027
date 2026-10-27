@@ -566,7 +566,9 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
         }
     }
     Chassis_Stop();
-    // 只读诊断：打印本腿计划参数与轨迹（腿末/停稳后，不影响运动时序）
+#ifdef CHASSIS_HOST_TEST
+    // 只读主机诊断（仅 host 回归编译；固件不编译、不写串口、不 flush）。
+    // 以前这段 96 行打印 + Serial.flush() 在实机腿末固定阻塞数秒，是"每站到站后等待"的根因之一。
     {
         float mx = 0.0f, my = 0.0f, mh = 0.0f;
         Map_Pose(&mx, &my, &mh);
@@ -586,8 +588,8 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
                           (double)diag_s_mm[i], (double)diag_et_mm[i], (double)diag_de_mm[i],
                           (double)diag_vp_mm_s[i], (double)diag_vm_mm_s[i], (double)diag_sd_mm[i]);
         }
-        Serial.flush();
     }
+#endif
     return 0;
 }
 

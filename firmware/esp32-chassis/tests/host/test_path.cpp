@@ -708,6 +708,51 @@ static void test_static_clear_edge_orientation(void) {
     CHECK_NEAR((double)Chassis_Path_StaticClearMm(312.87f, 775.0f, 45.0f), 0.0, 0.2);
 }
 
+
+// ── CompileLegToW：Route 显式给定 w0/w1/tail/speed，Path 不搜窗、只做最终构建+OBB 扫掠 ──
+static void test_compile_leg_to_w(void) {
+    std::printf("  [CompileLegToW] 显式窗口/tail 最终裁定\n");
+    // 起点 (1200,180,180) → 320mm 站端腿，180° 转到位（与 raw->rough pivot leg 同形），
+    // 窗口 265mm 只能整腿降速：Path 仍须编译成功并原样回报窗口/tail。
+    chassis_wp_t wp[2] = {{1200.0f, 340.0f}, {1200.0f, 500.0f}};
+    chassis_path_leg_t pl;
+    memset(&pl, 0, sizeof pl);
+    CHECK(Chassis_Path_CompileLegToW(&pl, wp, 2,
+                                     (uint16_t)PATH_SPEED_DEFAULT_MM_S,
+                                     1200.0f, 180.0f, 180.0f, 0.0f, 38.4f, 0.0069f, 0.8331f,
+                                     nullptr, 0));
+    CHECK(pl.reason == 0);
+    CHECK(pl.n_wp >= 2);
+    CHECK_NEAR((double)pl.tail_mm, 38.4, 1e-4);
+    CHECK_NEAR((double)pl.w0, 0.0069, 1e-6);
+    CHECK_NEAR((double)pl.w1, 0.8331, 1e-6);
+    CHECK_NEAR((double)pl.h_end_deg, 0.0, 0.3);
+    CHECK(pl.est_s > 0.0f);
+    CHECK(pl.min_margin_mm >= -0.05f);
+    CHECK(pl.min_static_margin_mm >= -0.05f);
+
+    // 直腿（end_h = NAN = 本腿不做航向变化）：Path 保留契约字段 NAN，h_end = 起点航向
+    chassis_wp_t wp2[2] = {{1200.0f, 1275.0f}, {1200.0f, 2050.0f}};
+    chassis_path_leg_t pl2;
+    memset(&pl2, 0, sizeof pl2);
+    CHECK(Chassis_Path_CompileLegToW(&pl2, wp2, 2, 600, 1200.0f, 500.0f, 0.0f,
+                                     NAN, 0.0f, 0.0f, 1.0f, nullptr, 0));
+    CHECK(pl2.reason == 0);
+    CHECK(std::isnan(pl2.end_h_deg));
+    CHECK_NEAR((double)pl2.h_end_deg, 0.0, 0.3);
+
+    // 非法窗口/尾段/点数是如实拒绝（reason=1），不静默改窗
+    chassis_wp_t wp3[2] = {{1200.0f, 500.0f}, {1200.0f, 2050.0f}};
+    chassis_path_leg_t pl3;
+    memset(&pl3, 0, sizeof pl3);
+    CHECK(!Chassis_Path_CompileLegToW(&pl3, wp3, 2, 600, 1200.0f, 180.0f, 180.0f,
+                                      0.0f, 0.0f, 0.9f, 0.2f, nullptr, 0));
+    CHECK(pl3.reason == 1);
+    CHECK(!Chassis_Path_CompileLegToW(&pl3, wp3, 2, 600, 1200.0f, 180.0f, 180.0f,
+                                      NAN, -1.0f, 0.0f, 1.0f, nullptr, 0));
+    CHECK(pl3.reason == 1);
+}
+
 int main(void) {
     std::printf("== test_path（C2 连续路径 + 时间最优速度剖面 + 解耦梯形航向）==\n");
     std::printf("  |ω̇| 上界 = 496.0°/s²（PATH_WHEEL_ACC_MM_S2/TURN_RADIUS_MM = %.3f°/s²）\n",
@@ -724,6 +769,7 @@ int main(void) {
     test_struct_budget();
     test_compile_leg_final_opt();
     test_static_clear_edge_orientation();
+    test_compile_leg_to_w();
     if (g_fail == 0) { std::printf("PASS test_path\n"); return 0; }
     std::printf("FAIL test_path: %d assertion(s)\n", g_fail);
     return 1;

@@ -1,13 +1,13 @@
-// ══ core0 规划流水线：Avoid（可通行通道）→ Route（通道内具体路径）→ Path（最终优化）══
+// ══ core0 规划流水线：Avoid（可通行通道）→ Route（唯一腿序列 + 腿级可执行性）→ Path（最终裁定）══
 // 为什么单独一个任务、且钉在 core0：
-//   · core1 是实时运动域（2ms 控制拍、10ms 四轮刷新、CAN、臂控制拍）。规划 = 通道 BFS +
-//     若干次 C2 编译/逐拍扫掠复核 —— 放在 core1 上会把 2ms 控制拍推后（规范 §四）。
-//   · 所以规划整体挪到 core0（后台域，与雷达解析同级），core1 只做"投递 + 等结果"。
-// 三层流水线（用户 2026-10-28 批准的 C 变体）：
-//   ① Avoid：雷达点 + 固定静态块 → 可通行区域/通道（骨架 + 半宽），只回答"哪些空间可通行"；
-//   ② Route：可通行通道 + 目标站点 → 唯一一套折线腿 wp/end_h/speed（90° 通道模板、
-//      180° 站端 pivot；只沿通道，不选路）；
-//   ③ Path ：折线腿 → C2 编译/时间参数化/速度·航向窗口/tail/真实逐拍扫掠最终优化与复核。
+//   · core1 是实时运动域（2ms 控制拍、10ms 四轮刷新、CAN、臂控制拍）。规划放在 core1 会把
+//     2ms 控制拍推后（规范 §三）；所以规划整体在 core0（与雷达解析同级）。
+// 三层边界（用户 2026-10-28 定案）：
+//   ① Avoid：雷达点 + 固定静态块 → 可通行区域/通道（骨架+半宽），只回答"哪些空间可通行"；
+//   ② Route：通道/站对模板（唯一一条路）→ **唯一一套**折线腿，含 w0/w1/tail/speed_eff 等
+//      腿级可执行性（本层预筛：真实扫掠用 Path 公开的静态 25mm 口径 + 雷达 75mm）；
+//   ③ Path ：逐腿**最终裁定**。本任务必须调 Chassis_Path_CompileLegToW（显式窗口/tail/速度），
+//      由 Path 用自己的最终 OBB 扫掠给结论；不得 BuildToW 后直接 PlanAddLeg 绕过。
 // 握手协议：单生产者（命令任务）/单消费者（本任务）
 //   · 命令任务：填请求槽 → req_seq++ → 忙等 done_seq == req_seq → 拷结果 → 返回。
 //   · 本任务：见 req_seq != done_seq ⇒ 拷请求 → 规划 → 填结果槽 → done_seq = 该 req_seq。
@@ -74,24 +74,24 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
         out->reason = 6;   // NO_PATH：无连通可通行路径
         return false;
     }
+    vTaskDelay(1);   // 让出 core0：IDLE0 喂任务看门狗；规划仍是有限次搜索、无超时判据
 
-    // ② Route：通道内唯一一套折线腿（按"当前位姿最近站点"选预计算模板对）
+    // ② Route：通道内唯一一套折线腿（含 w0/w1/tail/speed_eff；不选路、无候选）
     uint8_t from_st = 0;
     if (!Chassis_Route_NearestStation(sx_mm, sy_mm, &from_st)) {
         out->reason = 6;
         return false;
     }
-    route_path_t rp;
+    route_plan_t rp;
     memset(&rp, 0, sizeof(rp));
-    if (!Chassis_Route_Build(from_st, station_id, sx_mm, sy_mm, sh_deg,
-                             &ch, obs, n_obs, speed_mm_s, &rp) || !rp.feasible) {
+    if (!Chassis_Route_Plan(from_st, station_id, sx_mm, sy_mm, sh_deg,
+                            &ch, obs, n_obs, speed_mm_s, &rp) || !rp.feasible) {
         out->reason = (rp.reason == 1) ? 1 : ((rp.reason == 2) ? 2 : 6);
         return false;
     }
+    vTaskDelay(1);   // 让出 core0：Route 腿级搜索后喂任务看门狗
 
-    // ③ Path：逐腿最终优化（C2/速度·航向窗口/tail/真实逐拍 OBB 扫掠：外廊边 25mm、
-    //    十字侧边 0 + 雷达 75mm）。腿起点按计划链式推进：首腿 = 当前位姿；后续腿 = 前腿末点。
-    //    这条腿路是唯一的路，Path 任一条腿失败 ⇒ 如实失败；已编译成功的腿保留作诊断。
+    // ③ Path：逐腿**最终裁定**——显式窗口/tail/speed 编译，Path 用自己的 pth_sweep 复核。
     chassis_path_obst_t pobs[16];
     for (uint8_t i = 0; i < n_obs; ++i) {
         pobs[i].x_mm = obs[i].x_mm;
@@ -103,17 +103,19 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
         const route_leg_t *rl = &rp.leg[L];
         chassis_path_leg_t pl;
         memset(&pl, 0, sizeof(pl));
-        if (!Chassis_Path_CompileLeg(&pl, rl->wp, rl->n_wp,
-                                     (float)lx, (float)ly, (float)lh,
-                                     rl->end_h_deg, rl->speed_mm_s, pobs, n_obs)) {
+        if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
+                                        (float)lx, (float)ly, (float)lh,
+                                        rl->end_h_deg, rl->tail_mm, rl->w0, rl->w1,
+                                        pobs, n_obs)) {
             memset(out, 0, sizeof(*out));
-            out->reason = pl.reason ? pl.reason : 4;   // Path 如实给原因
+            out->reason = pl.reason ? pl.reason : 4;   // Path 如实给原因（最终裁定）
             out->n_leg = L;                            // 已确认可行的腿数（诊断）
             return false;
         }
         Chassis_Path_PlanAddLeg(out, &pl);             // 腿列表 + 计划级诊断（Path 口径）
-        lx = (double)rl->wp[rl->n_wp - 1].x_mm;
-        ly = (double)rl->wp[rl->n_wp - 1].y_mm;
+        vTaskDelay(1);   // 逐腿让出 core0：Path 最终扫掠可能较长，避免饿死 IDLE0/任务看门狗
+        lx = (double)pl.wp[pl.n_wp - 1].x_mm;
+        ly = (double)pl.wp[pl.n_wp - 1].y_mm;
         lh = (double)pl.h_end_deg;
     }
     out->feasible = true;
@@ -161,7 +163,7 @@ bool Chassis_RouteTask_Start(void) {
     s_done_seq = 0;
     memset(&s_plan_res, 0, sizeof(s_plan_res));
     s_plan_res_ok = false;
-    // 钉 core0：规划是耐抖动后台计算，不能占 core1 的实时域（规范 §四）
+    // 钉 core0：规划是耐抖动后台计算，不能占 core1 的实时域（规范 §三）
     if (xTaskCreatePinnedToCore(route_task, "route", ROUTE_TASK_STACK, NULL,
                                 ROUTE_TASK_PRIO, NULL, ROUTE_TASK_CORE) != pdPASS) {
         return false;

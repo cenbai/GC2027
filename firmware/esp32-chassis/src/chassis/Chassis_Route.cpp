@@ -1,32 +1,1395 @@
-// Chassis_Route.cpp — 通道内具体路径（C 变体：90° 通道模板 + 180° 站端 pivot）
+// Chassis_Route.cpp — 站间具体路径（Avoid 通道 + 站对模板为唯一路来源；本层生成腿级可执行性）
 //
-// 职责与契约见 Chassis_Route.h。只回答"在 Avoid 给的通道里具体怎么走"：
-//   1) 站点表（唯一来源；桥 params.py 同值）；
-//   2) 预计算通道模板（每对站点一条具体折线腿序列，来源于 temp 原型 C 的实测解）；
-//   3) 180°（原料<->粗加工）用严格单路 pivot：站端 320mm 转向段 + x=1200 直行，
-//      不做外带绕行；90° 段用通道模板；
-//   4) 模板/回退路径逐点逐段用 Avoid 的可通行判据校验（通道内、不穿障碍），
-//      不可行则回退到"通道骨架折线"（仍只沿通道），全部不可行如实失败。
-// 禁止：节点图/节点索引、雷达封点/断路/BFS 选路、C2/窗口/tail/扫掠复核（Path 的职责）。
-// 纯逻辑：无堆/无 STL/无动态内存/无状态机。
+// 三层边界（用户 2026-10-28 定案）：
+//   Avoid：可通行区域/通道（骨架+半宽）→ 只回答"哪些空间可通行"；
+//   **Route（本模块）**：在唯一一条模板折线（90° 通道解 / 180° 站端 pivot）上生成**唯一一套**
+//     折线腿，并把执行必需量一次算准：转向窗口 w0/w1、末段 tail、到站跟踪限速 speed_eff、
+//     G1/轮加速度否决、真实扫掠预筛、相邻腿合并；不选路、不绕行、无候选评分。
+//   Path：逐腿**最终裁定**（RouteTask 用 Chassis_Path_CompileLegToW 显式窗口/tail/speed 编译，
+//     Path 用自己的 pth_sweep（静态块边朝向 25mm / 雷达 75mm）给最终结论；本层预筛不替代它）。
+// 路来源（C，2026-10-28 批准）：90° = 预计算通道模板；180°（原料<->粗加工）= 站端 pivot
+//   （站端转向段 + x=1200 直行）。转向只允许落在该折线「45° 包络安全且不在中央十字通行区」
+//   的连续弧长窗内；窗口/tail 搜索只发生在**同一条几何折线**上（rt_try_single）。
+// 禁止：T/S 双空间/cell 图/Dijkstra/节点图/候选框架（rt_cand_*/评分/detour/three）；
+//   运行时安全网/重试/超时。纯逻辑：无堆、无 STL、无动态内存、无状态机；不可行如实返回 false。
+// 坐标/单位：场地系 x 右（正东）、y 下（正南），原点左上，2400×2400mm；mm / deg。
 #include "Chassis_Route.h"
 
 #include <math.h>
 #include <string.h>
 
-// ── 站点表（唯一来源；桥 app/params.py 的 STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG 同值）──
-static const route_station_t ROUTE_ST[ROUTE_ST_COUNT] = {
-    {2250.0f,  150.0f, 180.0f},   // 0 启停区1
-    {2250.0f, 2250.0f, 180.0f},   // 1 启停区2
-    {2200.0f, 1200.0f,  90.0f},   // 2 二维码
-    {1200.0f,  180.0f, 180.0f},   // 3 原料区
-    {1200.0f, 2050.0f,   0.0f},   // 4 粗加工
-    { 350.0f, 1200.0f,  90.0f},   // 5 暂存区
+#include "Chassis_Config.h"   // PATH_*/MOVE_SETTLE_MS 等唯一来源
+
+// 调试追踪（仅主机侧 -DROUTE_TRACE 打开；固件默认无输出）
+#ifdef ROUTE_TRACE
+#include <stdio.h>
+#define RT_TRACE(...) printf(__VA_ARGS__)
+#else
+#define RT_TRACE(...) do {} while (0)
+#endif
+
+// ─────────────────────────────────────────────────────────────────────────
+// 0) 场地常数与阈值（唯一来源 = Chassis_Route.h 的 ROUTE_*；此处只做一次转换）
+// ─────────────────────────────────────────────────────────────────────────
+static const double RT_FIELD = (double)ROUTE_FIELD_MM;
+static const double RT_HALF  = (double)ROUTE_CAR_HALF_MM;
+static const double RT_OBST  = (double)ROUTE_OBST_R_MM;
+static const double RT_DEG2RAD = 0.017453292519943295;
+static const double RT_RAD2DEG = 57.29577951308232;
+static const double RT_EPS_MM  = 0.05;
+static const double RT_SWEEP_FINE_MM = 2.0;   // 粗扫余量低于此值 ⇒ 固定 5ms 精扫（与真值同口径）
+// 45° 姿态的轴对齐包络半宽 = 150*(|cos45|+|sin45|) = 212.132。转向必须整体落在这里面。
+static const double RT_ROT_HALF = 212.132034355964;
+// 到站航向差小于此值视为"不需要转向"（真实站间取值只能是 0/90/180，与测试口径一致）。
+static const double RT_ROT_MIN_DEG = 0.5;
+// 转向窗口从 S 安全区两端各内收的弧长（采样分辨率 + 数值余量；越界由扫掠复核否决）。
+static const double RT_WIN_INSET_MM = 8.0;
+// 单腿收尾：末段进近长度上限（该段内航向必须已 = 到站航向；扫掠复核会强制这一点）。
+static const double RT_TAIL_MAX_MM = 150.0;
+// G1 曲率连续门槛：路径层给 kappa_slope_max_1_mm2（|dκ/ds| 峰值），独立复核对 5mm 弧长采样的
+// max|Δκ| ≈ 5·该值。门槛 5e-4，这里留 ~6% 余量（4.7e-4）作为选腿硬约束：否决这条腿，改点位/拆腿。
+static const double RT_G1_DKAPPA_MAX = 4.7e-4;
+// 站点声明区（起点接受模型；见 temp/design/STATION_OFFSET_PLAN.md）：
+//   · 位置容差 = 车体半宽（150mm）= 停靠时车体占据区域 ⇒ 车心残差在此内即"仍在站点上"；
+//   · 航向容差 1.0°（航向死区 0.5° + 台架到站航向残差 ≤0.46°）；
+//   · 接受不等于放宽障碍余量：只有"计划首腿 + 采样点落在该声明区内"按已声明安全处理，
+//     区外/后续腿一律严格 OBB 扫掠。真实到站位姿的残差是物理事实（台架 23~120mm），
+//     不是可以用沿腿弧长宽松策略掩盖的数值问题。
+static const double RT_ZONE = (double)ROUTE_ST_ZONE_MM;
+static const double RT_ZONE_DEG = (double)ROUTE_ST_ZONE_DEG;
+// 声明区起点接受状态：只有"最近站点在声明区内且标称点可发车"时才允许起点可行化。
+static bool g_zone_ok = false;
+
+typedef struct { double x0, y0, x1, y1; } rt_rect_t;
+
+// 静态硬障碍：四个 450×450 四角方块（用户裁决：地面标线不是实体障碍；
+// 原料转盘与二维码板在场地外，不参与）。
+static const rt_rect_t RT_BLOCK[4] = {
+    { 550.0,  550.0, 1000.0, 1000.0},
+    {1400.0,  550.0, 1850.0, 1000.0},
+    { 550.0, 1400.0, 1000.0, 1850.0},
+    {1400.0, 1400.0, 1850.0, 1850.0},
 };
 
+// 站点表（唯一来源；桥 app/params.py 的 STATION_POS_MM 必须同值）
+// 坐标为**车心到站位姿**（不是环心）：粗加工 (1200,2050)、暂存 (350,1200)——0x16 对准后车心在此，
+// 站点重锚写入此值（0x16 成功后 Map 按该站点点位重播种；口径为车心到站位姿）。
+// 到站航向（用户事实）：启停区1/2 朝西 180；二维码**朝南 90**（2026-10-25 用户更正，原 0 错）；
+// 原料区朝西 180；粗加工朝东 0；暂存区朝南 90。
+static const route_station_t RT_ST[ROUTE_ST_COUNT] = {
+    {2250.0f,  150.0f, 180.0f},   // 0 启停区1
+    {2250.0f, 2250.0f, 180.0f},   // 1 启停区2
+    {2200.0f, 1200.0f,  90.0f},   // 2 二维码（朝南）
+    {1200.0f,  180.0f, 180.0f},   // 3 原料区
+    {1200.0f, 2050.0f,   0.0f},   // 4 粗加工（用户事实：区在 (1200,2050)）
+    { 350.0f, 1200.0f,  90.0f},   // 5 暂存区（用户事实：区在 (350,1200)）
+};
+
+static double rt_snap(double v) { return floor(v * 1.0e6 + 0.5) / 1.0e6; }
+
+static double rt_wrap180(double d) {
+    while (d > 180.0) d -= 360.0;
+    while (d <= -180.0) d += 360.0;
+    return d;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 1) 余量（唯一判据；三类障碍三套公式，混用会算错）
+//    场边界 = 车在框内 ⇒ 到四墙距离 − 半宽；
+//    静态块 = 车在框外 ⇒ 车体方框与矩形的有符号距离；
+//    雷达点 = Chebyshev 距离 − 半宽 − ROUTE_OBST_R_MM（与桥 cso_of_point 的尖角口径同）。
+// ─────────────────────────────────────────────────────────────────────────
+static bool rt_ok(double margin) { return margin >= -RT_EPS_MM; }
+
+// 包络半宽：车体 300×300 在航向 θ 下的轴对齐包络（cardinal ⇒ 150；45° ⇒ 212.13）。
+static double rt_half_at(double h_deg) {
+    const double a = h_deg * RT_DEG2RAD;
+    return rt_snap(RT_HALF * (fabs(cos(a)) + fabs(sin(a))));
+}
+
+// 余量（Route 预筛口径）：实体障碍 = 四个静态方块 + 雷达点；**场地边界不是实体障碍**
+// （用户 2026-10-27 裁决），不参与 Route 预筛；最终由 Path 的逐拍 OBB 扫掠裁定。
+static double rt_margin_oh(double x, double y, double hw,
+                           const route_obst_t *obs, uint8_t n_obs) {
+    double m = 1.0e30;
+    for (uint8_t k = 0; k < 4; ++k) {
+        const rt_rect_t *r = &RT_BLOCK[k];
+        const double gx = (r->x0 - (x + hw) > (x - hw) - r->x1)
+                        ? (r->x0 - (x + hw)) : ((x - hw) - r->x1);
+        const double gy = (r->y0 - (y + hw) > (y - hw) - r->y1)
+                        ? (r->y0 - (y + hw)) : ((y - hw) - r->y1);
+        double d;
+        if (gx > 0.0 || gy > 0.0) {
+            const double ax = (gx > 0.0) ? gx : 0.0;
+            const double ay = (gy > 0.0) ? gy : 0.0;
+            d = sqrt(ax * ax + ay * ay);
+        } else {
+            d = (gx > gy) ? gx : gy;
+        }
+        if (d < m) m = d;
+    }
+    for (uint8_t k = 0; k < n_obs; ++k) {
+        const double dx = fabs(x - (double)obs[k].x_mm);
+        const double dy = fabs(y - (double)obs[k].y_mm);
+        const double d = ((dx > dy) ? dx : dy) - hw - RT_OBST;
+        if (d < m) m = d;
+    }
+    return rt_snap(m);
+}
+
+static double rt_margin(double x, double y, double h_deg,
+                        const route_obst_t *obs, uint8_t n_obs) {
+    return rt_margin_oh(x, y, rt_half_at(h_deg), obs, n_obs);
+}
+
+// 定航向直线段的扫掠余量（纯平移腿、cell 边、入位段）。5mm 采样；上限 512 点
+// 是为了 2400mm 级长段仍保持 ~5mm 采样。
+static double rt_seg_margin(double ax, double ay, double bx, double by, double h_deg,
+                            const route_obst_t *obs, uint8_t n_obs) {
+    const double dx = bx - ax, dy = by - ay;
+    const double len = sqrt(dx * dx + dy * dy);
+    int n = 1;
+    if (len > 0.0) { n = (int)(len / 5.0) + 1; if (n > 512) n = 512; }
+    double m = 1.0e30;
+    for (int s = 0; s <= n; ++s) {
+        const double t = (double)s / (double)n;
+        const double d = rt_margin(ax + dx * t, ay + dy * t, h_deg, obs, n_obs);
+        if (d < m) m = d;
+    }
+    return m;
+}
+
+// ── 时间估计（只进 est_s，不进任何判据）─────────────────────────────────
+static float rt_translate_time(double dist_mm, double speed_mm_s) {
+    if (!(speed_mm_s > 1.0)) speed_mm_s = (double)PATH_SPEED_DEFAULT_MM_S;
+    if (!(dist_mm > 0.0)) return 0.0f;
+    const double a = (double)PATH_ACC_MM_S2;
+    const double d2 = speed_mm_s * speed_mm_s / a;
+    return (float)((dist_mm <= d2) ? 2.0 * sqrt(dist_mm / a)
+                                   : dist_mm / speed_mm_s + speed_mm_s / a);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 2) T/S 空间的矩形分解（临界线围成的 cell 图）
+//    障碍全轴对齐 ⇒ 自由集的边界只可能落在这些临界线上 ⇒ 该集合保持连通性，
+// ── 折线缓冲（静态；唯一路折线 ≤96 点）──
+#define RT_MAXP    96
+#define RT_MAXSAMP 2400
+typedef struct { double x[RT_MAXP], y[RT_MAXP]; int n; } rt_poly_t;
+// 探针采样附加量（旋转窗搜索/十字区裁窗用）
+static float   g_sx[RT_MAXSAMP], g_sy[RT_MAXSAMP];
+static uint8_t g_scross[RT_MAXSAMP];
+// 旋转窗判据（与 Path 的 StaticRotMargin 同口径：45° 包络对静态块；不含场地边界；
+// 雷达按包络 + OBST）。窗口只决定"哪里可以转"，不决定走哪条路。
+static double rt_rot_margin45(double x, double y, const route_obst_t *obs, uint8_t n_obs) {
+    double m = (double)Chassis_Path_StaticRotMargin((float)x, (float)y);
+    const double hw = rt_half_at(45.0);
+    for (uint8_t k = 0; k < n_obs; ++k) {
+        const double dx = fabs(x - (double)obs[k].x_mm);
+        const double dy = fabs(y - (double)obs[k].y_mm);
+        const double d = ((dx > dy) ? dx : dy) - hw - RT_OBST;
+        if (d < m) m = d;
+    }
+    return rt_snap(m);
+}
+
+// 静态判据预筛（定义见 §6；rt_make_leg 需要前向引用）
+static bool rt_leg_static_ok(const chassis_path_t *plan, float sx, float sy, float *min_clear);
+
+static void rt_poly_add(rt_poly_t *p, double x, double y) {
+    if (p->n > 0 && hypot(p->x[p->n - 1] - x, p->y[p->n - 1] - y) < 0.6) return;
+    if (p->n >= RT_MAXP) return;
+    p->x[p->n] = x; p->y[p->n] = y; ++p->n;
+}
+// 折线清理：去掉末端过短的段（把点并进前一段，终点保持精确）与"前后都太近且近似共线"的内点。
+// 为什么要清：路径层对折线内点做圆角/样条，<40mm 的短段会逼出很小的曲率半径（κ 尖峰）——
+// 那是"点位伪影"，不是场地要求；清掉后几何不变（近似共线）且曲线更平滑。
+static void rt_poly_simplify(rt_poly_t *p) {
+    if (!p || p->n <= 2) return;
+    while (p->n >= 3 &&
+           hypot(p->x[p->n-1]-p->x[p->n-2], p->y[p->n-1]-p->y[p->n-2]) < 40.0) {
+        for (int k = p->n - 2; k + 1 < p->n; ++k) { p->x[k] = p->x[k+1]; p->y[k] = p->y[k+1]; }
+        --p->n;
+    }
+    int w = 1;
+    for (int i = 1; i + 1 < p->n; ++i) {
+        const double d_prev = hypot(p->x[i]-p->x[w-1], p->y[i]-p->y[w-1]);
+        const double d_next = hypot(p->x[i+1]-p->x[i], p->y[i+1]-p->y[i]);
+        const double ax = p->x[i+1]-p->x[w-1], ay = p->y[i+1]-p->y[w-1];
+        const double al = hypot(ax, ay);
+        double dev = 1.0e9;
+        if (al > 1.0e-6) dev = fabs((p->x[i]-p->x[w-1])*ay - (p->y[i]-p->y[w-1])*ax)/al;
+        // 共线内点必须全删（与段长无关）：路径层对拐角圆角的切线长按**相邻直线段**长度定，
+        // 共线点会把长直线切碎成短段 ⇒ 圆角装不下 ⇒ 加大 λ ⇒ κ 尖峰（G1 红）。删掉后几何不变。
+        if (dev < 0.5) continue;
+        if ((d_prev < 25.0 || d_next < 25.0) && dev < 1.0) continue;
+        p->x[w] = p->x[i]; p->y[w] = p->y[i]; ++w;
+    }
+    p->x[w] = p->x[p->n-1]; p->y[w] = p->y[p->n-1]; ++w;
+    p->n = w;
+}
+
+static bool rt_t_seg_ok(const route_obst_t *obs, uint8_t n_obs,
+                        double ax, double ay, double bx, double by);
+
+// 折线顶点松弛：把靠近"车道中心线"（场地固定骨架 x/y = 275/1200/2125，T 空间净余 50mm）
+// 的转角点吸附上去。为什么值得做：路径层对角点做内切圆角（90° 每侧切 ~150mm 切线、向内
+// 切 ~30mm），若角点本来就贴在 T 边界（余量 0）就会被切穿；吸附到车道中心后余量 50mm，
+// 切角后仍有余量 ⇒ 这条腿就能整段走完（单腿化），不必再拆腿停车。
+static void rt_poly_relax(rt_poly_t *p, const route_obst_t *obs, uint8_t n_obs) {
+    static const double LANE[3] = {275.0, 1200.0, 2125.0};
+    if (!p || p->n < 3) return;
+    for (int i = 1; i + 1 < p->n; ++i) {
+        const double ox = p->x[i], oy = p->y[i];
+        double best_m = rt_margin(ox, oy, 0.0, obs, n_obs);
+        double bx = ox, by = oy;
+        for (int c = 1; c < 4; ++c) {
+            double nx = ox, ny = oy;
+            if (c & 1) {
+                double bd = 1.0e9, cand = ox;
+                for (int k = 0; k < 3; ++k) {
+                    const double d = fabs(ox - LANE[k]);
+                    if (d < bd) { bd = d; cand = LANE[k]; }
+                }
+                if (bd <= 250.0) nx = cand;
+            }
+            if (c & 2) {
+                double bd = 1.0e9, cand = oy;
+                for (int k = 0; k < 3; ++k) {
+                    const double d = fabs(oy - LANE[k]);
+                    if (d < bd) { bd = d; cand = LANE[k]; }
+                }
+                if (bd <= 250.0) ny = cand;
+            }
+            if (nx == ox && ny == oy) continue;
+            if (!rt_ok(rt_margin(nx, ny, 0.0, obs, n_obs))) continue;
+            if (!rt_t_seg_ok(obs, n_obs, p->x[i-1], p->y[i-1], nx, ny)) continue;
+            if (!rt_t_seg_ok(obs, n_obs, nx, ny, p->x[i+1], p->y[i+1])) continue;
+            const double m = rt_margin(nx, ny, 0.0, obs, n_obs);
+            if (m > best_m + 1.0) { best_m = m; bx = nx; by = ny; }
+        }
+        p->x[i] = bx; p->y[i] = by;
+    }
+}
+
+static double rt_poly_len(const rt_poly_t *p) {
+    double L = 0.0;
+    for (int i = 1; i < p->n; ++i) L += hypot(p->x[i] - p->x[i - 1], p->y[i] - p->y[i - 1]);
+    return L;
+}
+// 定航向（cardinal）直线段是否干净。T 的定义就是"存在 cardinal 姿态可平移"，
+// 而 cardinal 姿态下车体轴对齐，故用 h=0 复核与用任意 90° 倍数等价。
+static bool rt_t_seg_ok(const route_obst_t *obs, uint8_t n_obs,
+                        double ax, double ay, double bx, double by) {
+    return rt_ok(rt_seg_margin(ax, ay, bx, by, 0.0, obs, n_obs));
+}
+// ─────────────────────────────────────────────────────────────────────────
+// 3) 腿级可执行性：Stage 层（rt_make_leg）只做 Path 公开口径的静态预筛；
+//    真实逐拍 OBB 扫掠由 RouteTask 的 Chassis_Path_CompileLegToW 最终裁定。
+// ─────────────────────────────────────────────────────────────────────────
+// ── 一条候选腿（编译并复核通过的腿）─────────────────────────────────────
+typedef struct {
+    uint8_t      n_wp;
+    chassis_wp_t wp[CHASSIS_PATH_MAX_WP];
+    float        end_h_deg;
+    float        w0, w1, tail_mm;
+    double       dur_s;     // 真实 Chassis_Path_Duration
+    double       margin_mm; // 真实扫掠最小余量
+    double       min_static_mm;  // 静态判据（Path 边朝向 25mm 口径）最小余量（预筛诊断）
+    double       len_mm;
+    double       wheel_acc_ratio;  // 轮加速度需求/上限（path 层给；≤1 = 不触发逆解限幅）
+    double       speed_mm_s;       // 实际采用的该腿速度上限（到站腿跟踪约束可能下调）
+    double       rot_w_pk_dps;     // 旋转 ω 峰值（有符号；到站腿跟踪约束诊断）
+    double       win_s_min;        // 旋转窗口 45° 包络最小余量 mm（G8 口径）
+    double       win_len_mm;       // 旋转窗口弧长 mm（w0/w1 之间）
+} rt_legsel_t;
+
+typedef struct {
+    uint8_t     n_leg;
+    rt_legsel_t leg[ROUTE_MAX_LEG];
+    double      est;       // 逐腿时长 + MOVE_SETTLE_MS（与执行端一致）
+    double      mmin;
+} rt_legset_t;
+
+static chassis_path_t g_cp;           // 编译暂存（BuildToW 目标）
+static chassis_path_t g_probe;        // 探针计划（不转向，用于取几何/速度剖面）
+
+static float   g_sarc[RT_MAXSAMP];    // 探针采样点累计弧长
+static float   g_smar[RT_MAXSAMP];    // 探针采样点 45° 包络余量（mm，S 空间；选窗用）
+static uint8_t g_sok[RT_MAXSAMP];     // 探针采样点 45° 包络余量 ≥ 0（S 安全）
+static int     g_ns;                  // 采样点数
+static double  g_dts;                 // 采样间隔 s
+static double  g_L;                   // 整腿弧长 mm
+
+static void rt_legset_reset(rt_legset_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->mmin = 1.0e30;
+}
+static void rt_legset_add(rt_legset_t *c, const rt_legsel_t *sel) {
+    if (c->n_leg >= ROUTE_MAX_LEG) return;
+    c->leg[c->n_leg++] = *sel;
+    c->est += sel->dur_s + (double)MOVE_SETTLE_MS * 0.001;
+    if (sel->margin_mm < c->mmin) c->mmin = sel->margin_mm;
+}
+static void rt_legset_recalc(rt_legset_t *c) {
+    c->est = 0.0;
+    c->mmin = 1.0e30;
+    for (uint8_t k = 0; k < c->n_leg; ++k) {
+        c->est += c->leg[k].dur_s + (double)MOVE_SETTLE_MS * 0.001;
+        if (c->leg[k].margin_mm < c->mmin) c->mmin = c->leg[k].margin_mm;
+    }
+}
+
+// 本命令的到站点：腿末点落在该点上 ⇒ 该腿是到站腿（满足航向跟踪约束
+// ω_pk ≤ PATH_ROT_W_TRACK_MAX_DPS）；由 rt_plan_core 在开规划前设置。
+static double g_arr_x = 1.0e30, g_arr_y = 1.0e30;
+
+static int g_rt_why = 0;   // 调试用：腿编译失败原因码
+static int g_rt_stage = 0; // 调试用：单腿尝试的失败阶段
+static double g_rt_m = 0.0;
+
+static bool rt_make_leg(rt_legsel_t *sel, const chassis_wp_t *wp, uint8_t n,
+                        double sx, double sy, double sh, double end_h,
+                        double tail_mm, double w0, double w1, double speed,
+                        const route_obst_t *obs, uint8_t n_obs, double tol_mm) {
+    if (n < 2 || n > CHASSIS_PATH_MAX_WP) { g_rt_why = 1; return false; }
+    (void)obs;
+    (void)n_obs;
+    (void)tol_mm;   // 真实扫掠/容差由 Path CompileLegToW 最终裁定
+    // 到站腿跟踪约束（Lead 2026-10-26 确定性策略）：窗时长优先（route 已优先选长窗），
+    // 若窗内 ω 峰值仍 > PATH_ROT_W_TRACK_MAX_DPS（ω_pk·τ 的航向滞后会把平移掰弯），
+    // 则按比例降低**该腿**速度重试（窗时长随之变长 ⇒ ω_pk 下降），直到满足或不可行。
+    const bool arrival_leg = fabs((double)wp[n - 1].x_mm - g_arr_x) <= 0.6 &&
+                             fabs((double)wp[n - 1].y_mm - g_arr_y) <= 0.6;
+    double speed_eff = speed;
+    // 到站腿：先用几何估计把首建速度一次压到"跟踪约束阈值"以下（path 的窗时长还含加减速
+    // 段，实际比 wspan·L/v 长约 10~20% ⇒ 估计乘 1.15 以免过度降速）。这样大多数到站腿
+    // 只需 1 次编译即可满足 ω_pk≤目标；后续循环只做验证与个别修正（p95 友好）。
+    if (arrival_leg && isfinite(end_h)) {
+        const double dh_a = fabs(rt_wrap180(end_h - sh));
+        if (dh_a >= RT_ROT_MIN_DEG) {
+            const double w_tr = (double)PATH_ROT_W_TRACK_MAX_DPS;
+            const double D_tr = (dh_a / w_tr + w_tr / (double)PATH_W_DOT_TARGET) * 1.02;
+            const double wspan = (double)w1 - (double)w0;
+            if (wspan > 0.02 && D_tr > 1.0e-6) {
+                double L_est = 0.0, px = sx, py = sy;
+                for (uint8_t k = 0; k < n; ++k) {
+                    L_est += hypot((double)wp[k].x_mm - px, (double)wp[k].y_mm - py);
+                    px = wp[k].x_mm; py = wp[k].y_mm;
+                }
+                const double v_thr = wspan * L_est * 1.15 / D_tr * 0.97;
+                if (v_thr < speed_eff) speed_eff = (v_thr > 10.0) ? v_thr : 10.0;
+            }
+        }
+    }
+    if (!Chassis_Path_BuildToW(&g_cp, wp, n, (float)speed_eff, (float)sx, (float)sy, (float)sh,
+                               (float)end_h, (float)tail_mm, (float)w0, (float)w1)) {
+        g_rt_why = 2;
+        return false;
+    }
+    if (arrival_leg && g_cp.has_rot) {
+        // 到站腿跟踪约束：目标窗口时长 D_tr（ω_pk≤PATH_ROT_W_TRACK_MAX_DPS 的梯形解）。
+        // path 层在"窗时长 < 物理旋转下界"时会把 v_scale 压到窗口恰好装下，此时 ω_pk 恒定
+        //（≈物理峰值），必须把**请求速度**降到 v_scale 不再介入的阈值以下才有效：
+        //   v_thr ≈ (w1−w0)·腿长 / D_tr
+        // 所以直接一步跳到 v_thr 再复核（最多 4 次，比按 wz 比例迭代快且不误判停滞）。
+        const double w_tr = (double)PATH_ROT_W_TRACK_MAX_DPS;
+        const double dh_abs_a = fabs(rt_wrap180(end_h - sh));
+        const double D_tr = (dh_abs_a / w_tr + w_tr / (double)PATH_W_DOT_TARGET) * 1.02;
+        for (int it = 0; it < 2; ++it) {
+            const double wpk = fabs((double)g_cp.rot_w_pk_dps);
+            if (wpk <= w_tr + 0.5) break;
+            double vnew;
+            if (D_tr > 1.0e-6 && g_cp.len_mm > 1.0f) {
+                const double wspan = (double)w1 - (double)w0;
+                vnew = (wspan > 0.02) ? (wspan * (double)g_cp.len_mm / D_tr * 0.96)
+                                     : (speed_eff * (w_tr * 0.96) / wpk);
+            } else {
+                vnew = speed_eff * (w_tr * 0.96) / wpk;
+            }
+            if (vnew >= speed_eff) vnew = speed_eff * (w_tr * 0.96) / wpk;
+            speed_eff = vnew;
+            if (speed_eff < 10.0) { g_rt_why = 9; return false; }
+            if (!Chassis_Path_BuildToW(&g_cp, wp, n, (float)speed_eff, (float)sx, (float)sy,
+                                       (float)sh, (float)end_h, (float)tail_mm, (float)w0,
+                                       (float)w1)) {
+                g_rt_why = 2;
+                return false;
+            }
+        }
+        if (fabs((double)g_cp.rot_w_pk_dps) > w_tr + 0.5) { g_rt_why = 9; return false; }
+    }
+    const double dur = (double)Chassis_Path_Duration(&g_cp);
+    if (!(dur > 0.0)) { g_rt_why = 3; return false; }
+    // 轮加速度预算（Lead 2026-10-25 裁决；path 层已按预算选窗/降速，这里防御性否决 + 诊断透传）
+    if ((double)g_cp.wheel_acc_ratio > 1.0 + 1.0e-4) { g_rt_why = 8; return false; }
+    // G1（曲率连续）：路径层圆角的 |dκ/ds| 峰值换算成 5mm 采样 max|Δκ|，超门槛直接否决这条腿。
+    // 为什么放在选腿里而不是只放事后验证：否则会挑出一条"几何能过、曲率过不了"的腿，事后才发现。
+    if ((double)g_cp.kappa_slope_max_1_mm2 * 5.0 > RT_G1_DKAPPA_MAX) { g_rt_why = 7; return false; }
+    float static_clear = 0.0f;
+    if (!rt_leg_static_ok(&g_cp, (float)sx, (float)sy, &static_clear)) {
+        g_rt_why = 4; g_rt_m = (double)static_clear; return false;
+    }
+    // 末点/末航向/真实 OBB 扫掠的最终裁定在 RouteTask 的 Chassis_Path_CompileLegToW（Path 层）。
+
+    sel->n_wp = n;
+    for (uint8_t k = 0; k < n; ++k) sel->wp[k] = wp[k];
+    sel->end_h_deg = (float)end_h;
+    sel->w0 = (float)w0;
+    sel->w1 = (float)w1;
+    sel->tail_mm = (float)tail_mm;
+    sel->dur_s = dur;
+    sel->margin_mm = (double)static_clear;   // 预筛口径（Path 边朝向 25mm）
+    sel->min_static_mm = (double)static_clear;
+    sel->wheel_acc_ratio = (double)g_cp.wheel_acc_ratio;
+    sel->speed_mm_s = speed_eff;
+    sel->rot_w_pk_dps = (double)g_cp.rot_w_pk_dps;
+    sel->win_s_min = 0.0;
+    sel->win_len_mm = 0.0;
+    double L = hypot((double)wp[0].x_mm - sx, (double)wp[0].y_mm - sy);
+    for (uint8_t k = 1; k < n; ++k)
+        L += hypot((double)wp[k].x_mm - (double)wp[k - 1].x_mm,
+                   (double)wp[k].y_mm - (double)wp[k - 1].y_mm);
+    sel->len_mm = L;
+    return true;
+}
+
+// ── 探针采样：用"不转向"计划（end_h = sh）取几何/速度剖面 —— 几何与航向窗口无关
+static bool rt_probe(const chassis_wp_t *wp, uint8_t n, double sx, double sy, double sh,
+                     double speed, const route_obst_t *obs, uint8_t n_obs, double *out_total) {
+    if (!Chassis_Path_BuildToW(&g_probe, wp, n, (float)speed, (float)sx, (float)sy,
+                               (float)sh, (float)sh, 0.0f, 0.0f, 1.0f)) return false;
+    const double total = (double)Chassis_Path_Duration(&g_probe);
+    if (!(total > 0.0)) return false;
+    int ns = (int)(total / 0.006) + 2;   // 6ms 采样：预筛足够；最终由 Path 复核
+    if (ns > RT_MAXSAMP) ns = RT_MAXSAMP;
+    if (ns < 8) ns = 8;
+    const double dt = total / (double)(ns - 1);
+    double x = sx, y = sy, s = 0.0;
+    for (int i = 0; i < ns; ++i) {
+        chassis_path_out_t o;
+        Chassis_Path_At(&g_probe, (float)((double)i * dt), &o);
+        g_sarc[i] = (float)s;
+        {
+            const double sm = rt_rot_margin45(x, y, obs, n_obs);
+            g_smar[i] = (float)sm;
+            g_sok[i] = (uint8_t)(sm >= -RT_EPS_MM);
+            g_sx[i] = (float)x;
+            g_sy[i] = (float)y;
+            g_scross[i] = Chassis_Path_InCrossZone((float)x, (float)y) ? 1u : 0u;
+        }
+        if (i + 1 < ns) {
+            chassis_path_out_t om;
+            Chassis_Path_At(&g_probe, (float)(((double)i + 0.5) * dt), &om);
+            s += hypot(om.vx_field_mm_s, om.vy_field_mm_s) * dt;
+            x += (double)om.vx_field_mm_s * dt;
+            y += (double)om.vy_field_mm_s * dt;
+        }
+    }
+    g_ns = ns; g_dts = dt; g_L = s;
+    if (out_total) *out_total = total;
+    return g_L > 20.0;
+}
+
+// 窗口 [wa,wb]（弧长比例）内的最小 S 余量与窗口弧长（用探针采样点的 45° 包络余量；与 G8 同口径）。
+static double rt_win_smin(double wa, double wb) {
+    if (!(g_L > 1.0) || g_ns < 2) return 0.0;
+    const double s0 = wa * g_L, s1 = wb * g_L;
+    int i0 = 0, i1 = g_ns - 1;
+    while (i0 + 1 < g_ns && (double)g_sarc[i0 + 1] < s0) ++i0;
+    while (i1 > 0 && (double)g_sarc[i1 - 1] > s1) --i1;
+    double smin = 1.0e30;
+    for (int i = i0; i <= i1; i += 3) {     // 3 抽样：诊断量，精度足够（G8 门槛 0.5mm 量级）
+        if ((double)g_sarc[i] < s0 - 1e-3 || (double)g_sarc[i] > s1 + 1e-3) continue;
+        if (g_smar[i] < smin) smin = g_smar[i];
+    }
+    return (smin > 1.0e29) ? 0.0 : smin;
+}
+
+// ── 在探针轨迹上找"S 安全的最长连续区间"，按弧长比例与时间比例各给一组窗口 ──
+// 为什么按持续时长排序：转向需在窗口内转完 Δψ，时长达标比几何更长更关键。
+static int rt_find_windows(double *w0_arc, double *w1_arc) {
+    // 窗口候选分两类（Lead 2026-10-26：窗口 S 余量 ≥ROUTE_WIN_S_MIN_MM 作为硬要求）：
+    //   ① 高余量子区间：45° 包络余量全程 ≥ROUTE_WIN_S_MIN_MM 的连续采样段；
+    //   ② 兜底：整段 S 安全区间（余量 ≥0，但可能 <2mm 的窄窗）。
+    // ①优先（按时长降序），②兜底；最多返回 4 个，供 rt_try_single 两轮挑选。
+    struct win_t { int i, j; double dur; float smin; int cls; };
+    static win_t cand[8];
+    int nc = 0;
+    for (int i = 0; i < g_ns;) {
+        if (!g_sok[i]) { ++i; continue; }
+        int j = i;
+        while (j + 1 < g_ns && g_sok[j + 1]) ++j;
+        // ① 该 S 安全段内部的高余量子区间
+        int h = i;
+        while (h <= j) {
+            while (h <= j && g_smar[h] < (float)ROUTE_WIN_S_MIN_MM) ++h;
+            if (h > j) break;
+            int e = h;
+            while (e + 1 <= j && g_smar[e + 1] >= (float)ROUTE_WIN_S_MIN_MM) ++e;
+            const double dur = (double)(e - h) * g_dts;
+            if (nc < 8) { cand[nc].i = h; cand[nc].j = e; cand[nc].dur = dur;
+                          cand[nc].smin = g_smar[h]; cand[nc].cls = 0; ++nc; }
+            h = e + 1;
+        }
+        // ② 兜底：整段 S 安全区间（可能 <2mm 的窄窗）。只有①类（≥2mm 子区间）都不可行时
+        //    才轮到它；标称链上由 test_route 断言必须落在①类（win_s ≥2mm），带随机障碍的场景
+        //    允许②类（400 内廊装不下 45° 包络，强行 2mm 会把可达站对判成不可行，实测漏判 2 例）。
+        {
+            float smin = g_smar[i];
+            for (int k = i + 1; k <= j; ++k) if (g_smar[k] < smin) smin = g_smar[k];
+            if (nc < 8) { cand[nc].i = i; cand[nc].j = j; cand[nc].dur = (double)(j - i) * g_dts;
+                          cand[nc].smin = smin; cand[nc].cls = 1; ++nc; }
+        }
+        i = j + 1;
+    }
+    // 排序：①类在前（时长降序），②类在后（时长降序）
+    for (int x = 0; x < nc; ++x)
+        for (int y = x + 1; y < nc; ++y) {
+            const bool swap = (cand[y].cls < cand[x].cls) ||
+                              (cand[y].cls == cand[x].cls && cand[y].dur > cand[x].dur);
+            if (swap) { const win_t t = cand[x]; cand[x] = cand[y]; cand[y] = t; }
+        }
+    int nw = 0;
+    for (int k = 0; k < nc && nw < 4; ++k) {
+        const double s0 = (double)g_sarc[cand[k].i], s1 = (double)g_sarc[cand[k].j];
+        const double len = s1 - s0;
+        if (!(len > 12.0)) continue;   // 最短窗口 12mm：高余量子区间常很短（贴着 S 边界挪 2mm 就变宽），
+                                       // 时长不够由 path 层整腿降速补齐（合规优先，见 G8 硬约束）
+        // 高余量窗口（smin≥2mm）可缩小内缩量换长度：这段本来就离 S 边界更远，无需大内缩。
+        double inset = (cand[k].cls == 0) ? (RT_WIN_INSET_MM * 0.3) : RT_WIN_INSET_MM;
+        if (inset > 0.15 * len) inset = 0.15 * len;
+        double a0 = (s0 + inset) / g_L;
+        double a1 = (s1 - inset) / g_L;
+        if (a0 < 0.0) a0 = 0.0;
+        if (a1 > 1.0) a1 = 1.0;
+        if (!(a1 - a0 > 0.004)) continue;
+        w0_arc[nw] = a0; w1_arc[nw] = a1;
+        ++nw;
+    }
+    return nw;
+}
+
+// 起点可行化：把"该航向严格不可行"的起点移到最近可行点（螺旋搜索：24 环 × 16 方向）。
+// 语义：真实到站位姿/起点估计有残差（台架 23~120mm），**规划从可行点 P 出发**；|P-起点| 必须
+// ≤ 容差（站点声明区 ZONE / 自由起点既有软余量 SOFT），否则如实拒绝（reason=2 + 诊断量）。
+// 只调整**规划起点**：扫掠从 P 起严格（实体障碍任何位置都不放宽，声明区内也只 floor 边界线）；
+// P 与真实起点的差 = 起态残差，作为 start_legalize_mm 上报，执行端偏差被它界定。
+static double rt_legalize(double x, double y, double sh, const route_obst_t *obs, uint8_t n_obs,
+                          double tol, double *ox, double *oy) {
+    const double m0 = rt_margin(x, y, sh, obs, n_obs);
+    if (m0 >= -RT_EPS_MM) { *ox = x; *oy = y; return 0.0; }
+    // 余量对位置是 1-Lipschitz：移动 ≤tol 只能把余量改善 ≤tol。缺口已超过容差 ⇒ 直接判不可行，
+    // 不做无意义螺旋搜索（"站点被障碍占住"这类用例不再拖高 host 规划耗时）。
+    if (-m0 > tol) return -1.0;
+    static const double RAD[24] = {0.6, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+                                   9.5, 11.0, 12.5, 14.0, 15.5, 17.0, 18.5, 20.0, 22.0, 25.0,
+                                   35.0, 50.0, 70.0, 95.0};
+    double bx = x, by = y, bd = 1.0e30;
+    for (int ri = 0; ri < 24; ++ri) {
+        const double r = RAD[ri];
+        if (r > tol + 0.5) break;
+        for (int k = 0; k < 16; ++k) {
+            const double a = (double)k * 22.5 * RT_DEG2RAD;
+            const double px = x + r * cos(a);
+            const double py = y + r * sin(a);
+            // 要求 P 有**正的**严格余量（≥ RT_EPS_MM），而不是"刚好 0"：
+            // 余量 0 的点正好落在 T 空间 cell 边界上（如 x=2250 场地边线），rt_cell_of 对
+            // 边界点无归属 ⇒ 后续仍会 reason=2（孪生死区）。+0.05mm 的余量只让 P 内移一丝，
+            // 但对"越 T 0.25mm"这类小缺口是必要的。
+            if (rt_margin(px, py, sh, obs, n_obs) < RT_EPS_MM) continue;
+            const double dd = hypot(px - x, py - y);
+            if (dd < bd) { bd = dd; bx = px; by = py; }
+        }
+        if (bd < 1.0e29) break;
+    }
+    if (!(bd <= tol)) return -1.0;
+    *ox = bx; *oy = by;
+    return bd;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 4) 单腿尝试：给定折线（poly[0] = 起点）编译成 1 条腿，转向窗自动取 S 安全区间
+//    注：路线层**不再自己插圆角点**——那会把长直线切碎，逼路径层放大 |dκ/ds|（G1 超标）。
+//    尖角圆角统一由 Chassis_Path 做；内切是否越界由真实 At() 逐拍扫掠复核否决。
+// ─────────────────────────────────────────────────────────────────────────
+static uint8_t rt_poly_to_wp(const rt_poly_t *p, double sx, double sy, chassis_wp_t *wp) {
+    uint8_t n = 0;
+    double px = sx, py = sy;
+    for (int k = 1; k < p->n; ++k) {
+        if (hypot(p->x[k] - px, p->y[k] - py) < 0.6) continue;
+        if (n >= CHASSIS_PATH_MAX_WP) return 0;   // 点位超限：如实判这条腿做不了（不静默截断）
+        wp[n].x_mm = (float)p->x[k];
+        wp[n].y_mm = (float)p->y[k];
+        px = p->x[k]; py = p->y[k];
+        ++n;
+    }
+    return n;
+}
+
+static rt_poly_t g_pTry;   // 单腿尝试前的点位清理缓冲（不改调用方折线）
+
+// 末段太短的修正：路径层圆角要在**相邻直线段**里吃切线长 T(转角)（90°≈185mm、45°≈114mm），
+// 若倒数第二个折点到终点的最后一段比 T 还短，圆角根本装不下 ⇒ BuildToW 直接 false，
+// 这条腿就白拆成两段（多一次停走）。这里把"离终点过近的倒数第二点"用一条 T 安全的直线
+// 合并掉：末段变长、圆角才装得下。检查新直线 T 安全（rt_t_seg_ok），几何安全性仍由
+// 真实编译 + At() 扫掠复核兜底。
+static void rt_poly_trim_tail(rt_poly_t *p, const route_obst_t *obs, uint8_t n_obs,
+                              double min_last_mm) {
+    while (p->n >= 3) {
+        const double L = hypot(p->x[p->n - 1] - p->x[p->n - 2],
+                               p->y[p->n - 1] - p->y[p->n - 2]);
+        if (L >= min_last_mm) break;
+        const int k = p->n - 2;
+        if (!rt_t_seg_ok(obs, n_obs, p->x[k - 1], p->y[k - 1], p->x[k + 1], p->y[k + 1])) break;
+        p->x[k] = p->x[k + 1];
+        p->y[k] = p->y[k + 1];
+        --p->n;
+    }
+}
+
+static bool rt_try_single(const rt_poly_t *poly_in, double sx, double sy, double sh, double gh,
+                          double speed, const route_obst_t *obs, uint8_t n_obs,
+                          rt_legsel_t *out) {
+    g_pTry = *poly_in;
+    rt_poly_simplify(&g_pTry);
+    rt_poly_relax(&g_pTry, obs, n_obs);
+    rt_poly_trim_tail(&g_pTry, obs, n_obs, 200.0);
+    const rt_poly_t *poly = &g_pTry;
+    chassis_wp_t wp[CHASSIS_PATH_MAX_WP];
+    uint8_t n = rt_poly_to_wp(poly, sx, sy, wp);
+    if (n == 1) {   // 只有一段：插入共线中点，避免 1 点腿（main 会当 MoveTo 丢掉到站航向）
+        wp[1] = wp[0];
+        wp[0].x_mm = (float)(0.5 * (sx + (double)wp[1].x_mm));
+        wp[0].y_mm = (float)(0.5 * (sy + (double)wp[1].y_mm));
+        n = 2;
+    }
+    if (n < 2) { g_rt_stage = 10; return false; }
+    RT_TRACE("   [try] nwp=%u poly_n=%d wps:", (unsigned)n, g_pTry.n);
+    for (uint8_t i = 0; i < n; ++i) RT_TRACE(" (%.1f,%.1f)", (double)wp[i].x_mm, (double)wp[i].y_mm);
+    RT_TRACE("\n");
+
+    const double dh = fabs(rt_wrap180(gh - sh));
+    if (dh < RT_ROT_MIN_DEG) {
+        // 不需要转向：整条折线一条腿（末航向 = 到站航向，与起点航向差 < 窗口阈值）
+        if (rt_make_leg(out, wp, n, sx, sy, sh, gh, 0.0, 0.0, 1.0, speed,
+                        obs, n_obs, -RT_EPS_MM)) {
+            out->win_s_min = rt_win_smin(0.0, 1.0);
+            out->win_len_mm = g_L;
+            return true;
+        }
+        g_rt_stage = 14; return false;
+    }
+
+    double total = 0.0;
+    if (!rt_probe(wp, n, sx, sy, sh, speed, obs, n_obs, &total)) { g_rt_stage = 1; return false; }
+    double a0[4], a1[4];
+    const int nw = rt_find_windows(a0, a1);
+    if (nw <= 0) { g_rt_stage = 2; return false; }
+
+    // 末段入位：给末段留 tail（该段内航向恒为到站航向、κ=0）；窗口不得侵占 tail。
+    // tail 契约只是"末段 arc 内航向恒定且 κ=0"，具体多长由几何决定：末段直线被末内点圆角
+    // 切掉 T(转角) 后可能装不下名义 tail ⇒ 逐级缩短（1.0/0.6/0.3/0），仍保证末段是直的，
+    // 而不是让 BuildToW 直接判这条腿做不了（那会白白多一次停走）。
+    double tail0 = g_L * 0.12;
+    if (tail0 > RT_TAIL_MAX_MM) tail0 = RT_TAIL_MAX_MM;
+    RT_TRACE("   [try] windows=%d L=%.0f", nw, g_L);
+    for (int k = 0; k < nw; ++k) RT_TRACE(" [%.3f,%.3f]", a0[k], a1[k]);
+    RT_TRACE("\n");
+    static const double TFRAC[4] = {1.0, 0.6, 0.3, 0.0};
+    for (int ti = 0; ti < 4; ++ti) {
+        const double tail = tail0 * TFRAC[ti];
+        const double w_end = 1.0 - tail / g_L;
+        bool tail_related = false;
+        // 窗口选择（Lead 2026-10-26 确定性策略）：第一轮只试"窗时长 ≥ 转角跟踪约束下界×1.02"
+        // 的窗口（不降速即满足 ω_pk≤120°/s）；第二轮再兜底所有 S 窗口（path 层按同一口径降速）。
+        // 窗口裁到匀速段仍够装时优先用裁后窗口（零降速；裁后仍在原 S 安全区间内）。
+        const double rot_need = (double)Chassis_Path_RotDurDeg((float)dh);
+        const double acc_frac = 0.5 * speed * speed / (double)PATH_ACC_MM_S2 / g_L;
+        const double dec_frac = 0.5 * speed * speed / (double)PATH_DEC_MM_S2 / g_L;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int k = 0; k < nw; ++k) {
+                double wa = a0[k], wb = a1[k];
+                if (wb > w_end) wb = w_end;
+                if (wa >= wb) continue;
+                const double win_raw = (wb - wa) * g_L / speed;
+                if (pass == 0 && win_raw < rot_need * 1.02) continue;
+                double ca = wa, cb = wb;
+                if (ca < acc_frac) ca = acc_frac;
+                if (cb > 1.0 - dec_frac) cb = 1.0 - dec_frac;
+                const bool clip_ok = (cb > ca && (cb - ca) * g_L / speed >= rot_need * 1.02);
+                // raw 窗口时长已够 ⇒ 不需要"裁到匀速段"那一份编译（省一次 BuildToW/sweep）
+                if (win_raw >= rot_need * 1.02 || !clip_ok) {
+                    if (rt_make_leg(out, wp, n, sx, sy, sh, gh, tail, wa, wb, speed, obs, n_obs,
+                                    -RT_EPS_MM)) {
+                        out->win_s_min = rt_win_smin(wa, wb);
+                        out->win_len_mm = (wb - wa) * g_L;
+                        return true;
+                    }
+                } else if (rt_make_leg(out, wp, n, sx, sy, sh, gh, tail, ca, cb, speed, obs, n_obs,
+                                       -RT_EPS_MM)) {
+                    out->win_s_min = rt_win_smin(ca, cb);
+                    out->win_len_mm = (cb - ca) * g_L;
+                    return true;
+                }
+                // 合同 §3.1：w0/w1 只有"该腿弧长比例"这一种解释；不得做时间比例兜底探针。
+                if (rt_make_leg(out, wp, n, sx, sy, sh, gh, tail, wa, wb, speed, obs, n_obs,
+                                -RT_EPS_MM)) {
+                    out->win_s_min = rt_win_smin(wa, wb);
+                    out->win_len_mm = (wb - wa) * g_L;
+                    return true;
+                }
+                if (g_rt_why == 2) tail_related = true;   // BuildToW 失败：可能 tail 装不下
+                RT_TRACE("   [try] tail=%.0f win[%.3f,%.3f] fail why=%d m=%.2f\n",
+                         tail, wa, wb, g_rt_why, g_rt_m);
+            }
+        }
+        if (!tail_related) break;   // 与 tail 无关的失败 ⇒ 缩短 tail 也无用
+    }
+    return false;
+}
+
+static rt_poly_t g_pChunk;   // 多腿分块用的临时折线
+
+// 原折线直接编译成一条腿（不插路线层圆角点；也用作"缩短前缀换全速直线"的比较基准）
+static bool rt_try_leg_plain(rt_legsel_t *sel, const rt_poly_t *base, double sx, double sy,
+                             double sh, double end_h, double speed,
+                             const route_obst_t *obs, uint8_t n_obs) {
+    chassis_wp_t wp[CHASSIS_PATH_MAX_WP];
+    uint8_t n = rt_poly_to_wp(base, sx, sy, wp);
+    if (n < 2) return false;
+    return rt_make_leg(sel, wp, n, sx, sy, sh, end_h, 0.0, 0.0, 1.0, speed,
+                       obs, n_obs, -RT_EPS_MM);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 6) 折线 → 定航向多腿（每腿 ≥2 点；末点必须落在折线终点）
+// ─────────────────────────────────────────────────────────────────────────
+static bool rt_emit_fixed(rt_legset_t *c, const rt_poly_t *p, double sx, double sy,
+                          double h, double speed, const route_obst_t *obs, uint8_t n_obs) {
+    double cx = sx, cy = sy;
+    int idx = 1;
+    while (idx < p->n) {
+        if (hypot(p->x[idx] - cx, p->y[idx] - cy) < 0.6) { ++idx; continue; }
+        const int remain = p->n - idx;
+        int take = (remain > (int)CHASSIS_PATH_MAX_WP) ? (int)CHASSIS_PATH_MAX_WP : remain;
+        if (remain > take && (remain - take) == 1 && take > 2) --take;
+        // 两条路线各自被真实编译验证，按"每米耗时（含停稳）"取优：
+        //   平滑 = 整段一条圆角腿（腿内不停车，但拐角限速）；
+        //   直线 = 原折线能整段走通就用原折线，否则缩短到能走通的最长前缀（更多腿、但每段全速直线）。
+        bool have = false;
+        int best_take = 0;
+        rt_legsel_t best_sel;
+        double best_rate = 1.0e30;
+        // ① 原折线（可能整段走通；走不通就缩短前缀，单点残余插共线中点做成 2 点腿）
+        for (int tk = take; tk >= 1; --tk) {
+            rt_legsel_t sel;
+            bool ok = false;
+            if (tk == 1) {
+                chassis_wp_t wp[2];
+                wp[0].x_mm = (float)(0.5 * (cx + p->x[idx]));
+                wp[0].y_mm = (float)(0.5 * (cy + p->y[idx]));
+                wp[1].x_mm = (float)p->x[idx];
+                wp[1].y_mm = (float)p->y[idx];
+                ok = rt_make_leg(&sel, wp, 2, cx, cy, h, h, 0.0, 0.0, 1.0, speed,
+                                 obs, n_obs, -RT_EPS_MM);
+            } else {
+                g_pChunk.n = 0;
+                rt_poly_add(&g_pChunk, cx, cy);
+                for (int k = 0; k < tk; ++k) rt_poly_add(&g_pChunk, p->x[idx + k], p->y[idx + k]);
+                if (g_pChunk.n < 2) continue;
+                // 这一支是"全速直线"比较基准：只试原折线，不做圆角
+                ok = rt_try_leg_plain(&sel, &g_pChunk, cx, cy, h, h, speed, obs, n_obs);
+            }
+            if (!ok) continue;
+            const double rate = (sel.dur_s + (double)MOVE_SETTLE_MS * 0.001)
+                              / ((sel.len_mm > 1.0) ? sel.len_mm : 1.0);
+            best_rate = rate; best_take = tk; best_sel = sel; have = true;
+            break;
+        }
+        // ② 整段一条腿（原折线；路径层自带圆角）——与①按每米耗时取优
+        if (take >= 2 && !have) {
+            g_pChunk.n = 0;
+            rt_poly_add(&g_pChunk, cx, cy);
+            for (int k = 0; k < take; ++k) rt_poly_add(&g_pChunk, p->x[idx + k], p->y[idx + k]);
+            if (g_pChunk.n >= 3) {
+                rt_legsel_t sel;
+                if (rt_try_leg_plain(&sel, &g_pChunk, cx, cy, h, h, speed, obs, n_obs)) {
+                    const double rate = (sel.dur_s + (double)MOVE_SETTLE_MS * 0.001)
+                                      / ((sel.len_mm > 1.0) ? sel.len_mm : 1.0);
+                    if (rate < best_rate) {
+                        best_rate = rate; best_take = take; best_sel = sel; have = true;
+                    }
+                }
+            }
+        }
+        if (have) {
+            if (c->n_leg >= ROUTE_MAX_LEG) return false;
+            rt_legset_add(c, &best_sel);
+            cx = best_sel.wp[best_sel.n_wp - 1].x_mm;
+            cy = best_sel.wp[best_sel.n_wp - 1].y_mm;
+            idx += best_take;
+            continue;
+        }
+        RT_TRACE("   [emit-fixed] fail at idx=%d remain=%d why=%d (%.0f,%.0f)\n",
+                 idx, remain, g_rt_why, cx, cy);
+        if (remain != 1) return false;
+        // 单点残余：插入共线中点做成 2 点腿
+        const double tx = p->x[idx], ty = p->y[idx];
+        chassis_wp_t wp[2];
+        wp[0].x_mm = (float)(0.5 * (cx + tx)); wp[0].y_mm = (float)(0.5 * (cy + ty));
+        wp[1].x_mm = (float)tx; wp[1].y_mm = (float)ty;
+        rt_legsel_t sel;
+        if (!rt_make_leg(&sel, wp, 2, cx, cy, h, h, 0.0, 0.0, 1.0, speed,
+                         obs, n_obs, -RT_EPS_MM)) return false;
+        if (c->n_leg >= ROUTE_MAX_LEG) return false;
+        rt_legset_add(c, &sel);
+        cx = tx; cy = ty;
+        ++idx;
+    }
+    return true;
+}
+// ── 腿合并后处理：相邻两腿能合并成一条（真实编译+扫掠通过）就合并 ────────────
+// 为什么值得合并：每少一次停走就少一次 MOVE_SETTLE 的轮速中断，轨迹更连续（用户诉求）；
+// 合并后若稍慢一点也接受（阈值 RT_MERGE_TOL_S），因为"停走次数"本身是质量指标。
+// 合并会改变转向窗口的可用弧长区间 —— 所以必须重新走 rt_try_single 的窗口搜索与复核。
+#define RT_MERGE_TOL_S 0.35
+static void rt_merge_pass(rt_legset_t *c, double sx, double sy, double sh, double speed,
+                          const route_obst_t *obs, uint8_t n_obs) {
+    int i = 0;
+    double cx = sx, cy = sy, h = sh;
+    while (i + 1 < (int)c->n_leg) {
+        g_rt_stage = 0;
+        rt_legsel_t *a = &c->leg[i];
+        const rt_legsel_t *b = &c->leg[i + 1];
+        // 只合并无旋转相邻腿：含旋转的合并要重搜长窗（探针成本高且几乎不可能通过时间容差）
+        if (a->win_len_mm <= 0.0 && b->win_len_mm <= 0.0 &&
+            (int)a->n_wp + (int)b->n_wp <= CHASSIS_PATH_MAX_WP) {
+            static rt_poly_t mp;
+            mp.n = 0;
+            rt_poly_add(&mp, cx, cy);
+            for (uint8_t k = 0; k < a->n_wp; ++k)
+                rt_poly_add(&mp, (double)a->wp[k].x_mm, (double)a->wp[k].y_mm);
+            for (uint8_t k = 0; k < b->n_wp; ++k)
+                rt_poly_add(&mp, (double)b->wp[k].x_mm, (double)b->wp[k].y_mm);
+            rt_legsel_t sel;
+            const bool mok = rt_try_single(&mp, cx, cy, h, (double)b->end_h_deg, speed,
+                                           obs, n_obs, &sel);
+            RT_TRACE("   [merge] i=%d nwp=%d+%d ok=%d stage=%d why=%d m=%.2f",
+                     i, (int)a->n_wp, (int)b->n_wp, (int)mok, g_rt_stage, g_rt_why, g_rt_m);
+            if (mok) {
+                RT_TRACE(" dur=%.2f vs %.2f+%.2f", sel.dur_s, a->dur_s, b->dur_s);
+            }
+            RT_TRACE("\n");
+            if (mok) {
+                const double before = a->dur_s + b->dur_s
+                                    + 2.0 * (double)MOVE_SETTLE_MS * 0.001;
+                const double after = sel.dur_s + (double)MOVE_SETTLE_MS * 0.001;
+                if (after <= before + RT_MERGE_TOL_S) {
+                    c->leg[i] = sel;
+                    for (int k = i + 1; k + 1 < (int)c->n_leg; ++k) c->leg[k] = c->leg[k + 1];
+                    --c->n_leg;
+                    rt_legset_recalc(c);
+                    continue;   // 同一条腿继续尝试与下一条合并
+                }
+            }
+        }
+        cx = (double)a->wp[a->n_wp - 1].x_mm;
+        cy = (double)a->wp[a->n_wp - 1].y_mm;
+        h = (double)a->end_h_deg;
+        ++i;
+    }
+}
+// ─────────────────────────────────────────────────────────────────────────
+// 5) 路来源（唯一一条折线）：C 通道模板（90° 通道解 / 180° 站端 pivot）或通道骨架回退
+//    Route 只在这条折线上生成腿级可执行性（窗口/tail/speed_eff），不选路、不绕行。
+// ─────────────────────────────────────────────────────────────────────────
+typedef struct {
+    uint8_t n_wp;
+    struct { float x_mm, y_mm; } wp[CHASSIS_PATH_MAX_WP];
+    float end_h_deg;                 // NAN = 本腿不做航向变化（模板内部语义；此处只取点位）
+} rt_tpl_leg_t;
+typedef struct {
+    uint8_t from, to;
+    uint8_t n_leg;
+    rt_tpl_leg_t leg[ROUTE_MAX_LEG];
+} rt_tpl_t;
+
+static const rt_tpl_t RT_TPL[] = {
+    {ROUTE_ST_DOCK1, ROUTE_ST_QR, 1, {
+        {2, {{2125.0f, 625.0f}, {2200.0f, 1200.0f}}, 90.0f},
+    }},
+    {ROUTE_ST_DOCK2, ROUTE_ST_QR, 1, {
+        {2, {{2125.0f, 1675.0f}, {2200.0f, 1200.0f}}, 90.0f},
+    }},
+    {ROUTE_ST_QR, ROUTE_ST_RAW, 1, {
+        {2, {{2025.0f, 275.0f}, {1200.0f, 180.0f}}, 180.0f},
+    }},
+    // 180°：严格单路 pivot（站端转向段 + x=1200 直行；模板只提供唯一折线）
+    {ROUTE_ST_RAW, ROUTE_ST_ROUGH, 2, {
+        {1, {{1200.0f, 500.0f}}, 0.0f},
+        {1, {{1200.0f, 2050.0f}}, NAN},
+    }},
+    {ROUTE_ST_ROUGH, ROUTE_ST_TEMP, 1, {
+        {2, {{275.0f, 2125.0f}, {350.0f, 1200.0f}}, 90.0f},
+    }},
+    {ROUTE_ST_TEMP, ROUTE_ST_RAW, 1, {
+        {2, {{275.0f, 275.0f}, {1200.0f, 180.0f}}, 180.0f},
+    }},
+    {ROUTE_ST_TEMP, ROUTE_ST_DOCK1, 1, {
+        {2, {{275.0f, 275.0f}, {2250.0f, 150.0f}}, 180.0f},
+    }},
+    {ROUTE_ST_TEMP, ROUTE_ST_DOCK2, 1, {
+        {2, {{275.0f, 2025.0f}, {2250.0f, 2250.0f}}, 180.0f},
+    }},
+};
+
+// 折线按弧长切两段（pre 含切点、suf 含切点；s 越界则整段落在 pre）
+static void rt_poly_cut(const rt_poly_t *p, double s_cut, rt_poly_t *pre, rt_poly_t *suf) {
+    pre->n = 0;
+    suf->n = 0;
+    if (!p || p->n < 2) return;
+    rt_poly_add(pre, p->x[0], p->y[0]);
+    double acc = 0.0;
+    bool cut_done = false;
+    for (int i = 1; i < p->n; ++i) {
+        const double dx = p->x[i] - p->x[i - 1];
+        const double dy = p->y[i] - p->y[i - 1];
+        const double seg = hypot(dx, dy);
+        if (!cut_done && seg > 1.0e-9 && acc + seg >= s_cut) {
+            const double t = (s_cut - acc) / seg;
+            const double cx = p->x[i - 1] + dx * t;
+            const double cy = p->y[i - 1] + dy * t;
+            rt_poly_add(pre, cx, cy);
+            rt_poly_add(suf, cx, cy);
+            cut_done = true;
+        }
+        if (!cut_done) {
+            rt_poly_add(pre, p->x[i], p->y[i]);
+        } else {
+            rt_poly_add(suf, p->x[i], p->y[i]);
+        }
+        acc += seg;
+    }
+    if (!cut_done) {   // s_cut 超过折线长：全在 pre，suf 取末点退化
+        rt_poly_add(suf, p->x[p->n - 1], p->y[p->n - 1]);
+    }
+}
+
+// 折线上距给定点最近的弧长（用于把模板内点映射到折线切分点）
+static double rt_arc_of_point(const rt_poly_t *p, double x, double y) {
+    double best_d = 1.0e30, best_s = -1.0, acc = 0.0;
+    for (int i = 1; i < p->n; ++i) {
+        const double dx = p->x[i] - p->x[i - 1];
+        const double dy = p->y[i] - p->y[i - 1];
+        const double len2 = dx * dx + dy * dy;
+        const double seg = sqrt(len2);
+        double t = 0.0;
+        if (len2 > 1.0e-12) t = ((x - p->x[i - 1]) * dx + (y - p->y[i - 1]) * dy) / len2;
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        const double px = p->x[i - 1] + dx * t, py = p->y[i - 1] + dy * t;
+        const double d = hypot(x - px, y - py);
+        if (d < best_d) { best_d = d; best_s = acc + seg * t; }
+        acc += seg;
+    }
+    return best_s;
+}
+
+// 路来源：模板折线（唯一路）或通道骨架回退；返回 false = 无可用路（reason 由调用方给）。
+static bool rt_build_path(uint8_t from, uint8_t to,
+                          double sx, double sy,
+                          const avoid_channel_t *ch,
+                          const route_obst_t *obs, uint8_t n_obs,
+                          rt_poly_t *out,
+                          chassis_wp_t split[CHASSIS_PATH_MAX_WP], uint8_t *n_split) {
+    const route_station_t *st = &RT_ST[to];
+    out->n = 0;
+    if (n_split) *n_split = 0;
+    rt_poly_add(out, sx, sy);
+    const rt_tpl_t *tpl = NULL;
+    for (size_t i = 0; i < sizeof(RT_TPL) / sizeof(RT_TPL[0]); ++i)
+        if (RT_TPL[i].from == from && RT_TPL[i].to == to) { tpl = &RT_TPL[i]; break; }
+    if (tpl) {
+        for (uint8_t L = 0; L < tpl->n_leg; ++L)
+            for (uint8_t k = 0; k < tpl->leg[L].n_wp; ++k) {
+                const float wx = tpl->leg[L].wp[k].x_mm, wy = tpl->leg[L].wp[k].y_mm;
+                // 模板内点 = 唯一路的设计转向点（供固定规则切分；不做候选评分）
+                if (n_split && *n_split < CHASSIS_PATH_MAX_WP &&
+                    hypot((double)wx - sx, (double)wy - sy) > 30.0 &&
+                    hypot((double)wx - (double)st->x_mm, (double)wy - (double)st->y_mm) > 30.0) {
+                    split[*n_split].x_mm = wx;
+                    split[*n_split].y_mm = wy;
+                    ++(*n_split);
+                }
+                rt_poly_add(out, wx, wy);
+            }
+    }
+    // 模板点必须落在可通行区（雷达点挡住模板 ⇒ 回退通道骨架；仍只走一条路，不绕行改道）
+    bool tpl_ok = (out->n >= 2);
+    for (int i = 1; i < out->n && tpl_ok; ++i)
+        if (rt_margin(out->x[i], out->y[i], 0.0, obs, n_obs) < -RT_EPS_MM) tpl_ok = false;
+    if (!tpl_ok) {
+        if (!ch || ch->n < 2) return false;
+        out->n = 0;
+        rt_poly_add(out, sx, sy);
+        for (uint8_t i = 1; i < ch->n; ++i) {
+            const double x = (double)ch->pt[i].x_mm, y = (double)ch->pt[i].y_mm;
+            if (hypot(x - sx, y - sy) < 10.0) continue;
+            if (hypot(x - (double)st->x_mm, y - (double)st->y_mm) < 10.0) continue;
+            rt_poly_add(out, x, y);
+        }
+    }
+    rt_poly_add(out, st->x_mm, st->y_mm);
+    if (out->n < 2) return false;
+    rt_poly_simplify(out);
+    rt_poly_relax(out, obs, n_obs);
+    // 逐点可通行校验（通道内、不穿障碍）：任一越界 ⇒ 不在这条路上硬走，如实判不可行
+    for (int i = 1; i < out->n; ++i)
+        if (rt_margin(out->x[i], out->y[i], 0.0, obs, n_obs) < -RT_EPS_MM) return false;
+    return out->n >= 2;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 6) 静态判据预筛（Path 公开的边朝向 25mm 口径；最终仍由 Path CompileLegToW 裁定）
+//    返回 false = 判据不满足（负余量超容差）；*min_clear 给判据口径最小值。
+// ─────────────────────────────────────────────────────────────────────────
+static bool rt_leg_static_ok(const chassis_path_t *plan, float sx, float sy, float *min_clear) {
+    const double total = (double)Chassis_Path_Duration(plan);
+    double x = sx, y = sy, t = 0.0, m = 1.0e30;
+    for (int guard = 0; guard < 40000; ++guard) {
+        chassis_path_out_t o;
+        Chassis_Path_At(plan, (float)t, &o);
+        const double d = (double)Chassis_Path_StaticClearMm((float)x, (float)y, o.heading_deg);
+        if (d < m) m = d;
+        if (!(t < total)) break;
+        double dt = 0.020;
+        const double v = hypot((double)o.vx_field_mm_s, (double)o.vy_field_mm_s);
+        if (v > 1.0) { const double q = 20.0 / v; if (q < dt) dt = q; }   // 预筛：20mm 步长
+        const double wr = fabs((double)o.heading_rate_dps);
+        if (wr > 1.0) { const double q = 1.0 / wr; if (q < dt) dt = q; }
+        if (dt < 0.001) dt = 0.001;
+        double t2 = t + dt;
+        if (t2 > total) t2 = total;
+        x += (double)o.vx_field_mm_s * (t2 - t);
+        y += (double)o.vy_field_mm_s * (t2 - t);
+        t = t2;
+    }
+    if (min_clear) *min_clear = (float)m;
+    return m >= -RT_EPS_MM;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 7) 旋转点搜索（固定规则）：只在本折线的探针上找 45° 包络安全且不在十字区的连续弧长窗
+//    按 rt_find_windows 顺序返回窗口弧长比例（不做候选评分；由 Plan 按固定优先级切分）
+// ─────────────────────────────────────────────────────────────────────────
+static int rt_find_rot(const rt_poly_t *base, double sx, double sy, double sh,
+                       double speed, const route_obst_t *obs, uint8_t n_obs,
+                       double w0_out[], double w1_out[]) {
+    chassis_wp_t wp[CHASSIS_PATH_MAX_WP];
+    uint8_t nwp = rt_poly_to_wp(base, sx, sy, wp);
+    if (nwp == 1) {   // 起终点直连：补共线名义中点（Path 契约 ≥2 点）
+        wp[1] = wp[0];
+        wp[0].x_mm = (float)(0.5 * (sx + (double)wp[1].x_mm));
+        wp[0].y_mm = (float)(0.5 * (sy + (double)wp[1].y_mm));
+        nwp = 2;
+    }
+    if (nwp < 2) return 0;
+    double total = 0.0;
+    if (!rt_probe(wp, nwp, sx, sy, sh, speed, obs, n_obs, &total)) return 0;
+    int nw = rt_find_windows(w0_out, w1_out);
+    // 十字通行区内禁止任何转弯：把窗口按采样点裁到不含十字区（窗口只保留非十字段）
+    int keep = 0;
+    for (int k = 0; k < nw; ++k) {
+        double a = w0_out[k], b = w1_out[k];
+        int i0 = -1, i1 = -1;
+        for (int i = 0; i < g_ns; ++i) {
+            const double afrac = (g_L > 1.0) ? (double)g_sarc[i] / g_L : 0.0;
+            if (g_scross[i]) continue;
+            if (afrac >= a - 1.0e-6 && afrac <= b + 1.0e-6) {
+                if (i0 < 0) i0 = i;
+                i1 = i;
+            }
+        }
+        if (i0 < 0 || i1 <= i0) continue;
+        const double na = (double)g_sarc[i0] / g_L;
+        const double nb = (double)g_sarc[i1] / g_L;
+        if (nb - na < 0.004) continue;
+        w0_out[keep] = na;
+        w1_out[keep] = nb;
+        ++keep;
+    }
+    return keep;
+}
+
+static void rt_legset_append(rt_legset_t *dst, const rt_legset_t *src) {
+    for (uint8_t i = 0; i < src->n_leg; ++i) rt_legset_add(dst, &src->leg[i]);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 8) 主规划：唯一路 → 腿级可执行性（固定规则；无候选评分）
+// ─────────────────────────────────────────────────────────────────────────
+static bool rt_plan_core(uint8_t from, uint8_t to,
+                         double sx, double sy, double sh,
+                         const avoid_channel_t *ch, const route_obst_t *obs, uint8_t n_obs,
+                         double speed, route_plan_t *out) {
+    const route_station_t *st = &RT_ST[to];
+    const double gx = (double)st->x_mm;
+    const double gy = (double)st->y_mm;
+    const double gh = (double)st->heading_deg;
+
+    // ── 起点接受模型（站点声明区；与 ae72fa1 同语义，去掉 T/S）──
+    double sx_p = sx, sy_p = sy;
+    double head_est = 0.0;
+    g_zone_ok = false;
+    out->start_zone_sid = 0xFF;
+    out->start_in_zone = 0;
+    out->start_dx_mm = 0.0f;
+    out->start_dy_mm = 0.0f;
+    out->start_dh_deg = 0.0f;
+    out->start_legalize_mm = 0.0f;
+    out->start_plan_x_mm = (float)sx;
+    out->start_plan_y_mm = (float)sy;
+    {
+        int zs = -1;
+        double zd = 1.0e30, zdh = 0.0;
+        for (int s = 0; s < (int)ROUTE_ST_COUNT; ++s) {
+            const double ddx = sx - (double)RT_ST[s].x_mm;
+            const double ddy = sy - (double)RT_ST[s].y_mm;
+            const double dd = hypot(ddx, ddy);
+            if (dd < zd) { zd = dd; zs = s; zdh = rt_wrap180(sh - (double)RT_ST[s].heading_deg); }
+        }
+        if (zs >= 0) {
+            out->start_zone_sid = (uint8_t)zs;
+            out->start_dx_mm = (float)(sx - (double)RT_ST[zs].x_mm);
+            out->start_dy_mm = (float)(sy - (double)RT_ST[zs].y_mm);
+            out->start_dh_deg = (float)zdh;
+            double nx, ny;
+            const bool nominal_ok = (zd <= RT_ZONE) && (fabs(zdh) <= RT_ZONE_DEG) &&
+                rt_legalize((double)RT_ST[zs].x_mm, (double)RT_ST[zs].y_mm,
+                            (double)RT_ST[zs].heading_deg, obs, n_obs,
+                            (double)ROUTE_ST_SOFT_MM, &nx, &ny) >= 0.0;
+            if (nominal_ok) {
+                g_zone_ok = true;
+                out->start_in_zone = 1;
+            }
+        }
+    }
+    if (g_zone_ok) {
+        double px, py;
+        const double d = rt_legalize(sx, sy, sh, obs, n_obs, RT_ZONE, &px, &py);
+        if (d < 0.0) { out->reason = 2; return false; }
+        if (d > 0.0) {
+            sx_p = px; sy_p = py;
+            out->start_legalize_mm = (float)d;
+            out->start_plan_x_mm = (float)px;
+            out->start_plan_y_mm = (float)py;
+            if (d < 3.0) head_est = (double)rt_translate_time(d, speed);
+        }
+    } else if (rt_margin(sx, sy, sh, obs, n_obs) < -RT_EPS_MM) {
+        out->reason = 2;
+        return false;
+    }
+
+    // ── 路来源：唯一一条折线 ──
+    static rt_poly_t base;   // 单线程使用：避免 1.5KB 级局部数组抬高静态栈帧
+    static chassis_wp_t split_pt[CHASSIS_PATH_MAX_WP];
+    uint8_t n_split = 0;
+    if (!rt_build_path(from, to, sx_p, sy_p, ch, obs, n_obs, &base, split_pt, &n_split)) {
+        out->reason = 5;
+        return false;
+    }
+    g_arr_x = gx;
+    g_arr_y = gy;
+
+    const double dh = fabs(rt_wrap180(gh - sh));
+    static rt_legset_t plan;
+    rt_legset_reset(&plan);
+    bool ok = false;
+    int reason = 6;
+    if (dh < RT_ROT_MIN_DEG) {
+        if (rt_emit_fixed(&plan, &base, sx_p, sy_p, sh, speed, obs, n_obs) && plan.n_leg > 0) ok = true;
+        else reason = 4;
+    } else {
+        const double rot_need = (double)Chassis_Path_RotDurDeg((float)dh);
+        // ① 整条单腿（仅 90° 类）：先直接试（同几何窗口/tail 搜索）；只有"窗口时长足够"才接受。
+        //    180° 不试整条：站端短窗装不下，整腿降速会变成爬行（固定走模板 pivot 切分）。
+        if (dh < 179.5f) {
+            rt_legsel_t sel;
+            if (rt_try_single(&base, sx_p, sy_p, sh, gh, speed, obs, n_obs, &sel)) {
+                // 用**请求速度**判窗时长（不允许靠整腿降速把大角度装进短窗）
+                const double win_s = (speed > 1.0) ? (sel.win_len_mm / speed) : 0.0;
+                if (win_s >= rot_need * 1.02) {
+                    rt_legset_add(&plan, &sel);
+                    ok = true;
+                }
+            }
+        }
+        // ② 模板内点优先固定切分（模板内点 = 唯一路的设计转向点；按顺序取第一个编译通过者）
+        for (uint8_t sp = 0; sp < n_split && !ok; ++sp) {
+            const double s_cut = rt_arc_of_point(&base, split_pt[sp].x_mm, split_pt[sp].y_mm);
+            if (!(s_cut > 30.0) || s_cut > rt_poly_len(&base) - 30.0) continue;
+            static rt_poly_t pre, suf;
+            rt_poly_cut(&base, s_cut, &pre, &suf);
+            if (pre.n < 2 || suf.n < 2) continue;
+            {   // 规则②：转向腿 = 起点→模板内点（end_h=到站航向）+ 定航向腿到站
+                rt_legsel_t sel;
+                if (rt_try_single(&pre, sx_p, sy_p, sh, gh, speed, obs, n_obs, &sel)) {
+                    static rt_legset_t tail;
+                    rt_legset_reset(&tail);
+                    if (rt_emit_fixed(&tail, &suf, pre.x[pre.n - 1], pre.y[pre.n - 1],
+                                      gh, speed, obs, n_obs) && tail.n_leg > 0) {
+                        rt_legset_reset(&plan);
+                        rt_legset_add(&plan, &sel);
+                        rt_legset_append(&plan, &tail);
+                        ok = true;
+                    }
+                }
+            }
+            if (!ok) {   // 规则③：定航向腿 = 起点→模板内点 + 转向腿到站
+                static rt_legset_t fixed;
+                rt_legset_reset(&fixed);
+                if (rt_emit_fixed(&fixed, &pre, sx_p, sy_p, sh, speed, obs, n_obs) &&
+                    fixed.n_leg > 0) {
+                    rt_legsel_t sel;
+                    if (rt_try_single(&suf, pre.x[pre.n - 1], pre.y[pre.n - 1], sh, gh,
+                                      speed, obs, n_obs, &sel)) {
+                        rt_legset_reset(&plan);
+                        rt_legset_append(&plan, &fixed);
+                        rt_legset_add(&plan, &sel);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        // ③ 探针窗固定规则切分（模板内点不适用时的兜底；仍只在本折线上）
+        if (!ok) {
+            double a0[4], a1[4];
+            const int nw = rt_find_rot(&base, sx_p, sy_p, sh, speed, obs, n_obs, a0, a1);
+            for (int k = 0; k < nw && !ok; ++k) {
+                const double s0 = a0[k] * g_L, s1 = a1[k] * g_L;
+                static rt_poly_t pre, suf;
+                rt_poly_cut(&base, s1, &pre, &suf);
+                if (pre.n >= 2) {
+                    rt_legsel_t sel;
+                    if (rt_try_single(&pre, sx_p, sy_p, sh, gh, speed, obs, n_obs, &sel)) {
+                        static rt_legset_t tail;
+                        rt_legset_reset(&tail);
+                        if (rt_emit_fixed(&tail, &suf, pre.x[pre.n - 1], pre.y[pre.n - 1],
+                                          gh, speed, obs, n_obs) && tail.n_leg > 0) {
+                            rt_legset_reset(&plan);
+                            rt_legset_add(&plan, &sel);
+                            rt_legset_append(&plan, &tail);
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                rt_poly_cut(&base, s0, &pre, &suf);
+                if (pre.n >= 2 && suf.n >= 2) {
+                    static rt_legset_t fixed;
+                    rt_legset_reset(&fixed);
+                    if (rt_emit_fixed(&fixed, &pre, sx_p, sy_p, sh, speed, obs, n_obs) &&
+                        fixed.n_leg > 0) {
+                        rt_legsel_t sel;
+                        if (rt_try_single(&suf, pre.x[pre.n - 1], pre.y[pre.n - 1], sh, gh,
+                                          speed, obs, n_obs, &sel)) {
+                            rt_legset_reset(&plan);
+                            rt_legset_append(&plan, &fixed);
+                            rt_legset_add(&plan, &sel);
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ok) reason = 6;
+    }
+    if (!ok) { out->reason = (uint8_t)reason; return false; }
+
+    // ── 腿合并后处理（少停走；仅合并本方案相邻腿）──
+    rt_merge_pass(&plan, sx_p, sy_p, sh, speed, obs, n_obs);
+
+    // ── 起点可行化腿（A→P，2 点纯平移，计划第一条腿；0<d<3mm 不加退化腿）──
+    if (out->start_legalize_mm >= 3.0f) {
+        if (plan.n_leg >= ROUTE_MAX_LEG) { out->reason = 4; return false; }
+        chassis_wp_t wp[2];
+        wp[0].x_mm = (float)(0.5 * (sx + sx_p));
+        wp[0].y_mm = (float)(0.5 * (sy + sy_p));
+        wp[1].x_mm = (float)sx_p;
+        wp[1].y_mm = (float)sy_p;
+        rt_legsel_t sel;
+        if (!rt_make_leg(&sel, wp, 2, sx, sy, sh, sh, 0.0, 0.0, 1.0, speed,
+                         obs, n_obs, -RT_EPS_MM)) {
+            out->reason = 2;
+            return false;
+        }
+        for (int k = (int)plan.n_leg; k > 0; --k) plan.leg[k] = plan.leg[k - 1];
+        plan.leg[0] = sel;
+        ++plan.n_leg;
+        head_est = sel.dur_s + (double)MOVE_SETTLE_MS * 0.001;
+        if (sel.margin_mm < plan.mmin) plan.mmin = sel.margin_mm;
+    }
+
+    // ── 末点/末航向自检（唯一路必须真的到站）──
+    {
+        const rt_legsel_t *last = &plan.leg[plan.n_leg - 1];
+        const chassis_wp_t *lp = &last->wp[last->n_wp - 1];
+        if (hypot((double)lp->x_mm - gx, (double)lp->y_mm - gy) > 1.0) { out->reason = 4; return false; }
+        if (fabs(rt_wrap180((double)last->end_h_deg - gh)) > 0.5) { out->reason = 4; return false; }
+    }
+
+    // ── 落地 ──
+    out->n_leg = plan.n_leg;
+    double len = 0.0;
+    double mmin = (plan.mmin > 1.0e29) ? 0.0 : plan.mmin;
+    for (uint8_t k = 0; k < plan.n_leg; ++k) {
+        const rt_legsel_t *src = &plan.leg[k];
+        route_leg_t *dst = &out->leg[k];
+        memset(dst, 0, sizeof(*dst));
+        dst->n_wp = src->n_wp;
+        for (uint8_t j = 0; j < src->n_wp; ++j) dst->wp[j] = src->wp[j];
+        dst->speed_mm_s = (uint16_t)(src->speed_mm_s + 0.5);
+        dst->end_h_deg = src->end_h_deg;
+        dst->w0 = src->w0;
+        dst->w1 = src->w1;
+        dst->tail_mm = src->tail_mm;
+        dst->dur_s = (float)src->dur_s;
+        dst->len_mm = (float)src->len_mm;
+        dst->wheel_acc_ratio = (float)src->wheel_acc_ratio;
+        dst->rot_w_pk_dps = (float)src->rot_w_pk_dps;
+        dst->win_s_min_mm = (float)src->win_s_min;
+        dst->win_len_mm = (float)src->win_len_mm;
+        dst->min_margin_mm = (float)src->margin_mm;
+        dst->min_static_margin_mm = (float)src->min_static_mm;
+        len += src->len_mm;
+    }
+    if (out->start_legalize_mm > 0.0f && out->start_legalize_mm < 3.0f)
+        len += (double)out->start_legalize_mm;
+    out->est_s = (float)(plan.est + head_est);
+    out->est_len_mm = (float)len;
+    out->min_margin_mm = (float)mmin;
+    out->feasible = true;
+    out->reason = 0;
+    return true;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 9) 公开 API
+// ─────────────────────────────────────────────────────────────────────────
 bool Chassis_Route_Station(uint8_t station_id, route_station_t *out) {
-    if (!out || station_id >= (uint8_t)ROUTE_ST_COUNT) return false;
-    *out = ROUTE_ST[station_id];
+    if (station_id >= (uint8_t)ROUTE_ST_COUNT || !out) return false;
+    *out = RT_ST[station_id];
+    return true;
+}
+
+bool Chassis_Route_StationZone(uint8_t station_id, route_zone_t *out) {
+    if (station_id >= (uint8_t)ROUTE_ST_COUNT || !out) return false;
+    out->x0_mm = (float)((double)RT_ST[station_id].x_mm - RT_ZONE);
+    out->y0_mm = (float)((double)RT_ST[station_id].y_mm - RT_ZONE);
+    out->x1_mm = (float)((double)RT_ST[station_id].x_mm + RT_ZONE);
+    out->y1_mm = (float)((double)RT_ST[station_id].y_mm + RT_ZONE);
     return true;
 }
 
@@ -35,8 +1398,8 @@ bool Chassis_Route_NearestStation(float x_mm, float y_mm, uint8_t *station_id) {
     int best = 0;
     double best_d = 1.0e30;
     for (int i = 0; i < (int)ROUTE_ST_COUNT; ++i) {
-        const double dx = (double)ROUTE_ST[i].x_mm - (double)x_mm;
-        const double dy = (double)ROUTE_ST[i].y_mm - (double)y_mm;
+        const double dx = (double)RT_ST[i].x_mm - (double)x_mm;
+        const double dy = (double)RT_ST[i].y_mm - (double)y_mm;
         const double d = dx * dx + dy * dy;
         if (d < best_d - 1.0e-9) { best_d = d; best = i; }
     }
@@ -44,236 +1407,45 @@ bool Chassis_Route_NearestStation(float x_mm, float y_mm, uint8_t *station_id) {
     return true;
 }
 
-// ── 预计算通道模板（C 变体；来源于 temp 原型实测解，全部在可通行区内）──
-typedef struct {
-    uint8_t n_wp;
-    struct { float x_mm, y_mm; } wp[CHASSIS_PATH_MAX_WP];
-    float end_h_deg;                 // NAN = 保持上一腿航向
-} route_tpl_leg_t;
-typedef struct {
-    uint8_t from, to;
-    uint8_t n_leg;
-    route_tpl_leg_t leg[ROUTE_MAX_LEG];
-} route_tpl_t;
-
-static const route_tpl_t ROUTE_TPL[] = {
-    // 启停区1 -> 二维码（90°：东外廊通道模板）
-    {ROUTE_ST_DOCK1, ROUTE_ST_QR, 1, {
-        {2, {{2125.0f, 625.0f}, {2200.0f, 1200.0f}}, 90.0f},
-    }},
-    // 启停区2 -> 二维码
-    {ROUTE_ST_DOCK2, ROUTE_ST_QR, 1, {
-        {2, {{2125.0f, 1675.0f}, {2200.0f, 1200.0f}}, 90.0f},
-    }},
-    // 二维码 -> 原料区（90°）
-    {ROUTE_ST_QR, ROUTE_ST_RAW, 1, {
-        {2, {{2025.0f, 275.0f}, {1200.0f, 180.0f}}, 180.0f},
-    }},
-    // 原料区 -> 粗加工（180°：严格单路 pivot，站端 320mm 转向段 + x=1200 直行）
-    {ROUTE_ST_RAW, ROUTE_ST_ROUGH, 2, {
-        {1, {{1200.0f, 500.0f}}, 0.0f},
-        {1, {{1200.0f, 2050.0f}}, NAN},
-    }},
-    // 粗加工 -> 暂存区（90°）
-    {ROUTE_ST_ROUGH, ROUTE_ST_TEMP, 1, {
-        {2, {{275.0f, 2125.0f}, {350.0f, 1200.0f}}, 90.0f},
-    }},
-    // 暂存区 -> 原料区（90°）
-    {ROUTE_ST_TEMP, ROUTE_ST_RAW, 1, {
-        {2, {{275.0f, 275.0f}, {1200.0f, 180.0f}}, 180.0f},
-    }},
-    // 暂存区 -> 启停区1（90°，末段到站航向 180）
-    {ROUTE_ST_TEMP, ROUTE_ST_DOCK1, 1, {
-        {2, {{275.0f, 275.0f}, {2250.0f, 150.0f}}, 180.0f},
-    }},
-    // 暂存区 -> 启停区2
-    {ROUTE_ST_TEMP, ROUTE_ST_DOCK2, 1, {
-        {2, {{275.0f, 2025.0f}, {2250.0f, 2250.0f}}, 180.0f},
-    }},
-};
-
-// 逐点/逐段通道校验：返回 false = 越出可通行区/穿障碍（不做几何裁剪，交给回退）。
-static bool route_path_passable(float sx, float sy, const route_path_t *rp,
-                                const avoid_obst_t *obs, uint8_t n_obs) {
-    float lx = sx, ly = sy;
-    for (uint8_t L = 0; L < rp->n_leg; ++L) {
-        const route_leg_t *leg = &rp->leg[L];
-        for (uint8_t k = 0; k < leg->n_wp; ++k) {
-            float px = leg->wp[k].x_mm, py = leg->wp[k].y_mm;
-            const float dx = px - lx, dy = py - ly;
-            const float len = sqrtf(dx * dx + dy * dy);
-            const int n = (int)(len / 50.0f) + 1;
-            for (int s = 0; s <= n; ++s) {
-                const float t = (float)s / (float)n;
-                if (!Chassis_Avoid_PointPassable(lx + dx * t, ly + dy * t, obs, n_obs)) return false;
-            }
-            lx = px; ly = py;
-        }
-    }
-    return true;
-}
-
-// 1 点腿补共线名义中点（Path 契约：腿 ≥2 点；0x0C 语义同样不带 1 点腿）
-static void route_pad_one_point_legs(route_path_t *rp, float sx, float sy) {
-    float lx = sx, ly = sy;
-    for (uint8_t L = 0; L < rp->n_leg; ++L) {
-        route_leg_t *leg = &rp->leg[L];
-        if (leg->n_wp == 1 && leg->n_wp < CHASSIS_PATH_MAX_WP) {
-            const float ex = leg->wp[0].x_mm, ey = leg->wp[0].y_mm;
-            leg->wp[1] = leg->wp[0];
-            leg->wp[0].x_mm = 0.5f * (lx + ex);
-            leg->wp[0].y_mm = 0.5f * (ly + ey);
-            leg->n_wp = 2;
-        }
-        lx = leg->wp[leg->n_wp - 1].x_mm;
-        ly = leg->wp[leg->n_wp - 1].y_mm;
-    }
-}
-
-static float route_path_len(float sx, float sy, const route_path_t *rp) {
-    float lx = sx, ly = sy, total = 0.0f;
-    for (uint8_t L = 0; L < rp->n_leg; ++L) {
-        for (uint8_t k = 0; k < rp->leg[L].n_wp; ++k) {
-            const float dx = rp->leg[L].wp[k].x_mm - lx;
-            const float dy = rp->leg[L].wp[k].y_mm - ly;
-            total += sqrtf(dx * dx + dy * dy);
-            lx = rp->leg[L].wp[k].x_mm;
-            ly = rp->leg[L].wp[k].y_mm;
-        }
-    }
-    return total;
-}
-
-// 回退：沿 Avoid 通道骨架生成折线腿（只沿通道，不改走哪条路；拐点拆腿使每腿≈直线）
-static bool route_build_from_channel(uint8_t to_station_id, float sx, float sy,
-                                     const avoid_channel_t *ch,
-                                     const avoid_obst_t *obs, uint8_t n_obs,
-                                     uint16_t speed, route_path_t *out) {
-    route_station_t st;
-    if (!Chassis_Route_Station(to_station_id, &st)) return false;
-    // 通道点（跳过起点与站点附近的点；末点强制为站点坐标）
-    chassis_wp_t pts[AVOID_CH_MAX_PT + 1];
-    int n = 0;
-    for (uint8_t i = 1; i < ch->n; ++i) {
-        const float x = ch->pt[i].x_mm, y = ch->pt[i].y_mm;
-        if (hypotf(x - sx, y - sy) < 10.0f) continue;
-        if (hypotf(x - st.x_mm, y - st.y_mm) < 10.0f) continue;
-        pts[n].x_mm = x; pts[n].y_mm = y; ++n;
-    }
-    pts[n].x_mm = st.x_mm; pts[n].y_mm = st.y_mm; ++n;
-
-    // 找拐点（相邻两段方向夹角 > 20°）：在拐点处断腿，保证每腿接近直线（Path 的 G1 前提）
-    float px = sx, py = sy;
-    int leg_start = 0;
-    uint8_t legs = 0;
-    int i = 0;
-    while (i < n) {
-        // 当前腿终点候选：本腿内最后一个点；若中途出现拐点则在该拐点前的点收腿
-        int end_i = i;
-        for (int k = i; k + 1 < n && (k - leg_start) < (CHASSIS_PATH_MAX_WP - 1); ++k) {
-            const float ax = pts[k].x_mm - px, ay = pts[k].y_mm - py;
-            const float bx = pts[k + 1].x_mm - pts[k].x_mm, by = pts[k + 1].y_mm - pts[k].y_mm;
-            const float la = sqrtf(ax * ax + ay * ay), lb = sqrtf(bx * bx + by * by);
-            if (la > 1.0f && lb > 1.0f) {
-                const float dot = (ax * bx + ay * by) / (la * lb);
-                if (dot < 0.9397f) {   // cos(20deg)：拐点
-                    end_i = k;
-                    break;
-                }
-            }
-            end_i = k + 1;
-        }
-        if (legs >= ROUTE_MAX_LEG) { out->reason = 2; return false; }
-        route_leg_t *leg = &out->leg[legs];
-        memset(leg, 0, sizeof(*leg));
-        const int take = end_i - i + 1;
-        leg->n_wp = (uint8_t)take;
-        for (int k = 0; k < take; ++k) leg->wp[k] = pts[i + k];
-        leg->speed_mm_s = speed;
-        leg->end_h_deg = (end_i >= n - 1) ? st.heading_deg : NAN;
-        ++legs;
-        px = pts[end_i].x_mm;
-        py = pts[end_i].y_mm;
-        leg_start = end_i + 1;
-        i = end_i + 1;
-    }
-    out->n_leg = legs;
-    out->feasible = true;
-    out->reason = 0;
-    out->total_len_mm = route_path_len(sx, sy, out);
-    return true;
-}
-
-bool Chassis_Route_Build(uint8_t from_station_id, uint8_t to_station_id,
-                         float sx_mm, float sy_mm, float sh_deg,
-                         const avoid_channel_t *channel,
-                         const avoid_obst_t *obs, uint8_t n_obs,
-                         uint16_t speed_mm_s, route_path_t *out) {
+bool Chassis_Route_Plan(uint8_t from_station_id, uint8_t to_station_id,
+                        float sx_mm, float sy_mm, float sh_deg,
+                        const avoid_channel_t *channel,
+                        const route_obst_t *obs, uint8_t n_obs,
+                        uint16_t speed_mm_s, route_plan_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->reason = 1;
-    (void)sh_deg;
-    route_station_t st_from, st_to;
-    if (!Chassis_Route_Station(from_station_id, &st_from)) return false;
-    if (!Chassis_Route_Station(to_station_id, &st_to)) return false;
-    if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
-    if (obs == NULL) n_obs = 0;
-    if (n_obs > 16) return false;
-
-    // 已在站内：0 腿（到站航向由 main 的既有 TurnTo 补齐；不伪造路径）
-    if (hypotf(sx_mm - st_to.x_mm, sy_mm - st_to.y_mm) <= ROUTE_STATION_OK_MM) {
+    out->start_zone_sid = 0xFF;
+    if (from_station_id >= (uint8_t)ROUTE_ST_COUNT) { out->reason = 3; return false; }
+    if (to_station_id >= (uint8_t)ROUTE_ST_COUNT) { out->reason = 3; return false; }
+    if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) { out->reason = 2; return false; }
+    if (n_obs > 16) { out->reason = 1; return false; }
+    if (!obs) n_obs = 0;
+    const double speed = (speed_mm_s > 0) ? (double)speed_mm_s
+                                          : (double)PATH_SPEED_DEFAULT_MM_S;
+    const route_station_t *st = &RT_ST[to_station_id];
+    // 路来源必须有可通行通道（模板 + 回退骨架都以它为可通行区依据）
+    if (!channel || channel->n < 2 || channel->reason != AVOID_OK) { out->reason = 5; return false; }
+    // 已在站内且航向已对：没有腿（main 直接回 ARRIVED，不空跑）
+    if (hypot((double)sx_mm - (double)st->x_mm, (double)sy_mm - (double)st->y_mm)
+            <= (double)ROUTE_STATION_OK_MM
+        && fabs((double)Chassis_Path_Wrap180((float)((double)sh_deg - (double)st->heading_deg))) <= 5.0) {
         out->feasible = true;
         out->reason = 0;
-        out->n_leg = 0;
-        out->total_len_mm = 0.0f;
+        out->min_margin_mm = (float)rt_margin((double)sx_mm, (double)sy_mm, (double)sh_deg,
+                                              obs, n_obs);
+        out->start_zone_sid = to_station_id;
+        out->start_dx_mm = sx_mm - st->x_mm;
+        out->start_dy_mm = sy_mm - st->y_mm;
+        out->start_dh_deg = (float)Chassis_Path_Wrap180((float)((double)sh_deg - (double)st->heading_deg));
+        out->start_in_zone = (fabsf(out->start_dx_mm) <= ROUTE_ST_ZONE_MM &&
+                              fabsf(out->start_dy_mm) <= ROUTE_ST_ZONE_MM &&
+                              fabsf(out->start_dh_deg) <= ROUTE_ST_ZONE_DEG) ? 1 : 0;
+        out->start_plan_x_mm = sx_mm;
+        out->start_plan_y_mm = sy_mm;
         return true;
     }
-    if (!channel || channel->n < 2 || channel->reason != AVOID_OK) {
-        out->reason = 3;
-        return false;
-    }
-
-    // ① 预计算模板（按 from/to 对；逐点逐段通道校验失败则回退）
-    for (size_t t = 0; t < sizeof(ROUTE_TPL) / sizeof(ROUTE_TPL[0]); ++t) {
-        const route_tpl_t *tpl = &ROUTE_TPL[t];
-        if (tpl->from != from_station_id || tpl->to != to_station_id) continue;
-        memset(out, 0, sizeof(*out));
-        out->reason = 1;
-        out->n_leg = tpl->n_leg;
-        for (uint8_t L = 0; L < tpl->n_leg; ++L) {
-            route_leg_t *leg = &out->leg[L];
-            memset(leg, 0, sizeof(*leg));
-            leg->n_wp = tpl->leg[L].n_wp;
-            for (uint8_t k = 0; k < leg->n_wp; ++k) {
-                leg->wp[k].x_mm = tpl->leg[L].wp[k].x_mm;
-                leg->wp[k].y_mm = tpl->leg[L].wp[k].y_mm;
-            }
-            leg->end_h_deg = tpl->leg[L].end_h_deg;
-            leg->speed_mm_s = speed_mm_s;
-        }
-        route_pad_one_point_legs(out, sx_mm, sy_mm);
-        if (route_path_passable(sx_mm, sy_mm, out, obs, n_obs)) {
-            out->feasible = true;
-            out->reason = 0;
-            out->total_len_mm = route_path_len(sx_mm, sy_mm, out);
-            return true;
-        }
-        // 模板被雷达/临时障碍挡住：回退到通道骨架（仍只沿通道）
-        break;
-    }
-
-    // ② 回退：通道骨架折线
-    memset(out, 0, sizeof(*out));
-    out->reason = 4;
-    if (!route_build_from_channel(to_station_id, sx_mm, sy_mm, channel, obs, n_obs,
-                                  speed_mm_s, out)) {
-        return false;
-    }
-    route_pad_one_point_legs(out, sx_mm, sy_mm);
-    if (!route_path_passable(sx_mm, sy_mm, out, obs, n_obs)) {
-        memset(out, 0, sizeof(*out));
-        out->reason = 4;
-        return false;
-    }
-    return true;
+    return rt_plan_core(from_station_id, to_station_id,
+                        (double)sx_mm, (double)sy_mm, (double)sh_deg,
+                        channel, obs, n_obs, speed, out);
 }

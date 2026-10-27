@@ -232,6 +232,20 @@ bool Chassis_Path_CompileLeg(chassis_path_leg_t *out,
                              float end_h_deg, uint16_t speed_mm_s,
                              const chassis_path_obst_t *obs, uint8_t n_obs);
 
+// 同 CompileLeg，但**窗口/tail/速度由调用方显式给出**（Route 的腿级可执行性结果）：
+//   直接按给定 w0/w1/tail/speed 构建 → 到站跟踪约束（仅下调本腿 speed_eff）→ G1/轮加速度 →
+//   **pth_sweep 真实逐拍 OBB 最终扫掠（静态块边朝向 25mm / 雷达 75mm 原判据）** → 末点/末航向校验。
+// 不做窗口搜索、不做候选；Path 仍是最终裁定者（返回 false = 该腿不可执行，原因码同 CompileLeg）。
+// 输出与 CompileLeg 同口径：out->w0/w1/tail_mm = 本次实际使用值（当前实现不做 remap；
+//   若未来内部 remap，必须在此回报实际值）；speed_mm_s = 实际生效 speed_eff。
+bool Chassis_Path_CompileLegToW(chassis_path_leg_t *out,
+                                const chassis_wp_t *wps, uint8_t n,
+                                uint16_t speed_cap_mm_s,
+                                float sx_mm, float sy_mm, float sh_deg,
+                                float end_h_deg, float tail_mm,
+                                float w0, float w1,
+                                const chassis_path_obst_t *obs, uint8_t n_obs);
+
 // 圆角切点长（Route 的 staging 用；唯一来源 = 本模块的圆角/λ 口径）：
 //   返回"转角 dh_deg 时，G1（5·λ ≤ CHASSIS_PATH_G1_DKAPPA_MAX）门槛内允许的最短切点长"。
 // Route 用它判断某个内点是否"太挤"（相邻段短于该值 ⇒ 该点必须当腿端点/拆腿，不能做内点

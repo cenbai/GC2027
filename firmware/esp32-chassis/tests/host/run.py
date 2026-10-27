@@ -43,7 +43,7 @@ SRC = os.path.join(ROOT, "src")
 BUILD = os.path.join(HERE, ".build")
 
 CXXFLAGS = [
-    "-std=gnu++17", "-O1", "-g",
+    "-std=gnu++17", "-O1", "-g", "-DCHASSIS_HOST_TEST",
     "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-variable",
     "-Wno-unused-function", "-Wno-unused-but-set-variable",
     "-I", BUILD,          # mission_chain_gen.h（由真实规划器生成，见 main()）

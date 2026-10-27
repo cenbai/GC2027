@@ -1543,3 +1543,52 @@ bool Chassis_Path_CompileLeg(chassis_path_leg_t *out,
     return false;
 }
 
+// ── 显式窗口/tail/速度入口（RouteTask 用；Path 最终裁定，不做窗口搜索）──────────
+bool Chassis_Path_CompileLegToW(chassis_path_leg_t *out,
+                                const chassis_wp_t *wps, uint8_t n,
+                                uint16_t speed_cap_mm_s,
+                                float sx_mm, float sy_mm, float sh_deg,
+                                float end_h_deg, float tail_mm,
+                                float w0, float w1,
+                                const chassis_path_obst_t *obs, uint8_t n_obs) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->reason = 1;
+    if (!wps || n < 2 || n > CHASSIS_PATH_MAX_WP) return false;
+    if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
+    if (!isfinite(tail_mm) || !isfinite(w0) || !isfinite(w1)) return false;
+    if (!(tail_mm >= 0.0f) || !(w0 >= 0.0f) || !(w1 <= 1.0f) || !(w0 < w1)) return false;
+    for (uint8_t i = 0; i < n; ++i)
+        if (!isfinite(wps[i].x_mm) || !isfinite(wps[i].y_mm)) return false;
+    if (!obs) n_obs = 0;
+    if (n_obs > 16) n_obs = 16;
+
+    const double sx = (double)sx_mm, sy = (double)sy_mm, sh = (double)sh_deg;
+    const double speed = (speed_cap_mm_s > 0) ? (double)speed_cap_mm_s
+                                              : (double)PATH_SPEED_DEFAULT_MM_S;
+    // 航向契约：NAN = 本腿不做航向变化（保持起点航向；BuildToW 不接受 NAN）
+    const double gh = isfinite(end_h_deg) ? (double)end_h_deg : sh;
+
+    if (!pth_make_leg(out, wps, n, sx, sy, sh, gh, (double)tail_mm,
+                      (double)w0, (double)w1, speed, obs, n_obs)) {
+        out->reason = pth_reason_from_why(s_why);
+        return false;
+    }
+    // 契约字段：end_h 保留输入（NAN = 本腿不做航向变化）；窗口/tail 回报实际使用值。
+    out->end_h_deg = end_h_deg;
+    out->w0 = w0;
+    out->w1 = w1;
+    out->tail_mm = tail_mm;
+    // G8 诊断（旋转腿）：用一次无转向探针求给定窗口的 45° 包络最小余量/窗口弧长（CompileLeg 同口径）。
+    if (isfinite(end_h_deg) && fabs(pth_wrap180(gh - sh)) >= (double)PATH_TURN_MIN_DEG) {
+        if (pth_probe(wps, n, sx, sy, sh, speed, obs, n_obs)) {
+            out->win_s_min_mm = (float)pth_win_smin((double)w0, (double)w1);
+            out->win_len_mm = (float)(((double)w1 - (double)w0) * s_L);
+        } else {
+            out->win_s_min_mm = 0.0f;
+            out->win_len_mm = 0.0f;
+        }
+    }
+    out->reason = 0;
+    return true;
+}

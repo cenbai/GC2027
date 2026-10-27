@@ -361,8 +361,10 @@ def make_server(bridge, panel, flash=None):
                                     "轨迹生成+闭环）；进度轮询 GET /routine，中止用 POST /stop"})
                 return
 
-            if self.path.startswith("/goto"):
+            if self.path.split("?", 1)[0] == "/goto":
                 # 调试执行（内核见 app/sequence.py；这是原 POST /run 的语义，行为不变）。
+                # 注意：这里必须精确匹配 /goto；若用 startswith("/goto") 会把
+                # /goto_station 也吞进来，导致它被当成 steps/legs 调试请求拒绝。
                 # 两条通路：
                 #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
                 #     0x0C PATH_LEG（腿内不停车、C2 连续路径、航向与平移解耦），每条腿只等一次
