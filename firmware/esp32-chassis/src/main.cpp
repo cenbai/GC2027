@@ -10,7 +10,8 @@
 
 #include "chassis/Chassis.h"
 #include "chassis/Chassis_Config.h"
-#include "chassis/Chassis_Route.h"   // 0x1A 站间规划（core0 规划任务 + 站点表）
+#include "chassis/Chassis_Route.h"     // 0x1A 站间规划（core0 规划任务 + 站点表）
+#include "chassis/Chassis_Fallback.h"  // 0x1B 保底跑图：Avoid 通道 → TURN_TO/MOVE_TO
 #include "chassis/Imu.h"
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
@@ -270,6 +271,66 @@ static void handle_command(const cmd_item_t *cmd) {
         const int path_ret = Chassis_RunPath(wps, n, speed);
         if (path_ret == 0) send_arrived(0);
         else if (path_ret == 2) send_arrived(2);
+        break;
+    }
+
+    case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：Avoid 通道 → 逐段动作
+        // 与 0x1A 完全独立：不经过 Route 模板折线，不生成 C2/窗口/tail；
+        // 只执行 TURN_TO(到站航向) + MOVE_TO(沿 Avoid 通道骨架，保持航向)。
+        if (len != 5) { link_ack(0); break; }
+        const uint8_t sid = d[2];
+        const uint16_t spd = link_read_u16(&d[3]);
+        link_ack(1);
+
+        route_station_t st;
+        if (!Chassis_Route_Station(sid, &st)) { send_arrived(2); break; }
+        Map_ClearStationTarget();
+
+        float sx = 0.0f, sy = 0.0f, sh = 0.0f;
+        Map_Pose(&sx, &sy, &sh);
+        avoid_obst_t obs[16];
+        uint8_t n_obs = 0;
+        const uint8_t n_radar = radar_obst_count();
+        for (uint8_t i = 0; i < n_radar && n_obs < 16; ++i) {
+            int32_t fx = 0, fy = 0;
+            if (!radar_obst_get(i, &fx, &fy, NULL, NULL, NULL, NULL)) continue;
+            obs[n_obs].x_mm = (float)fx;
+            obs[n_obs].y_mm = (float)fy;
+            ++n_obs;
+        }
+
+        avoid_channel_t ch;
+        memset(&ch, 0, sizeof(ch));
+        const uint32_t t0 = micros();
+        if (!Chassis_Avoid_BuildChannel(sx, sy, st.x_mm, st.y_mm, obs, n_obs, &ch)) {
+            Serial.printf("[F!] FALLBACK sid=%u 通道无解 reason=%u\n",
+                          (unsigned)sid, (unsigned)ch.reason);
+            send_arrived(2);
+            break;
+        }
+        chassis_fb_plan_t fb;
+        memset(&fb, 0, sizeof(fb));
+        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg,
+                                   &ch, obs, n_obs, spd, &fb) || !fb.feasible) {
+            Serial.printf("[F!] FALLBACK sid=%u 不可行 reason=%u\n",
+                          (unsigned)sid, (unsigned)fb.reason);
+            send_arrived(2);
+            break;
+        }
+        const float plan_ms = (float)(micros() - t0) * 0.001f;
+        Serial.printf("[F] FALLBACK sid=%u acts=%u plan_ms=%.2f start=(%.0f,%.0f,%.1f) "
+                      "goal=(%.0f,%.0f,%.1f)\n",
+                      (unsigned)sid, (unsigned)fb.n_action, (double)plan_ms,
+                      (double)sx, (double)sy, (double)sh,
+                      (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);
+
+        const int rc = Chassis_Fallback_Run(&fb);
+        if (rc == 0) {
+            Map_NoteStationTarget(sid);
+            send_arrived(0);
+        } else if (rc == 2) {
+            send_arrived(2);
+        }
         break;
     }
 

@@ -201,6 +201,46 @@ def _prepare_context(bridge, zone, heading_deg, reset, context):
     return info, None
 
 
+def run_fallback_goto_station(bridge, station_id, speed=None):
+    """0x1B 保底去站点：Avoid 通道 → TURN_TO/MOVE_TO；不经过 Route/C2。
+    只用于显式保底模式；失败如实返回，不静默降级。
+    """
+    sid = int(station_id)
+    if sid not in protocol.GOTO_STATIONS:
+        raise SeqError("station_id 需为 %s 之一" % (sorted(protocol.GOTO_STATIONS),))
+    spd = params.DEFAULT_SPEED_MM_S if speed is None else int(speed)
+    if not 0 <= spd <= 65535:
+        raise SeqError("speed 需在 0..65535 mm/s")
+    if not SEQ_LOCK.acquire(blocking=False):
+        raise SeqError("已有序列在执行中（并发执行被拒），本次不下发任何命令")
+    try:
+        res = {"ok": False, "mode": "fallback", "station_id": sid,
+               "station": protocol.GOTO_STATIONS[sid], "speed": spd,
+               "arrived": None, "elapsed_s": 0.0, "error": None}
+        t_all = time.time()
+        context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
+        snap = bridge.snapshot()
+        if not snap.get("calibrated"):
+            res["error"] = "底盘未标定：先做一次带航向的 /calibrate"
+            res["elapsed_s"] = round(time.time() - t_all, 2)
+            return res
+        since = time.time()
+        _send(bridge, "FALLBACK_GOTO_STATION(%d %s)" % (sid, protocol.GOTO_STATIONS[sid]),
+              protocol.pack_fallback_goto_station(sid, spd), context=context)
+        arr = _wait_arrival(bridge, since, context)
+        snap = bridge.snapshot()
+        res["arrived"] = {"reason": arr.get("reason"), "x": snap["x"], "y": snap["y"],
+                          "heading_deg": snap["heading_deg"]}
+        if arr.get("reason") == 2:
+            res["error"] = "保底到站失败（reason=2：通道/动作不可行或传感器无数据）"
+        else:
+            res["ok"] = True
+        res["elapsed_s"] = round(time.time() - t_all, 2)
+        return res
+    finally:
+        SEQ_LOCK.release()
+
+
 def run_goto_station(bridge, station_id, zone=None, heading_deg=None, speed=None,
                      reset=False):
     """去站点（0x1A GOTO_STATION）：桥只发站点 ID，站间路径由固件 core0 生成。

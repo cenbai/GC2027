@@ -418,6 +418,26 @@ def make_server(bridge, panel, flash=None):
                 self._json(result, 200 if result.get("ok") else 409)
                 return
 
+            if self.path.startswith("/fallback_station"):
+                # 保底跑图（显式模式）：只发 0x1B；不走 Route 模板/C2。
+                try:
+                    sid = int(body["station_id"])
+                except Exception:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"station_id":0..5}'}, 400)
+                    return
+                try:
+                    result = sequence.run_fallback_goto_station(
+                        bridge, sid, speed=body.get("speed"))
+                except sequence.SeqError as exc:
+                    msg = str(exc)
+                    rejected_by = "concurrency" if "已有序列在执行中" in msg else None
+                    self._json({"ok": False, "error": msg,
+                                "rejected_by": rejected_by}, 409 if rejected_by else 400)
+                    return
+                self._json(result, 200 if result.get("ok") else 409)
+                return
+
             if self.path.startswith("/goto_station"):
                 # 去站点（赛时主通路）：桥只发站点 ID，站间路径由固件 core0 生成。
                 # body: {"station_id":0..5, "speed":mm/s(可选), "reset":false(默认),

@@ -52,6 +52,7 @@ CMD_MOVE_TO = 0x07
 CMD_TURN_TO = 0x08
 CMD_PATH_LEG = 0x0C      # 连续路径：一条腿的点位序列（场地系 mm；腿内不停车、腿末 ARRIVED(0)）
 CMD_GOTO_STATION = 0x1A  # 去站点：[station_id][speed_u16]；站间规划与腿几何全在固件 core0
+CMD_FALLBACK_GOTO_STATION = 0x1B  # 保底去站点：Avoid 通道 → TURN_TO/MOVE_TO，不走 Route/C2
 CMD_STATION_ALIGN = 0x16 # 站点精定位闭环：[op] 0=启动 1=调参[param][f32] 2=中止（结果 0x3B）
 CMD_STATION_HEADING = 0x17 # 站点三环线航向订正：[target_heading_cdeg_i16]；一次，完成回 ARRIVED
 CMD_STATION_TURNMEAS = 0x18  # 转向误差标定：[op] 0=建参考点集 1=量测（只量测不动车；结果 0x3E）
@@ -219,6 +220,23 @@ GOTO_STATIONS = {
     4: "粗加工",
     5: "暂存区",
 }
+
+
+def pack_fallback_goto_station(station_id, speed_mm_s=0):
+    """0x1B FALLBACK_GOTO_STATION：保底跑图，只发站点 ID。
+
+    固件侧：Avoid 建通道 → Chassis_Fallback 生成 TURN_TO(到站航向)+MOVE_TO(通道骨架)，
+    不经过 Route 模板折线、不生成 C2/窗口/tail。用于性能路线不可用时的可用性保底。
+    完成/失败语义同 0x1A（ARRIVED 0/2）。
+    """
+    sid = int(station_id)
+    if sid not in GOTO_STATIONS:
+        raise ValueError("station_id 需为 %s 之一，得到 %r"
+                         % (sorted(GOTO_STATIONS), station_id))
+    speed = int(speed_mm_s)
+    if not 0 <= speed <= 65535:
+        raise ValueError("FALLBACK_GOTO_STATION speed 超出 u16 可表示范围")
+    return struct.pack(">BBBH", STREAM, CMD_FALLBACK_GOTO_STATION, sid, speed)
 
 
 def pack_goto_station(station_id, speed_mm_s=0):
