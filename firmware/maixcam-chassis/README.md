@@ -53,9 +53,13 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
-| POST | `/run` | **标定序列（推荐入口）**：`{"zone":1\|2, "steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}], "heading_deg"?:deg, "reset"?:true}`。入口先发一次**带航向 0x06 重置【航向 + odom】**，再逐条原样执行 steps、每条等到位；任一步失败即中止。**`reset:false`**（默认 true）= 不重置、从当前已标定位姿续跑（逐段下发用，见下"标定序列"）。传 `legs` 时改走**连续路径**（`app/planner.py` 输出的 legs 原样）：`{"zone":1, "legs":[{"label":"二维码","steps":[{"move":[2050,150],"speed":1000},{"turn":90},...]}, ...]}`，逐腿下发一帧 **0x0C PATH_LEG**（腿内不停车、C2 连续路径、航向与平移解耦），每条腿只等一次 ARRIVED；腿内最后一个 move 之后的 turn（站点收尾转向）由桥补一条 0x08 TURN_TO。 |
-| GET | `/routine` | 桥本机序列状态（只读）：`running/step/total/done/error/observations`；观测只取协议帧（0x3B），不解析文本日志 |
-| POST | `/routine` | `{"name":"round"\|"return"\|"observe"}` 启动一条桥本机序列（一次触发、桥本地逐步推进）：`round`=粗加工区⇄暂存区站点事务全流程，`return`=只回程，`observe`=`LOCATE → ARM(180,80,100) → HEADING 0 → ALIGN`（**故意不 STOW**，复现"从环位直接摆观测位姿"的回归路径） |
+| POST | `/run` | **赛时一键启动（唯一赛时执行入口）**：`{"zone":1\|2}` → 桥按 [routine.py](app/routine.py) 的赛时站点序列（唯一来源 = [planner.py](app/planner.py) 的 `mission_station_sequence(zone)`）逐站发 **0x1A GOTO_STATION** 并等 ARRIVED；站间规划/轨迹/闭环**全在 ESP32**（core0 三层流水线 **Avoid（可通行通道）→ Route（通道内具体路径）→ Path（逐腿最终优化）**，core1 执行）。桥**不规划路径、不读 `/plan`、不生成 `plan_id`、不发 0x06/0x07/0x08/0x0C**。立即返回 `{"ok":true,"started":true,"mode":"race","zone":N,"routine":{...}}`，进度轮询 `GET /routine`，中止用 `POST /stop`；zone 非法 400、已有序列在跑 409（均未发任何帧） |
+| POST | `/goto` | **调试执行（仅调试，不是赛时通路）**：`{"zone":1\|2,"steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}],"heading_deg"?:deg,"reset"?:true}` 或 `{"zone":1\|2,"legs":[...]}`（`planner.py` 输出的 legs 原样）。steps/legs 调试执行语义：入口先发一次**带航向 0x06 重置【航向 + odom】**；steps 逐条原样执行（`0x07`/`0x08`，每条等 ARRIVED）；legs 逐腿下发一帧 **0x0C PATH_LEG**（腿内不停车、C2 连续曲线、航向与平移解耦，每条腿只等一次 ARRIVED，腿末 trailing turn 由桥补 `TURN_TO`）；`reset:false` 从当前已标定位姿续跑；可选 `plan_id` 守卫（与 `GET /plan` 同源重算校验，不符 409 且不下发）。 |
+| GET | `/routine` | 桥本机序列状态（只读）：`name/zone/running/step/total/step_op/step_label/done/error/observations/started_at/finished_at`；观测只取协议帧（0x3B），不解析文本日志。`POST /run` 赛时运行期间网页按 500ms 轮询它（`step_label` 形如"去原料区"，来自 `protocol.GOTO_STATIONS`） |
+| POST | `/routine` | `{"name":"round"\|"return"\|"observe"\|...}` 启动一条桥本机调试/验收序列（一次触发、桥本地逐步推进）：`round`=粗加工区⇄暂存区站点事务全流程，`return`=只回程，`observe`=`LOCATE → ARM(180,80,100) → HEADING 0 → ALIGN`（**故意不 STOW**，复现"从环位直接摆观测位姿"的回归路径） |
+| GET | `/plan` | **仅调试预览/离线仿真**：`app/planner.py`（**桥侧调试参考，赛时不跑**）的只读计划（`ok/plan_id/feasible/reason/inputs/steps/legs`），**绝不发命令**；赛时 `POST /run` 不读它 |
+| POST | `/plan/eval` | 同上（响应带 `simulated:true`），纯只读模拟；赛时运行期间网页**停止轮询** `/plan`（避免桥 CPU 被 `planner.py` 占用而与串口/ESP 打架） |
+| POST | `/goto_station` | `{"station_id":0..5,"speed"?,"reset"?:false}` → 单站 `0x1A`（调试/测量脚本用，如 [script/measure.py](../../script/measure.py)） |
 | POST | `/calibrate` | `{"x":mm,"y":mm,"heading_deg":deg}` → 0x06 带航向：位置 + **就地重定义航向零点**。缺 `heading_deg` 时只播位置，响应里会带 `warning`（见下"标定契约"） |
 | POST | `/move` | `{"tx":mm,"ty":mm[,"speed":mm_s]}` → 0x07 |
 | POST | `/turn` | `{"heading_deg":deg}` → 0x08 |
@@ -79,22 +83,27 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | 串口未连接 | 503 |
 | 写成功但无 ACK | 504 |
 
-### 路径规划 + 联合跑（`web/index.html` 已融合）
+### 赛时运行 / 路径调试预览（`web/index.html` 已融合）
 
-调试地图页（本地打开、`?host=IP:8080` 指桥）在实况图上叠了路径规划层（融合自
+调试地图页（本地打开、`?host=IP:8080` 指桥）在实况图上叠了路径预览层（融合自
 `web/path-planning.html`，后者仍保留为纯离线规划器）：
 
-- 侧栏"路径规划 / 运行"面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
-  `真实运行`（`POST /run`，带 plan_id 守卫）、`急停`（`POST /stop`）。
-- **执行策略**：连续路径由 planner `legs` 决定（每条腿内不停车、位置走 C2 连续曲线、车头与平移解耦）；
-  无 legs 时退回逐 step 通路（转向对准行进方向 + 直行到拐角），作为调试/回退。
-- **速度**：planner 的 `ROUTE_SPEED = 1000 mm/s`（与 `web/index.html` 的 `ROUTE_SPEED` 同值）是路径腿速；
-  `/run` 未带 `speed` 时逐 step 通路用 `params.DEFAULT_SPEED_MM_S = 500`。
-- **底盘执行 = `POST /run`**：planner 生成 plan（steps + legs），桥按 `body.legs` 走**连续路径**
+- 侧栏「赛时运行 / 路径调试预览」面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
+  `真实运行`（`POST /run {zone}`，赛时一键启动）、`急停`（`POST /stop`）。
+- **赛时执行链 = 桥只发站点序列**：`POST /run {"zone":N}` → [routine.py](app/routine.py) 赛时站点序列
+  （唯一来源 = `planner.mission_station_sequence(zone)`）→ 逐站 `0x1A GOTO_STATION`。
+  站间规划（core0 **Avoid→Route→Path**：可通行通道骨架+半宽 → 通道内具体折线腿（90° 站对模板/180° 站端 pivot）→ 逐腿 C2/窗口/tail/真实扫掠最终优化）与腿内闭环**全在 ESP32**，桥不规划路径、
+  不保存/下发运动坐标、不读 `/plan`、不生成 `plan_id`。
+- **运行期轮询 `GET /routine`**（500ms）：显示"第 k/total 站（去XX）"与完成/失败；
+  运行期间 `dispatching=true` 时**停止 `/plan` 轮询**（避免桥 CPU 被 `planner.py` 占用而与串口/ESP 打架）。
+- **调试执行 = `POST /goto`（仅调试）**：planner 生成 plan（steps + legs），桥按 `body.legs` 走**连续路径**
   （每条腿一帧 0x0C PATH_LEG，腿内不停车、C2 连续路径、航向与平移解耦，只等一次 ARRIVED），无 legs 时退回
-  逐 step 通路。点位执行器只有 `0x0C PATH_LEG` 与逐 step `0x07/0x08` 两条通路。
-- 实车位姿实时从 `/status` 叠在蓝色规划线上；预演车是半透明蓝框。
-- **障碍是页面随机模拟的，不是真实感知**：下发前自己确认路线合理、车已摆正、周围无人。
+  逐 step 通路（`0x07`/`0x08`）。`plan_id` 守卫只服务这条调试通路；下方"报文预览"是 `/goto` 的 body。
+- **速度**：`planner.ROUTE_SPEED = 1000 mm/s`（与 `web/index.html` 的 `ROUTE_SPEED` 同值）是赛时 `/run` 的
+  0x1A 腿速（唯一来源）；`/goto` 未带 `speed` 时逐 step 通路用 `params.DEFAULT_SPEED_MM_S = 500`（调试默认）。
+- 实车位姿实时从 `/status` 叠在蓝色预览线上；预演车是半透明蓝框。
+- **`/plan` 与 `/plan/eval` 只是调试预览/模拟**（`planner.py` 只读、零动作）：赛时执行链不依赖它，
+  发车前仍要自己确认车已摆正、周围无人。
 
 ### 陀螺标度在线微调（0x12 写 / 0x0B 回读）
 
@@ -106,7 +115,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
   `FE 0B [scale_i16 ×10000]`），桥解析后放进 `/status.gyro_scale`。必须回读：
   运行时值只存 RAM，ESP32 一复位就回编译期宏值。
 - 页面：`web/index.html` 侧栏"陀螺标度微调"面板（± 步进、应用、填入固件当前值、
-  二分助手）＋"顺时针/逆时针一圈"按钮（走 `POST /run`，不裸发 `/turn`）。
+  二分助手）＋"顺时针/逆时针一圈"按钮（走调试执行 `POST /goto`，不裸发 `/turn`）。
 - 定稿后把值写回 `chassis/Chassis_Config.h` 的 `IMU_GYRO_SCALE` 再烧一版：
   运行时值不持久化是**故意的**，避免"哪一版在跑"说不清。
 
@@ -159,8 +168,42 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
   验证界面用 `deploy.py --shot`，不需要连 IDE。
 - 命令被 `_cmd_lock` 串行化：同一时刻只有一条命令在等 ACK，避免 `/move` 与 `/turn` 并发互抢应答。
 
-## 标定序列 `POST /run`（做移动/转向试验的唯一正确入口）
+## 赛时一键启动 `POST /run`（执行任务的唯一入口）
 
+**为什么有它**：赛时任务序列只允许出现站点编号与站点动作（场地坐标不出现在任务序列，A2.1）；
+站间规划（Avoid→Route→Path）与腿内闭环全由 ESP32 负责，桥只把"去哪"按顺序发下去。
+
+语义（只做这些，不做多余的事）：
+
+1. 校验 `zone`（1|2）与并发（已有桥本机序列在跑 → 409，均**未发任何帧**）；
+2. 取赛时站点序列 `routine.race_steps(zone)` → `planner.mission_station_sequence(zone)`（唯一来源，禁止硬编码）；
+3. 逐站发 `0x1A GOTO_STATION(station_id, speed)` 并等一次 `ARRIVED`（不设超时配额；只按执行上下文失效
+   = STOP/BOOT/维护中止）；`ARRIVED reason=2` = 固件如实上报"规划不可行/传感器无数据" → 如实中止，**不重试**；
+4. **立即返回**，进度轮询 `GET /routine`；中止用 `POST /stop`。
+
+```json
+POST /run
+{ "zone": 1 }                                  // 必填：1=启停区1(2250,150)  2=启停区2(2250,2250)
+```
+
+响应（同步校验；参数错 400，已有序列在跑 409，均未发任何帧）：
+
+```json
+{"ok": true, "started": true, "mode": "race", "zone": 1,
+ "routine": {"name":"race", "zone":1, "running":true, "step":0, "total":8,
+              "step_op":null, "step_label":null, "done":false, "error":null, ...},
+ "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部 Avoid→Route→Path 规划+轨迹+闭环）..."}
+```
+
+- 桥**不调用** `planner.current_plan`、**不读** `/plan`、**不生成** `plan_id`、**不发** `0x06`/`0x07`/`0x08`/`0x0C`；
+  站间路线与轨迹全部由 ESP32 生成（core0 Avoid→Route→Path / core1 执行）。
+- 前置：ESP32 已标定（`/status.calibrated=true`），否则序列在入口报错、不发任何帧。
+- `GET /routine` 字段（只读）：`name/zone/running/step/total/step_op/step_label/done/error/observations/started_at/finished_at`；
+  race 的 `step_label` 形如"去原料区"。失败时 `error` = `"RoutineError: ..."`（全程只中止、不重试、不设超时配额）。
+
+## 调试执行 `POST /goto`（移动/转向试验与标定序列的唯一正确入口）
+
+**仅调试通路，不是赛时执行链**（赛时走上面的 `POST /run {zone}`）。
 **为什么有它**：绝对航向命令（`/turn` `/move`）的正确性完全依赖"标定基准 = 车的物理位姿"。
 开机锚定后基准会随时间漂移，把"重置"收进接口本身（入口必做），调用方不需要记得做。
 
@@ -175,7 +218,7 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 请求：
 
 ```json
-POST /run
+POST /goto
 {
   "zone": 1,                                  // 必填：1=启停区1(2250,150)  2=启停区2(2250,2250)
   "heading_deg": 180,                         // 可选：默认 180（车头朝西）。按车的实际摆放传
@@ -195,6 +238,8 @@ POST /run
  "elapsed_s": 45.2}
 ```
 
+- 传 `legs`（`planner.py` 输出的 legs 原样）时改走连续路径：逐腿一帧 `0x0C PATH_LEG`，腿末 trailing turn 由桥补 `TURN_TO`；
+  可选 `plan_id` 守卫（与 `GET /plan` 同源重算校验，不符 409 且**不发任何命令**）。这是**调试通路**，赛时不使用。
 - `zone` 只决定**坐标**；`heading_deg` 是"车怎么摆"的属性、与哪个区无关（默认 180=朝西）。
 - **边界（软件无法自查）**：车的**物理摆放**。重置的语义是"把车当前朝向定义为 heading"——
   摆错了就是定义错了。放车前先确认车在区内、车头朝西（或用 `heading_deg` 传真实朝向）。

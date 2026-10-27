@@ -791,7 +791,7 @@ def validate_arcs(legs, obstacles, r=None, start=None):
 # 直接把整个场地判成 TASK_NODE_BLOCKED（车无法发车）。
 # 现在把"一次运行"定义清楚（三者任一即结束本次运行、清空规划集）：
 #   1) **场地系基准变化**（/calibrate 带航向、或 ESP32 BOOT）——旧坐标全部失效，必须清；
-#   2) **驱动一次真实运行**（POST /run 成功下发后开新一轮）——下一趟重新观测，不背旧账；
+#   2) **执行一次调试通路**（POST /goto 成功下发后开新一轮）——下一趟重新观测，不背旧账；
 #   3) **规划集自身老化**：条目连续 PLANSET_TTL_BATCHES 个完整批次未被再观测到就淘汰。
 #      K6 禁止的是"**同一趟运行中**因障碍消失而抄近路"，不是"让历史噪声永久生效"；
 #      老化窗口(默认 150 批次 ≈30s)远大于正常观测间隔(200ms)，真障碍每批都会被刷新，
@@ -1280,7 +1280,7 @@ def _radar_complete(radar):
 def current_plan(bridge=None, *, car=None, stat=None, zone=None, completed_legs=0,
                  obstacles=None, start_key=None, targets=None, return_to=None,
                  origin=None):
-    """状态化规划入口（/plan、/plan/eval、/run 的 plan_id 守卫都用它）。
+    """状态化规划入口（/plan、/plan/eval、/goto 的 plan_id 守卫都用它）。
 
     - bridge 非空：读 bridge.snapshot()（唯一真相源，A §4.2），并维护"只增不减"规划集。
     - 显式 car/obstacles/stat：离线单测与 /plan/eval 覆盖用（不碰 bridge）。

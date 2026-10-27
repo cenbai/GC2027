@@ -5,8 +5,9 @@
 断言：
 1) 序列/长动作执行中（sequence.SEQ_LOCK 被占）时，所有会向固件发帧的 POST
    （/move /turn /servo /align_station /turn_meas /station_heading /imu_calib
-   /calibrate /arm_cam /goto_station /run）一律 409 + rejected_by=concurrency，
-   且 bridge.send() 调用次数 == 0（未发任何帧、未排队）；
+   /calibrate /arm_cam /goto_station /goto 调试执行 /run 赛时一键）一律
+   409 + rejected_by=concurrency，且 bridge.send() 调用次数 == 0（未发任何帧、未排队）；
+   忙的判据覆盖两条通路：SEQ_LOCK（/goto 同步执行）与本机序列执行器 routine（/run 等）；
 2) /stop（急停）在忙时仍放行（恰发 1 帧）；
 3) 序列结束后同一批端点恢复 200 且正常发帧。
 
@@ -63,7 +64,8 @@ BUSY_CASES = [
     ("/calibrate", {"x": 2250, "y": 150, "heading_deg": 180}),
     ("/arm_cam", {"mode": 0}),
     ("/goto_station", {"station_id": 1}),
-    ("/run", {"zone": 1, "steps": []}),
+    ("/goto", {"zone": 1, "steps": [{"turn": 90}]}),
+    ("/run", {"zone": 1}),
 ]
 IDLE_CASES = BUSY_CASES[:5]
 

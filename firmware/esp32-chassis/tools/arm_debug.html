@@ -354,19 +354,20 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
     </section>
 
     <section class="card">
-      <h2>⑨ 标定序列与桥侧调参<span class="tag">0x12 / 0x13 / 0x14 / POST /run</span></h2>
+      <h2>⑨ 标定序列与桥侧调参<span class="tag">0x12 / 0x13 / 0x14 / POST /goto</span></h2>
       <div class="body">
-        <div class="hint warn"><code>POST /run</code> 的入口会用<b>带航向的 0x06</b> 把航向与 odom 一起重定义（默认启停区1、
-          车头朝西 180°），再按序原样下发 steps，每条等到 ARRIVED。<b>物理摆放仍由人负责</b>——
-          摆错了就是把"当前朝向"定义错了，软件无法自查。指向已标定位姿时勾「不重置」。
-          长序列会占用该 HTTP 请求，期间可用「应急停止」打断。</div>
+        <div class="hint warn"><code>POST /goto</code> 是<b>调试执行</b>入口：入口用<b>带航向的 0x06</b> 把航向与 odom
+          一起重定义（默认启停区1、车头朝西 180°），再按序原样下发 steps，每条等到 ARRIVED。
+          <b>物理摆放仍由人负责</b>——摆错了就是把"当前朝向"定义错了，软件自查不了。指向已标定位姿时勾「不重置」。
+          长序列会占用该 HTTP 请求，期间可用「应急停止」打断。赛时一键运行是 <code>POST /run {"zone":N}</code>
+          （桥只发站点序列 0x1A，不在本页）。</div>
         <div class="row">
           <label for="runZone">启停区</label>
           <select id="runZone"><option value="1">1 (2250,150)</option><option value="2">2 (2250,2250)</option></select>
           <label for="runHeading">发车朝向 °</label>
           <input type="number" id="runHeading" value="180" step="1">
           <label><input type="checkbox" id="chkRunReset" checked> 重置航向+odom</label>
-          <button id="btnRun">下发 /run</button>
+          <button id="btnRun">下发 /goto</button>
         </div>
         <div class="row">
           <label for="runSteps">steps JSON</label>
@@ -472,7 +473,8 @@ code{font-family:var(--mono);background:var(--chip);padding:0 4px;border-radius:
         <li>臂相关：<code>/arm_calibrate</code> 0x25、<code>/arm_move_mm</code> 0x26、<code>/arm_pos</code> 0x27→0x28、<code>/arm_release</code> 0x37、
           <code>/arm_scan</code> 0x38→0x39、<code>/arm_visual_center</code> 0x2E→0x31、<code>/arm_cam</code> 0x2F、<code>/servo</code> 0x21、<code>/servo_us</code> 0x2A、<code>/manip</code> 0x20、<code>/chain_map</code> 0x3A。</li>
         <li>运动/标定：<code>/calibrate</code> 0x06、<code>/move</code> 0x07、<code>/turn</code> 0x08、<code>/stop</code> 0x02、<code>/imu_calib</code> 0x11、
-          <code>/run</code>（标定序列）、<code>/gyro_scale</code> 0x12（单值 scale）、<code>/radar_duty</code> 0x13。</li>
+          <code>/goto</code>（标定/调试序列；赛时一键运行另有 <code>/run {"zone":N}</code> = 站点序列 0x1A）、
+          <code>/gyro_scale</code> 0x12（单值 scale）、<code>/radar_duty</code> 0x13。</li>
         <li><code>/arm_visual_center</code> 与 <code>/arm_scan</code> 的 <b>0x31 / 0x39 是查询型上报</b>：固件只在收到 sub=2 时才回一帧
           （不主动周期上报），所以本页在对中/扫描活跃时会自动按 2s 周期询问；不活跃时不发，避免占用单核 MaixCAM。</li>
         <li>命令串行：桥一次只发一条命令、等完成事件（0x09/0x29）再发下一条；固件命令任务串行执行，<b>不设执行域互锁</b>。禁止在臂运动期间下发底盘移动命令（并发会让臂闭环暂停、心跳停机）。</li>
@@ -1066,10 +1068,10 @@ q("btnRun").addEventListener("click", function () {
   if (!Array.isArray(steps) || !steps.length) { toast("steps 必须是非空数组", "warn"); return; }
   var reset = q("chkRunReset").checked;
   var body = { zone: intOf("runZone", 1), steps: steps, reset: reset, heading_deg: numOf("runHeading", 180) };
-  if (!confirmRun("下发标定序列 POST /run：区" + body.zone + "，朝向 " + body.heading_deg + "°，"
+  if (!confirmRun("下发调试执行 POST /goto：区" + body.zone + "，朝向 " + body.heading_deg + "°，"
       + (reset ? "入口会重置航向+odom" : "不重置（从当前已标定位姿续跑）") + "，共 " + steps.length + " 步。确认车的物理摆放与朝向正确？")) return;
   // 长序列会占住该请求，给足超时；ARRIVED 无累计截止门，由 /stop 或完成结束。
-  cmd("标定序列 /run " + steps.length + " 步" + (reset ? "（重置）" : "（不重置）"), "/run", body, { timeout: 600000 });
+  cmd("标定序列 /goto " + steps.length + " 步" + (reset ? "（重置）" : "（不重置）"), "/goto", body, { timeout: 600000 });
 });
 q("btnGyroRead").addEventListener("click", function () {
   note("陀螺标度真值在 /status.gyro_scale（每 5s/每次 BOOT 由固件 0x0B 上报）", "");

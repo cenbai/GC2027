@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ZDT 速度环等效滞后 τ 辨识（生产通路 0x0C 单腿探针）—— stdlib-only。
 
-用途：用**一条 0x0C 2 点腿**（POST /run body.legs，speed 默认 600）做速度阶跃，
+用途：用**一条 0x0C 2 点腿**（调试执行 POST /goto body.legs，speed 默认 600）做速度阶跃，
       以可达到的最高频率轮询 /status，采 (t,x,y,h,moving)，拟合"一阶滞后 + 纯延迟"：
           s(t) = v·((t-td) − τ·(1−exp(−(t−td)/τ)))      （t>td；沿命令方向的位移）
       输出 τ/td 拟合值 + 置信区间 + 原始样本（JSON + CSV）。
@@ -15,7 +15,7 @@
             3) 故障路径（timeout / 非 JSON / HTTP500 / ok=false）：分类退出码正确且只发一次 POST。
             注：本脚本只做离线/虚拟时钟自证，不含 HTTP/mock bridge 层回归。
 
-硬约束：实跑只发**一个** POST /run（一条 2 点腿），不发 /calibrate、/goto_station、
+硬约束：实跑只发**一个** POST /goto（一条 2 点腿），不发 /calibrate、/goto_station、
 /move、/turn；无固定 sleep（轮询为有界循环）；超时/断连写部分证据、退出码 2，不重发。
 
 退出码：0=成功（拟合完成），1=失败（预检不过/拟合失败），2=运行不确定，130=用户中断。
@@ -225,7 +225,7 @@ def fit_tau(samples, v_nominal_mm_s, tau_range=None, td_range=None):
 
 # ── 采集 ───────────────────────────────────────────────────────────────────
 def _run_probe(client, args, evidence):
-    """只发一次 POST /run（一条 2 点腿），最高频轮询 /status；返回 (code, samples, run_resp)。"""
+    """只发一次 POST /goto（一条 2 点腿），最高频轮询 /status；返回 (code, samples, run_resp)。"""
     r = client.get("/status", timeout=PREFLIGHT_TIMEOUT_S)
     st = r["json"] if isinstance(r["json"], dict) else None
     if not isinstance(st, dict) or st.get("calibrated") is not True \
@@ -254,7 +254,7 @@ def _run_probe(client, args, evidence):
 
     def _post():
         try:
-            run_resp["resp"] = client.post_json("/run", body, timeout=args.run_timeout)
+            run_resp["resp"] = client.post_json("/goto", body, timeout=args.run_timeout)
         except Exception as exc:
             run_resp["error"] = repr(exc)[:300]
 
@@ -368,7 +368,7 @@ def run_real(args):
         evidence["requests"] = list(client.requests)
         evidence["unexpected_commands"] = [
             "%s %s" % (r["method"], r["path"]) for r in client.requests
-            if r["method"] != "GET" and r["path"].split("?")[0] != "/run"]
+            if r["method"] != "GET" and r["path"].split("?")[0] != "/goto"]
         fit = None
         if samples and (evidence.get("probe") or {}).get("start_pose"):
             fit = _fit_from_samples(samples, evidence["probe"]["start_pose"], args.speed)

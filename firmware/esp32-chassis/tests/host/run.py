@@ -9,6 +9,8 @@
   1. test_pid_wrap  : src/chassis/Chassis_PID.cpp + Chassis.h 的 Wrap180
   2. test_chassis   : src/chassis/Chassis.cpp（剖面/控制拍符号/TurnTo/AlignRing J 反解）
   3. test_mecanum   : src/chassis/Mecanum.cpp（逆解/里程计往返/限幅）
+     test_avoid     : src/chassis/Chassis_Avoid.cpp（可通行区域/通道：骨架折线+每点半宽、
+                      固定四角块/雷达点 CSO、通道不变量与确定性）
   4. test_kf        : src/est/Chassis_KF.cpp（航向 KF：预测/量测/NEES）
   5. test_station   : src/est/Station_Error.cpp（三点刚体拟合：转角/平移符号/退化拒绝）
   6. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
@@ -63,9 +65,13 @@ TARGETS = [
     ("test_pid_wrap", ["test_pid_wrap.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
     ("test_chassis", _chassis_test_sources),
     ("test_path", ["test_path.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
-    # 场地级规划（站点表/格点/BFS/拆腿/扫掠复核）：纯逻辑，不链接 Chassis_RouteTask.cpp
+    # 可通行区域/通道（C 变体）：纯逻辑，自检测试（无 planner 夹具）
+    ("test_avoid", ["test_avoid.cpp", os.path.join(SRC, "chassis", "Chassis_Avoid.cpp")]),
+    # 通道内具体路径（C 变体：90° 通道模板 + 180° 站端 pivot）+ Path 最终优化：纯逻辑，
+    # 不链接 Chassis_RouteTask.cpp；Route 用 Avoid 的可通行判据做通道校验，所以必须同链接。
     ("test_route", ["test_route.cpp",
                     os.path.join(SRC, "chassis", "Chassis_Route.cpp"),
+                    os.path.join(SRC, "chassis", "Chassis_Avoid.cpp"),
                     os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_kf", ["test_kf.cpp"]),
     ("test_mecanum", ["test_mecanum.cpp"]),
@@ -228,6 +234,10 @@ def main():
         print("[FAIL] 任务链生成失败（真实规划器不可用/链自检失败）")
         sys.stderr.write(gen_res.stderr or "")
         return 1
+
+    # Avoid/Route 自 2026-10-28 用户批准 C 变体落地起不再与 planner.py 对拍：
+    # 通道/模板几何为固件自身口径，测试为自检（见 test_avoid.cpp / test_route.cpp）。
+    # 任务链仍必须来自真实规划器（gen_mission_chain.py，上一段已生成）。
 
     results = []
     built = {}

@@ -284,8 +284,8 @@
             <option value="2">启停区 2</option>
             <option value="1">启停区 1</option>
           </select>
-          <button id="gsLapCw" type="button" title="走 POST /run {zone,steps}，4×90° 顺时针一整圈">顺时针一圈</button>
-          <button id="gsLapCcw" type="button" title="走 POST /run {zone,steps}，4×90° 逆时针一整圈">逆时针一圈</button>
+          <button id="gsLapCw" type="button" title="走调试执行 POST /goto {zone,steps}，4×90° 顺时针一整圈">顺时针一圈</button>
+          <button id="gsLapCcw" type="button" title="走调试执行 POST /goto {zone,steps}，4×90° 逆时针一整圈">逆时针一圈</button>
         </div>
         <div class="row">
           <button id="gsCalib" type="button" title="POST /calibrate {x,y,heading_deg:180}：把当前位置定义为启停区中心、车头定义为朝西 180°，并就地重置航向+odom 基准">重置标定→启停区2</button>
@@ -312,7 +312,7 @@
         </div>
       </details>
       <details class="panel" id="planPanel" data-persist>
-        <summary>路径规划 / 运行</summary>
+        <summary>赛时运行 / 路径调试预览</summary>
         <div class="toolbar" style="margin-top:8px">
           <!-- ① 真实来源水印：全部只读，数据来自 /status（不猜） -->
           <div class="row">
@@ -326,17 +326,24 @@
           <div class="row" id="srcInfo" style="font-size:12px;color:#aeb3b8">障碍：--</div>
           <div class="row" id="routeInfo" style="font-size:12px;color:#d7dade">--</div>
           <div class="row" id="planWarn" style="color:#e9b922;display:none"></div>
-          <!-- ④ 三个按钮：模拟运行 / 真实运行 / 急停（K1：急停必须保留） -->
+          <!-- ④ 三个按钮：模拟运行（调试）/ 真实运行（赛时一键）/ 急停（K1：急停必须保留） -->
           <div class="row">
-            <button id="simBtn" type="button" title="模拟运行：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
-            <button id="runRealBtn" type="button" disabled title="真实运行：POST /run（带 plan_id 守卫），会驱动实车">真实运行</button>
+            <button id="simBtn" type="button" title="模拟运行（调试）：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
+            <button id="runRealBtn" type="button" disabled title="真实运行（赛时一键）：POST /run {zone}，会驱动实车">真实运行</button>
             <button id="stopBtn" type="button" title="POST /stop：全机急停（停轮+停臂+冻结序列）">急停</button>
           </div>
           <div class="row" id="runHint" style="font-size:12px;color:#aeb3b8">--</div>
           <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
-          <!-- ⑤ 报文预览：模拟与真实共用同一份步骤 -->
+          <!-- ⑤ 赛时执行链说明（写清谁规划、谁执行，避免误以为桥在规划） -->
+          <div class="row" style="font-size:12px;color:#aeb3b8">
+            <strong>赛时真实运行</strong> = <code>POST /run {"zone":1|2}</code>：桥只按站点序列逐站下发
+            <code>0x1A GOTO_STATION</code>；<strong>ESP 内部避障规划 + 轨迹生成 + 闭环</strong>，桥不规划路径、
+            不保存/下发运动坐标。运行期间本页不轮询 <code>/plan</code>（避免桥 CPU 被 planner.py 占用而与串口/ESP 打架）。
+            下方计划预览/模拟仅用于调试。
+          </div>
+          <!-- ⑥ 报文预览：调试执行入口 POST /goto 的报文（赛时 /run 只发 {zone}） -->
           <details id="wireBox">
-            <summary style="font-size:12px">将要下发的报文（与真实运行完全一致）</summary>
+            <summary style="font-size:12px">调试执行报文预览（POST /goto；赛时 /run 只发 {"zone":N}）</summary>
             <pre id="wirePreview" style="max-height:180px;overflow:auto;font-size:11px;white-space:pre-wrap"></pre>
           </details>
           <label class="toggle"><input id="planToggle" type="checkbox" checked>显示规划层</label>
@@ -805,10 +812,11 @@ function drawCar() {
   ctx.restore();
 }
 
-// ═══════════════ 路径规划 / 运行（数据全部来自 /status 与 /plan）═══════════════
-// 分层红线（docs/避障与路径规划设计.md 第一章 §1、§2）：**规划算法只在桥内
-// app/planner.py**。本文件不再复刻规划器：没有 BFS、没有随机障碍、没有手选发车区；
-// 前端只做三件事 —— ① 画真实数据；② 用 evaluateRunState（纯函数）判闸门；③ 触发请求。
+// ═══════════════ 赛时运行 / 路径调试预览（数据来自 /status、/routine 与 /plan）═══════════════
+// 执行链红线（规范 §十二）：赛时真实运行 = POST /run {zone} → 桥只按站点序列逐站发
+// 0x1A GOTO_STATION；站间避障选路、C2 轨迹生成与闭环全在 ESP32（core0 规划 / core1 执行）。
+// 本页**不参与规划**；POST /run 不再带 steps/legs/plan_id，也不再要求桥内计划可行。
+// /plan 与 /plan/eval（app/planner.py）只保留为调试预览/模拟，运行期间停 poll。
 // GRID / GRID_EDGES 仅用于画面（把桥解算器给回的封点/断路画出来），不参与任何选路。
 const CAR_CLEAR = { halfX: 150, halfY: 150 };
 const RAW_ZONE = { x: GEOMETRY.raw.x - 150, y: 0, w: 300, h: 150 };
@@ -1047,16 +1055,17 @@ function buildRadarBlock(rad, batchRaw, now) {
 
 // ══════════════ 状态与渲染 ══════════════
 let runState = null;         // 最近一次的 RunState（纯函数产物）
-let curPlan = null;          // 桥 GET /plan、POST /plan/eval 返回的计划（唯一计划来源）
+let curPlan = null;          // 桥 GET /plan、POST /plan/eval 返回的计划（**调试预览**，非赛时执行链）
 let planBlockedNodes = new Set();   // 桥回的封点（"i,j"），只用于画面
 let planCutEdges = new Set();       // 桥回的断路（边下标），只用于画面
 let planRouteNodes = [];             // 桥回的路由节点键（画蓝线用）
 let ghost = null;            // 本地模拟预演车 {x,y,heading,active,steps,i,p,...}
 let showPlan = true;
-let dispatching = false;     // 真实运行 /run 在飞（禁重复点；急停仍可点）
+let dispatching = false;     // 真实运行（赛时 /run）在飞（禁重复点；急停仍可点）
 let runStartedAt = 0;
+let routineTimer = null;     // 赛时运行期间 GET /routine 轮询定时器
+let raceToken = null;        // 本次赛时运行在 /routine 快照里的 started_at（识别"是不是我们这趟"）
 let lastOkMs = -1e9;   // 最近一次成功拿到 /status 的 performance.now()
-let curPlanAt = 0;           // 最近一次成功拿到 /plan 的时刻（>3s 未刷新 → 禁止真实运行）
 let planBusy = false;
 
 function nodeXY(key) { const [i, j] = key.split(",").map(Number); return GRID.xy(i, j); }
@@ -1065,9 +1074,8 @@ function setBadge(el, cls, text) { el.className = "badge" + (cls ? " " + cls : "
 function showWire(obj) {
   document.getElementById("wirePreview").textContent = obj ? JSON.stringify(obj, null, 2) : "--";
 }
-// 将要下发的 JSON：**模拟与真实共用这一份构造**（保证逐字节一致）
-// 连续路径：planner 的 legs 原样整包下发（/run 走 0x0C 逐腿通路）；
-// 找不到 legs（老计划/单测直调）时退回逐 step 通路。
+// 调试执行入口 POST /goto 的报文构造（连续路径：planner 的 legs 原样整包下发，走 0x0C
+// 逐腿通路；找不到 legs 时退回逐 step 通路）。**赛时 /run 不用这份 body**：只发 {zone}。
 function previewBody(p, zoneId) {
   const b = { zone: zoneId, reset: true, plan_id: p.plan_id };
   const legs = (p && p.legs) || [];
@@ -1160,11 +1168,14 @@ function renderRunState(rs) {
       " · 封点 " + planBlockedNodes.size + " / 断路 " + planCutEdges.size
     : "障碍：--（无雷达数据）· 静态几何 " + staticN;
 
-  // 路径（来自桥 /plan，前端不复刻）
-  if (!curPlan) {
-    elRoute.textContent = "路径：--（暂无计划，等 GET /plan）";
+  // 路径（**调试预览**，来自桥 /plan；赛时执行链由 ESP 规划，不依赖它）
+  if (dispatching) {
+    elRoute.textContent = "赛时运行中：桥只发站点序列（ESP 内部避障规划+轨迹生成+闭环）" +
+      " · /plan 预览已暂停（运行期不轮询，避免桥 CPU 与串口/ESP 打架）";
+  } else if (!curPlan) {
+    elRoute.textContent = "路径（调试预览）：--（暂无计划，等 GET /plan）";
   } else if (!curPlan.feasible || !(curPlan.steps || []).length) {
-    elRoute.textContent = "路径：不可行 —— " + reasonZh(curPlan.reason);
+    elRoute.textContent = "路径（调试预览）：不可行 —— " + reasonZh(curPlan.reason);
   } else {
     // 途经点用**桥给的 legs 标签**（= 真正的任务顺序），不用"路由里路过了哪些任务点"
     // —— 后者会把沿途借道的节点也算成任务点（例如回程借道暂存区）。
@@ -1175,8 +1186,9 @@ function renderRunState(rs) {
       if (cx != null) dist += Math.hypot(s.move[0] - cx, s.move[1] - cy);
       cx = s.move[0]; cy = s.move[1];
     }
-    elRoute.textContent = "路径：" + curPlan.steps.length + " 步 ≈ " + (dist / 1000).toFixed(2) +
-      " m · 速度 " + planMoveSpeed(curPlan) + " mm/s · 途经 " + names.join("→");
+    elRoute.textContent = "路径（调试预览）：" + curPlan.steps.length + " 步 ≈ " +
+      (dist / 1000).toFixed(2) + " m · 速度 " + planMoveSpeed(curPlan) +
+      " mm/s · 途经 " + names.join("→");
   }
 
   // 黄字警告（雷达降级 / 复位静默 / 运行中无保护）
@@ -1188,47 +1200,33 @@ function renderRunState(rs) {
   elWarn.style.display = warns.length ? "" : "none";
   elWarn.textContent = warns.join("　｜　");
 
-  // 按钮（§6.1 启用矩阵）
-  const planZone = (curPlan && curPlan.inputs) ? curPlan.inputs.zone : null;
-  const zoneMismatch = (planZone != null && rs.zone.id != null && planZone !== rs.zone.id);
+  // 按钮（§6.1 启用矩阵）：真实运行 = 赛时一键 POST /run {zone}，只看运行闸门；
+  // 不再要求桥内 plan 可行/新鲜（/plan 只是调试预览，/goto 调试通路才有 plan_id 守卫）。
   const frozenOk = rs.frozenMs <= 2000;
-  // 计划有路径即可发车：连续路径看 legs，旧计划看 steps（二者都由 /plan 给出）
-  const planOk = !!(curPlan && curPlan.feasible &&
-    ((curPlan.steps || []).length || (curPlan.legs || []).length));
-  const planAgeS = (performance.now() - curPlanAt) / 1000;
-  const planFresh = planOk && planAgeS <= 3;      // GET /plan 每 1s 刷新；3s 没成功就不发车
-  const canReal = rs.executable && !dispatching && frozenOk && planFresh && !zoneMismatch;
+  const canReal = rs.executable && !dispatching && frozenOk;
   btnReal.disabled = !canReal;
   btnSim.disabled = dispatching;
   btnReal.title = canReal
-    ? "POST /run（zone=" + rs.zone.id + "，带 plan_id 守卫，reset:true）"
+    ? "POST /run {zone:" + rs.zone.id + "}（赛时一键）：桥只发站点序列（0x1A），" +
+      "ESP 内部避障规划+轨迹生成+闭环"
     : (dispatching ? "已有序列在执行中"
        : (!frozenOk ? "状态快照冻结 " + (rs.frozenMs / 1000).toFixed(1) + "s"
-          : (zoneMismatch ? "桥算的计划属于启停区" + planZone + "，与判定区不符"
-             : (!planOk ? "没有可行计划（先看路径/雷达）"
-                : (!planFresh ? "计划已 " + planAgeS.toFixed(1) + "s 未刷新（GET /plan 未成功）"
-                   : (rs.blockers[0] || "闸门未过"))))));
+          : (rs.blockers[0] || "闸门未过")));
   document.getElementById("stopBtn").disabled = false;   // K1：任何时刻可用
 
   // 人话提示
   if (dispatching) {
-    elHint.textContent = "真实运行中…可点「急停」打断；运行中没有自动刹停";
+    elHint.textContent = "赛时运行中…桥只发站点序列；站间避障选路/轨迹/闭环在 ESP32。" +
+      "可点「急停」打断（运行中没有自动刹停）";
   } else if (rs.radar.nearEmergency) {
     elHint.textContent = "近距障碍 " + Math.round((rs.radar.planItems.find(
       (o) => o.confirmed && o.dist <= EMERGENCY_MM) || {}).dist || 0) + "mm，请勿发车";
   } else if (!rs.executable) {
     elHint.textContent = "真实运行已禁用：" + (rs.blockers[0] || "闸门未过");
-  } else if (!planOk) {
-    elHint.textContent = "真实运行已禁用：没有可行计划（" + reasonZh(curPlan && curPlan.reason) +
-      "）· 模拟运行随时可用（零动作）";
   } else {
-    // 计划时效：GET /plan 每 1s 刷新，超过 3s 说明桥/网络不正常 → 不发车（只读闸门）
-    if (!planFresh) {
-      elHint.textContent = "真实运行已禁用：计划已 " + planAgeS.toFixed(1) + "s 未刷新（GET /plan 未成功）";
-    } else {
-      elHint.textContent = "可发车：启停区" + rs.zone.id + "（" + curPlan.steps.length +
-        " 步）· 模拟运行随时可用（零动作）";
-    }
+    elHint.textContent = "可发车：启停区" + rs.zone.id + "（偏差 " +
+      Math.round(rs.zone.errMm) + "mm）· 真实运行 = POST /run {zone}（桥只发站点序列；" +
+      "/plan 预览仅调试）";
   }
 }
 
@@ -1408,28 +1406,28 @@ function replan(reason) {
     .then((r) => r.json())
     .then((p) => {
       if (!p || p.ok === false || p.plan_id === undefined) {
-        // 拿不到计划：保留上一次已显示的内容（不清空真实状态），但真实运行会被时效闸门挡下
+        // 拿不到计划：保留上一次已显示的内容；这只影响调试预览，赛时真实运行不依赖 /plan
         const msg = (p && p.error) ? p.error : "响应异常";
-        setPlanMsg("拿不到计划：" + msg + "（真实运行已禁用，等 /plan 恢复）");
+        setPlanMsg("拿不到计划（调试预览）：" + msg + "；赛时真实运行不依赖 /plan");
         return;
       }
       const changed = !curPlan || curPlan.plan_id !== p.plan_id;
       curPlan = p;
-      curPlanAt = performance.now();
       applyPlanToMap(p);
       if (changed) {
         stopSim();
         const zForWire = (runState && runState.zone.id) || (p.inputs && p.inputs.zone) || 1;
         showWire(previewBody(p, zForWire));
         setPlanMsg(!p.feasible
-          ? "计划不可行（" + reasonZh(p.reason) + "）：真实运行已禁用（用户裁决 K5：无解不允许强发）"
-          : (reason ? reason + " → " : "") + "计划已更新 plan_id=" + p.plan_id +
+          ? "计划不可行（" + reasonZh(p.reason) + "）：仅调试预览不可用；" +
+            "赛时真实运行走 ESP 内部规划，不受此限"
+          : (reason ? reason + " → " : "") + "调试预览计划已更新 plan_id=" + p.plan_id +
             " · " + p.steps.length + " 步");
       } else if (reason) {
         setPlanMsg(reason + " → 计划未变 plan_id=" + p.plan_id);
       }
     })
-    .catch((e) => { setPlanMsg("GET /plan 失败：" + e + "（真实运行已禁用，等 /plan 恢复）"); })
+    .catch((e) => { setPlanMsg("GET /plan 失败（调试预览）：" + e + "；赛时真实运行不依赖 /plan"); })
     .finally(() => { planBusy = false; });
 }
 
@@ -1450,7 +1448,6 @@ async function simFromEval() {
       return;
     }
     curPlan = data;
-    curPlanAt = performance.now();
     applyPlanToMap(data);
     const zUsed = (data.inputs && data.inputs.zone) || zone || 1;
     showWire(previewBody(data, zUsed));
@@ -1465,9 +1462,67 @@ async function simFromEval() {
   }
 }
 
-// runRealBtn「真实运行」：闸门不过就不发请求（设计 §2.6 / §5.4-B）。
+// ── 赛时运行期间的状态轮询（GET /routine）────────────────────────────
+// 桥把站点序列跑在本机线程里；POST /run 立即返回，本页按 500ms 轮询进度/结果。
+// 运行期间 replan() 因 dispatching=true 而不再 fetch /plan（planner.py 是 Python，
+// 会与串口 reader/ESP 抢那唯一的 CPU 核）。
+function stopRoutinePoll() {
+  if (routineTimer) { clearInterval(routineTimer); routineTimer = null; }
+}
+
+function startRoutinePoll() {
+  stopRoutinePoll();
+  routineTimer = setInterval(pollRoutine, 500);
+}
+
+function raceFinished(finish) {
+  dispatching = false;
+  stopRoutinePoll();
+  const used = (finish && finish.started_at && finish.finished_at)
+    ? ("，用时 " + (finish.finished_at - finish.started_at).toFixed(1) + "s") : "";
+  if (finish && finish.error) {
+    setPlanMsg("赛时运行中止：" + finish.error + used +
+      "。车可能仍在跑或已停：看地图上小车是否在动，必要时点「急停」");
+  } else if (finish && finish.done) {
+    setPlanMsg("赛时运行完成：" + finish.total + " 站" + used +
+      "（桥只发站点序列；路线/轨迹/闭环由 ESP 完成）");
+  } else {
+    setPlanMsg("桥没有赛时序列在跑（POST /run 可能未送达）：没有授权任何后续动作，" +
+      "看地图确认车未动；要重试请重新点「真实运行」");
+  }
+  replan("运行结束");
+}
+
+async function pollRoutine() {
+  if (!dispatching) { stopRoutinePoll(); return; }
+  let rt = null;
+  try {
+    const r = await fetch(API + "/routine");
+    const js = await r.json();
+    rt = js && js.routine;
+  } catch (e) {
+    setPlanMsg("读取 GET /routine 失败：" + e + "（车可能仍在跑，必要时点「急停」）");
+    return;
+  }
+  if (!rt) return;
+  // 识别"是不是我们这趟"：POST /run 的响应带 started_at；非 JSON/异常路径退化为看 running
+  const ours = (raceToken != null) ? (Number(rt.started_at) === Number(raceToken)) : !!rt.running;
+  if (!ours && !rt.running) { raceFinished(null); return; }
+  if (rt.running) {
+    const where = rt.step_label ? ("（" + rt.step_label + "）") : "";
+    setPlanMsg("赛时运行中：第 " + rt.step + "/" + rt.total + " 站" + where +
+      " · 已用 " + Math.round((performance.now() - runStartedAt) / 1000) + "s" +
+      " · 桥只发站点序列，路线/轨迹/闭环在 ESP32");
+    return;
+  }
+  raceFinished(rt);
+}
+
+// runRealBtn「真实运行」：**赛时一键启动**。只发 {"zone":N}——桥按站点序列逐站发
+// 0x1A GOTO_STATION；不再发送 legs/steps、不再要求 curPlan 可行、不再依赖 plan_id
+// （/plan 只用于下方调试预览/模拟）。参数/并发错误由桥同步 4xx 拒绝（未发任何帧）。
 async function dispatchReal() {
-  if (dispatching) { setPlanMsg("已有序列在执行中（并发 /run 会被桥 409 拒绝）"); return; }
+  if (dispatching) { setPlanMsg("已有序列在执行中（并发 /run 会被桥拒绝）"); return; }
   const rs = runState;
   if (!rs) { setPlanMsg("没有状态快照：不发请求"); return; }
   if (rs.zone.id == null) {
@@ -1477,61 +1532,52 @@ async function dispatchReal() {
   if (!rs.executable) { setPlanMsg("闸门未过，不发请求：" + (rs.blockers[0] || "")); return; }
   if (rs.radar.nearEmergency) { setPlanMsg("近距障碍（≤" + EMERGENCY_MM + "mm），不发请求"); return; }
   if (performance.now() - lastOkMs > 2000) { setPlanMsg("状态快照冻结，不发请求"); return; }
-  if (!curPlan || !curPlan.feasible ||
-      !((curPlan.steps || []).length || (curPlan.legs || []).length)) {
-    setPlanMsg("没有可行计划，不发请求"); return;
-  }
-  if (performance.now() - curPlanAt > 3000) {
-    setPlanMsg("计划超过 3s 未刷新（GET /plan 未成功），不发请求"); return;
-  }
-  const planZone = (curPlan.inputs && curPlan.inputs.zone != null) ? curPlan.inputs.zone : null;
-  if (planZone != null && planZone !== rs.zone.id) {
-    setPlanMsg("桥算的计划属于启停区" + planZone + "，与判定的启停区" + rs.zone.id +
-      "不符：不发请求（等 /plan 追上真实状态）");
-    return;
-  }
-  const planLegs = (curPlan.legs || []).length;
-  const planShape = planLegs
-    ? "连续路径 " + planLegs + " 腿（0x0C 逐腿下发，腿内不停车、C2 圆角）"
-    : "逐 step " + curPlan.steps.length + " 步";
-  const tip = "真实运行：POST /run 驱动实车\n" +
-    "发车区 " + rs.zone.id + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
+  const zone = rs.zone.id;
+  const tip = "赛时一键运行：POST /run {zone:" + zone + "} 驱动实车\n" +
+    "桥只下发站点序列（0x1A GOTO_STATION）；站间避障选路、C2 轨迹生成与闭环全在 ESP32\n" +
+    "发车区 " + zone + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
       (rs.zone.confidence === "medium" ? "，偏差偏大，建议先摆正" : "") + "）\n" +
-    planShape + " · 平移速度 " + planMoveSpeed(curPlan) +
-      " mm/s · reset:true（入口带航向重置到启停区中心）\n" +
-    "plan_id " + curPlan.plan_id + "\n" +
     "运行中没有自动刹停，任何时刻可点「急停」。确认车已摆正、周围无人？";
   if (!confirm(tip)) { setPlanMsg("已取消（未发任何请求）"); return; }
-  const body = previewBody(curPlan, rs.zone.id);
   dispatching = true;
   runStartedAt = performance.now();
-  setPlanMsg("真实运行中（POST /run 在飞，可点「急停」打断）…");
+  raceToken = null;
+  setPlanMsg("赛时运行启动中（POST /run {zone:" + zone + "}；桥只发站点序列）…");
   try {
     const r = await fetch(API + "/run", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ zone: zone }),
     });
     let result = null;
     try { result = await r.json(); } catch (e) { result = null; }
-    if (result && result.ok) {
-      // 响应字段兼容：连续路径回 legs_done/legs（mode="continuous"），逐 step 通路回 steps[]
-      const done = (result.mode === "continuous")
-        ? ((result.legs_done || 0) + " 腿")
-        : (((result.steps || []).length) + " 步");
-      setPlanMsg("真实运行完成：" + done + "，用时 " + result.elapsed_s + "s");
-    } else if (result && result.rejected_by) {
-      setPlanMsg("桥已拒绝（" + (result.error || ("HTTP " + r.status)) +
-        "）——没有下发任何命令，重取计划后再试");
-    } else if (result) {
-      setPlanMsg("中止（HTTP " + r.status + "）：" + (result.error || "序列未完成") +
-        "。车可能仍在跑或已停，看地图上小车是否在动，必要时点「急停」");
-    } else {
-      setPlanMsg("响应不是 JSON（HTTP " + r.status + "）：无法确认结果——看地图上小车是否在动，必要时点「急停」");
+    if (result && result.ok && result.started) {
+      const rt = result.routine || {};
+      raceToken = (rt.started_at != null) ? rt.started_at : null;
+      setPlanMsg("赛时运行中：第 " + (rt.step || 0) + "/" + (rt.total || "?") +
+        " 站 · 桥只发站点序列，路线/轨迹/闭环在 ESP32…");
+      startRoutinePoll();
+      return;                        // dispatching 由 pollRoutine 在结束时清除
     }
+    if (result && result.rejected_by) {
+      dispatching = false;
+      setPlanMsg("桥已拒绝（" + (result.error || ("HTTP " + r.status)) +
+        "）——没有下发任何命令");
+      return;
+    }
+    if (result) {
+      dispatching = false;
+      setPlanMsg("启动失败（HTTP " + r.status + "）：" + (result.error || "未启动") +
+        "。车没有被本请求驱动；看地图确认静止");
+      return;
+    }
+    // 响应不是 JSON：请求可能已送达也可能没有 —— 交给 /routine 判定，别瞎猜
+    setPlanMsg("响应不是 JSON（HTTP " + r.status + "）：查 GET /routine 判断是否已启动…");
+    startRoutinePoll();
   } catch (e) {
-    setPlanMsg("请求异常：" + e + " —— 不要据此认为车停了；看地图上小车是否在动，必要时点「急停」");
+    setPlanMsg("请求异常：" + e + " —— 不要据此认为车停了；查 GET /routine/地图确认，" +
+      "必要时点「急停」");
+    startRoutinePoll();
   }
-  dispatching = false;
-  replan("运行结束");
 }
 
 // stopBtn「急停」（用户裁决 K1）：任何时刻可用，POST /stop。
@@ -2022,7 +2068,7 @@ function gsSyncZoneLabel() {
 }
 
 // 快速重置标定：把"车此刻位置/朝向"定义成启停区中心 + 朝西 180°（0x06 三参数，
-// 同时重置航向零点与 odom 世界系基准 = POST /run 入口那次重置的等价动作）。
+// 同时重置航向零点与 odom 世界系基准 = POST /goto 入口那次重置的等价动作）。
 async function gsCalibrateZone() {
   const zone = gsZone();
   const cx = 2250, cy = zone === 2 ? 2250 : 150;
@@ -2072,7 +2118,8 @@ document.getElementById("gsZone").addEventListener("change", gsSyncZoneLabel);
 
 async function gsLap(direction) {
   const msg = document.getElementById("gsMsg");
-  // 走 POST /run：入口做带航向重置（航向+odom），裸 /turn 拼序列会整体偏。
+  // 走**调试执行** POST /goto：入口做带航向重置（航向+odom），裸 /turn 拼序列会整体偏。
+  // 赛时执行链是 POST /run {zone}（站点序列），不用于这种自由坐标转圈。
   // 区必须人工选：ESP32 复位后 map 会假绿到启停区1，按 /status 的 y 判区会选错。
   const zone = gsZone();
   const steps = direction === "cw"
@@ -2080,7 +2127,7 @@ async function gsLap(direction) {
     : [{ turn: 90 }, { turn: 0 }, { turn: 270 }, { turn: 180 }];
   msg.textContent = "转圈中（zone " + zone + "，约 21s）…";
   try {
-    const response = await fetch(API + "/run", {
+    const response = await fetch(API + "/goto", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ zone, steps }),
@@ -2134,7 +2181,6 @@ function applyHost() {
   // 切地址 = 换一条链路：旧快照/旧计划全部作废，避免"拿上一台车的位姿发车"
   car.connected = false;
   curPlan = null;
-  curPlanAt = -1e9;
   stopSim();
   setPlanMsg("桥地址已切换为 " + API + "，正在重连…");
   pollStatus();
@@ -2153,8 +2199,9 @@ gsSyncZoneLabel();
 planInit();
 initHost();
 
-// 轮询：/status 500ms（设计 §1.1 现状），/plan 1000ms（只读零动作；比状态慢一档即可，
-// 计划的身份由 plan_id 决定，抖动已被桥量化到 25mm）。
+// 轮询：/status 500ms（设计 §1.1 现状）；/plan 1000ms 仅调试预览（replan 在
+// dispatching=true 时直接 return，即赛时运行期间**不发 /plan 请求**——planner.py 是
+// Python，会和串口 reader/ESP 抢那唯一的 CPU 核）。赛时进度由 GET /routine 轮询。
 setInterval(pollStatus, 500);
 setInterval(() => replan(""), 1000);
 requestAnimationFrame(draw);

@@ -542,6 +542,172 @@ static void test_struct_budget(void) {
     CHECK_NEAR((double)p.h_start_deg, 42.0, 1e-5);
 }
 
+// ══ 11) 最终优化层：Route 折线腿 → 可执行腿（窗口/tail/25mm+75mm 最终裁定）══════
+// CompileLeg 契约：输入折线 + 起点位姿 + 到站航向 + 雷达点，输出可执行腿（w0/w1/tail/
+// 速度/诊断）或不可行+原因。这里只测"最小充分"的语义，不复制内部算法。
+static void test_compile_leg_final_opt(void) {
+    // ① 中央十字通行区内禁止转向：整条腿都在十字区内 ⇒ 找不到可用航向窗口，如实失败。
+    //    （用户 2026-10-27 裁决：300×300 车在 400mm 通道内转不开，只能保持航向平移通过。）
+    std::vector<chassis_wp_t> cross_wps = {{1225.0f, 1200.0f}, {1300.0f, 1200.0f}};
+    chassis_path_leg_t legx;
+    CHECK(!Chassis_Path_CompileLeg(&legx, cross_wps.data(), (uint8_t)cross_wps.size(),
+                                   1200.0f, 1200.0f, 0.0f, 90.0f, 600, NULL, 0));
+    CHECK(legx.reason == 2);                                // NO_WINDOW（无十字外转向窗口）
+
+    // ①b 同一条腿（首段方向、长度都相同）放在西侧外廊 ⇒ 宽区可转、可行。
+    std::vector<chassis_wp_t> wps = {{400.0f, 1200.0f}, {500.0f, 1200.0f}};
+    chassis_path_leg_t leg;
+    const bool ok = Chassis_Path_CompileLeg(&leg, wps.data(), (uint8_t)wps.size(),
+                                            350.0f, 1200.0f, 0.0f, 90.0f, 600,
+                                            NULL, 0);
+    CHECK(ok);
+    if (ok) {
+        CHECK(leg.reason == 0);
+        CHECK(leg.n_wp == (uint8_t)wps.size());
+        CHECK(leg.est_s > 0.0f);
+        CHECK(leg.len_mm > 0.0f);
+        CHECK(leg.speed_mm_s >= 10 && leg.speed_mm_s <= 600);
+        CHECK(std::isfinite(leg.w0) && std::isfinite(leg.w1));
+        CHECK(leg.w0 >= 0.0f && leg.w0 < leg.w1 && leg.w1 <= 1.0f + 1e-6f);
+        CHECK(leg.tail_mm >= 0.0f && leg.tail_mm <= 150.0f + 1e-3f);
+        CHECK_NEAR((double)leg.h_end_deg, 90.0, 0.3);        // 到站航向精确
+        CHECK_NEAR((double)leg.wp[leg.n_wp - 1].x_mm, 500.0, 0.501);
+        CHECK_NEAR((double)leg.wp[leg.n_wp - 1].y_mm, 1200.0, 0.501);
+        // 最终裁定口径：边朝向 25mm 判据 ≥0、雷达/判据余量 ≥0、G8 窗口余量 ≥2mm
+        CHECK_LE(-0.06, (double)leg.min_static_clear_mm);
+        CHECK_LE(-0.06, (double)leg.min_margin_mm);
+        // 窗口必须落在十字通行区之外（用户裁决：十字内不许转向）
+        {
+            chassis_path_t ck;
+            CHECK(Chassis_Path_BuildToW(&ck, wps.data(), (uint8_t)wps.size(),
+                                        (float)leg.speed_mm_s, 350.0f, 1200.0f, 0.0f,
+                                        leg.h_end_deg, leg.tail_mm, leg.w0, leg.w1));
+            const double L = (double)ck.len_mm;
+            for (int q = 0; q <= 8; ++q) {
+                const double w = (double)leg.w0 + ((double)leg.w1 - (double)leg.w0) * (double)q / 8.0;
+                chassis_path_out_t o;
+                Chassis_Path_At(&ck, Chassis_Path_TAtS(&ck, (float)(w * L)), &o);
+                double x = 350.0, y = 1200.0, s = 0.0, t = 0.0;
+                const double tt = (double)Chassis_Path_TAtS(&ck, (float)(w * L));
+                while (t < tt) {
+                    chassis_path_out_t ot;
+                    Chassis_Path_At(&ck, (float)t, &ot);
+                    double dt = (tt - t > 0.004) ? 0.004 : (tt - t);
+                    x += (double)ot.vx_field_mm_s * dt;
+                    y += (double)ot.vy_field_mm_s * dt;
+                    s += hypot(ot.vx_field_mm_s, ot.vy_field_mm_s) * dt;
+                    t += dt;
+                }
+                (void)s; (void)o;
+                CHECK(!Chassis_Path_InCrossZone((float)x, (float)y));
+            }
+        }
+        CHECK(leg.win_len_mm > 0.0f);
+        CHECK_LE((double)CHASSIS_PATH_WIN_S_MIN_MM, (double)leg.win_s_min_mm + 0.5);
+        CHECK_LE((double)leg.wheel_acc_ratio, 1.0 + 1e-3);
+        // 编译入口可复现同一条 C2 轨迹（执行端 RunPathTo 用同一入口）
+        chassis_path_t plan;
+        CHECK(Chassis_Path_BuildToW(&plan, wps.data(), (uint8_t)wps.size(),
+                                    (float)leg.speed_mm_s, 350.0f, 1200.0f, 0.0f,
+                                    leg.h_end_deg, leg.tail_mm, leg.w0, leg.w1));
+        // 速度字段按 u16 取整（leg.speed_mm_s）→ 重建时长允许 ~2% 差
+        CHECK_NEAR((double)Chassis_Path_Duration(&plan), (double)leg.est_s,
+                   (double)leg.est_s * 0.03 + 0.01);
+    }
+
+    // ② 中间腿（end_h=NAN）：不做航向变化，腿末航向 = 起点航向
+    std::vector<chassis_wp_t> mid = {{1200.0f, 1200.0f}, {1200.0f, 1500.0f}};
+    chassis_path_leg_t leg2;
+    CHECK(Chassis_Path_CompileLeg(&leg2, mid.data(), (uint8_t)mid.size(), 1200.0f, 350.0f,
+                                  90.0f, NAN, 600, NULL, 0));
+    CHECK(leg2.n_wp == (uint8_t)mid.size());
+    CHECK(leg2.end_h_deg != leg2.end_h_deg);                // 契约字段保留 NAN（中间腿）
+    CHECK_NEAR((double)leg2.h_end_deg, 90.0, 0.3);          // 实际腿末航向 = 起点航向
+    CHECK_NEAR((double)leg2.rot_w_pk_dps, 0.0, 1e-3);       // 无旋转
+
+    // ③ 雷达点封住走廊：路径中点放障碍 ⇒ 如实不可行（reason=扫掠/无窗口/几何）
+    std::vector<chassis_wp_t> path2 = {{1200.0f, 900.0f}, {1200.0f, 1800.0f}};
+    chassis_path_obst_t obs[1];
+    obs[0].x_mm = 1200.0f; obs[0].y_mm = 1200.0f;
+    chassis_path_leg_t leg3;
+    CHECK(!Chassis_Path_CompileLeg(&leg3, path2.data(), 2, 1200.0f, 350.0f, 270.0f,
+                                   270.0f, 600, obs, 1));
+    CHECK(leg3.reason >= 2 && leg3.reason <= 4);
+    // 远离路径的障碍不影响可行性
+    chassis_path_leg_t leg4;
+    obs[0].x_mm = 2000.0f; obs[0].y_mm = 2000.0f;
+    CHECK(Chassis_Path_CompileLeg(&leg4, path2.data(), 2, 1200.0f, 350.0f, 270.0f,
+                                  270.0f, 600, obs, 1));
+
+    // ④ 静态块 25mm 合规：贴块走（y=1000，车体包络 150 ⇒ 余量 -150）必须如实拒绝；
+    //    离块 50mm 的走廊（y=1200）可行且 min_static ≥25mm。
+    std::vector<chassis_wp_t> near_block = {{600.0f, 1000.0f}, {1200.0f, 1000.0f}};
+    chassis_path_leg_t leg5;
+    CHECK(!Chassis_Path_CompileLeg(&leg5, near_block.data(), 2, 350.0f, 1000.0f, 0.0f,
+                                   0.0f, 600, NULL, 0));
+    CHECK(leg5.reason == 3);                                // SWEEP
+    std::vector<chassis_wp_t> clear_block = {{600.0f, 1200.0f}, {1200.0f, 1200.0f}};
+    chassis_path_leg_t leg6;
+    CHECK(Chassis_Path_CompileLeg(&leg6, clear_block.data(), 2, 350.0f, 1200.0f, 0.0f,
+                                  0.0f, 600, NULL, 0));
+    CHECK(leg6.min_static_margin_mm >= (float)CHASSIS_PATH_STATIC_CLEAR_MM - 0.06f);
+
+    // ⑤ 计划装配（RouteTask 用）：腿列表 + 计划级极小余量/总时长/总长
+    chassis_path_plan_t plan;
+    Chassis_Path_PlanReset(&plan);
+    CHECK(plan.n_leg == 0);
+    Chassis_Path_PlanAddLeg(&plan, &leg);
+    CHECK(plan.n_leg == 1);
+    CHECK(plan.est_s > 0.0f && plan.total_len_mm > 0.0f);
+    CHECK_NEAR((double)plan.min_static_margin_mm, (double)leg.min_static_margin_mm, 1e-6);
+    Chassis_Path_PlanAddLeg(&plan, &leg2);
+    CHECK(plan.n_leg == 2);
+    CHECK_NEAR((double)plan.est_s, (double)(leg.est_s + leg2.est_s
+              + 2.0f * (float)MOVE_SETTLE_MS * 0.001f), 1e-4);
+    CHECK_NEAR((double)plan.total_len_mm, (double)(leg.len_mm + leg2.len_mm), 1e-3);
+
+    // ⑥ 确定性：同输入两次调用逐字节一致
+    chassis_path_leg_t a, b;
+    CHECK(Chassis_Path_CompileLeg(&a, wps.data(), (uint8_t)wps.size(), 350.0f, 1200.0f,
+                                  0.0f, 90.0f, 600, NULL, 0));
+    CHECK(Chassis_Path_CompileLeg(&b, wps.data(), (uint8_t)wps.size(), 350.0f, 1200.0f,
+                                  0.0f, 90.0f, 600, NULL, 0));
+    CHECK(std::memcmp(&a, &b, sizeof(a)) == 0);
+
+    // ⑦ 退化输入：点数/位姿非法 ⇒ false（Path 不接收 1 点腿）
+    chassis_path_leg_t bad;
+    CHECK(!Chassis_Path_CompileLeg(&bad, wps.data(), 1, 0.0f, 0.0f, 0.0f, 0.0f, 600, NULL, 0));
+    CHECK(!Chassis_Path_CompileLeg(&bad, NULL, 2, 0.0f, 0.0f, 0.0f, 0.0f, 600, NULL, 0));
+    CHECK(!Chassis_Path_CompileLeg(&bad, wps.data(), (uint8_t)wps.size(), NAN, 0.0f,
+                                   0.0f, 0.0f, 600, NULL, 0));
+    CHECK(!Chassis_Path_CompileLeg(NULL, wps.data(), (uint8_t)wps.size(), 0.0f, 0.0f,
+                                   0.0f, 0.0f, 600, NULL, 0));
+}
+
+// ── 12) 静态块余量：25mm 只加在挨外廊的边，中央十字通行区侧边 0（用户 2026-10-27 裁决）──
+static void test_static_clear_edge_orientation(void) {
+    std::printf("  [边朝向 25mm] 外廊侧边 +25 / 中央十字侧边 +0\n");
+    // 车体 300×300、cardinal 航向（半宽 150）。物理间距 = 10mm 的两侧对比：
+    //   外廊侧（B0 西边 x0=550，车心 x=390）：判据余量 = 10−25 = −15 ⇒ **不合规**；
+    //   十字侧（B0 东边 x1=1000，车心 x=1160）：判据余量 = 10 ⇒ **合规**（十字侧不额外加 25）。
+    CHECK_NEAR((double)Chassis_Path_StaticGapMm(390.0f, 775.0f, 0.0f), 10.0, 0.06);
+    CHECK_NEAR((double)Chassis_Path_StaticGapMm(1160.0f, 775.0f, 0.0f), 10.0, 0.06);
+    CHECK(Chassis_Path_StaticClearMm(390.0f, 775.0f, 0.0f) < -5.0f);
+    CHECK(Chassis_Path_StaticClearMm(1160.0f, 775.0f, 0.0f) >= 9.9f);
+    // 外廊侧留到 25mm 正好 = 0（合规边界），多留为正
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(375.0f, 775.0f, 0.0f), 0.0, 0.06);
+    CHECK(Chassis_Path_StaticClearMm(370.0f, 775.0f, 0.0f) > 4.0f);
+    // 四块都按"边朝向"判定（外廊边 25mm 处 = 0；十字侧同物理距离 = 25）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(1625.0f, 375.0f, 0.0f), 0.0, 0.06);   // B1 北边（外廊）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(1625.0f, 1175.0f, 0.0f), 25.0, 0.06); // B1 南边（十字）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(375.0f, 1625.0f, 0.0f), 0.0, 0.06);   // B2 西边（外廊）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(1175.0f, 1625.0f, 0.0f), 25.0, 0.06); // B2 东边（十字）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(2025.0f, 1625.0f, 0.0f), 0.0, 0.06);  // B3 东边（外廊）
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(1225.0f, 1625.0f, 0.0f), 25.0, 0.06); // B3 西边（十字）
+    // 45° 姿态（包络 212.13）在外廊侧同样按 25 计：车心 x=550−212.13−25=312.87 处 = 0
+    CHECK_NEAR((double)Chassis_Path_StaticClearMm(312.87f, 775.0f, 45.0f), 0.0, 0.2);
+}
+
 int main(void) {
     std::printf("== test_path（C2 连续路径 + 时间最优速度剖面 + 解耦梯形航向）==\n");
     std::printf("  |ω̇| 上界 = 496.0°/s²（PATH_WHEEL_ACC_MM_S2/TURN_RADIUS_MM = %.3f°/s²）\n",
@@ -556,6 +722,8 @@ int main(void) {
     test_degenerate();
     test_wrappers_and_determinism();
     test_struct_budget();
+    test_compile_leg_final_opt();
+    test_static_clear_edge_orientation();
     if (g_fail == 0) { std::printf("PASS test_path\n"); return 0; }
     std::printf("FAIL test_path: %d assertion(s)\n", g_fail);
     return 1;

@@ -183,7 +183,7 @@ class Panel:
         面板每帧要画一行「最新 ESP32 日志原文」（_draw_rows 的 "ESP32输出"），
         [RD] 行长 155 字符 ⇒ 单次裁剪 ~105 次 string_size ≈ **3.0s**；
         在**单核** MaixCAM 上主线程一直占着 GIL ⇒ 串口 reader 线程被钉住，
-        4 字节的 ACK 帧来不及收 ⇒ 桥判"无应答" ⇒ /run 中止整条路径
+        4 字节的 ACK 帧来不及收 ⇒ 桥判"无应答" ⇒ /goto 中止整条路径
         （实机停在 (1198,2052)，2026-10-07）。
         修法：**二分查找**（O(log n) 次求宽）+ 宽度缓存 ⇒ 同长度从 ~105 次降到 ≤8 次，
         单帧从 ~3.0s 降到 ~0.2s 量级。二分与逐字符的边界语义一致（都取"最大可容纳"）。
@@ -212,7 +212,7 @@ class Panel:
         """把"画面上会显示成什么"压成一个可比较的键（内容不变就不重绘）。
 
         ⚠ 2026-10-07 事故：本面板每帧全量重绘 640×480，且 _clip 逐字符求宽，在单核
-        MaixCAM 上把 GIL 钉死，饿死串口 reader ⇒ ACK 超时 ⇒ /run 误判失败、中止整条路径。
+        MaixCAM 上把 GIL 钉死，饿死串口 reader ⇒ ACK 超时 ⇒ /goto 误判失败、中止整条路径。
         屏幕是调试面板，不该与运动控制抢那唯一的核。
 
         覆盖原则（重要）：**_draw_rows 里每一项都要能引起重绘**，否则会静默显示旧值——
@@ -311,16 +311,21 @@ class Panel:
 
     @staticmethod
     def _task_running():
-        """是否有任务（/run 序列）正在执行。
+        """是否有任务正在执行（/goto 调试序列 或 routine 异步执行器）。
 
-        用 sequence.SEQ_LOCK 的真值判断——它是"车正在按序列动"的唯一权威来源，
-        不猜、不看状态帧。import 失败（极旧部署）时按"没有任务"处理，不影响主链路。
+        /goto 用 sequence.SEQ_LOCK；赛时 /run 与 /routine 异步序列用 routine.is_running()。
+        两者任一为真都暂停屏幕重绘，把 CPU 让给串口/ESP 链路。
+        不猜、不看状态帧；import 失败（极旧部署）时按"没有任务"处理。
         """
         try:
-            from . import sequence
-            return sequence.is_active()
+            from . import sequence, routine
+            return sequence.is_active() or routine.is_running()
         except Exception:
-            return False
+            try:
+                from . import sequence
+                return sequence.is_active()
+            except Exception:
+                return False
 
     def _compose(self, s):
         self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）

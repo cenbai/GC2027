@@ -14,7 +14,14 @@
   POST /locate_start {ring_no}      → 0x20 MANIP_ACTION(6,ring_no) 的同路径生产入口，
                                       只额外登记触发时刻（T_loc 归零点）；计时证据看
                                       GET /status 的 locate/locate_log（固件 [T] 行）
-  POST /run       {zone, steps[]}   → 逐 step 标定序列：入口先重置【航向+odom】
+  POST /run       {zone:1|2}        → 【赛时一键启动】桥本机按赛时站点序列逐站执行：
+                                      序列唯一来源 = planner.mission_station_sequence(zone)，
+                                      只发 0x1A GOTO_STATION（站点 ID）+ 等 ARRIVED；站间避障
+                                      选路/C2 轨迹/闭环全在 ESP32。不调用 planner.current_plan、
+                                      不读 /plan、不生成 plan_id、不发 0x07/0x08/0x0C。
+                                      立即返回 started=true，进度轮询 GET /routine；
+                                      参数错同步 400、已有序列在跑 409（均未发任何帧）。
+  POST /goto      {zone, steps[]}   → 【调试执行】逐 step 标定序列：入口先重置【航向+odom】
                                       (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
                                       每条等到位；任一步中止即返回未完成步骤。
                   {zone, legs[]}    → 连续路径（无 steps 时走这条）：planner 的 legs 原样传入，
@@ -23,6 +30,9 @@
                                       腿末 trailing turn 由桥补 TURN_TO。
                                       zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
+  GET  /routine                     → 桥本机序列状态（race/round/...）：running/zone/step/
+                                      total/step_label/done/error
+  GET  /plan、POST /plan/eval       → 桥内 planner 的调试预览/模拟（只读零动作；**赛时不使用**）
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
   POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
@@ -33,7 +43,8 @@
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
-底盘执行面 = POST /run（逐 step 或连续路径 body.legs）+ /move /turn 单动作调试接口；
+赛时执行面 = POST /run {zone}（桥站点序列 → 0x1A GOTO_STATION，路线/轨迹/闭环在 ESP32）；
+调试执行面 = POST /goto（逐 step 或连续路径 body.legs）+ /move /turn 单动作调试接口；
 连续运动只经 0x0C PATH_LEG（一条腿一帧），点位执行器只有这一条通路。
 """
 
@@ -131,7 +142,8 @@ def make_server(bridge, panel, flash=None):
             语义分工（裁决 D 上报的 A §6.1 vs B §7.6 冲突，取折中且两边都不失真）：
               · 本端点走 planner.current_plan()：未标定/雷达失效时回**静态几何计划**
                 并置 degraded=true（呈现层"能看见路"，但不假装传感器正常）；
-              · POST /run 仍走 planner 的严格判据（不可行/感知致命一律拒绝下发）。
+              · POST /goto（调试执行）仍走 planner 的严格判据（不可行/感知致命一律拒绝下发）。
+            赛时 POST /run 不读本端点、不调用 planner.current_plan（站点序列 → 0x1A，由 ESP 规划）。
             **红线：本端点纯只读——绝不调用 bridge.send()**（测试会断言 cmds.sent 不变）。
             """
             try:
@@ -207,10 +219,12 @@ def make_server(bridge, panel, flash=None):
                 self._json({"ok": True, "app": params.APP_NAME,
                             "version": params.APP_VERSION,
                             "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
-                                          "GET /align_history",
+                                          "GET /align_history", "GET /routine",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
-                                          "POST /run", "POST /calibrate",
+                                          "POST /run",
+                                          "POST /goto", "POST /routine",
+                                          "POST /goto_station", "POST /calibrate",
                                           "POST /move", "POST /turn", "POST /stop",
                                           "POST /imu_calib", "POST /gyro_scale",
                                           "POST /align_station", "POST /turn_meas",
@@ -289,8 +303,10 @@ def make_server(bridge, panel, flash=None):
             # 序列/长动作执行期间，任何会向固件发帧的 POST 一律 409 + rejected_by=concurrency，
             # **不发帧、不排队**；只放行 /stop（急停）与 /plan/eval（纯只读模拟，不调用 send）。
             # 目的：杜绝「0x1A 阻塞动作期间的命令在动作结束后被固件队列依次执行」的跑偏路径。
-            if sequence.is_active() and not any(self.path.startswith(p)
-                                                for p in _SEQ_BUSY_EXEMPT_POST):
+            # 忙的两种载体：sequence.SEQ_LOCK（/goto 调试通路，同步执行）与本机序列执行器
+            # routine.Routine（/run 赛时一键 + /routine 调试序列，异步线程）。同一保护语义。
+            if ((sequence.is_active() or routine.is_running())
+                    and not any(self.path.startswith(p) for p in _SEQ_BUSY_EXEMPT_POST)):
                 self._json({"ok": False, "rejected_by": "concurrency",
                             "error": "桥序列/长动作执行中：并发命令已拒绝（未发任何帧）；"
                                      "等 ARRIVED/序列结束后再下发"}, 409)
@@ -314,7 +330,40 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/run"):
-                # 序列执行（内核见 app/sequence.py），两条通路：
+                # 赛时一键启动（唯一赛时执行入口）：body {"zone":1|2}。
+                # 桥只做两件事：校验 zone、确认没有并发序列；随后在本机线程里按
+                # planner.mission_station_sequence(zone)（站点序列唯一来源）逐站发
+                # 0x1A GOTO_STATION 并等 ARRIVED。站间避障选路/C2 轨迹/闭环全在 ESP32；
+                # 桥**不调用 planner.current_plan、不读 /plan、不生成 plan_id、
+                # 不发 0x07/0x08/0x0C**。立即返回，进度轮询 GET /routine。
+                try:
+                    zone = int(body.get("zone"))
+                except (TypeError, ValueError):
+                    zone = None
+                if zone not in params.ZONES:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"zone":1|2}（启停区 1 或 2）'}, 400)
+                    return
+                if routine.is_running():
+                    self._json({"ok": False, "rejected_by": "concurrency",
+                                "error": "已有序列在跑：%s（并发 /run 被拒，未下发任何命令）"
+                                         % routine.snapshot().get("name")}, 409)
+                    return
+                try:
+                    st = routine.start(bridge, "race", zone=zone)
+                except routine_mod.RoutineError as exc:
+                    self._json({"ok": False, "rejected_by": "concurrency",
+                                "error": str(exc)}, 409)
+                    return
+                self._json({"ok": True, "started": True, "mode": "race", "zone": zone,
+                            "routine": st,
+                            "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部避障规划+"
+                                    "轨迹生成+闭环）；进度轮询 GET /routine，中止用 POST /stop"})
+                return
+
+            if self.path.startswith("/goto"):
+                # 调试执行（内核见 app/sequence.py；这是原 POST /run 的语义，行为不变）。
+                # 两条通路：
                 #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
                 #     0x0C PATH_LEG（腿内不停车、C2 连续路径、航向与平移解耦），每条腿只等一次
                 #     ARRIVED；腿末 trailing turn 由桥补 TURN_TO。

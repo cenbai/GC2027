@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
-"""口字形单圈 —— 走标定接口 POST /run（启停区必须显式传入）。
+"""口字形单圈 —— 走**调试执行**接口 POST /goto（启停区必须显式传入）。
+
+调试通路：绝对坐标 steps 只在 /goto 上走（0x07/0x08）；赛时执行链是 POST /run {zone}
+（桥只发站点序列 0x1A），不用于这种自由坐标跑图。
 
 用法：
     python script/square_lap.py <启停区> [--side 400] [--host maixcam-714d.local] [--dry]
-      <启停区>  必填：1 或 2 —— 小车【当前所在】的启停区（决定 /run 入口重置的坐标基准）
+      <启停区>  必填：1 或 2 —— 小车【当前所在】的启停区（决定 /goto 入口重置的坐标基准）
       --side    方框边长 mm（默认 400）
       --dry     只做路径自检（边界/闭合），不发送任何命令
 
 跑圈前后位姿状态不变 —— 由三层保证：
-  1) /run 入口自动重置（航向+odom）：起点被明确定义为"启停区中心 + 发车朝向 180°"；
+  1) /goto 入口自动重置（航向+odom）：起点被明确定义为"启停区中心 + 发车朝向 180°"；
   2) 路径闭环：4 条等长边首尾相接 + 4 个 90° 转角（第 4 个转角把航向带回 180°）
      → 终点 = 起点（位置 + 航向）；
   3) 脚本跑完做闭合校验（位置/航向），超阈值判 FAIL 并如实报告。
@@ -59,7 +62,7 @@ def in_field(p):
 
 
 def build_square(zone, side):
-    """返回 (steps, waypoints, 选中说明, 被否候选)。steps 即 POST /run 的 steps。
+    """返回 (steps, waypoints, 选中说明, 被否候选)。steps 即 POST /goto 的 steps。
 
     口字形 = 4 条边（move）+ 4 个 90° 转角（turn），步序 [走, 转] × 4：
       首边 = 发车朝向（180°，朝西）→ 第一步直接走，先不转；
@@ -113,7 +116,7 @@ def http_get(path, timeout=8):
 
 def main():
     global API
-    ap = argparse.ArgumentParser(description="口字形单圈（走 POST /run 标定接口）")
+    ap = argparse.ArgumentParser(description="口字形单圈（走 POST /goto 调试执行接口）")
     ap.add_argument("zone", type=int, help="小车当前所在启停区：1 或 2（必填）")
     ap.add_argument("--side", type=int, default=400,
                     help="方框边长 mm（默认 400；全场地口字形约 2100）")
@@ -160,8 +163,8 @@ def main():
     print("跑圈前(未重置): x=%d y=%d yaw=%.2f calib=%s" % (
         pre["x"], pre["y"], pre["heading_deg"], pre["calibrated"]))
     t0 = time.time()
-    st, body = http_post("/run", {"zone": a.zone, "steps": steps})
-    print("POST /run -> HTTP %s  用时 %.1fs" % (st, time.time() - t0))
+    st, body = http_post("/goto", {"zone": a.zone, "steps": steps})
+    print("POST /goto -> HTTP %s  用时 %.1fs" % (st, time.time() - t0))
     r = body.get("reset") or {}
     if r:
         rb = r.get("readback", {})

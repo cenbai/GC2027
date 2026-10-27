@@ -273,9 +273,11 @@ static void handle_command(const cmd_item_t *cmd) {
         break;
     }
 
-    case 0x1A: { // GOTO_STATION [station_id u8][speed_u16] —— 只给站点 ID，腿几何在固件内生成
-        // 为什么只有站点 ID：设计约定"任务序列里不出现场地坐标"（A2.1），站间折线/腿拆分/
-        // C2 圆角/速度与航向剖面全部由 core0 规划任务算（Chassis_Route）。桥 sequence 只发 sid。
+    case 0x1A: { // GOTO_STATION [station_id u8][speed_u16] —— 只给站点 ID，路径由固件三层生成
+        // 为什么只有站点 ID：设计约定"任务序列里不出现场地坐标"（A2.1）。core0 规划流水线
+        // = Avoid（雷达点 → 5×5 节点序列，只回答"走哪条路"）→ Route（节点序列 → 折线腿
+        // wp/end_h/speed）→ Path（C2/时间参数化/速度·航向窗口/tail/真实扫掠最终优化与复核）；
+        // core1 命令任务只执行 Path 产出的腿（规范 §四：core0 后台规划、core1 实时运动域）。
         // len==5：ACK 先于阻塞动作（桥 CMD_TIMEOUT_S=1.5s 等不到整段移动）。
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
@@ -290,7 +292,7 @@ static void handle_command(const cmd_item_t *cmd) {
         // 位姿只作规划输入，不进入控制环（动作仍按"方向+距离+航向"执行）。
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
         Map_Pose(&sx, &sy, &sh);
-        route_obst_t obs[16];
+        avoid_obst_t obs[16];
         uint8_t n_obs = 0;
         const uint8_t n_radar = radar_obst_count();
         for (uint8_t i = 0; i < n_radar && n_obs < 16; ++i) {
@@ -301,42 +303,52 @@ static void handle_command(const cmd_item_t *cmd) {
             ++n_obs;
         }
 
-        route_plan_t plan;
-        if (!Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan) || !plan.feasible) {
+        // 规划在 core0 路由任务（Chassis_RouteTask，优先级 2）里算，执行在 core1 命令任务
+        // （本函数）里跑；两任务互不抢占（规范 §四：core1 = 实时运动域，core0 = 后台规划域），
+        // 所以这里**只读**测规划墙钟（micros 包围一次投递+取结果），不改任何行为/判据。
+        chassis_path_plan_t plan;
+        const uint32_t plan_t0_us = micros();
+        const bool plan_ok = Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan);
+        const float plan_ms = (float)(micros() - plan_t0_us) * 0.001f;
+        if (!plan_ok || !plan.feasible) {
             // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
-            // 起点偏移诊断（route_plan_t.start_*）：真实到站位姿 = 站点标称 + 执行残差；
-            // 超容差时这里给出最近站点与偏移，任务层可先做视觉量测（0x16/0x17）；
-            // 跑图期间修正走"每站 0x16 成功即站点硬重锚"（§十三），0x06 只用于开机/搬车；
-            // 规划器绝不写 Map（见 temp/design/STATION_OFFSET_PLAN.md）。
-            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u（起点 %.0f,%.0f,%.0f；"
-                          "最近站=%d 偏移=%.1f,%.1f,%.2f° in_zone=%u）\n",
-                          (unsigned)sid, (unsigned)plan.reason, (double)sx, (double)sy,
-                          (double)sh, (int)plan.start_zone_sid, (double)plan.start_dx_mm,
-                          (double)plan.start_dy_mm, (double)plan.start_dh_deg,
-                          (unsigned)plan.start_in_zone);
+            // reason：1=入参 2=无航向窗口 3=扫掠越界 4=几何/圆角/G1 5=跟踪约束 6=可通行通道无解。
+            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u plan_ms=%.2f"
+                          "（起点 %.0f,%.0f,%.0f 障碍=%u）\n",
+                          (unsigned)sid, (unsigned)plan.reason, (double)plan_ms,
+                          (double)sx, (double)sy, (double)sh, (unsigned)n_obs);
             send_arrived(2);
             break;
         }
+        // 只读诊断（不改行为）：plan_ms = 0x1A 规划墙钟（core0 任务 + 握手）；
+        // margin = Path 扫掠判据最小余量（静态块 25mm/雷达点 75mm 已计入）；
+        // min_static = 四个静态块物理最小间距（合规判据 ≥CHASSIS_PATH_STATIC_CLEAR_MM=25mm）。
         Serial.printf("[R] GOTO_STATION sid=%u legs=%u est=%.2fs len=%.0fmm margin=%.1fmm "
-                      "start_in_zone=%u offset=%.1f,%.1f,%.2f° legalize=%.1fmm\n",
+                      "min_static=%.1fmm plan_ms=%.2f\n",
                       (unsigned)sid, (unsigned)plan.n_leg, (double)plan.est_s,
-                      (double)plan.est_len_mm, (double)plan.min_margin_mm,
-                      (unsigned)plan.start_in_zone, (double)plan.start_dx_mm,
-                      (double)plan.start_dy_mm, (double)plan.start_dh_deg,
-                      (double)plan.start_legalize_mm);
+                      (double)plan.total_len_mm, (double)plan.min_margin_mm,
+                      (double)plan.min_static_margin_mm, (double)plan_ms);
 
-        // 逐腿执行。路线层保证 n_wp>=2（连续路径）；n_wp==1 分支仅是"保持航向纯平移"的兼容
-        // 兜底（旧 crab 腿语义，Chassis_RunPath 会把车头转到行进方向，不能用于此语义）。
-        // 被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP epoch 收尾）。
         bool aborted = false;
-        for (uint8_t L = 0; L < plan.n_leg; ++L) {
-            const route_leg_t *leg = &plan.leg[L];
-            if (leg->n_wp == 0) continue;
+        if (plan.n_leg == 0) {
+            // 已在站内（Route 判据：距站点 ≤ROUTE_STATION_OK_MM）：没有腿可执行；只有航向残差时
+            // 用既有绝对转向补到站航向（到站航向是契约，不是重新规划/兜底）。
+            route_station_t st;
+            if (Chassis_Route_Station(sid, &st) &&
+                fabsf(Chassis_Path_Wrap180(sh - st.heading_deg)) > 0.5f) {
+                if (!Chassis_TurnTo(st.heading_deg)) aborted = true;
+            }
+        }
+        // 逐腿执行 Path 产出的腿：w0/w1/tail/速度/末航向全部来自 Path 最终优化结果，
+        // 执行端用同一编译入口复现（同一份输入 ⇒ 同一条 C2 轨迹）。
+        // 被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP epoch 收尾）；rc=2 → ARRIVED(2)。
+        for (uint8_t L = 0; L < plan.n_leg && !aborted; ++L) {
+            const chassis_path_leg_t *leg = &plan.leg[L];
+            if (leg->n_wp < 2) { aborted = true; break; }   // 契约：Path 不产 1 点腿
             {   // 只读诊断：腿参数 + 起点位姿（不改行为）
                 float lx = 0.0f, ly = 0.0f, lh = 0.0f;
                 Map_Pose(&lx, &ly, &lh);
-                // G8 只读诊断：旋转窗口的 45° 包络最小余量（mm）与窗口弧长（mm）、ω 峰值（°/s）。
-                // acceptance/台架按当次 plan 核 G8（win_s ≥ ROUTE_WIN_S_MIN_MM=2mm 为生产要求）。
+                // G8 只读诊断：旋转窗口 45° 包络最小余量（mm）/窗口弧长/mm/ω 峰值（°/s）。
                 Serial.printf("[R] leg%u n_wp=%u end_h=%.1f tail=%.0f w0=%.3f w1=%.3f spd=%u "
                               "win_s=%.2fmm win_len=%.0fmm wz=%.1f start=(%.0f,%.0f,%.1f)\n",
                               (unsigned)(L + 1), (unsigned)leg->n_wp,
@@ -346,39 +358,15 @@ static void handle_command(const cmd_item_t *cmd) {
                               (double)leg->rot_w_pk_dps,
                               (double)lx, (double)ly, (double)lh);
             }
-            int rc;
-            if (leg->n_wp == 1) {
-                // 保持航向平移：MoveTo 语义正是"世界系点到点 + 保持当前航向"。
-                rc = Chassis_MoveTo((int32_t)lroundf(leg->wp[0].x_mm),
-                                    (int32_t)lroundf(leg->wp[0].y_mm),
-                                    leg->speed_mm_s) ? 0 : 1;
-            } else {
-                rc = Chassis_RunPathTo(leg->wp, leg->n_wp, leg->speed_mm_s,
-                                       leg->end_h_deg, leg->tail_mm, leg->w0, leg->w1);
-            }
+            const int rc = Chassis_RunPathTo(leg->wp, leg->n_wp, leg->speed_mm_s,
+                                             leg->h_end_deg, leg->tail_mm, leg->w0, leg->w1);
             {   // 只读诊断：腿结束位姿 + 返回码（不改行为）
                 float ex = 0.0f, ey = 0.0f, eh = 0.0f;
                 Map_Pose(&ex, &ey, &eh);
                 Serial.printf("[R] leg%u rc=%d end=(%.0f,%.0f,%.1f)\n",
                               (unsigned)(L + 1), rc, (double)ex, (double)ey, (double)eh);
             }
-            if (rc != 0) { aborted = true; break; }   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
-        }
-        if (aborted) break;
-
-        // 入库尾巴：折线末点 != 站点停靠点 ⇒ 该站要在环道转好航向再纯平移入位。
-        // 通用判据（不写死站号）：启停区/原料区/二维码的站边放不下 212 转向包络，
-        // 规划只能把末点落在能转的地方（G/R）；旋转在宽区做，入位是保持航向的平移，
-        // 这样到站航向仍然成立，且车停下时车头已是到站航向（下一趟可直接发车）。
-        route_station_t st;
-        if (plan.n_leg > 0 && Chassis_Route_Station(sid, &st)) {
-            const route_leg_t *last = &plan.leg[plan.n_leg - 1];
-            const chassis_wp_t *lp = &last->wp[last->n_wp - 1];
-            if (hypotf(lp->x_mm - st.x_mm, lp->y_mm - st.y_mm) > 1.0f) {
-                if (!Chassis_TurnTo(st.heading_deg)) aborted = true;
-                else if (!Chassis_MoveTo((int32_t)lroundf(st.x_mm), (int32_t)lroundf(st.y_mm),
-                                         spd ? spd : (uint16_t)PATH_SPEED_DEFAULT_MM_S)) aborted = true;
-            }
+            if (rc != 0) aborted = true;   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
         }
         if (aborted) break;
         // 正常到站：记录目标站号（隐式量测触发，无协议改动；0x16 成功后用它查标称位姿）。

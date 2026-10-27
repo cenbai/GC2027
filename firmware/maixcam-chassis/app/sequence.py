@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""标定序列执行（POST /run 的内核）—— 对基础方法的纯包装。
+"""标定序列执行（POST /goto 调试执行通路的内核）—— 对基础方法的纯包装。
+
+赛时执行链不走本模块：POST /run {zone} 由 app/routine.py 的 race 序列逐站发
+0x1A GOTO_STATION（桥不规划路径、不生成坐标）。本模块只服务调试/验收通路。
 
 为什么有它：绝对航向命令（TURN_TO/MOVE_TO）的正确性依赖"标定基准 = 车的物理位姿"；
 把"重置"收进接口本身（入口必做），调用方不需要记得做。
 
 两条执行通路（都从同一个入口重置开始）：
-  A) 逐 step —— run_sequence（无 legs 的通路，/run 与 script/*.py 兼容）：
+  A) 逐 step —— run_sequence（无 legs 的通路，/goto 与 script/*.py 兼容）：
      1) 0x06 带航向 CALIBRATE(启停区中心, heading) —— 航向 + odom 一起重定义；
      2) 回读 /status 校验航向 ≈ 期望（不通过立即中止，不带坏基准跑）；
      3) 逐条执行 steps 里的 turn/move：原样下发，不量化/不改向/不插值/不加动作，
         每条等 ESP32 的 ARRIVED 再发下一条；
-  B) 连续路径 —— run_plan_continuous（POST /run 带 body.legs）：
+  B) 连续路径 —— run_plan_continuous（POST /goto 带 body.legs）：
      1) 同一入口重置/航向校验；
      2) 逐腿（planner legs）发一帧 0x0C PATH_LEG：固件腿内不停车、位置走 C2 连续曲线、
         航向与平移解耦；桥每条腿只等**一次** ARRIVED；
@@ -28,7 +31,7 @@ import time
 
 from . import params, protocol
 
-# 序列互斥锁：并发两路 /run 会让两串命令交错下发（车会收到矛盾的 MOVE/TURN）。
+# 序列互斥锁：并发两路 /goto 会让两串命令交错下发（车会收到矛盾的 MOVE/TURN）。
 # 语义：拿不到锁 → 抛 SeqError（HTTP 409），**不发任何命令**（A §11.6）。
 # 用非阻塞获取，绝不排队等待——排队等于让第二个请求在后台突然开始动。
 SEQ_LOCK = threading.Lock()
@@ -229,7 +232,7 @@ def run_goto_station(bridge, station_id, zone=None, heading_deg=None, speed=None
         raise SeqError("speed 需在 0..65535 mm/s，得到 %r" % (spd,))
 
     if not SEQ_LOCK.acquire(blocking=False):
-        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+        raise SeqError("已有序列在执行中（并发执行被拒），本次不下发任何命令")
     try:
         res = {"ok": False, "mode": "goto_station", "station_id": sid,
                "station": protocol.GOTO_STATIONS[sid], "speed": spd,
@@ -290,7 +293,7 @@ def run_sequence(bridge, zone, steps, heading_deg=None, speed=None, reset=True, 
 
     # 并发守卫：同一时刻只允许一路序列（拿不到就拒绝，不排队）
     if not SEQ_LOCK.acquire(blocking=False):
-        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+        raise SeqError("已有序列在执行中（并发执行被拒），本次不下发任何命令")
     try:
         return _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id)
     finally:
@@ -373,7 +376,7 @@ def _run_sequence_locked(bridge, zone, steps, heading_deg, speed, reset, plan_id
         return res
 
 
-# ══════════════════ 连续路径通路（0x0C PATH_LEG；POST /run body.legs）══════════════
+# ══════════════════ 连续路径通路（0x0C PATH_LEG；POST /goto body.legs 调试）══════════════
 def _leg_waypoints(leg, start_xy, default_speed):
     """一条腿的 steps → 点位序列 [(x, y, speed), ...]（turn 步骤不产生位移）。
 
@@ -468,7 +471,7 @@ def run_plan_continuous(bridge, zone, legs, heading_deg=None, speed=None,
         raise SeqError("legs 必须是非空数组（planner 计划里的 legs 原样）")
     _validate_plan_legs(legs)       # 参数错在拿锁/下发前抛出
     if not SEQ_LOCK.acquire(blocking=False):
-        raise SeqError("已有序列在执行中（并发 /run 被拒），本次不下发任何命令")
+        raise SeqError("已有序列在执行中（并发执行被拒），本次不下发任何命令")
     try:
         return _run_plan_continuous_locked(bridge, zone, legs, heading_deg,
                                            speed, reset, plan_id)

@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
-"""场景序列模块：在底盘 MaixCAM 本机执行预定义序列（站点精定位闭环验证用）。
+"""场景序列模块：在底盘 MaixCAM 本机执行预定义序列（赛时站点序列 / 站点精定位闭环验证）。
 
 为什么在本机执行：序列要"同一条反复跑、每趟取一次站点观测"，由上位机一步步手动
 下发则时序不可复现、观测口径会漂、人必须一直在场。本模块把序列定义与执行收进桥
 （机器人自己的决策层）：一次 POST 触发，桥本地逐步推进、本地取 ESP32 侧观测；
 上位机只读状态，不参与每一步。
 
+赛时序列 race(zone)（唯一赛时执行链，POST /run）：
+  步骤表由 planner.mission_station_sequence(zone) 派生（站点序列唯一来源，禁止硬编码），
+  只含站点级移动 ("GOTO", sid)：桥只发站点 ID（0x1A GOTO_STATION），站间避障选路、
+  C2 轨迹生成与闭环全在 ESP32（core0 规划 / core1 执行）；桥不保存、不下发运动坐标。
+
 序列 = 步骤表（纯数据，加新序列只加一个 tuple 列表）：
+  ("GOTO", sid)                  0x1A GOTO_STATION：只发站点 ID，等 ARRIVED（reason=2=真实失败）
   ("STOW",)                      出发前收臂：先升到顶再缩回（最稳的收拢顺序）
-  ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向
-  ("TURN", heading_deg)          0x08 TURN_TO：原地转向
+  ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向（调试序列用）
+  ("TURN", heading_deg)          0x08 TURN_TO：原地转向（调试序列用）
   ("ARM", psi, retract, lower)   0x26 伸缩/升降（mm）+ 0x21 转臂（度）到绝对位姿
   ("LOCATE",)                    0x20 action=8 三环批量定位（车不动、臂动；等 0x29 结果）
   ("HEADING", target_deg)        0x17 三环线航向订正（一次）+ 物理转到目标航向（等 ARRIVED）
@@ -25,7 +31,7 @@
 import threading
 import time
 
-from . import protocol
+from . import params, protocol
 
 class RoutineError(Exception):
     pass
@@ -43,19 +49,15 @@ OBS_LOWER_MM = 100.0
 
 
 # ── 序列定义 ─────────────────────────────────────────────────────────
-# round：粗加工区 ⇄ 暂存区，去回同一条路径；每站「精定位 → 重播种标定」。
+# round：粗加工区 ⇄ 暂存区；站间移动只发站点 ID（0x1A GOTO_STATION，路线/轨迹/闭环在
+# ESP32），每站「精定位 → 重播种标定」。桥不保存/下发运动坐标：去哪个站由站点编号决定。
 #
 # 航向约定：场地系 x 右正 = 东、y 下正 = 南；航向 = 车头方向角（0=东 90=南 180=西 270=北）。
 # 臂端相机在 ψ=180° 观测位姿下看向**车体右侧**（实测：粗加工区站位车头朝东即可把环
-# 收进画面正中）——这就是两站航向的由来：
-#   粗加工区 (1200,2050)：环心 (1200,2325) 在车正南 ⇒ 车头朝**东 0°**，右侧指向南；
-#   暂存区   (350,1200) ：环心 (75,1200)   在车正西 ⇒ 车头朝**南 90°**，右侧指向西。
+# 收进画面正中）——这就是两站到站航向的由来（站点表给定，GOTO 自动转到位）：
+#   粗加工区（站 4）：环心在车正南 ⇒ 到站航向**东 0°**，右侧指向南；
+#   暂存区  （站 5）：环心在车正西 ⇒ 到站航向**南 90°**，右侧指向西。
 # 两站都是「环在车右 275mm」，同一观测臂位姿、同一 J，精定位参数完全一致。
-#
-# 路径（去回同一条，只差航向切换点）：
-#   (1200,2050) --朝东--> (1200,1200) --朝东--> (350,1200) --顺时针90°--> 朝南(观测/精定位)
-#   ｜回程同一路径反向：朝南 --逆时针90°--> 朝东 --> (1200,1200) --> (1200,2050) --> 朝东(观测/精定位)
-# 朝东期间都是保航向平移（车体左侧/后方蟹行），到站才原地转向 —— 转向只在站点发生。
 #
 # 每站为什么必须「精定位 → 标定」：精定位把车拉到站点精确位姿（环心回参考像素），
 # 标定把地图坐标重新锚到该站标称位姿，清掉这一程累积的 odom 偏移 —— 误差不跨站。
@@ -68,28 +70,24 @@ OBS_LOWER_MM = 100.0
 # _locate_or_align() 回退一次：先 0x16 把车拉回站点（车体系像素闭环，不依赖航向），
 # 再重做一次三环定位。回退只发生在"扫描确实没看到环"时，不是航向订正的迭代。
 ROUND_TRIP = [
-    # ── 粗加工区：三环定位 → 航向订正 → 位置闭环 → 重播种（车头朝东 0°）──
+    # ── 粗加工区（站 4，到站航向东 0°）：三环定位 → 航向订正 → 位置闭环 → 重播种 ──
     ("LOCATE",),                   # 0x20 action=8：三环批量定位（失败时回退对齐+重试一次）
     ("STOW",),                     # 定位结束臂在环位（工作深度）：先收臂再转车
     ("HEADING", 0.0),              # 0x17：三环线航向订正（一次）+ 物理转到 0°
     ("ARM", 180.0, 80.0, 100.0),   # 标准观测位姿
     ("ALIGN",),                    # 0x16 位置闭环（航向已订正；标称位姿留给 CALIB）
     ("CALIB", 1200, 2050, 0.0),    # 重播种：位置=标称、航向=订正后的目标
-    # ── 去程：保航向朝东 → 场心 → 暂存区 ──
-    ("MOVE", 1200, 1200, 150),     # 朝东不变：车体左移北上
-    ("MOVE", 350, 1200, 150),      # 朝东不变：车体后退西行
-    ("TURN", 90.0),                # 顺时针 90°：东 0° → 南 90°，臂指向暂存区环
-    # ── 暂存区：三环定位 → 航向订正 → 位置闭环 → 重播种（车头朝南 90°）──
+    # ── 去程：粗加工区 → 暂存区（0x1A 站点级移动，路线/轨迹由 ESP 生成）──
+    ("GOTO", 5),                   # 站 5=暂存区，到站航向南 90°（臂指向暂存区环）
+    # ── 暂存区（站 5，到站航向南 90°）：三环定位 → 航向订正 → 位置闭环 → 重播种 ──
     ("LOCATE",),
     ("STOW",),
     ("HEADING", 90.0),
     ("ARM", 180.0, 80.0, 100.0),
     ("ALIGN",),
     ("CALIB", 350, 1200, 90.0),    # 重播种：暂存区精确位姿（车头朝南）
-    # ── 回程：同一路径反向 ──
-    ("TURN", 0.0),                 # 逆时针 90°：南 90° → 东 0°，转回出发航向
-    ("MOVE", 1200, 1200, 150),     # 朝东不变：车体前进东行
-    ("MOVE", 1200, 2050, 150),     # 朝东不变：车体右移南下
+    # ── 回程：暂存区 → 粗加工区（同一站点级通路）──
+    ("GOTO", 4),                   # 站 4=粗加工区，到站航向东 0°
     ("LOCATE",),                   # 回程终点三环定位（必要时先回退对齐）
     ("STOW",),
     ("HEADING", 0.0),
@@ -98,13 +96,11 @@ ROUND_TRIP = [
     ("CALIB", 1200, 2050, 0.0),    # 重播种：回粗加工区精确位姿
 ]
 
-# 只回程（调参/恢复用）：从当前站点按原路径收回粗加工区，不做站点事务。
+# 只回程（调参/恢复用）：从当前站点按站点级通路收回粗加工区（终点站 4），不做站点事务。
 # 前置：地图大致可信（当前站点事务已完成过或在途）；臂会被收拢。
 RETURN = [
     ("STOW",),
-    ("TURN", 0.0),
-    ("MOVE", 1200, 1200, 150),
-    ("MOVE", 1200, 2050, 150),
+    ("GOTO", 4),                   # 终点站 4=粗加工区（路线/避障/轨迹由 ESP 0x1A 生成）
 ]
 
 # 回归序列（observe）：复现卡死原路径——LOCATE 结束时臂停在环1 工作深度
@@ -207,6 +203,50 @@ SEQUENCES = {"round": ROUND_TRIP, "return": RETURN, "observe": OBSERVE,
              "niseg": NISEG, "anchover": ANCHOVER}
 
 
+def _validate_zone(zone):
+    """启停区号校验（1/2）；参数错在**发任何命令前**抛出。"""
+    try:
+        z = int(zone)
+    except Exception:
+        raise RoutineError("zone 必须是 1 或 2（启停区），得到 %r" % (zone,))
+    if z not in params.ZONES:
+        raise RoutineError("未知启停区 %r（支持 %s）" % (z, sorted(params.ZONES)))
+    return z
+
+
+def race_steps(zone):
+    """赛时站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
+
+    只产生站点级移动步骤 ("GOTO", sid)：桥只发站点 ID（0x1A GOTO_STATION），站间避障
+    选路、C2 轨迹生成与闭环全在 ESP32；桥不保存、不下发任何场地坐标。站点动作表落地前
+    只走站（不加 LOCATE/ARM 等站点动作）。
+    zone/序列参数错在**发任何命令前**抛 RoutineError（HTTP 4xx）。
+    """
+    z = _validate_zone(zone)
+    try:
+        from . import planner
+    except Exception as exc:
+        raise RoutineError("赛时序列来源 planner 不可用：%s" % exc)
+    try:
+        ids = planner.mission_station_sequence(z)
+    except Exception as exc:
+        raise RoutineError("赛时站点序列生成失败（mission_station_sequence(%d)）：%s"
+                           % (z, exc))
+    # 赛时速度 = planner.ROUTE_SPEED（1000mm/s，与调试/验收同口径；唯一来源在 planner.py）。
+    spd = int(planner.ROUTE_SPEED)
+    steps = []
+    for sid in ids or ():
+        try:
+            sid = int(sid)
+        except Exception:
+            raise RoutineError("赛时站点序列含非法站点 ID：%r" % (sid,))
+        if sid not in protocol.GOTO_STATIONS:
+            raise RoutineError("赛时站点序列含未知站点 ID %r（协议站点表 %s）"
+                               % (sid, sorted(protocol.GOTO_STATIONS)))
+        steps.append(("GOTO", sid, spd))
+    if not steps:
+        raise RoutineError("赛时站点序列为空（mission_station_sequence(%d) 返回空）" % z)
+    return steps
 
 
 def _send(bridge, name, payload):
@@ -223,15 +263,44 @@ def _send(bridge, name, payload):
     return True
 
 
-def _wait_arrival(bridge, since, timeout_s=60.0):
-    """等一次新的 ARRIVED（0x09 是权威完成事件）；超时不判失败以外的任何东西。"""
+def _wait_arrival(bridge, since, timeout_s=60.0, context=None):
+    """等一次新的 ARRIVED（0x09 是权威完成事件）；超时不判失败以外的任何东西。
+
+    timeout_s=None = **不设等待上限**（站点级移动用：只等 ARRIVED / 执行上下文失效，
+    不设超时配额）。context 非空时按 bridge.sequence_epoch() 判 STOP/BOOT/维护：
+    这是既有的"执行上下文失效"语义（真实中止），不是进度/超时判据。
+    """
     t0 = time.time()
-    while time.time() - t0 < timeout_s:
+    while timeout_s is None or (time.time() - t0) < timeout_s:
+        if (context is not None and hasattr(bridge, "sequence_epoch")
+                and bridge.sequence_epoch() != context):
+            raise RoutineError("执行上下文失效（STOP/BOOT/维护），等待 ARRIVED 中止")
         a = bridge.last_arrived()
         if a and a.get("at", 0.0) > since:
             return a
         time.sleep(0.05)
     raise RoutineError("等 ARRIVED 超时 %.0fs（未确认到位）" % timeout_s)
+
+
+def _goto_station(bridge, station_id, speed=None, context=None):
+    """0x1A GOTO_STATION：桥只发站点 ID，等一次 ARRIVED（权威完成事件）。
+
+    站间避障选路/C2 轨迹/闭环全在 ESP32（core0 规划、core1 执行），桥不参与、不持有坐标。
+    reason=2 = 固件如实上报"无法执行（规划不可行/传感器无数据）"⇒ 真实失败，如实抛错、
+    **不重试、不设超时配额**；其它 reason（0=腿完成/1=转向完成）视为到位。
+    等待期间只有执行上下文失效（STOP/BOOT/维护）才中止。
+    """
+    sid = int(station_id)
+    spd = params.DEFAULT_SPEED_MM_S if speed is None else int(speed)
+    since = (bridge.last_arrived() or {}).get("at", 0.0)
+    _send(bridge, "GOTO_STATION(%d %s)"
+          % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
+          protocol.pack_goto_station(sid, spd))
+    arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
+    if int(arr.get("reason", -1)) == 2:
+        raise RoutineError("到站点 %d(%s) 无法执行（ARRIVED reason=2：固件规划不可行/传感器无数据）"
+                           % (sid, protocol.GOTO_STATIONS.get(sid, "?")))
+    return arr
 
 
 def _arm_pos(bridge, axis, tries=4):
@@ -546,30 +615,57 @@ def _heading(bridge, target_deg, timeout_s=60.0):
 
 
 class Routine:
-    """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。"""
+    """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。
+
+    序列来源：静态表 SEQUENCES（round/return/observe/... 调试与验收序列）+ 动态 race(zone)
+    （赛时站点序列，派生自 planner.mission_station_sequence）。POST /run 启动 race，
+    立即返回；进度/结果用 GET /routine 轮询（running/step/total/zone/step_label/error）。
+    """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._thread = None
-        self._state = {"name": None, "running": False, "step": 0, "total": 0,
+        self._state = {"name": None, "zone": None, "running": False, "step": 0, "total": 0,
                        "done": False, "error": None, "observations": [],
-                       "started_at": None, "finished_at": None}
+                       "started_at": None, "finished_at": None,
+                       "step_op": None, "step_label": None}
 
     def snapshot(self):
         with self._lock:
             return dict(self._state)
 
-    def start(self, bridge, name):
+    def is_running(self):
+        """是否有序列正在执行（供忙保护判断；不猜、只看执行器真实状态）。"""
+        with self._lock:
+            return bool(self._state["running"])
+
+    @staticmethod
+    def steps_for(name, zone=None):
+        """序列名 → 步骤表。race 是动态序列（站点来源 planner），其余是静态表。
+
+        参数/来源错误在**发任何命令前**抛 RoutineError（HTTP 4xx）。
+        """
+        if name == "race":
+            return race_steps(zone)
         if name not in SEQUENCES:
-            raise RoutineError("未知序列 %r（可选：%s）" % (name, ",".join(sorted(SEQUENCES))))
+            raise RoutineError("未知序列 %r（可选：%s）"
+                               % (name, ",".join(sorted(list(SEQUENCES)) + ["race"])))
+        return list(SEQUENCES[name])
+
+    def start(self, bridge, name, zone=None):
+        if name == "race":
+            zone = _validate_zone(zone)     # 先校验再起线程：参数错不发任何帧
+        steps = self.steps_for(name, zone)  # 序列来源错误同样在起线程前抛
         with self._lock:
             if self._state["running"]:
                 raise RoutineError("已有序列在跑：%s" % self._state["name"])
-            self._state.update({"name": name, "running": True, "step": 0,
-                                "total": len(SEQUENCES[name]), "done": False,
+            self._state.update({"name": name, "zone": zone, "running": True, "step": 0,
+                                "total": len(steps), "done": False,
                                 "error": None, "observations": [],
-                                "started_at": time.time(), "finished_at": None})
-        self._thread = threading.Thread(target=self._run, args=(bridge, name), daemon=True)
+                                "started_at": time.time(), "finished_at": None,
+                                "step_op": None, "step_label": None})
+        self._thread = threading.Thread(target=self._run, args=(bridge, name, steps),
+                                        daemon=True)
         self._thread.start()
         return self.snapshot()
 
@@ -577,21 +673,32 @@ class Routine:
         with self._lock:
             self._state.update(kw)
 
-    def _run(self, bridge, name):
+    def _run(self, bridge, name, steps):
         try:
-            # 前置：坐标系已建立 **且航向与物理大致一致**。复位后的自动标定把车播种到
-            # 启停区1/朝西，与实际站位/朝向完全不符 —— 那种状态下精定位的场地系换算会
-            # 整体旋转 2δ（δ=地图航向−真实航向），δ 接近 90° 时修正方向会反向、来回乱走。
-            # 所以到手第一步是先 /calibrate 到真实物理位姿；本序列只在精定位成功后标定，
-            # 不拿未验证的位姿去改地图（上一次跑出地图外就是这一步做错了）。
+            # 前置：坐标系已建立（calibrated）**且航向与物理大致一致**。复位后的自动标定
+            # 把车播种到启停区1/朝西，与实际站位/朝向完全不符 —— 那种状态下精定位的场地系
+            # 换算会整体旋转 2δ（δ=地图航向−真实航向），δ 接近 90° 时修正方向会反向；
+            # race 的站点级移动同样以 Map 位姿为 0x1A 规划输入。所以真值必须由 /calibrate
+            # 建立；本序列只在精定位成功后标定，不拿未验证的位姿去改地图。
+            # 这是既有前置（/routine 各序列共用），不是新增安全门：只声明"没标定就没法执行"。
             st = bridge.snapshot()
             if not st.get("calibrated"):
-                raise RoutineError("未标定：精定位闭环入口被固件拒绝（等自动标定或先 /calibrate）")
+                raise RoutineError("未标定：序列入口要求地图坐标系已建立"
+                                   "（等自动标定或先 /calibrate）")
+            # 执行上下文：STOP/BOOT/维护会让 bridge.sequence_epoch 变化（既有语义）。
+            # 站点级移动的 ARRIVED 等待不设超时配额，只按"上下文失效"判真实中止。
+            context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
             obs = []
-            for i, step in enumerate(SEQUENCES[name]):
+            for i, step in enumerate(steps):
                 op = step[0]
-                self._set(step=i + 1)
-                if op == "STOW":
+                self._set(step=i + 1, step_op=op,
+                          step_label=("去" + protocol.GOTO_STATIONS[step[1]]
+                                      if op == "GOTO" else None))
+                if op == "GOTO":
+                    sid = int(step[1])
+                    spd = int(step[2]) if len(step) > 2 else None
+                    _goto_station(bridge, sid, speed=spd, context=context)
+                elif op == "STOW":
                     _arm_stow(bridge)
                 elif op == "MOVE":
                     _, x, y, speed = step
