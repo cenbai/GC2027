@@ -1,7 +1,7 @@
 // ══ 底盘运动原语 + 2ms 控制任务 ═══════════════════════════════════════════
 // 职责：世界系速度 →（实测航向旋到车体）→ 麦轮逆解，航向 PID 的 ω_ccw 叠加进四轮；
 //       阻塞动作（MoveOnce/MoveTo/MoveBody/TurnTo/TurnBy/AlignRing）在命令任务里
-//       按墙钟剖面推进，期间控制任务照常运行。
+//       按墙钟剖面推进、末端按里程增量补足，期间控制任务照常运行。
 // 坐标系/单位：场地系 x 右 y 下（航向 0=东 90=南 180=西 270=北）；车体系 +X 车头前、
 //       +Y 车体左；速度 mm/s、距离 mm、角度 deg、ω_ccw 逆时针为正（d(heading)/dt = −ω）。
 // 依赖：Map（实测航向/位姿）、Mecanum（逆解+停车）、arm_cam（精定位视觉帧）。
@@ -177,6 +177,7 @@ static float sine_speed_at(float t_s, float v_max, float ramp_s, float total_s) 
 // 阻塞：按世界系方向 (vx,vy) 平移 dist_mm，期间保持"当前航向目标"。
 // 不重新取实测航向：目标只由命令/标定给出，动作内用估计值重定义它会把估计误差
 // 固化进下一动作（参考队 Need_Value 只累加命令增量，从不取实测）。
+// 完成判据 = 轮里程投影到达 dist（正弦剖面走完仍未到则末端爬行补足），不是墙钟到点即停。
 // 0=正常走完；1=被用户 STOP 中止（此时电机已停）。dist<=0 直接返回 0。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
     const float v = hypotf(vx_field_mm_s, vy_field_mm_s);
@@ -204,14 +205,38 @@ bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
         T_total = 2.0f * T_ramp + (dist_mm - d_ramp) / v;
     }
 
-    // 墙钟驱动（micros 而不是数拍数：vTaskDelay 有毫秒级抖动，数拍会让速度剖面
-    // 与实际时间脱钩，走出的距离就漂）。
+    // 墙钟驱动正弦剖面（micros 而不是数拍数：vTaskDelay 有毫秒级抖动）；
+    // 剖面走完后按 20ms 轮里程增量补足剩余距离（末端爬行）。
+    // 轮速对指令有 ~0.1s 级滞后，纯墙钟在 600mm/s 蟹行上会少走 ~60mm；
+    // 增益是比例项补不了时间滞后，这里用里程闭环收尾（与 Path creep 同形态）。
     const uint32_t t0_us = micros();
+    uint32_t odom_cursor = Mecanum_DeltaSeq();   // 只消费本动作开始后的增量
+    float traveled_mm = 0.0f;
+    bool profile_done = false;
     for (;;) {
         if (action_tick()) { Chassis_Stop(); return false; }
+
+        // 多消费者环：Map/Path 各持自己的 cursor，这里只读本动作新增的轮里程。
+        float dxf = 0.0f, dyl = 0.0f;
+        if (Mecanum_ReadDelta(&odom_cursor, &dxf, &dyl)) {
+            const float h = Map_HeadingDeg() * CH_DEG2RAD;
+            const float c = cosf(h), sn = sinf(h);
+            // 车体系 (f 前, l 左) → 场地系：车头=(c,s)、车体左=(s,−c)
+            const float dxw = dxf * c + dyl * sn;
+            const float dyw = dxf * sn - dyl * c;
+            traveled_mm += dxw * ux + dyw * uy;
+        }
         const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
-        if (t_s >= T_total) break;
-        const float sp = sine_speed_at(t_s, v, T_ramp, T_total);
+        float sp;
+        if (!profile_done && t_s < T_total) {
+            sp = sine_speed_at(t_s, v, T_ramp, T_total);
+        } else {
+            profile_done = true;
+            if (traveled_mm >= dist_mm - MOVE_END_TOL_MM) break;
+            sp = MOVE_CREEP_GAIN * (dist_mm - traveled_mm);
+            if (sp < MOVE_CREEP_MIN_MM_S) sp = MOVE_CREEP_MIN_MM_S;
+            if (sp > MOVE_CREEP_MAX_MM_S) sp = MOVE_CREEP_MAX_MM_S;
+        }
         Chassis_SetSpeed(ux * sp, uy * sp);
     }
 

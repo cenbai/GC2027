@@ -120,6 +120,12 @@ static void sample_hook(void) {
     g_samp_vx.push_back((float)s_vx_field_mm_s);
     g_samp_vy.push_back((float)s_vy_field_mm_s);
     g_samp_w.push_back(0.0f);
+    // MoveOnce 末端按轮里程补足：把本拍世界系速度积分成车体系增量喂给里程替身
+    // （理想 plant：实际速度=指令）。没有它，动作会一直等里程而挂死。
+    const float h = Map_HeadingDeg() * 0.017453292519943295f;
+    const float c = std::cos(h), sn = std::sin(h);
+    g_odom_dx.push_back((float)(((double)s_vx_field_mm_s * c + (double)s_vy_field_mm_s * sn) * 0.002));
+    g_odom_dy.push_back((float)(((double)s_vx_field_mm_s * sn - (double)s_vy_field_mm_s * c) * 0.002));
 }
 // 闭环路径测试用 plant：每 2ms 把"当前生效控制量"积分成里程增量（车体系），并同步 Map 替身。
 static void run_path_plant_hook(void) {
