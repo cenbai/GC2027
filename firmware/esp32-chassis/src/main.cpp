@@ -94,6 +94,9 @@ static float s_err_ref_heading;
 // 自由起点（不在任何站点声明区内）时 valid=false，该样本丢弃（学习表只覆盖站点对）。
 static uint8_t s_learn_from_sid = 0;
 static bool    s_learn_from_valid = false;
+// 最近一次 0x1A 的目标站号：**不随 0x16 重锚清除**（Map_StationTarget 会被重锚清成 -1），
+// 供 0x17 记视觉航向锚与 0x06 视觉重锚判定使用（否则每站 0x06 都被当人工重播种、ILC 统计被清空）。
+static int s_last_goto_sid = -1;
 
 // 读 arm action=8 交付的三条已验证环位姿（臂系平面坐标 mm）。返回条数（0..3）。
 // 0x17/0x18 共用：几何换算只在 arm 门面内，本文件不复制半径公式。
@@ -230,7 +233,8 @@ static void handle_command(const cmd_item_t *cmd) {
             // 这次 0x06 只是把视觉测到的真值写进基准，**不是**人工摆放 ⇒ 学习统计必须保留
             // （否则每站一次的视觉重锚会把 ILC 每轮清零，永远学不出来）。
             // 标志消费一次即清；跨站/超时/无标志 ⇒ 按人工语义（清统计 + 首腿不学）。
-            const int st_sid = Map_StationTarget();
+            int st_sid = Map_StationTarget();
+            if (st_sid < 0) st_sid = s_last_goto_sid;   // 0x16 重锚已清站号时回退到最近 0x1A 目标站
             const bool vis_anchor = (st_sid >= 0) &&
                 Chassis_Learn_ConsumeVisualHeading((uint8_t)st_sid, (uint32_t)millis());
             Map_CalibrateHeading((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]),
@@ -322,6 +326,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
+        s_last_goto_sid = (int)sid;   // 到站态站号：0x16 重锚不清，供 0x17/0x06 视觉锚判定
         link_ack(1);
 
         // 站号只在正常到站后写、由 0x16 消费；本段若失败/中止，不能让旧站号残留。
@@ -643,7 +648,8 @@ static void handle_command(const cmd_item_t *cmd) {
         // 时间窗（CHASSIS_LEARN_VIS_HEADING_WINDOW_MS），跨站/超时都按人工 0x06 处理。
         // 量测语义不变：仍然不动车、不写航向基准（基准唯一写点是 0x06 带航向）。
         {
-            const int vis_sid = Map_StationTarget();
+            int vis_sid = Map_StationTarget();
+            if (vis_sid < 0) vis_sid = s_last_goto_sid;   // 0x16 重锚已清站号
             if (vis_sid >= 0) {
                 Chassis_Learn_NoteVisualHeading((uint8_t)vis_sid, (uint32_t)millis());
             }

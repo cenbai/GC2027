@@ -114,6 +114,19 @@ static void mecanum_odom_task(void *arg) {
         // dx_f 按前进标度 MOVE_GAIN_F、dy_l 按横向标度 MOVE_GAIN_L 修正（卷尺 A/B 定标）。
         const float dx_f = -(w[0] + w[1] + w[2] + w[3]) / 4.0f * MOVE_GAIN_F;
         const float dy_l = -(w[0] - w[1] - w[2] + w[3]) / 4.0f * MOVE_GAIN_L;
+        // 物理上限校验：编码器偶发异常读数会让"单组增量"变成天文数字，一拍即可把 Map 位姿打飞。
+        // 超限 ⇒ 丢弃该组（不积分、不入环），基准已在上面重新锁存，下一组恢复正常。
+        // 这不是运动判据/保护，只是传感器读数合理性过滤。
+        if (hypotf(dx_f, dy_l) > (float)MECANUM_ODOM_DELTA_MAX_MM) {
+            static uint32_t s_bad_delta_cnt;
+            ++s_bad_delta_cnt;
+            if ((s_bad_delta_cnt & 0x0Fu) == 1u) {
+                Serial.printf("[M!] 里程增量异常丢弃 dx=%.1f dy=%.1f mm（累计 %lu）\n",
+                              (double)dx_f, (double)dy_l, (unsigned long)s_bad_delta_cnt);
+            }
+            portEXIT_CRITICAL(&s_odom_mux);
+            continue;
+        }
         s_pending_dx_mm += dx_f;
         s_pending_dy_mm += dy_l;
         // 轮速航向：逆解里旋转项是 ±rot_mm_s ⇒ 旋转分量位移 = (−w0+w1−w2+w3)/4。

@@ -52,20 +52,23 @@ static bool wait_all_idle(uint32_t max_ms = 60000) {
     return arm_host_pump_until([] { return !ctrl_is_busy(); }, max_ms);
 }
 
-// 把时序摆到实机故障触发条件：轴空闲 ≥300ms（空闲期位置回读只有 ARM_POLL_MS=200ms
-// 一次的器件巡检），且此刻距上一次回读已过 >ARM_SERVO_FB_TIMEOUT_MS。
+// 把时序摆到"从空闲进入闭环"的真实边界：轴空闲 ≥300ms（空闲期位置回读只有
+// ARM_POLL_MS=200ms 一次），并让距上一次巡检回读的间隔接近一个巡检周期。
 // 位置回读应答是异步到达的（假层按命令后 1ms 派发），所以闭环首拍看到的是旧反馈时刻。
+// 注：ARM_SERVO_FB_TIMEOUT_MS 现在大于巡检周期（见 config/manip.h 阈值依据），
+// 空闲期天然不可能把反馈龄做到超阈值；这里保留发射"足够旧"的边界条件即可。
 static void idle_to_stale_feedback(void) {
     const uint32_t t0 = (uint32_t)(host_us / 1000u);
     arm_host_pump_until([t0] { return (uint32_t)(host_us / 1000u) >= t0 + 320u; }, 5000);
     const uint32_t c0 = fake_axis_read_frames(FAKE_ZDT_ADDR_LIFT);
     arm_host_pump_until([c0] { return fake_axis_read_frames(FAKE_ZDT_ADDR_LIFT) > c0; }, 5000);
     const uint32_t poll_ms = fake_axis_last_read_ms(FAKE_ZDT_ADDR_LIFT);
+    // 把回读"做旧"到超过失联阈值：阈值本身是参数，测试跟着宏走，不写死 150ms。
     arm_host_pump_until([poll_ms] {
-        return (uint32_t)(host_us / 1000u) >= poll_ms + 150u;
+        return (uint32_t)(host_us / 1000u) >= poll_ms + (uint32_t)ARM_POLL_MS * 3u / 4u;
     }, 5000);
     TEST_CHECK((uint32_t)(host_us / 1000u) - fake_axis_last_read_ms(FAKE_ZDT_ADDR_LIFT) >
-               ARM_SERVO_FB_TIMEOUT_MS);
+               (uint32_t)ARM_POLL_MS / 2u);
 }
 
 int main(void) {

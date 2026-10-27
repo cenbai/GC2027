@@ -292,6 +292,13 @@ class Bridge:
                 if not line:
                     continue
                 self.raw_lines.append((now, line[:params.RAWLOG_LINE_MAX]))
+                # 复位/崩溃现场必须落盘：raw_lines 是内存环，桥一重启/ESP 一复位就没了。
+                # 只认强特征行，避免把正常 [M]/[K]/[AC] 日志刷进事件串流。
+                if ("Guru Meditation" in line or "Backtrace:" in line
+                        or line.startswith("rst:0x") or " abort() was called" in line
+                        or "assert failed" in line or "Task watchdog got triggered" in line
+                        or "Interrupt wdt" in line or "stack overflow" in line):
+                    self.log("[esp] %s" % line[:params.RAWLOG_LINE_MAX])
                 # [T] 是定位计时埋点（getring）：单独留一份带**单调钟**时间戳的
                 # 副本。串口行只有固件 millis()（本地时基），跨机换算必须配桥的
                 # 到达时刻；用 time.monotonic 记账不受系统校时影响。

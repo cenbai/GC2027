@@ -68,8 +68,12 @@ void device_servo_finish(int i, bool abnormal, const char *why) {
     sv->stop_tx = false;
     st->fail = abnormal;
     if (abnormal) {
-        sv->zero_tx = false;
-        sv->stop_tx = true;     // 补一条 FE 停止帧，别把最后一条速度/位置命令留在电机里
+        // 异常收尾必须让轴立刻停：实测（2026-10-27 07:16，0x20 预置③ 抬升段）FE 停止帧
+        // 下发后轴仍在跑（回读失联 989ms 收尾后继续冲过零点到 -54072 counts，之后全部
+        // 越软限位拒绝）。速度 0 帧走的是本模块反复验证过的零速保持通路，改用它是
+        // 换一帧实现、不是新增恢复网：仍然只发一次、不锁存、不影响后续命令受理。
+        sv->stop_tx = false;
+        sv->zero_tx = true;     // 速度 0（速度模式=立即停车并保持）
     } else {
         sv->zero_tx = true;     // 到位后交回零速（速度模式闭环保持）
     }
@@ -306,9 +310,21 @@ static void axis_advance(int i) {
             }
         }
     }
+    // 运动帧周期重发：rpm 未变也按 ARM_SERVO_RESEND_MS 重发同一条速度帧。
+    // 只补"当前应有的速度"，不是停止帧补发、不改变控制律（幂等命令）。
+    if (!send_speed && !sv->pos_mode && (now - sv->last_tx_ms) >= ARM_SERVO_RESEND_MS) {
+        send_speed = true;
+        send_rpm = sv->cmd_rpm;
+    }
     DEVICE_UNLOCK();
 
-    if (send_speed) device_servo_send(st, send_rpm);
+    if (send_speed) {
+        if (device_servo_send(st, send_rpm)) {
+            DEVICE_LOCK();
+            sv->last_tx_ms = now;
+            DEVICE_UNLOCK();
+        }
+    }
     if (abnormal) device_servo_finish(i, true, why);
     else if (arrived) device_servo_finish(i, false, NULL);
 }

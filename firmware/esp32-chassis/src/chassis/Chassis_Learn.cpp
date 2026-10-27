@@ -45,6 +45,12 @@ typedef struct {
     uint8_t  sid;     // 标记时的站点号
     uint32_t t_ms;    // 标记时刻（millis）
 } learn_vis_heading_t;
+
+// "最近 0x1A 到站站号"latch：**不随 0x16 站点重锚清除**。
+// 为什么必须独立于 Map：Map_Calibrate 会把 Map 的 s_station_target 清成 -1，
+// 而现场顺序是 0x1A → 0x16 → 0x17 → 0x06，等 0x17/0x06 再读 Map_StationTarget()
+// 就已经是 -1 了（rawlog 实证：[ILC] 恒为"人工重播种"、样本 n 恒 1）。
+static int16_t s_latch_sid = -1;
 static learn_vis_heading_t s_vis_h = {0u, 0u, 0u};
 
 // 有向腿 → 槽位（同站/越界返回 -1）。
@@ -122,11 +128,28 @@ static void learn_clamp_comp(float *cx, float *cy) {
 }
 
 // ── 视觉航向锚：记录 / 校验 / 消费 ────────────────────────────────────────
-void Chassis_Learn_NoteVisualHeading(uint8_t station_id, uint32_t now_ms) {
+// ── "最近 0x1A 到站站号"latch ─────────────────────────────────────────────
+void Chassis_Learn_LatchStation(uint8_t station_id) {
+    s_latch_sid = (int16_t)station_id;
+}
+
+void Chassis_Learn_ClearLatchedStation(void) { s_latch_sid = -1; }
+
+int16_t Chassis_Learn_LatchedStation(void) { return s_latch_sid; }
+
+void Chassis_Learn_NoteVisualHeading(int16_t station_id, uint32_t now_ms) {
+    // station_id < 0 ⇒ 用 latch 的站号。这正是现场顺序（0x1A→0x16→0x17→0x06）下的
+    // 正常路径：0x16 已把 Map 的站号清掉，但 latch 还在。
+    int16_t sid = station_id;
+    if (sid < 0) sid = s_latch_sid;
+    if (sid < 0) {                    // 连 latch 都没有：没有站号可归，不记锚
+        s_vis_h.valid = 0u;
+        return;
+    }
     // 直接覆盖旧标志：只关心"最近一次 0x17 量测"，旧的未消费标志没有保留价值
     // （它对应的是更早的站/更早的时刻，本来就会被站号或时间窗判为无效）。
     s_vis_h.valid = 1u;
-    s_vis_h.sid = station_id;
+    s_vis_h.sid = (uint8_t)sid;
     s_vis_h.t_ms = now_ms;
 }
 
@@ -173,6 +196,7 @@ void Chassis_Learn_Reset(void) {
     s_vis_h.valid = 0u;
     s_vis_h.sid = 0u;
     s_vis_h.t_ms = 0u;
+    s_latch_sid = -1;
     for (int i = 0; i < CHASSIS_LEARN_SLOTS; ++i) {
         s_tab[i].n = 0;
         s_tab[i].n_axis_x = s_tab[i].n_axis_y = 0;

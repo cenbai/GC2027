@@ -315,6 +315,11 @@
 // 每次动作的最后 7.95mm(LIFT)/2.52mm(EXT) 指令序列与 120mm/s 时相同 ⇒ 末端常量
 // （DECEL / VMIN / STOP_MARGIN / DEAD / HOLD_TOL）保持原值，不随本值放大。
 #define ARM_SERVO_TICK_MS 20              // 闭环周期（ms，50Hz）
+// 运动帧周期重发：ZDT 速度模式"保持最后速度"，闭环只在 rpm 变化时发帧；丢一帧或
+// 驱动器自身停到 0 后固件不会再发，速度就再也写不回去（实测：0x20 预置③ 下降中
+// 回读失联 139ms 异常收尾后，泵一直跑到机械底 290266 counts 并锁死）。
+// 重发幂等、100ms 远快于 ARM_HEARTBEAT_MS(500)，不引入任何状态/恢复网。
+#define ARM_SERVO_RESEND_MS 100
 #define ARM_SERVO_ACCEL 0                 // ZDT 加速度档：0=直接启动（速度曲线由本层规划）
 #define ARM_SERVO_VMAX_MM_S 140.0f        // 单轴线速度上限
 #define ARM_SERVO_DECEL_C2 1500000.0f     // 规划减速度（counts/s²）：满速停住 ≈8mm(LIFT)
@@ -328,7 +333,10 @@
 #define ARM_SERVO_DEAD_COUNTS 260
 // 位置回读失联（ms）：闭环每拍依赖 0x36 回读；收不到就无法推进本条动作 ⇒
 // 结束本条动作并如实报告（不是锁存，下一条命令照常受理）。
-#define ARM_SERVO_FB_TIMEOUT_MS 120
+// 位置回读失联阈值：闭环每 20ms 读一次 0x36。实测（0x20 预置③ 下降段）出现
+// 136~140ms 的瞬时断流，120ms 会误判失联、闭环提前收尾（轴失去速度控制后冲过
+// 软限位锁死，见 temp 现场）。提到 300ms：仍能兜住真正失联，又容得下总线抖动。
+#define ARM_SERVO_FB_TIMEOUT_MS 300
 // "无进展"判据（速度模式与位置模式共用，900ms / 60 counts）：
 // 给了非零速度却连续这么久位置没有进展 ⇒ 末端顶住（障碍/底盘投影区/机械限位）。
 // 为什么必须有：速度闭环压进障碍时末端堵转相电流实测 1692~1860mA，而电机自身

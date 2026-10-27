@@ -90,6 +90,7 @@ typedef struct {
     uint16_t rpm_max;       // 本条运动限速（rpm，已含安全上限）
     int32_t  cmd_rpm;       // 已下发的带符号转速（0 = 已发零速/未发）
     float    cmd_mm_s;      // 连续速度模式的期望线速度（mm/s，带符号）
+    uint32_t last_tx_ms;    // 最近一次成功下发运动帧的时刻（ARM_SERVO_RESEND_MS 周期重发用）
     uint32_t start_ms;      // 动作起始时刻（诊断用时）
     uint32_t progress_ms;   // 最近一次"位置有进展"的时刻（无进展判据用）
     int32_t  progress_pos;  // 最近一次"位置有进展"的位置（无进展判据用）

@@ -76,8 +76,24 @@ uint8_t Chassis_Learn_GetAnchor(void);
 // 超限时按人工 0x06 语义处理（清统计 + 首腿不学），本条动作照常执行完毕。
 #define CHASSIS_LEARN_VIS_HEADING_MAX_DEV_DEG 30.0f
 
+// ── "最近 0x1A 到站站号"latch（**不随 0x16 重锚清除**）───────────────────────────
+// 为什么需要它：现场 rawlog 显示 0x17 之后的 0x06 恒被判成人工重播种 ⇒ ILC 样本 n 一直
+// 是 1。根因是重排后 0x16 先执行，而 Map_Calibrate 会把 Map 的 s_station_target 清成 -1，
+// 于是 0x17/0x06 再读 Map_StationTarget() 就拿不到站号，视觉锚永远记不上。
+// 因此这里维护一份**独立于 Map 的 latch**：
+//   · 0x1A 正常到站时写入（Chassis_Learn_LatchStation）；
+//   · **0x16 站点重锚不清**；
+//   · 0x06 视觉消费成功后清；
+//   · 人工/非站点动作（0x01/0x04/0x07/0x08/0x0C）清。
+// 只存站号与"是否有效"，不参与任何控制/判据。
+void    Chassis_Learn_LatchStation(uint8_t station_id);
+void    Chassis_Learn_ClearLatchedStation(void);
+int16_t Chassis_Learn_LatchedStation(void);   // -1 = 无（未到站 / 已被动作或消费清掉）
+
 // 0x17 量测成功后调用：记录"该站的视觉航向锚"（站号 + 时间戳）。
-void Chassis_Learn_NoteVisualHeading(uint8_t station_id, uint32_t now_ms);
+// station_id 传 -1 表示调用方没有站号：此时**自动用 latch 的站号**（推荐用法），
+// 因为 0x16 重锚后 Map_StationTarget() 已不可靠。
+void Chassis_Learn_NoteVisualHeading(int16_t station_id, uint32_t now_ms);
 // 查询是否存在**有效**的视觉航向锚（站号匹配且未超时）。不清标志。
 bool Chassis_Learn_VisualHeadingValid(uint8_t station_id, uint32_t now_ms);
 // 消费视觉航向锚：返回 true = 本次 0x06 是视觉驱动的（调用方应保留统计）；

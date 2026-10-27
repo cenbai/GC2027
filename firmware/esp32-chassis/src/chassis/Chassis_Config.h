@@ -46,6 +46,8 @@
 // ── 节拍 ──────────────────────────────────────────────────
 #define CTRL_PERIOD_MS      2        // 控制任务周期（参考 zpclyn 2ms 一拍）
 #define MOTOR_REFRESH_MS    10       // 四轮帧刷新周期（参考 TIM6 1.5ms×6 槽 ≈ 9ms）
+#define MECANUM_ODOM_DELTA_MAX_MM 80.0f  // 单组(20ms)里程增量物理上限：约 4000mm/s，远超车速；
+                                        // 超过即判编码器异常读数，丢弃该组并重新锁存基准（否则一拍能把 Map 打到几亿毫米）
 #define ODOM_PERIOD_MS      20       // 编码器轮询/位姿积分周期
 #define STATUS_PERIOD_MS    100      // 0x05 状态帧周期
 

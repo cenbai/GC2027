@@ -148,6 +148,7 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
     rpm_cap = servo_rpm_cap(axis, rpm);
     sv->rpm_max = rpm_cap;
     sv->start_ms = now;
+    sv->last_tx_ms = now;
     sv->progress_ms = now;
     sv->progress_pos = pos_now;
     sv->cmd_rpm = 0;
@@ -224,6 +225,7 @@ bool device_servo_begin_pos(arm_axis_t axis, int32_t target, uint16_t rpm,
     sv->target = target;
     sv->rpm_max = rpm_cap;
     sv->start_ms = now;
+    sv->last_tx_ms = now;
     sv->progress_ms = now;
     sv->progress_pos = pos_now;
     sv->cmd_rpm = 0;
@@ -273,6 +275,7 @@ bool device_servo_velocity(arm_axis_t axis, float mm_s) {
             sv->target = st->pos;
             sv->rpm_max = 0;
             sv->start_ms = now;
+    sv->last_tx_ms = now;
             sv->progress_ms = now;
             sv->progress_pos = st->pos;
             sv->cmd_rpm = 0;
