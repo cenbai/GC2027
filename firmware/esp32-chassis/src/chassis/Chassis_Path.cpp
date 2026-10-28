@@ -1196,9 +1196,12 @@ static bool pth_probe(const chassis_wp_t *wp, uint8_t n, double sx, double sy, d
         s_sarc[i] = (float)s;
         {
             const double sm = pth_margin_rot(x, y);
-            s_smar[i] = (float)sm;
-            // 十字通行区内禁止安排转向窗口：即使 45° 余量够也不许在此转（用户裁决）。
-            s_sok[i] = (uint8_t)((sm >= -PTH_EPS_MM) && !pth_in_cross(x, y));
+            s_smar[i] = (float)sm;   // 45° 包络余量：**只作诊断**（win_s_min_mm），不参与否决
+            // 窗口合法性的唯一否决 = 十字通行区内禁止任何航向变化（用户 2026-10-27 裁决）。
+            // 45° 最坏姿态包络**不再**否决窗口（2026-10-28 用户裁决）：那种预检比最终裁定严格得多，
+            // 会把合法解否掉（实测 ROUGH→TEMP 只有拐角点能过 +3.25mm，其余 −3.5~−20.7mm ⇒ 窗口被挤成
+            // 一个点、ω 被迫拉到 55~60°/s）。碰撞由 pth_sweep（真实逐拍 OBB，按真实航向）最终裁定。
+            s_sok[i] = (uint8_t)(!pth_in_cross(x, y));
         }
         if (i + 1 < ns) {
             chassis_path_out_t om;
@@ -1280,7 +1283,9 @@ static bool pth_probe_win_min(const chassis_wp_t *wp, uint8_t n, double sx, doub
     return true;
 }
 
-// 在探针轨迹上找"45° 包络安全的最长连续区间"，最多返回 4 个窗口（弧长比例）
+// 在探针轨迹上找"非十字的最长连续区间"，最多返回 4 个窗口（弧长比例）。
+// 合法性只看**十字通行区**（用户 2026-10-27/2026-10-28 裁决）：45° 包络只是诊断量（s_smar），
+// 不再否决窗口——碰撞由 pth_sweep（真实逐拍 OBB，按真实航向）最终裁定。
 static int pth_find_windows(double *w0_arc, double *w1_arc) {
     struct win_t { int i, j; double dur; int cls; };
     static win_t cand[8];
@@ -1289,7 +1294,7 @@ static int pth_find_windows(double *w0_arc, double *w1_arc) {
         if (!s_sok[i]) { ++i; continue; }
         int j = i;
         while (j + 1 < s_ns && s_sok[j + 1]) ++j;
-        // ① 高余量子区间（45° 余量 ≥ CHASSIS_PATH_WIN_S_MIN_MM）
+        // ① 高余量子区间（45° 余量 ≥ CHASSIS_PATH_WIN_S_MIN_MM）：**排序偏好**，不是否决
         int h = i;
         while (h <= j) {
             while (h <= j && s_smar[h] < (float)PTH_WIN_S_MIN) ++h;
@@ -1300,14 +1305,14 @@ static int pth_find_windows(double *w0_arc, double *w1_arc) {
                           cand[nc].dur = (double)(e - h) * s_dts; cand[nc].cls = 0; ++nc; }
             h = e + 1;
         }
-        // ② 兜底：整段 45° 安全区间（可能 <2mm 的窄窗；贴边段装不下 45° 包络时用）
+        // ② 兜底：整段（非十字）连续区间——45° 余量低也照用，碰撞由 pth_sweep 真实扫掠裁定
         if (nc < 8) { cand[nc].i = i; cand[nc].j = j;
                       cand[nc].dur = (double)(j - i) * s_dts; cand[nc].cls = 1; ++nc; }
         i = j + 1;
     }
-    // 排序：先按类（高余量子区间优先），同类按**窗口弧长（mm）从长到短**。
-    // 为什么按长度：转向窗口越长 ⇒ Path 需要的整腿降速越少（v_thr ∝ 窗口弧长）。
-    // 旧基线 41.3~41.6s 就是靠"宽区窗口足够长"；短窗口会把 180° 腿压到 ~50mm/s。
+    // 排序：①类（高 45° 余量段）优先，同类按**窗口弧长从长到短**（10.26 口径）。
+    // 为什么先高余量：45° 余量是"旋转时车体包络最宽姿态"的几何宽裕度，宽裕段里转更稳；
+    // 但它只是**偏好**——不再否决（否决权归 pth_sweep 的真实逐拍 OBB）。
     for (int a = 0; a < nc; ++a)
         for (int b = a + 1; b < nc; ++b) {
             const double sa = (double)s_sarc[cand[a].j] - (double)s_sarc[cand[a].i];

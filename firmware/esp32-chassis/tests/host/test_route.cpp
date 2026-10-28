@@ -266,7 +266,7 @@ static void test_legset_pick(void) {
         CHECK(pl.min_margin_mm >= -0.05f);                       // 真实扫掠合规
         CHECK(std::fabs((double)pl.rot_w_pk_dps) <= 120.5);      // 到站跟踪约束
         CHECK(pl.wheel_acc_ratio <= 1.0f + 1e-4f);               // 轮加速度预算
-        CHECK_NEAR(pl.win_len_mm, 793.9, 40.0);                  // 窗长量级（改前 69.4）
+        CHECK(pl.win_len_mm >= 1500.0f);                          // 最长高余量段（旧 45° 否决时被挤到 69~794）
     }
 
     // ② 起点 +3mm 漂移 B=(2051,1203,90)：同口径仍必须是单腿（消除崖线翻转）
@@ -355,70 +355,37 @@ static void test_legset_pick(void) {
                 a, b, c, sum, pmin, pmax);
 }
 
-// ── A 阶段（Lead 2026-10-28）：旋转窗口钉在**路径转角**上 ──
-// 判据：有旋转的腿，若折线上存在真实转角（内点 |Δψ| ≥ PATH_TURN_MIN_DEG），窗口中心
-// （Path 腿长口径）与该转角的弧长（折线口径，含圆角切角差）偏差 ≤60mm。
-// 无转角腿（180° 站端 pivot 的直线腿）不适用——那是"原地转"要解决的形态。
-static void test_corner_window(void) {
-    static const uint8_t FROM[8] = {0, 2, 3, 4, 5, 3, 4, 5};
-    static const uint8_t TO2[8]  = {2, 3, 4, 5, 3, 4, 5, 1};
-    double worst = 0.0;
-    int n_checked = 0;
-    for (int i = 0; i < 8; ++i) {
-        route_station_t sf;
-        CHECK(Chassis_Route_Station(FROM[i], &sf));
-        route_plan_t rp;
-        const double e = plan_seg(FROM[i], TO2[i], sf.x_mm, sf.y_mm, sf.heading_deg,
-                                  (uint16_t)1000, &rp);
-        if (e <= 0.0 || !rp.feasible) continue;
-        float lx = sf.x_mm, ly = sf.y_mm, lh = sf.heading_deg;
-        for (uint8_t L = 0; L < rp.n_leg; ++L) {
-            const route_leg_t *rl = &rp.leg[L];
-            if (rl->pure_turn) { lh = rl->end_h_deg; continue; }   // 原地转腿无位移几何/窗口
-            chassis_path_leg_t pl;
-            std::memset(&pl, 0, sizeof(pl));
-            if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s, lx, ly, lh,
-                                           rl->end_h_deg, rl->tail_mm, rl->w0, rl->w1)) {
-                CHECK(false);
-                break;
-            }
-            // 折线转角（取转角最大的内点，|Δψ| ≥ PATH_TURN_MIN_DEG 才算真实转角）
-            double corner = -1.0, best_turn = 0.0, acc = 0.0;
-            double px = lx, py = ly;
-            for (uint8_t k = 0; k + 1 < rl->n_wp; ++k) {
-                const double vx = rl->wp[k].x_mm, vy = rl->wp[k].y_mm;
-                acc += std::hypot(vx - px, vy - py);
-                const double nx = rl->wp[k + 1].x_mm, ny = rl->wp[k + 1].y_mm;
-                const double a1 = std::atan2(vy - py, vx - px);
-                const double a2 = std::atan2(ny - vy, nx - vx);
-                double turn = (a2 - a1) * 57.29577951308232;
-                while (turn > 180.0) turn -= 360.0;
-                while (turn <= -180.0) turn += 360.0;
-                if (std::fabs(turn) >= (double)PATH_TURN_MIN_DEG &&
-                    std::fabs(turn) > best_turn) {
-                    best_turn = std::fabs(turn);
-                    corner = acc;
-                }
-                px = vx; py = vy;
-            }
-            const bool rotates = (rl->w1 > rl->w0) &&
-                                 (std::fabs((double)Chassis_Path_Wrap180(
-                                      rl->end_h_deg - lh)) >= (double)PATH_TURN_MIN_DEG);
-            if (rotates && corner > 0.0) {
-                const double center = 0.5 * ((double)rl->w0 + (double)rl->w1)
-                                    * (double)pl.len_mm;
-                const double dev = std::fabs(center - corner);
-                ++n_checked;
-                CHECK(dev <= 60.0);
-                if (dev > worst) worst = dev;
-            }
-            lx = pl.wp[pl.n_wp - 1].x_mm;
-            ly = pl.wp[pl.n_wp - 1].y_mm;
-            lh = pl.h_end_deg;
-        }
+// ── 窗口口径（2026-10-28 用户裁决）：45° 包络只作诊断/排序偏好，碰撞由真实扫掠裁定 ──
+// 判据：ROUGH→TEMP 这类外廊腿必须拿到"最长的高余量连续段"窗口（不再被 45° 最坏姿态否决挤短），
+// 同时 Path 的真实逐拍 OBB 扫掠余量必须 ≥0、窗口内十字采样必须为 0。
+static void test_window_caliber(void) {
+    route_station_t sf;
+    CHECK(Chassis_Route_Station(ROUTE_ST_ROUGH, &sf));
+    route_plan_t rp;
+    const double e = plan_seg(ROUTE_ST_ROUGH, ROUTE_ST_TEMP, sf.x_mm, sf.y_mm, sf.heading_deg,
+                              (uint16_t)1000, &rp);
+    CHECK(rp.feasible);
+    CHECK(rp.n_leg == 1);
+    if (rp.feasible && rp.n_leg == 1) {
+        const route_leg_t *rl = &rp.leg[0];
+        chassis_path_leg_t pl;
+        std::memset(&pl, 0, sizeof(pl));
+        CHECK(Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
+                                        sf.x_mm, sf.y_mm, sf.heading_deg, rl->end_h_deg,
+                                        rl->tail_mm, rl->w0, rl->w1));
+        CHECK(rl->speed_mm_s >= 900);                 // 不再被整腿降速（旧口径：671）
+        CHECK(rl->win_len_mm >= 1500.0f);             // 窗口 ≈ 全腿（旧口径：794）
+        CHECK(std::fabs((double)pl.rot_w_pk_dps) <= 40.0);   // ω 峰（旧 56 / 被挤时 55~60）
+        CHECK(pl.min_margin_mm >= 0.0f);              // 真实逐拍 OBB 扫掠 = 唯一碰撞裁定
+        CHECK(win_cross_count(rl, sf.x_mm, sf.y_mm, sf.heading_deg) == 0);   // 十字禁转
+        // 45° 诊断值可以是负的（只上报不否决）——这就是"删掉双保险"的直接证据
+        CHECK(rl->win_s_min_mm <= 2.0f);
+        CHECK(e > 0.0 && e <= 4.20);
     }
-    CHECK(n_checked >= 5);          // 至少有 5 条"有转角且有旋转"的腿被覆盖
-    std::printf("[test_route] corner window: legs=%d worst_dev=%.0fmm\n", n_checked, worst);
+    std::printf("[test_route] window caliber: legs=%u spd=%u win=%.0f est=%.3f\n",
+                (unsigned)rp.n_leg,
+                rp.n_leg == 1 ? (unsigned)rp.leg[0].speed_mm_s : 0u,
+                rp.n_leg == 1 ? (double)rp.leg[0].win_len_mm : 0.0, e);
 }
 
 // ── 站端原地转（B，2026-10-28）：Route 显式 pure_turn 标志 → 执行端 TurnTo ──
@@ -462,6 +429,26 @@ static void test_pivot_in_place(void) {
                 (double)(rp.n_leg > 0 ? rp.leg[0].turn_dur_s : 0.0f),
                 (double)(rp.n_leg > 1 ? rp.leg[1].dur_s : 0.0f), e);
 #endif
+}
+
+// ── Golden 腿表（机制）：表为空时不得产出 golden 腿；表非空时 w0/w1/tail/speed 必须等于表值 ──
+// 2026-10-28 用户裁决后首张表清空（删掉 45° 否决 + 恢复 10.26 选窗已解决问题）。机制保留：
+// 填一条表项即生效，且 F1 腿集择优不会改它（定值）。
+static void test_golden_leg(void) {
+    static const uint8_t FROM[8] = {0, 2, 3, 4, 5, 3, 4, 5};
+    static const uint8_t TO2[8]  = {2, 3, 4, 5, 3, 4, 5, 1};
+    int n_golden = 0;
+    for (int i = 0; i < 8; ++i) {
+        route_station_t sf;
+        CHECK(Chassis_Route_Station(FROM[i], &sf));
+        route_plan_t rp;
+        const double e = plan_seg(FROM[i], TO2[i], sf.x_mm, sf.y_mm, sf.heading_deg,
+                                  (uint16_t)1000, &rp);
+        if (e <= 0.0 || !rp.feasible) continue;
+        for (uint8_t L = 0; L < rp.n_leg; ++L) if (rp.leg[L].golden) ++n_golden;
+    }
+    CHECK(n_golden == 0);      // 表为空 ⇒ 全链没有 golden 腿
+    std::printf("[test_route] golden: table empty -> golden legs=%d\n", n_golden);
 }
 
 static void test_legalize_zone(void) {
@@ -548,8 +535,9 @@ int main(void) {
     test_routes();
     test_pivot_180();
     test_legset_pick();
-    test_corner_window();
+    test_window_caliber();
     test_pivot_in_place();
+    test_golden_leg();
     test_legalize_zone();
     test_radar_via_avoid();
     test_bad_input();

@@ -67,6 +67,10 @@ typedef struct {
     //   供腿集择优（F1）与 [R] 诊断；不走 Path 编译。
     uint8_t      pure_turn;
     float        turn_dur_s;
+    // golden = 1 ⇒ 本腿来自 RT_GOLDEN（实测钉死参数表）：w0/w1/tail/speed 是**定值**，不是运行期
+    //   搜索/反解的结果；执行端与普通腿一致（Path 编译 + RunPathTo），只是 Route 不再为它选窗/定速，
+    //   也不参与 F1 腿集择优，且不参与"窗口中心对转角"的质量判据（窗口是实测值，不是几何最优）。
+    uint8_t      golden;
     uint16_t     speed_mm_s;                      // 实际生效腿速 speed_eff（到站跟踪约束可能下调）
     float        w0;                              // 转向窗口起点（占该腿弧长比例）
     float        w1;                              // 转向窗口终点（占该腿弧长比例）
