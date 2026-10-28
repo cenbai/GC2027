@@ -1,9 +1,10 @@
 # maixcam-detect — 臂端 MaixCAM 圆环检测
 
 臂端俯视视觉 app：相机读帧 → 检测圆环与环心数字 → 画框上屏。
-现役模型 = **V5-3 单模型**（ring / ball / material，运行时 LAB 定色），已上板运行。
+现役模型 = **V5-4 单模型**（ring / ball / material，运行时 LAB 定色），已上板运行。
 V4 两级（ring/ball/num + 分类器）保留在 `ring_detector_v4.py` 作为回退。
-实测见 [上板实测](../../docs/实测/2026-10-28-V5-3融合检测模型上板实测.md)。
+实测见 [上板实测](../../docs/实测/2026-10-28-V5-3融合检测模型上板实测.md) 与
+[环靶漏检根因与 V5-4 曝光增广](../../docs/实测/2026-10-28-环靶漏检根因与V5-4曝光增广.md)。
 
 ```
 camera(320x320) → YOLO 检测器(ring/ball/material) → 裁 ball 数字区 → 分类器读环号(1/2/3)
@@ -16,7 +17,7 @@ camera(320x320) → YOLO 检测器(ring/ball/material) → 裁 ball 数字区 �
 | 文件 | 作用 |
 |---|---|
 | `main.py` | MaixVision 部署入口，`runpy` 起 `app` 包 |
-| `app/ring_detector_v5.py` | **现役** V5-3 单模型检测器：ring/ball/material + 二级读号 + 运行时定色 |
+| `app/ring_detector_v5.py` | **现役** V5 单模型检测器：ring/ball/material + 二级读号 + 运行时定色 |
 | `app/material_color.py` | 定色模块（LAB `get_statistics`，阈值可覆盖） |
 | `app/ring_detector_v4.py` | V4 两级检测器（回退用，当前未被 detect_stream 引用） |
 | `app/smoother.py` | 极简防抖：就近配对 + EMA 位置平滑（无确认帧/无抑制） |

@@ -65,7 +65,7 @@ DET_EXPECTED_COLORS = []
 # ⚠ 读环号的裁切区（ball 框的宽/高比例，再乘 DET_DIGIT_MARGIN）。
 # 不能想当然裁 ball 整框：v4-2-cls 这个分类器是用 v4-2 的 `num` 框训的
 # （temp/dataset/ring/make_v4cls_fix.py，margin 1.12/1.30/1.60），数字几乎占满画面；
-# 而 v5-3 没有 num 类，推理只剩 ball 框（环心白盘），数字只占 66% x 47%。
+# 而 V5 系列没有 num 类，推理只剩 ball 框（环心白盘），数字只占 66% x 47%。
 # 实测 546 个真值样本：裁 ball 整框 87.5%，按下面比例裁数字区 99.8%。
 # 比例由标注真值统计（546 对）+ 二维扫描 + split-half 定：
 #   调参集 rw=0.90 rh=0.75 margin=1.12 → 293/294 = 99.66%
@@ -74,7 +74,7 @@ DET_EXPECTED_COLORS = []
 DET_DIGIT_ROI = (0.90, 0.75)
 DET_DIGIT_MARGIN = 1.12
 
-# 物料框形状过滤。v5-3 会产出 7x23 这类贴边细条（score 0.395），既不是完整物料、
+# 物料框形状过滤。V5 系列会产出 7x23 这类贴边细条（score 0.395），既不是完整物料、
 # 也读不出颜色；不滤掉会挤占 VISION_RESULT 的 6 项名额。
 # 真物料在 320 画幅里最小约 18x20 px。换视距/物距后需复验。
 DET_MAT_MIN_SIDE = 10

@@ -35,7 +35,7 @@ import time
 
 _MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
-DET_MUD = os.path.join(_MODEL_DIR, "v5-3.mud")
+DET_MUD = os.path.join(_MODEL_DIR, "v5-4.mud")
 CLS_MUD = os.path.join(_MODEL_DIR, "v4-2-cls-ls.mud")
 
 RING, BALL, MATERIAL = "ring", "ball", "material"
@@ -63,7 +63,8 @@ class RingMaterialDetector:
         #
         #   为什么：v4-2-cls 这个分类器**是这样训出来的**（temp/dataset/ring/make_v4cls_fix.py）：
         #   拿 v4-2 检测器的 `num` 框（数字框）按 margin=1.12/1.30/1.60 裁，数字几乎占满画面。
-        #   而 v5-3 没有 `num` 类，推理时手里只有 `ball` 框（环心白盘）。直接拿 ball 整框去喂，
+        #   而 V5 系列（v5-3 / v5-4）没有 `num` 类，推理时手里只有 `ball` 框（环心白盘）。
+        #   直接拿 ball 整框去喂，
         #   数字只占画面的 66% x 47%，与训练分布差太远 —— 实测 546 个真值样本上只有 **87.5%**，
         #   这正是「板端分类器效果不行」的真因（不是模型不行）。
         #
@@ -79,7 +80,7 @@ class RingMaterialDetector:
         #   样本量小时（ball 框只有 20px 宽），裁出来的区块也小，但分类器吃 64x64 输入会自动放大。
         self.digit_roi = (float(digit_roi[0]), float(digit_roi[1]))
         self.digit_margin = float(digit_margin)
-        # 物料框形状过滤。实测（手机实拍 415 帧）v5-3 会产出 7x23 这类贴边细条
+        # 物料框形状过滤。实测（手机实拍 415 帧）V5 系列会产出 7x23 这类贴边细条
         # （score 0.395），它既不是完整物料、也读不出颜色；不滤掉会挤占
         # VISION_RESULT 的 6 项名额。真物料在 320 画幅里最小约 18x20 px。
         self.mat_min_side = int(mat_min_side)

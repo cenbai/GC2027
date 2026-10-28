@@ -84,8 +84,8 @@ PRODUCTION_FILES = frozenset({
     'models/v4-2_int8.cvimodel',
     'models/v4-2-cls-ls.mud',
     'models/v4-2-cls-ls_int8.cvimodel',
-    'models/v5-3.mud',
-    'models/v5-3_int8.cvimodel',
+    'models/v5-4.mud',
+    'models/v5-4_int8.cvimodel',
 })
 
 MODEL_FILES = frozenset(f for f in PRODUCTION_FILES if f.startswith('models/'))

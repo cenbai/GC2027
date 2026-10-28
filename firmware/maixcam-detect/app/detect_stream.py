@@ -197,7 +197,7 @@ class DetectOnly(Component):
         try:
             self._detector.load()
             self._detector_ready = True
-            print("[detect] V5-3 模型加载完成 labels=%s" % self._detector.labels, flush=True)
+            print("[detect] V5 模型加载完成 labels=%s" % self._detector.labels, flush=True)
             # 首次 forward 有一次性 ~7.5s 的 shared memory 分配，加载后立刻预热；
             # 不预热会让上线后第一帧卡住，并可能被误当成"相机不稳"。
             try:
@@ -306,7 +306,7 @@ class DetectOnly(Component):
                 x + bw // 2, y + bh // 2, bw, bh,
                 int(round(float(score) * 100.0)), 0, 0,
                 arm_uart.IF_VALID | arm_uart.IF_IS_BALL, center_q4=True))
-        # 物料（v5-3 新增）：同样打 IF_IS_BALL，语义 = "这不是环，别拿它做几何"。
+        # 物料（V5 系列新增）：同样打 IF_IS_BALL，语义 = "这不是环，别拿它做几何"。
         # ESP32 侧 5 处 continue 复用的就是这条剔除语义，不需要改固件。
         # target_slot 目前填 0（未知）：物料颜色与槽位对应关系由任务码在别处解析。
         for (x, y, bw, bh, score, _color) in sorted(
