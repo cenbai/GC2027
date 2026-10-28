@@ -209,6 +209,33 @@ static bool path_corner_ref(double th_rad, double lam, double *T_out, double *el
     return true;
 }
 
+// G1 硬门槛（5mm 采样 max|Δκ| ≈ 5·λ 的上限）；定义放这里是因为 path_lam_target 先用它夹 λ。
+static const double PTH_G1_DKAPPA_MAX = 4.7e-4;
+
+// ── 目标 λ（由"90° 圆角目标半径"反解，唯一来源 = PATH_TURN_R90_MM）───────────────
+// 圆角模型：κ_pk = √(θλ) ⇒ 给定 90° 时的目标 κ_pk = 1/R90，λ = κ_pk²/θ。
+// 相似律 κ_pk ∝ √λ ⇒ λ_target = λ_ref·(κ_pk_target/κ_pk_ref)²（λ_ref 处算一次参考形状）。
+// 硬门槛先夹后取（不放宽）：G1 要求 λ ≤ PTH_G1_DKAPPA_MAX/5；另有 PATH_KAPPA_DOT_HARD。
+// 为什么要它：用户要求"转角更缓"——把 90° 圆角半径从 ~99mm 提到目标值，而不是改窗口/速度。
+static double path_lam_target(void) {
+    static double s_lam = -1.0;
+    if (s_lam > 0.0) return s_lam;
+    double T = 0.0, ell = 0.0, kpk = 0.0, inset = 0.0;
+    const double th90 = 90.0 * (double)PATH_DEG2RAD;
+    double lam = (double)PATH_KAPPA_DOT_TARGET;
+    const double kpk_t = 1.0 / (double)PATH_TURN_R90_MM;
+    if (path_corner_ref(th90, lam, &T, &ell, &kpk, &inset) && kpk > 0.0 && kpk_t > 0.0) {
+        const double f = kpk_t / kpk;
+        lam = (double)PATH_KAPPA_DOT_TARGET * f * f;
+    }
+    const double lam_g1 = PTH_G1_DKAPPA_MAX / 5.0;
+    if (lam > lam_g1) lam = lam_g1;
+    if (lam > (double)PATH_KAPPA_DOT_HARD) lam = (double)PATH_KAPPA_DOT_HARD;
+    if (!(lam > 0.0) || !isfinite(lam)) lam = (double)PATH_KAPPA_DOT_TARGET;
+    s_lam = lam;
+    return s_lam;
+}
+
 // ── 速度剖面：量化网格上的前向/后向可达性传播 + 精确时间积分 ─────────────
 // vs[j] 存 v·PATH_V_Q 的整数；cap[j] 是节点横向限速上限（来自 |v²κ| ≤ a_lat），vmax_q 是整腿限速。
 // 传播用 floor(√(u² + 2Q²·a·ds)) ⇒ 存下来的数满足 (v_{j+1}²−v_j²)/(2ds) ≤ a **严格成立**
@@ -391,19 +418,19 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
         if (fabsf(turn_deg[k]) < PATH_EPS_TURN_DEG) continue;    // 共线：精确直线，不圆角
         double T = 0.0, ell = 0.0, kpk = 0.0, inset = 0.0;
         if (!path_corner_ref((double)turn_deg[k] * (double)PATH_DEG2RAD,
-                             (double)PATH_KAPPA_DOT_TARGET, &T, &ell, &kpk, &inset))
+                             path_lam_target(), &T, &ell, &kpk, &inset))
             return false;
         rnd[k] = true;
         Tref[k] = (float)T;
         ellref[k] = (float)ell;
         kpkref[k] = (float)kpk;
         insetref[k] = (float)inset;
-        lam[k] = PATH_KAPPA_DOT_TARGET;
+        lam[k] = (float)path_lam_target();
     }
     // 由 λ 缩放：T(λ)=T_ref·√(λ_ref/λ)，ell 同比例，κ_pk(λ)=κ_pk_ref·√(λ/λ_ref)
-    #define PATH_T_OF(k) (Tref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]))
-    #define PATH_ELL_OF(k) (ellref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]))
-    #define PATH_KPK_OF(k) (kpkref[k] * sqrtf(lam[k] / PATH_KAPPA_DOT_TARGET))
+    #define PATH_T_OF(k) (Tref[k] * sqrtf((float)path_lam_target() / lam[k]))
+    #define PATH_ELL_OF(k) (ellref[k] * sqrtf((float)path_lam_target() / lam[k]))
+    #define PATH_KPK_OF(k) (kpkref[k] * sqrtf(lam[k] / (float)path_lam_target()))
 
     // ── 3) 按相邻直线段可用长自适应加大 λ（缩短圆角），把圆角塞进折线 ─────────
     // gap = 相邻两个圆角（或起点/终点）之间折线长度；占用 = T_prev + T_cur ≤ gap。
@@ -447,7 +474,7 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
         if (lam[k] > lam_max) lam_max = lam[k];
         const float kp = fabsf(PATH_KPK_OF(k));
         if (kp > kpk_max) kpk_max = kp;
-        const float ins = insetref[k] * sqrtf(PATH_KAPPA_DOT_TARGET / lam[k]);
+        const float ins = insetref[k] * sqrtf((float)path_lam_target() / lam[k]);
         if (ins > inset_max) inset_max = ins;
     }
     if (lam_max > PATH_KAPPA_DOT_HARD) return false;   // 极端紧凑几何：圆角退化不可执行
@@ -861,7 +888,6 @@ static const double PTH_EPS_MM     = 0.05;
 static const double PTH_SWEEP_FINE_MM = 2.0;             // 粗扫余量低于此值 ⇒ 5ms 精扫
 static const double PTH_WIN_INSET_MM  = 8.0;
 static const double PTH_TAIL_MAX_MM   = 150.0;
-static const double PTH_G1_DKAPPA_MAX = 4.7e-4;          // 5mm 采样 max|Δκ| ≈ 5·λ 的硬门槛
 static const double PTH_STATIC_CLEAR  = (double)CHASSIS_PATH_STATIC_CLEAR_MM;
 static const double PTH_WIN_S_MIN     = (double)CHASSIS_PATH_WIN_S_MIN_MM;
 static const double PTH_DEG2RAD = 0.017453292519943295;
@@ -1465,10 +1491,10 @@ float Chassis_Path_CornerTangentG1MaxMm(float dh_deg) {
     const double th = fabs((double)dh_deg) * PTH_DEG2RAD;
     if (!(th > 1.0e-6)) return 0.0f;
     double T_ref = 0.0, ell = 0.0, kpk = 0.0, inset = 0.0;
-    if (!path_corner_ref(th, (double)PATH_KAPPA_DOT_TARGET, &T_ref, &ell, &kpk, &inset))
+    if (!path_corner_ref(th, path_lam_target(), &T_ref, &ell, &kpk, &inset))
         return 0.0f;
     const double lam_g1 = PTH_G1_DKAPPA_MAX / 5.0;
-    return (float)(T_ref * sqrt((double)PATH_KAPPA_DOT_TARGET / lam_g1));
+    return (float)(T_ref * sqrt(path_lam_target() / lam_g1));
 }
 
 // 目标 λ 下的切点长（Route 估计内切点位置用）
@@ -1476,7 +1502,7 @@ float Chassis_Path_CornerTangentTargetMm(float dh_deg) {
     const double th = fabs((double)dh_deg) * PTH_DEG2RAD;
     if (!(th > 1.0e-6)) return 0.0f;
     double T_ref = 0.0, ell = 0.0, kpk = 0.0, inset = 0.0;
-    if (!path_corner_ref(th, (double)PATH_KAPPA_DOT_TARGET, &T_ref, &ell, &kpk, &inset))
+    if (!path_corner_ref(th, path_lam_target(), &T_ref, &ell, &kpk, &inset))
         return 0.0f;
     return (float)T_ref;
 }

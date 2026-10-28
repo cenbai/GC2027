@@ -96,7 +96,16 @@
 // 速度 = 时间最优剖面（|a|、横向 v²κ、限速约束；首末速度 0）。
 // 航向 = 与平移切线解耦的梯形 ω（mecanum 边走边转），在路线层给的弧长窗口内走完 Δψ。
 // 依据与实测：docs/底盘固件架构与编码规范.md §十二、temp/landing/EVIDENCE.md。
-#define PATH_KAPPA_DOT_TARGET   6.5e-5f // 目标 |dκ/ds|，单位 1/mm²（G1：5mm 采样 Δκ≈3.25e-4）。
+#ifndef PATH_TURN_R90_MM   // 离线比选可用 -D 覆盖（99/150/200）；默认值 = 本批选定
+#define PATH_TURN_R90_MM        150.0f  // **90° 圆角目标半径**（唯一来源，2026-10-28 用户裁决：转角更缓）。
+                                        // Path 由它反解目标 λ（Chassis_Path.cpp: path_lam_target）：
+                                        //   圆角模型 κ_pk = √(θλ) ⇒ λ = κ_pk²/θ；κ_pk = 1/R90。
+                                        // 相似律：κ_pk ∝ √λ、切点长 T ∝ 1/√λ、内切 inset ∝ 1/√λ
+                                        //   ⇒ R 99→150 时 T 185→~226、inset 38.9→~47.6、κ_pk 0.0101→0.00667。
+                                        // 硬门槛不变：G1（λ ≤ PTH_G1_DKAPPA_MAX/5）与 PATH_KAPPA_DOT_HARD 先夹后取。
+                                        // 转弯更缓的代价：inset 变大 ⇒ 外廊侧 25mm 余量更紧，由 Path 真实扫掠裁定。
+#endif
+#define PATH_KAPPA_DOT_TARGET   6.5e-5f // 圆角模型的**参考 λ**（对应 90° 时 R≈99mm）；只作反解基准。
                                         // 取 6.5e-5 而非 9.0e-5：独立复核按 5mm 弧长重采样实测比
                                         // 名义值高约 12%，9e-5 会贴 5e-4 门槛（2026-10-25 定）。
 #define PATH_KAPPA_DOT_HARD     2.0e-3f // 极端紧凑几何的允许上限；超出 ⇒ 该腿不可执行

@@ -331,12 +331,13 @@ static void test_single_corner(void) {
     chassis_path_t p = build_leg(wps, 600.0f, 0.0f, 0.0f, 0.0f, 90.0f, 0.0f, 0.3f, 0.7f);
     CHECK(p.has_rot == 1);
     CHECK_NEAR((double)p.rot_dh_deg, 90.0, 1e-4);
-    // 圆角几何：T = T(90°, λ=6.5e-5) ≈ 185mm，单段回旋线 ell ≈ 155mm；
-    // 整腿弧长 = 2000 − 2T + 2·ell ≈ 1940.8mm。
-    CHECK_NEAR((double)p.len_mm, 1940.76, 1.0);
-    CHECK_NEAR((double)p.kappa_slope_max_1_mm2, 6.5e-5, 1e-9);
-    CHECK_NEAR((double)p.kappa_peak_1_mm, 0.01010, 2e-4);       // = √(θλ)，R≈99mm
-    CHECK(p.max_inset_mm > 30.0f && p.max_inset_mm < 42.0f);    // 90° 切入折线 ≈39mm
+    // 圆角几何（PATH_TURN_R90_MM=150 ⇒ 目标 λ≈2.8294e-5）：
+    //   T(90°) ≈ 280.6mm、单段回旋线 ell ≈ 235.6mm ⇒ 整腿弧长 = 2000 − 2T + 2·ell ≈ 1910.2mm；
+    //   κ_pk = √(θλ) = 1/150 ≈ 0.006667（R=150mm）、inset ≈ 59mm。
+    CHECK_NEAR((double)p.len_mm, 1910.21, 1.0);
+    CHECK_NEAR((double)p.kappa_slope_max_1_mm2, 2.8294e-5, 1e-9);
+    CHECK_NEAR((double)p.kappa_peak_1_mm, 0.006667, 2e-4);      // = √(θλ)，R=150mm
+    CHECK(p.max_inset_mm > 52.0f && p.max_inset_mm < 66.0f);    // 90° 切入折线 ≈59mm
     check_contract("L-90", p, 0, 0, 1000, 1000, 90, 600, 0, 0.3, 0.7);
     // 末段方向 = +y（90°），末尾直线上航向 = 到站航向
     chassis_path_out_t o;
@@ -353,7 +354,7 @@ static void test_multi_corner(void) {
     chassis_path_t p = build_leg(wps, 800.0f, 0.0f, 0.0f, 0.0f, -90.0f, 0.0f, 0.2f, 0.9f);
     CHECK(p.has_rot == 1);
     CHECK(p.n_piece == 4 + 2 * 3);           // 4 条直线 + 3 个圆角×2 段
-    CHECK_NEAR((double)p.kappa_slope_max_1_mm2, 6.5e-5, 1e-9);
+    CHECK_NEAR((double)p.kappa_slope_max_1_mm2, 2.8294e-5, 1e-9);   // = path_lam_target()（R90=150）
     check_contract("multi-3corners", p, 0, 0, 1400, 1200, -90, 800, 0, 0.2, 0.9);
     // 三个圆角处的曲率峰值都应出现（采样 0.5mm，统计 |κ|>0.005 的弧长覆盖 3 个区间）
     chassis_path_out_t o;
