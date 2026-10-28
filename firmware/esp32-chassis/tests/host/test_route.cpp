@@ -49,6 +49,10 @@ static const char *compile_chain(const route_plan_t *rp, float sx, float sy, flo
     float lx = sx, ly = sy, lh = sh;
     for (uint8_t L = 0; L < rp->n_leg; ++L) {
         const route_leg_t *rl = &rp->leg[L];
+        if (rl->pure_turn) {          // 纯转向腿（站端原地转）：执行端走 TurnTo，不经 Path 编译
+            lh = rl->end_h_deg;
+            continue;
+        }
         chassis_path_leg_t pl;
         std::memset(&pl, 0, sizeof(pl));
         if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
@@ -119,6 +123,13 @@ static void test_routes(void) {
             CHECK_NEAR(last->wp[last->n_wp - 1].y_mm, st.y_mm, 1e-3);
             for (uint8_t L = 0; L < rp.n_leg; ++L) {
                 const route_leg_t *rl = &rp.leg[L];
+                if (rl->pure_turn) {
+                    // 纯转向腿（站端原地转）：无位移点位；安全裁定 = 站心 45° 包络余量（≥2mm）
+                    CHECK(rl->n_wp == 0);
+                    CHECK(rl->turn_dur_s > 0.0f);
+                    CHECK(rl->min_static_margin_mm >= (float)ROUTE_WIN_S_MIN_MM);
+                    continue;
+                }
                 CHECK(rl->n_wp >= 2 && rl->n_wp <= CHASSIS_PATH_MAX_WP);
                 CHECK(rl->speed_mm_s > 0);
                 CHECK(rl->tail_mm >= 0.0f);
@@ -168,6 +179,11 @@ static double path_total_s(const route_plan_t *rp, float sx, float sy, float sh)
     double est = 0.0;
     for (uint8_t L = 0; L < rp->n_leg; ++L) {
         const route_leg_t *rl = &rp->leg[L];
+        if (rl->pure_turn) {          // 原地转腿：解析旋转时长（Chassis_Path_RotDurDegAt 同口径）
+            est += (double)rl->turn_dur_s + (double)MOVE_SETTLE_MS * 0.001;
+            lh = rl->end_h_deg;
+            continue;
+        }
         chassis_path_leg_t pl;
         std::memset(&pl, 0, sizeof(pl));
         if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
@@ -318,6 +334,7 @@ static void test_legset_pick(void) {
             if (e <= 0.0 || !rp.feasible) continue;
             float lx = sf.x_mm, ly = sf.y_mm, lh = sf.heading_deg;
             for (uint8_t L = 0; L < rp.n_leg; ++L) {
+                if (rp.leg[L].pure_turn) { lh = rp.leg[L].end_h_deg; continue; }  // TurnTo 无窗口
                 CHECK(win_cross_count(&rp.leg[L], lx, ly, lh) == 0);
                 chassis_path_leg_t pl;
                 std::memset(&pl, 0, sizeof(pl));
@@ -357,6 +374,7 @@ static void test_corner_window(void) {
         float lx = sf.x_mm, ly = sf.y_mm, lh = sf.heading_deg;
         for (uint8_t L = 0; L < rp.n_leg; ++L) {
             const route_leg_t *rl = &rp.leg[L];
+            if (rl->pure_turn) { lh = rl->end_h_deg; continue; }   // 原地转腿无位移几何/窗口
             chassis_path_leg_t pl;
             std::memset(&pl, 0, sizeof(pl));
             if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s, lx, ly, lh,
@@ -403,23 +421,12 @@ static void test_corner_window(void) {
     std::printf("[test_route] corner window: legs=%d worst_dev=%.0fmm\n", n_checked, worst);
 }
 
-// ── B 阶段（Lead 2026-10-28）：站端原地转（纯转向腿 = 零位移 + 时间域航向剖面）──
-// Path 侧与 Route 的 ROUTE_PIVOT_IN_PLACE 开关无关（直接给"点位与起点重合"的腿）；
-// Route 侧的"原地转腿 + 满速直行腿"结构只在开关打开时断言（开关与执行端分支必须同批）。
+// ── 站端原地转（B，2026-10-28）：Route 显式 pure_turn 标志 → 执行端 TurnTo ──
+// 口径（用户裁决）：执行端**不许**按"腿首点与实测起点的距离"猜原地转（实机 step6 的 1mm 残差把
+// 这条判据判错，腿 rc=2、车不动）；Route 显式打标志，main 对该腿直接 Chassis_TurnTo(end_h)。
+// 本用例锁住：① 腿结构与顺序（[pure_turn 转向腿, 满速直行腿]）；② 转向时长 = 解析口径
+// Chassis_Path_RotDurDegAt(|dh|, PATH_ROT_W_TURN_TARGET_DPS)；③ 直行腿仍是正常位移腿（Path 可编译）。
 static void test_pivot_in_place(void) {
-    chassis_wp_t wp[2] = {{1200.0f, 350.0f}, {1200.0f, 350.0f}};
-    chassis_path_leg_t pl;
-    std::memset(&pl, 0, sizeof(pl));
-    CHECK(Chassis_Path_CompileLegToW(&pl, wp, 2, 1000, 1200.0f, 350.0f, 180.0f, 0.0f,
-                                     0.0f, 0.0f, 1.0f));
-    CHECK(pl.len_mm <= 0.5f);                  // 零位移
-    CHECK_NEAR(pl.est_s, 2.182, 0.06);         // 180° @ ω=90°/s：180/90 + 90/495.5 ≈ 2.18s
-    CHECK(std::fabs((double)pl.rot_w_pk_dps) <= 90.5);
-    CHECK(pl.wheel_acc_ratio <= 1.0f + 1e-4f);
-    CHECK(pl.min_margin_mm >= 0.0f);           // 旋转全过程逐姿态 OBB 扫掠（站心余量 ~40mm）
-    // 无转角（end_h == sh）的零位移腿是退化输入 ⇒ 如实拒绝
-    CHECK(!Chassis_Path_CompileLegToW(&pl, wp, 2, 1000, 1200.0f, 350.0f, 180.0f, 180.0f,
-                                      0.0f, 0.0f, 1.0f));
 #if ROUTE_PIVOT_IN_PLACE
     route_station_t sf;
     CHECK(Chassis_Route_Station(ROUTE_ST_RAW, &sf));
@@ -427,21 +434,34 @@ static void test_pivot_in_place(void) {
     const double e = plan_seg(ROUTE_ST_RAW, ROUTE_ST_ROUGH, sf.x_mm, sf.y_mm, sf.heading_deg,
                               (uint16_t)1000, &rp);
     CHECK(rp.feasible);
-    CHECK(rp.n_leg == 2);
-    CHECK(e > 0.0 && e <= 6.25);               // 改前（边走边转）6.274s
+    CHECK(rp.n_leg == 2);                      // [原地转, 直行]
+    CHECK(e > 0.0 && e <= 6.25);               // 改前（边走边转）6.274s；现 5.33s
     if (rp.feasible && rp.n_leg == 2) {
+        const route_leg_t *t0 = &rp.leg[0];
+        const route_leg_t *t1 = &rp.leg[1];
+        CHECK(t0->pure_turn == 1);             // ① 首腿 = 纯转向腿（显式标志）
+        CHECK(t0->n_wp == 0);                  //    不产出位移点位
+        CHECK(std::fabs((double)Chassis_Path_Wrap180(t0->end_h_deg - 0.0f)) <= 0.5);
+        // ② 转向时长 = 解析口径（180° @ ω 目标 90°/s ⇒ 180/90 + 90/495.5 ≈ 2.186s）
+        const double expect_turn =
+            (double)Chassis_Path_RotDurDegAt(180.0f, PATH_ROT_W_TURN_TARGET_DPS);
+        CHECK_NEAR((double)t0->turn_dur_s, expect_turn, 1e-3);
+        CHECK_NEAR((double)t0->turn_dur_s, 2.186, 0.02);
+        // ③ 第二条是正常位移腿：Path 可编译、满速、末航向 = 到站航向
+        CHECK(t1->pure_turn == 0 && t1->n_wp >= 2);
+        CHECK(t1->speed_mm_s >= 900);
         chassis_path_leg_t l1;
         std::memset(&l1, 0, sizeof(l1));
-        CHECK(Chassis_Path_CompileLegToW(&l1, rp.leg[0].wp, rp.leg[0].n_wp,
-                                        rp.leg[0].speed_mm_s, sf.x_mm, sf.y_mm,
-                                        sf.heading_deg, rp.leg[0].end_h_deg, rp.leg[0].tail_mm,
-                                        rp.leg[0].w0, rp.leg[0].w1));
-        CHECK(l1.len_mm <= 0.5f);              // 转向腿位移 ≈ 0（原地转）
-        CHECK(rp.leg[1].speed_mm_s >= 900);    // 转向后直行段满速
+        CHECK(Chassis_Path_CompileLegToW(&l1, t1->wp, t1->n_wp, t1->speed_mm_s,
+                                        sf.x_mm, sf.y_mm, t0->end_h_deg, t1->end_h_deg,
+                                        t1->tail_mm, t1->w0, t1->w1));
+        CHECK(l1.len_mm > 1000.0f);
     }
+    std::printf("[test_route] pivot in-place: legs=%u turn=%.3fs wait=%.3fs total=%.3fs\n",
+                (unsigned)rp.n_leg,
+                (double)(rp.n_leg > 0 ? rp.leg[0].turn_dur_s : 0.0f),
+                (double)(rp.n_leg > 1 ? rp.leg[1].dur_s : 0.0f), e);
 #endif
-    std::printf("[test_route] pivot in-place: path_est=2.182 (gate ROUTE_PIVOT_IN_PLACE=%d)\n",
-                (int)ROUTE_PIVOT_IN_PLACE);
 }
 
 static void test_legalize_zone(void) {

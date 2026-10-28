@@ -189,12 +189,14 @@ static inline float Chassis_Path_Wrap180(float d) {
 #define CHASSIS_PATH_TURN_MAX_DEG    179.5f  // 单点转角绝对值上限：> 此值 = 折返尖点（不可执行）。
                                              // 唯一来源 = 本模块的折返判据；Route 的 relax 否决
                                              // 与"整条单腿尝试"门槛同用这一个口径。
-#define CHASSIS_PATH_INPLACE_LEN_MM     1.0f  // 纯转向腿（原地转）判据：点位相对起点位移 < 此值
-                                             // ⇒ 按"零位移 + 时间域航向剖面"编译（见
-                                             // Chassis_Path_BuildToW 的 turn 分支）。唯一来源。
+// 纯转向腿（站端原地转）**不经过本模块**：它由 Chassis_Route 的 route_leg_t.pure_turn 显式标志
+// 直达执行端（main.cpp 调 Chassis_TurnTo），本模块只编译"能走的位移腿"。
 
 typedef struct {
-    uint8_t      n_wp;                              // 2..CHASSIS_PATH_MAX_WP（Path 不产 1 点腿）
+    uint8_t      n_wp;                              // 2..CHASSIS_PATH_MAX_WP（Path 不产 1 点腿）；
+                                                    // pure_turn 腿为 0（无位移腿，main 走 TurnTo）
+    uint8_t      pure_turn;                         // 1 = 纯转向腿（Route 显式标志直传；Path 不编译它，
+                                                    // 本结构里只带 end_h_deg / est_s 供计划装配与日志）
     chassis_wp_t wp[CHASSIS_PATH_MAX_WP];           // 场地系点位（不含起点；末点 = 准到位置）
     float        end_h_deg;                         // 到站航向；NAN = 保持起点航向
     uint16_t     speed_mm_s;                        // 实际生效腿速（跟踪约束可能下调）

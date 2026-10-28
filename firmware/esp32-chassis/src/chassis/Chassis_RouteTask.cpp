@@ -101,6 +101,24 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
         const route_leg_t *rl = &rp.leg[L];
         chassis_path_leg_t pl;
         memset(&pl, 0, sizeof(pl));
+        if (rl->pure_turn) {
+            // 纯转向腿（站端原地转）：**不编译位移腿**（Path 只负责能走的腿）。
+            // Route 的显式标志一路带到执行端：main 对这条腿直接调 Chassis_TurnTo(end_h_deg)。
+            // 这里只留一条计划记录（est = 解析旋转时长，n_wp = 0 = 无位移腿）。
+            pl.pure_turn = 1u;
+            pl.n_wp = 0;
+            pl.end_h_deg = rl->end_h_deg;
+            pl.h_end_deg = rl->end_h_deg;
+            pl.est_s = rl->turn_dur_s;
+            pl.speed_mm_s = rl->speed_mm_s;
+            // 诊断字段给"不影响计划级最小值"的大正数（该腿没有扫掠路径，不参与最小余量统计）
+            pl.min_margin_mm = 1.0e9f;
+            pl.min_static_margin_mm = 1.0e9f;
+            pl.min_static_clear_mm = 1.0e9f;
+            Chassis_Path_PlanAddLeg(out, &pl);
+            lh = (double)rl->end_h_deg;
+            continue;
+        }
         if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
                                         (float)lx, (float)ly, (float)lh,
                                         rl->end_h_deg, rl->tail_mm, rl->w0, rl->w1)) {

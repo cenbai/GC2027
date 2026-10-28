@@ -412,7 +412,25 @@ static void handle_command(const cmd_item_t *cmd) {
         // 被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP epoch 收尾）；rc=2 → ARRIVED(2)。
         for (uint8_t L = 0; L < plan.n_leg && !aborted; ++L) {
             const chassis_path_leg_t *leg = &plan.leg[L];
-            if (leg->n_wp < 2) { aborted = true; break; }   // 契约：Path 不产 1 点腿
+            if (leg->pure_turn) {
+                // 纯转向腿（站端原地转）：Route 的**显式标志**（不是按点位距离猜）⇒ 直接调
+                // Chassis_TurnTo(end_h)（实机验证过的阻塞转向动作）；不编译位移腿、不走 RunPathTo，
+                // 位姿不动（|Δp| = 0）。turn=1 打进 [R] 行便于实机核对走的是哪条分支。
+                float tx = 0.0f, ty = 0.0f, th = 0.0f;
+                Map_Pose(&tx, &ty, &th);
+                Serial.printf("[R] leg%u turn=1 end_h=%.1f est=%.2fs start=(%.0f,%.0f,%.1f)\n",
+                              (unsigned)(L + 1), (double)leg->end_h_deg, (double)leg->est_s,
+                              (double)tx, (double)ty, (double)th);
+                const bool turn_ok = Chassis_TurnTo(leg->end_h_deg);
+                float ex = 0.0f, ey = 0.0f, eh = 0.0f;
+                Map_Pose(&ex, &ey, &eh);
+                Serial.printf("[R] leg%u turn rc=%d end=(%.0f,%.0f,%.1f)\n",
+                              (unsigned)(L + 1), turn_ok ? 0 : 2,
+                              (double)ex, (double)ey, (double)eh);
+                if (!turn_ok) aborted = true;   // STOP 中止 / IMU 停更：都不发 ARRIVED
+                continue;
+            }
+            if (leg->n_wp < 2) { aborted = true; break; }   // 契约：位移腿不产 1 点腿
             {   // 只读诊断：腿参数 + 起点位姿（不改行为）
                 float lx = 0.0f, ly = 0.0f, lh = 0.0f;
                 Map_Pose(&lx, &ly, &lh);

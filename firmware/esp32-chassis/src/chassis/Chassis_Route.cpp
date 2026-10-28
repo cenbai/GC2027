@@ -469,9 +469,12 @@ static bool rt_make_leg(rt_legsel_t *sel, const chassis_wp_t *wp, uint8_t n,
 // ── B（Lead 2026-10-28）：180° 站端 pivot 的**原地转腿**（位移 0，航向交给 Path 的时间域剖面）──
 // 为什么：原 pivot 腿"边走边转 152mm"，转完正好把 45° 包络压到禁行区边界（余量仅 7.2mm）；
 //   站心实测 45° 余量 41.8mm（x=1200,y=348 探针），原地转完再满速直行 ⇒ 更安全也更快。
-// 硬约束一个不放宽：站心必须"45° 包络余量 ≥ ROUTE_WIN_S_MIN_MM(2mm)"**且**不在中央十字通行区；
-//   真实安全性仍由 Path 的逐拍 OBB 扫掠在**旋转全过程逐姿态**复核（P=站心不动、航向从 sh 转到 gh）。
-// 返回 false = 这条腿不适合原地转（角度不接近 180° / 站心转身空间不够 / 在十字内 / 无角速度解）。
+// 硬约束一个不放宽：站心必须"45° 包络余量 ≥ ROUTE_WIN_S_MIN_MM(2mm)"**且**不在中央十字通行区
+//   （这条判据就是"能不能原地转"的安全裁定：站心不动、航向转 180°，45° 包络是扫过的最大包络）。
+// 本腿**不经 Path 编译**：route_leg_t.pure_turn 显式标志直达执行端，main 调 Chassis_TurnTo(end_h)
+//   （实机验证过的阻塞转向动作）；时长用解析口径 Chassis_Path_RotDurDegAt(dh, PATH_ROT_W_TURN_TARGET_DPS)
+//   （与 Path 的旋转时长同源），供腿集择优（F1）与 [R] 诊断。
+// 返回 false = 这条腿不适合原地转（角度不接近 180° / 站心转身空间不够 / 在十字内）。
 static bool rt_make_turn_leg(rt_legsel_t *sel, double sx, double sy, double sh, double gh,
                              double speed) {
     const double dh_s = rt_wrap180(gh - sh);
@@ -496,7 +499,7 @@ static bool rt_make_turn_leg(rt_legsel_t *sel, double sx, double sy, double sh, 
     sel->min_static_mm = rot_m;
     sel->wheel_acc_ratio = (double)PATH_W_DOT_TARGET * RT_DEG2RAD *
                            (double)PATH_WHEEL_LEVER_MM / (double)PATH_WHEEL_ACC_MM_S2;
-    sel->speed_mm_s = speed;   // 纯转向腿不使用平移速度（Path 按 ω 目标编译）；保留请求值供诊断
+    sel->speed_mm_s = speed;   // 纯转向腿不使用平移速度（执行端 TurnTo 由航向环驱动）；保留请求值供诊断
     // 诊断用 ω 峰值（梯形反解；真值以 Path 回报为准）
     const double w_dot = (double)PATH_W_DOT_TARGET;
     const double disc = (double)dur * (double)dur - 4.0 * dh / w_dot;
@@ -1318,6 +1321,8 @@ static rt_legset_t g_best_set;   // 择优结果（静态 1688B：避免抬高�
 // 候选腿集 → Path 最终编译（**与 Chassis_RouteTask ③ 逐字同口径**：只给折线/窗口/tail/速度）。
 // 为什么口径必须一致：Route 预筛判否、而 Path 最终裁定本可通过 ⇒ 假不可行（ARRIVED(2) 中止整链）；
 //   两边都只吃静态几何口径（雷达只由 Avoid 消费），因此不存在"带不带雷达点"的分歧。
+// 纯转向腿（pure_turn）例外：它不经 Path 编译，时长用解析口径 Chassis_Path_RotDurDegAt（与 Path 的
+//   旋转时长同源）——它的安全性已由 rt_make_turn_leg 的"站心 45° 包络余量 ≥2mm 且非十字"裁定。
 // 返回 false = 该腿集被 Path 否决（任一腿失败或扫掠余量越界）。
 static bool rt_legset_path_compile(const rt_legset_t *c, double sx, double sy, double sh,
                                    double *est_s) {
@@ -1326,6 +1331,12 @@ static bool rt_legset_path_compile(const rt_legset_t *c, double sx, double sy, d
     double lx = sx, ly = sy, lh = sh;
     for (uint8_t L = 0; L < c->n_leg; ++L) {
         const rt_legsel_t *s = &c->leg[L];
+        if (s->pure_turn) {
+            // 原地转腿：解析时长（解析口径已在 rt_make_turn_leg 内算好），位姿不变
+            est += (double)s->dur_s + (double)MOVE_SETTLE_MS * 0.001;
+            lh = (double)s->end_h_deg;
+            continue;
+        }
         chassis_path_leg_t pl;
         // 速度按落地下发的整数值复现（route_leg_t.speed_mm_s 是 uint16_t），否则口径不一致
         if (!Chassis_Path_CompileLegToW(&pl, s->wp, s->n_wp,
@@ -1628,8 +1639,9 @@ static bool rt_plan_core(uint8_t from, uint8_t to,
         const rt_legsel_t *src = &plan.leg[k];
         route_leg_t *dst = &out->leg[k];
         memset(dst, 0, sizeof(*dst));
-        dst->n_wp = src->n_wp;
-        for (uint8_t j = 0; j < src->n_wp; ++j) dst->wp[j] = src->wp[j];
+        // 纯转向腿不产出位移点位（n_wp = 0）：执行端只认 end_h + pure_turn，不会被"重合点位"误导
+        dst->n_wp = src->pure_turn ? 0u : src->n_wp;
+        for (uint8_t j = 0; j < dst->n_wp; ++j) dst->wp[j] = src->wp[j];
         dst->speed_mm_s = (uint16_t)(src->speed_mm_s + 0.5);
         dst->end_h_deg = src->end_h_deg;
         dst->w0 = src->w0;
@@ -1643,6 +1655,8 @@ static bool rt_plan_core(uint8_t from, uint8_t to,
         dst->win_len_mm = (float)src->win_len_mm;
         dst->min_margin_mm = (float)src->margin_mm;
         dst->min_static_margin_mm = (float)src->min_static_mm;
+        dst->pure_turn = src->pure_turn;                       // 显式标志：执行端走 TurnTo（不编译位移腿）
+        dst->turn_dur_s = src->pure_turn ? (float)src->dur_s : 0.0f;
         len += src->len_mm;
     }
     if (out->start_legalize_mm > 0.0f && out->start_legalize_mm < 3.0f)

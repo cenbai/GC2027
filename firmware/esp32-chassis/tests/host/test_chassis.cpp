@@ -615,57 +615,6 @@ static void test_run_path_l_shape(void) {
     CHECK_NEAR(s_heading_hold_deg, 90.0, 1.0);            // 目标保持计划末段航向
 }
 
-// ══ 11) Chassis_RunPathTo 纯转向腿（站端原地转，B 阶段 2026-10-28）══════════════
-// 腿 = "末端点与起点重合"（Path 编译成 len=0 + 时间域航向剖面）。断言四件事：
-//   ① 平移指令恒 0（|Δp| 结构性为 0，等价验收 |Δp|≤30mm）；
-//   ② 实测位置不动、实测航向从 180° 转到 0°（到站航向）；
-//   ③ 墙钟 ≈ 计划旋转时长（2.18s）+ 腿末 settle；
-//   ④ 航向速率前馈在转动段非零、腿末清零（时间域 ω 而非里程域）。
-static void test_run_path_inplace_turn(void) {
-    reset_all();
-    g_map_x = 1200.0f;
-    g_map_y = 350.0f;
-    g_map_h_deg = 180.0f;
-    g_yaw_plant_enabled = 1;          // 航向 plant：原地转的完成判据含航向死区，没 plant 永不收敛
-    g_plant_yaw_tau = 0.0f;
-    g_yaw_plant_reset_pid = true;
-    const chassis_wp_t wps[2] = {{1200.0f, 350.0f}, {1200.0f, 350.0f}};
-    static std::vector<float> heads, rates;
-    heads.clear(); rates.clear();
-    host_on_tick = []() {
-        run_path_plant_hook();
-        heads.push_back((float)s_heading_hold_deg);
-        rates.push_back((float)s_heading_rate_dps);
-    };
-    host_vtask_calls = 0;
-    host_vtask_limit = 40000;
-    const double t0_us = (double)host_us;
-    const int ret = Chassis_RunPathTo(wps, 2, (uint16_t)1000, 0.0f, 0.0f, 0.0f, 1.0f);
-    const double wall_ms = ((double)host_us - t0_us) / 1000.0;
-    host_on_tick = nullptr;
-
-    CHECK(ret == 0);
-    double vmax = 0.0;
-    for (size_t i = 0; i < g_samp_vx.size(); ++i)
-        vmax = std::fmax(vmax, std::hypot((double)g_samp_vx[i], (double)g_samp_vy[i]));
-    CHECK(vmax <= 1e-6);                                  // ① 平移恒 0
-    CHECK_NEAR(g_map_x, 1200.0, 0.5);                     // ② 位置不动
-    CHECK_NEAR(g_map_y, 350.0, 0.5);
-    // ② 航向到 0°（死区 0.5°，可能停在 359.x 一侧 ⇒ 用 wrap 口径比较）
-    CHECK(std::fabs((double)Chassis_Wrap180(g_map_h_deg - 0.0f)) <= 1.0);
-    CHECK(heads.size() > 200);
-    // ③ 计划旋转时长 180/90 + 90/495.5 ≈ 2.182s，加腿末 settle
-    CHECK(wall_ms > 2100.0);
-    CHECK(wall_ms < 2182.0 + (double)MOVE_SETTLE_MS + 400.0);
-    // ④ 前馈：转动段有值（≤90°/s 上限），腿末清零
-    double rate_max = 0.0;
-    for (size_t i = 0; i < rates.size(); ++i)
-        rate_max = std::fmax(rate_max, std::fabs((double)rates[i]));
-    CHECK(rate_max > 50.0);
-    CHECK(rate_max <= 91.0);
-    CHECK_NEAR(s_heading_rate_dps, 0.0, 1e-6);
-}
-
 static void test_run_path_heading_rate_sample(void) {
     reset_all();
     g_map_x = g_map_y = g_map_h_deg = 0.0f;
@@ -1118,7 +1067,6 @@ int main(void) {
     test_path_setpoint_feedforward();
     test_run_path_straight();
     test_run_path_l_shape();
-    test_run_path_inplace_turn();
     test_run_path_heading_rate_sample();
     test_run_path_under_delivery();
     test_run_path_odom_overreport();

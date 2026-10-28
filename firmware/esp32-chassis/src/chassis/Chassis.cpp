@@ -413,59 +413,6 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
     float v_plan_mm_s = 0.0f;              // 计划速度大小（诊断）
     float s_des_mm = 0.0f;                 // 计划弧长 s_des(t)（诊断）
     float s_err_max_mm = 0.0f;             // max|s_des − s_track|（诊断）
-
-    // ══ 纯转向腿（站端原地转，B 阶段 2026-10-28 裁决）：时间域航向剖面 + 平移恒 0 ══
-    // 触发：Path 把"点位与起点重合"的腿编译成 len = 0 的计划（path_build_turn；见 Chassis_Path.h
-    // 的 CHASSIS_PATH_INPLACE_LEN_MM）。**为什么不能走下面的里程域闭环**：len = 0 ⇒ s_track 永不
-    // 增长 ⇒ TAtS(s) = 0 ⇒ 航向永远停在起点；更糟 de_mm（距末点）第一拍就是 0 ⇒ 会在没转之前
-    // 判定完成。所以这类腿只能按**时间域**推进：
-    //   · 航向/ω = Chassis_Path_At(t_s)（计划梯形 ω，∫ω dt = Δψ 严格），前馈 = 该拍 ω；
-    //   · 平移指令恒 0（位移 0，"转着往前走"被结构性排除）；
-    //   · 完成判据 = 计划时长走完 **且** 实测航向进死区（与 Chassis_TurnTo 同一死区/连续拍口径）。
-    // 只对这类腿生效：普通腿仍严格按里程域闭环（第 4b 步 s_track 驱动），语义不变。
-    if (plan.len_mm < CHASSIS_PATH_INPLACE_LEN_MM && plan.has_rot) {
-        int settle = 0;
-        for (;;) {
-            if (action_tick()) { Chassis_Stop(); return 1; }        // 2ms 一拍，兼查 STOP
-            if ((uint32_t)(millis() - Imu_LastSampleMs()) > (uint32_t)IMU_STALE_ABORT_MS) {
-                Chassis_Stop();
-                return 2;                                          // IMU 停更 = 传感器故障
-            }
-            const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
-            // 无"超时/进度/配额"判据（规范 §一.2）：计划时长走完后继续保末航向目标直到进死区，
-            // 与 Chassis_TurnTo 同口径；只有 IMU 停更（真实故障）才中止。
-            Chassis_Path_At(&plan, (t_s < total_s) ? t_s : total_s, &out);
-            Chassis_SetPathSetpoint(0.0f, 0.0f, out.heading_deg, out.heading_rate_dps);
-            if (t_s >= total_s) {
-                const float herr = Chassis_Wrap180(out.heading_deg - Map_HeadingDeg());
-                settle = (fabsf(herr) <= YAW_DEADBAND_DEG) ? (settle + 1) : 0;
-                if (settle >= YAW_SETTLE_TICKS) break;
-            }
-            if (diag_n < CHASSIS_RUNPATH_DIAG_N && (uint16_t)(t_s * 1000.0f) >= diag_next_ms) {
-                float mx = 0.0f, my = 0.0f, mh = 0.0f;
-                Map_Pose(&mx, &my, &mh);
-                diag_t_ms[diag_n] = diag_next_ms;
-                diag_x_mm[diag_n] = mx;
-                diag_y_mm[diag_n] = my;
-                diag_h_deg[diag_n] = mh;
-                diag_hcmd_deg[diag_n] = out.heading_deg;
-                diag_vx_mm_s[diag_n] = 0.0f;
-                diag_vy_mm_s[diag_n] = 0.0f;
-                diag_s_mm[diag_n] = 0.0f;
-                diag_et_mm[diag_n] = 0.0f;
-                diag_de_mm[diag_n] = 0.0f;
-                diag_vp_mm_s[diag_n] = 0.0f;
-                diag_vm_mm_s[diag_n] = 0.0f;
-                diag_sd_mm[diag_n] = 0.0f;
-                ++diag_n;
-                diag_next_ms = (uint16_t)(diag_next_ms + 100u);
-            }
-        }
-        t_loop_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
-        exit_branch = 3u;                                          // 3 = 纯转向腿（时间域）
-        goto runpath_tail;
-    }
-
     for (;;) {
         if (action_tick()) { Chassis_Stop(); return 1; }       // 2ms 一拍，兼查 STOP
         // IMU 停更 = 传感器故障：航向冻结后继续下发速度方向不可信（真实故障才中止）。
@@ -667,7 +614,6 @@ int Chassis_RunPathTo(const chassis_wp_t *wps, uint8_t n, uint16_t speed_mm_s,
         }
     }
 
-runpath_tail:
     Chassis_Stop();                          // 腿末：先停平移
     Chassis_Path_At(&plan, total_s, &out);   // 末相位终点航向 = 计划终点航向
     Chassis_SetHeading(out.heading_deg);     // 再保末段航向收稳

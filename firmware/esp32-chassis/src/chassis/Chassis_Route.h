@@ -55,9 +55,18 @@ typedef struct { float x0_mm, y0_mm, x1_mm, y1_mm; } route_zone_t; // 站点声�
 // 折线腿契约（Route 的唯一输出）：腿级可执行性字段必须随腿下发，执行端/RouteTask 直接使用，
 // Path 不再重新猜窗口（否则到站航向/宽区转向窗口会丢）。
 typedef struct {
-    uint8_t      n_wp;                            // 2..CHASSIS_PATH_MAX_WP（不产出 1 点腿）
+    uint8_t      n_wp;                            // 2..CHASSIS_PATH_MAX_WP（不产出 1 点腿）；
+                                                  // pure_turn = 1 时为 0（无位移腿，wp 无意义）
     chassis_wp_t wp[CHASSIS_PATH_MAX_WP];         // 场地系点位（不含起点；末点 = 到站位置）
     float        end_h_deg;                       // 到站航向；NAN = 本腿不做航向变化（中间腿）
+    // ── 纯转向腿（站端原地转；2026-10-28 用户裁决：显式标志，不许执行端按点位距离猜）──
+    // pure_turn = 1 ⇒ 本腿**只转不走**：RouteTask 不为它编译位移腿、main 直接调 Chassis_TurnTo(end_h_deg)，
+    //   位姿不动（|Δp| = 0）。为什么用标志：规划端本来就知道这是原地转；执行端靠"腿首点与实测起点
+    //   的距离 < 阈值"去猜，会被 1mm 级到站残差判错（实机 step6 该腿 rc=2 就是这条）。
+    // turn_dur_s = 该腿的解析旋转时长（Chassis_Path_RotDurDegAt(dh, PATH_ROT_W_TURN_TARGET_DPS) 同口径），
+    //   供腿集择优（F1）与 [R] 诊断；不走 Path 编译。
+    uint8_t      pure_turn;
+    float        turn_dur_s;
     uint16_t     speed_mm_s;                      // 实际生效腿速 speed_eff（到站跟踪约束可能下调）
     float        w0;                              // 转向窗口起点（占该腿弧长比例）
     float        w1;                              // 转向窗口终点（占该腿弧长比例）
