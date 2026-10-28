@@ -65,13 +65,10 @@
 #define MOVE_RAMP_MS        200      // 加/减速时长（正弦剖面）
 #define MOVE_SETTLE_MS      100      // 动作末端归位（参考 GuiWei 50 拍×2ms）
 #define MOVE_DEFAULT_MM_S   300      // 协议速度缺省
-// 正弦剖面按墙钟走完后的里程补足（末端爬行）：轮速对指令有 ~0.1s 级滞后，
-// 600mm/s 蟹行纯墙钟会系统性少走 ~60mm；增益是比例项补不了时间滞后。
-// 与 Path 的 creep 同形态：按 20ms 轮里程增量判到位，爬行速度 = 增益 × 剩余距离。
-#define MOVE_END_TOL_MM       1.5f   // 里程到达判据（mm）
-#define MOVE_CREEP_GAIN       2.5f   // 爬行速度 = 增益 × 剩余距离（mm/s per mm）
-#define MOVE_CREEP_MIN_MM_S   25.0f  // 最小爬行速度（抵消静摩擦）
-#define MOVE_CREEP_MAX_MM_S   150.0f // 补足阶段速度上限
+// 平移位置闭环：v_cmd = v_ff(t) + KP·(s_plan(t) − s_meas)，全程按里程闭环，
+// 不做"末尾再爬一段"的补足（爬行本身会把已到位的车带偏）。剖面结束即停。
+#define MOVE_POS_KP           3.0f   // 位置误差→速度补偿（1/s）
+#define MOVE_POS_VMAX_SCALE   1.5f   // 速度指令上限 = 剖面速度 × 该值（追赶滞后用）
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）

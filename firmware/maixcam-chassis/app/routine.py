@@ -11,8 +11,14 @@
   只含站点级移动 ("GOTO", sid)：桥只发站点 ID（0x1A GOTO_STATION），站间避障选路、
   C2 轨迹生成与闭环全在 ESP32（core0 规划 / core1 执行）；桥不保存、不下发运动坐标。
 
+保底序列 fallback(zone)（POST /run mode=fallback）：
+  同一站点序列，逐站改发 ("FALLBACK", sid)（0x1B：Avoid 通道→TURN_TO/MOVE_TO，不走 Route/C2）；
+  到粗加工/暂存（params.ALIGN_STATION_IDS）后 ("ANCHOR", x, y, heading) 做站点重锚：
+  0x16 → 0x20 → 0x17 → 0x06 → 0x08（与 script/measure_straight_crab.py 同序同容错）。
+
 序列 = 步骤表（纯数据，加新序列只加一个 tuple 列表）：
   ("GOTO", sid)                  0x1A GOTO_STATION：只发站点 ID，等 ARRIVED（reason=2=真实失败）
+  ("FALLBACK", sid, speed)       0x1B 保底去站点：Avoid 通道 → TURN_TO/MOVE_TO（不走 Route/C2）
   ("STOW",)                      出发前收臂：先升到顶再缩回（最稳的收拢顺序）
   ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向（调试序列用）
   ("TURN", heading_deg)          0x08 TURN_TO：原地转向（调试序列用）
@@ -20,6 +26,7 @@
   ("LOCATE",)                    0x20 action=8 三环批量定位（车不动、臂动；等 0x29 结果）
   ("HEADING", target_deg)        0x17 三环线航向订正（一次）+ 物理转到目标航向（等 ARRIVED）
   ("ALIGN",)                     0x16 站点精定位闭环（固件测环心→修底盘，等 0x3B 结果）
+  ("ANCHOR", x, y, heading_deg)  保底到站重锚：0x16→0x20→0x17→0x06→0x08（0x16 失败不中止）
   ("CALIB", x, y, heading_deg)   0x06 带航向重播种：把车此刻位姿定义为站点标称位姿
   ("WAIT", s)
 
@@ -246,6 +253,55 @@ def race_steps(zone):
         steps.append(("GOTO", sid, spd))
     if not steps:
         raise RoutineError("赛时站点序列为空（mission_station_sequence(%d) 返回空）" % z)
+    return steps
+
+
+def fallback_steps(zone):
+    """保底跑图序列：站点级移动走 0x1B（Avoid 通道→TURN_TO/MOVE_TO），
+    到粗加工/暂存（唯一有 0x16 环参考的站点）后做站点精定位重锚（含航向）。
+
+    站点序列与赛时同源（planner.mission_station_sequence）；重锚站集合与站点位姿/
+    到站航向唯一来源 = params.ALIGN_STATION_IDS / STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG。
+    其它站（启停区/二维码/原料区）无 0x16 目标：只到站，不重锚。
+    """
+    z = _validate_zone(zone)
+    try:
+        from . import planner
+    except Exception as exc:
+        raise RoutineError("站点序列来源 planner 不可用：%s" % exc)
+    try:
+        ids = planner.mission_station_sequence(z)
+    except Exception as exc:
+        raise RoutineError("保底站点序列生成失败（mission_station_sequence(%d)）：%s"
+                           % (z, exc))
+    spd = int(params.DEFAULT_SPEED_MM_S)
+    steps = []
+    # 出站口：启停区出入站口 = planner.DOCK_EDGES 的最后一段终点（唯一来源；
+    # zone1=(2050,350)、zone2=(2050,2050)）。发车后先 MOVE_TO 出站口，
+    # 后续长腿沿轴对齐走廊走，避免从发车区直接斜切。
+    try:
+        gate = planner.DOCK_EDGES[z][-1][1]
+        steps.append(("MOVE", int(round(gate[0])), int(round(gate[1])), spd))
+    except Exception as exc:
+        raise RoutineError("找不到启停区%d 的出站口（planner.DOCK_EDGES）：%s" % (z, exc))
+    for sid in ids or ():
+        try:
+            sid = int(sid)
+        except Exception:
+            raise RoutineError("保底站点序列含非法站点 ID：%r" % (sid,))
+        if sid not in protocol.GOTO_STATIONS:
+            raise RoutineError("保底站点序列含未知站点 ID %r" % (sid,))
+        steps.append(("FALLBACK", sid, spd))
+        if sid in params.ALIGN_STATION_IDS:
+            x, y = params.STATION_POS_MM[sid]
+            hd = float(params.STATION_ARRIVAL_HEADING_DEG[sid])
+            # 与 script/measure_straight_crab.py 的 align_reanchor 同序同容错：
+            # arm_observe(在 _align_station 内) → 0x16 → 0x20 → 0x17 → 0x06 → 0x08。
+            # 0x16 失败不中止（脚本就是继续扫三环）；有位置才写站点名义位姿，
+            # 没位置时只写航向（0x17 的 0x06 用当前地图 x/y）。
+            steps.append(("ANCHOR", int(round(x)), int(round(y)), hd))
+    if not steps:
+        raise RoutineError("保底站点序列为空（mission_station_sequence(%d) 返回空）" % z)
     return steps
 
 
@@ -614,6 +670,49 @@ def _heading(bridge, target_deg, timeout_s=60.0):
     return {"h_true_deg": h_true, "e_deg": e_deg, "arrived": a}
 
 
+def _anchor_station(bridge, x_nom, y_nom, target_deg):
+    """保底到站重锚（与 script/measure_straight_crab.py 的 align_reanchor 同序同容错）：
+    arm_observe（在 _align_station 内）→ 0x16 → 0x20 → 0x17 → 0x06 → 0x08。
+
+    0x16 失败不中止：脚本就是继续扫三环；0x17 成功时用当前地图 x/y 只写航向，
+    0x16 成功才写站点名义位姿（位置+航向）。0x20 失败如实记录，不伪造重锚。
+    """
+    rec = {"align": None, "locate_ok": False, "heading": None, "calib": None}
+    sa = _align_station(bridge)
+    rec["align"] = sa
+    bridge.log("[ANCHOR] 0x16 code=%s df0=%s dr0=%s"
+               % (sa.get("code"), sa.get("df0_mm"), sa.get("dr0_mm")))
+    located = False
+    try:
+        located = _locate_rings(bridge)
+    except RoutineError as exc:
+        rec["locate_err"] = str(exc)[:100]
+        bridge.log("[ANCHOR] 0x20 失败：%s" % rec["locate_err"])
+    rec["locate_ok"] = bool(located)
+    if located:
+        try:
+            rec["heading"] = _heading(bridge, float(target_deg))
+        except RoutineError as exc:
+            rec["heading_err"] = str(exc)[:100]
+            bridge.log("[ANCHOR] 0x17 失败：%s" % rec["heading_err"])
+    head_ok = bool(rec.get("heading"))
+    if sa.get("code") == 0:
+        if head_ok:
+            _calib(bridge, x_nom, y_nom, float(target_deg))
+            rec["calib"] = "pos+heading"
+        else:
+            tx, ty = int(round(float(x_nom))), int(round(float(y_nom)))
+            _send(bridge, "CALIBRATE_POS(%d,%d)" % (tx, ty),
+                  protocol.pack_calibrate(tx, ty))
+            time.sleep(0.3)
+            rec["calib"] = "pos-only"
+    elif head_ok:
+        rec["calib"] = "heading-only"
+    bridge.log("[ANCHOR] locate=%s heading=%s calib=%s"
+               % (rec["locate_ok"], head_ok, rec["calib"]))
+    return rec
+
+
 class Routine:
     """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。
 
@@ -647,13 +746,15 @@ class Routine:
         """
         if name == "race":
             return race_steps(zone)
+        if name == "fallback":
+            return fallback_steps(zone)
         if name not in SEQUENCES:
             raise RoutineError("未知序列 %r（可选：%s）"
-                               % (name, ",".join(sorted(list(SEQUENCES)) + ["race"])))
+                               % (name, ",".join(sorted(list(SEQUENCES) + ["race", "fallback"]))))
         return list(SEQUENCES[name])
 
     def start(self, bridge, name, zone=None):
-        if name == "race":
+        if name in ("race", "fallback"):
             zone = _validate_zone(zone)     # 先校验再起线程：参数错不发任何帧
         steps = self.steps_for(name, zone)  # 序列来源错误同样在起线程前抛
         with self._lock:
@@ -674,6 +775,7 @@ class Routine:
             self._state.update(kw)
 
     def _run(self, bridge, name, steps):
+        zone = self.snapshot().get("zone")   # race/fallback 的区号由 start() 存入状态
         try:
             # 前置：坐标系已建立（calibrated）**且航向与物理大致一致**。复位后的自动标定
             # 把车播种到启停区1/朝西，与实际站位/朝向完全不符 —— 那种状态下精定位的场地系
@@ -685,16 +787,48 @@ class Routine:
             if not st.get("calibrated"):
                 raise RoutineError("未标定：序列入口要求地图坐标系已建立"
                                    "（等自动标定或先 /calibrate）")
+            # 一键入口必须先把 odom 重置到本区启停区：ESP 复位后 Map 默认播种启停区1，
+            # 若发车区是2（或车被搬过），直接跑会把整条路线按错误起点规划、跑出地图。
+            # 这里用带航向的 0x06 把地图锚到 dock 位姿，并回读 /status 核对后才发运动。
+            if name in ("race", "fallback") and zone is not None:
+                dz = params.ZONES[int(zone)]
+                hd = float(params.RUN_DEFAULT_HEADING_DEG)
+                _calib(bridge, float(dz["x"]), float(dz["y"]), hd)
+                st2 = bridge.snapshot()
+                if (abs(float(st2.get("x", 0.0)) - float(dz["x"])) > 1.0 or
+                        abs(float(st2.get("y", 0.0)) - float(dz["y"])) > 1.0):
+                    raise RoutineError(
+                        "odom 重置到启停区%d 失败：地图 (%.0f,%.0f)"
+                        % (int(zone), float(st2.get("x", 0.0)), float(st2.get("y", 0.0))))
+                bridge.log("[RUN] odom 重置到启停区%d (%.0f,%.0f,%.0f°)"
+                           % (int(zone), float(dz["x"]), float(dz["y"]), hd))
             # 执行上下文：STOP/BOOT/维护会让 bridge.sequence_epoch 变化（既有语义）。
             # 站点级移动的 ARRIVED 等待不设超时配额，只按"上下文失效"判真实中止。
             context = bridge.sequence_epoch() if hasattr(bridge, "sequence_epoch") else None
             obs = []
             for i, step in enumerate(steps):
                 op = step[0]
-                self._set(step=i + 1, step_op=op,
-                          step_label=("去" + protocol.GOTO_STATIONS[step[1]]
-                                      if op == "GOTO" else None))
                 if op == "GOTO":
+                    label = "去" + protocol.GOTO_STATIONS[step[1]]
+                elif op == "FALLBACK":
+                    label = "保底去" + protocol.GOTO_STATIONS[step[1]]
+                else:
+                    label = None
+                self._set(step=i + 1, step_op=op, step_label=label)
+                if op == "FALLBACK":
+                    sid = int(step[1])
+                    spd = int(step[2]) if len(step) > 2 else int(params.DEFAULT_SPEED_MM_S)
+                    since = (bridge.last_arrived() or {}).get("at", 0.0)
+                    _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
+                          % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
+                          protocol.pack_fallback_goto_station(sid, spd))
+                    arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
+                    if int(arr.get("reason", -1)) == 2:
+                        raise RoutineError(
+                            "保底到站失败（reason=2：通道/动作不可行或传感器无数据）")
+                    obs.append({"fallback": {"station_id": sid, "arrived": arr}})
+                    self._set(observations=list(obs))
+                elif op == "GOTO":
                     sid = int(step[1])
                     spd = int(step[2]) if len(step) > 2 else None
                     _goto_station(bridge, sid, speed=spd, context=context)
@@ -720,6 +854,11 @@ class Routine:
                 elif op == "HEADING":
                     _, hd = step
                     _heading(bridge, float(hd))
+                elif op == "ANCHOR":
+                    _, ax, ay, ahd = step
+                    rec = _anchor_station(bridge, ax, ay, ahd)
+                    obs.append({"anchor": rec})
+                    self._set(observations=list(obs))
                 elif op == "ALIGN":
                     sa = _align_station(bridge)
                     obs.append({"align": sa})

@@ -14,7 +14,7 @@
   POST /locate_start {ring_no}      → 0x20 MANIP_ACTION(6,ring_no) 的同路径生产入口，
                                       只额外登记触发时刻（T_loc 归零点）；计时证据看
                                       GET /status 的 locate/locate_log（固件 [T] 行）
-  POST /run       {zone:1|2}        → 【赛时一键启动】桥本机按赛时站点序列逐站执行：
+  POST /run       {zone:1|2,mode?}  → 【一键启动】mode=race（默认）/fallback，逐站执行：
                                       序列唯一来源 = planner.mission_station_sequence(zone)，
                                       只发 0x1A GOTO_STATION（站点 ID）+ 等 ARRIVED；站间避障
                                       选路/C2 轨迹/闭环全在 ESP32。不调用 planner.current_plan、
@@ -344,21 +344,35 @@ def make_server(bridge, panel, flash=None):
                     self._json({"ok": False,
                                 "error": 'bad body: {"zone":1|2}（启停区 1 或 2）'}, 400)
                     return
+                mode = str(body.get("mode", "race"))
+                if mode not in ("race", "fallback"):
+                    self._json({"ok": False,
+                                "error": 'bad body: {"mode":"race"|"fallback"}'}, 400)
+                    return
                 if routine.is_running():
                     self._json({"ok": False, "rejected_by": "concurrency",
                                 "error": "已有序列在跑：%s（并发 /run 被拒，未下发任何命令）"
                                          % routine.snapshot().get("name")}, 409)
                     return
                 try:
-                    st = routine.start(bridge, "race", zone=zone)
+                    st = routine.start(bridge,
+                                       "race" if mode == "race" else "fallback",
+                                       zone=zone)
                 except routine_mod.RoutineError as exc:
                     self._json({"ok": False, "rejected_by": "concurrency",
                                 "error": str(exc)}, 409)
                     return
-                self._json({"ok": True, "started": True, "mode": "race", "zone": zone,
-                            "routine": st,
-                            "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部避障规划+"
-                                    "轨迹生成+闭环）；进度轮询 GET /routine，中止用 POST /stop"})
+                if mode == "fallback":
+                    self._json({"ok": True, "started": True, "mode": "fallback", "zone": zone,
+                                "routine": st,
+                                "note": "保底跑图：逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），"
+                                        "粗加工/暂存到站后做 0x20/0x17/0x16/0x06 重锚；"
+                                        "进度轮询 GET /routine，中止用 POST /stop"})
+                else:
+                    self._json({"ok": True, "started": True, "mode": "race", "zone": zone,
+                                "routine": st,
+                                "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部避障规划+"
+                                        "轨迹生成+闭环）；进度轮询 GET /routine，中止用 POST /stop"})
                 return
 
             if self.path.split("?", 1)[0] == "/goto":

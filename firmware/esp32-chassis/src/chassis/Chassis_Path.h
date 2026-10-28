@@ -162,11 +162,12 @@ static inline float Chassis_Path_Wrap180(float d) {
 
 // ══ 最终优化层：Route 折线腿 → 可执行腿（C2/时间/窗口/tail/真实扫掠最终复核）══════
 // 职责（用户定案三层架构 Avoid→Route→Path；规范 §十二）：
-//   输入 = Route 给的折线腿（点位/到站航向/速度）+ 当前位姿 + 雷达点障碍；
+//   输入 = Route 给的折线腿（点位/到站航向/速度）+ 当前位姿；
 //   输出 = 可执行腿契约（wp/end_h/speed + 航向窗口 w0/w1 + tail）或不可行+原因。
 //   决定"怎么走"（速度、航向窗口、tail、圆角 λ），不决定"走哪条路"（那是 Avoid/Route）。
 //   最终安全裁定：路径层编译出的 C2 曲线，按执行端同一 Chassis_Path_At 逐拍积分扫掠，
-//   四个 450×450 静态块按车体包络 + 25mm 复核、雷达点按 Chebyshev + 75mm 复核。
+//   四个 450×450 静态块按车体 OBB 包络 + **边朝向余量**（外廊侧 25mm / 十字侧 0）复核。
+//   雷达点只由 Avoid 消费（用户架构裁决：雷达不进 Route/Path 签名，见规范 §十）。
 //   不可行如实返回 false（不重试、不兜底、不放宽）。
 //
 // 航向语义（契约）：end_h_deg = 到站航向（有效值）；NAN = 本腿**不做航向变化**
@@ -179,11 +180,10 @@ static inline float Chassis_Path_Wrap180(float d) {
                                              // 十字通道 400mm，300×300 车在内只能保持航向平移通过，
                                              // 内侧再留 25mm 会压掉可用窗口）。判据实现在 Path 扫掠里，
                                              // Avoid/Route 不拿它选路。
-#define CHASSIS_PATH_RADAR_R_MM       75.0f  // 雷达点障碍膨胀（= AVOID_R_OBST_MM / planner R_OBST
-                                             //  = R_OBJ25+R_SIGMA25+R_SAFE25，同批维护）
 #define CHASSIS_PATH_WIN_S_MIN_MM      2.0f  // 旋转窗口 45° 包络余量下限（G8 生产要求）
-
-typedef struct { float x_mm, y_mm; } chassis_path_obst_t;   // 雷达点（与 avoid_obst_t 同布局）
+#define CHASSIS_PATH_TURN_MAX_DEG    179.5f  // 单点转角绝对值上限：> 此值 = 折返尖点（不可执行）。
+                                             // 唯一来源 = 本模块的折返判据；Route 的 relax 否决
+                                             // 与"整条单腿尝试"门槛同用这一个口径。
 
 typedef struct {
     uint8_t      n_wp;                              // 2..CHASSIS_PATH_MAX_WP（Path 不产 1 点腿）
@@ -201,7 +201,6 @@ typedef struct {
     float        min_static_margin_mm;              // 静态块**物理**最小间距（诊断；未扣边朝向余量）
     float        min_static_clear_mm;               // 静态块**边朝向判据**最小余量（≥0 = 合规；
                                                     // 外廊侧边已扣 CHASSIS_PATH_STATIC_CLEAR_MM，十字侧未扣）
-    float        min_radar_margin_mm;               // 雷达口径最小余量（诊断；≥0 = 合规）
     float        win_s_min_mm;                      // 旋转窗口 45° 包络最小余量（G8）
     float        win_len_mm;                        // 旋转窗口弧长
     float        wheel_acc_ratio;                   // 轮加速度需求/上限（≤1 = 不触发限幅）
@@ -217,24 +216,23 @@ typedef struct {
     float   est_s;        // 逐腿时长 + 每腿停车收尾（MOVE_SETTLE_MS，与执行端一致）
     float   total_len_mm; // 折线总长（含起点→首点）
     // 计划级只读诊断（Path 最终优化结果；取各腿最小值）：
-    float   min_margin_mm;        // 判据口径最小扫掠余量（静态块 25mm/雷达 75mm 已计入）
+    float   min_margin_mm;        // 判据口径最小扫掠余量（静态块边朝向 25mm/0 已计入）
     float   min_static_margin_mm; // 静态块物理最小间距（诊断）
     float   min_static_clear_mm;  // 静态块边朝向判据最小余量（≥0 = 合规；逐腿阈值同源）
 } chassis_path_plan_t;
 
-// 最终优化一条腿：给定折线 + 起点位姿 + 到站航向 + 速度上限 + 雷达点障碍。
+// 最终优化一条腿：给定折线 + 起点位姿 + 到站航向 + 速度上限。
 // 内部流程：到站跟踪约束选速 → 探针编译 → 找 45° 包络安全的航向窗口 → 选 tail →
-//   BuildToW 编译 → 轮加速度/G1 门槛 → 真实 At() 逐拍积分扫掠复核（静态块 25mm/雷达 75mm）。
+//   BuildToW 编译 → 轮加速度/G1 门槛 → 真实 At() 逐拍积分扫掠复核（静态块边朝向 25mm/0）。
 // 返回 false = 不可行（out->reason 给原因），不产生可执行腿。
 bool Chassis_Path_CompileLeg(chassis_path_leg_t *out,
                              const chassis_wp_t *wps, uint8_t n,
                              float sx_mm, float sy_mm, float sh_deg,
-                             float end_h_deg, uint16_t speed_mm_s,
-                             const chassis_path_obst_t *obs, uint8_t n_obs);
+                             float end_h_deg, uint16_t speed_mm_s);
 
 // 同 CompileLeg，但**窗口/tail/速度由调用方显式给出**（Route 的腿级可执行性结果）：
 //   直接按给定 w0/w1/tail/speed 构建 → 到站跟踪约束（仅下调本腿 speed_eff）→ G1/轮加速度 →
-//   **pth_sweep 真实逐拍 OBB 最终扫掠（静态块边朝向 25mm / 雷达 75mm 原判据）** → 末点/末航向校验。
+//   **pth_sweep 真实逐拍 OBB 最终扫掠（静态块边朝向 25mm / 十字侧 0）** → 末点/末航向校验。
 // 不做窗口搜索、不做候选；Path 仍是最终裁定者（返回 false = 该腿不可执行，原因码同 CompileLeg）。
 // 输出与 CompileLeg 同口径：out->w0/w1/tail_mm = 本次实际使用值（当前实现不做 remap；
 //   若未来内部 remap，必须在此回报实际值）；speed_mm_s = 实际生效 speed_eff。
@@ -243,8 +241,7 @@ bool Chassis_Path_CompileLegToW(chassis_path_leg_t *out,
                                 uint16_t speed_cap_mm_s,
                                 float sx_mm, float sy_mm, float sh_deg,
                                 float end_h_deg, float tail_mm,
-                                float w0, float w1,
-                                const chassis_path_obst_t *obs, uint8_t n_obs);
+                                float w0, float w1);
 
 // 圆角切点长（Route 的 staging 用；唯一来源 = 本模块的圆角/λ 口径）：
 //   返回"转角 dh_deg 时，G1（5·λ ≤ CHASSIS_PATH_G1_DKAPPA_MAX）门槛内允许的最短切点长"。
@@ -257,7 +254,7 @@ float Chassis_Path_CornerTangentTargetMm(float dh_deg);
 
 // 静态几何评估（Route 的 staging 用；唯一来源 = 本模块的静态块/25mm/45° 包络口径）：
 // 返回 (x,y) 处"原地转向是否放得下"的保守余量（mm，≥0 可转）。判据 = 车体 300×300 的
-// 45° 包络（含边界）对四个静态块按**边朝向**余量（外廊侧 25mm、十字侧 0）取余量；不含雷达点。
+// 45° 包络（含边界）对四个静态块按**边朝向**余量（外廊侧 25mm、十字侧 0）取余量。
 // Route 只拿它挑"宽区转向点/拆腿"，不重复定义静态几何常量（口径单一来源）。
 float Chassis_Path_StaticRotMargin(float x_mm, float y_mm);
 

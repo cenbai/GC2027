@@ -272,7 +272,10 @@ static void test_move_profile_long(void) {
     host_on_tick = nullptr;
     CHECK(ok);
     CHECK(g_samp_vx.size() > 400);
-    const int cruise = (int)std::count(g_samp_vx.begin(), g_samp_vx.end(), V);
+    // MoveOnce 现在是位置闭环（v = v_ff + KP·Δs），巡航段速度会在 V 附近小幅修正，
+    // 不再严格等于 V；按 ±2% 带计数，仍然验证"存在匀速平台"。
+    const int cruise = (int)std::count_if(g_samp_vx.begin(), g_samp_vx.end(),
+        [V](float v) { return v >= V * 0.98f && v <= V * 1.02f; });
     CHECK(cruise > 100);   // 长距必须有匀速平台
     const double moved = integrate_translation(g_samp_vx, g_samp_vy);
     CHECK_NEAR(moved, dist, dist * 0.01);                     // 积分距离 = 设定距离（1%）
@@ -464,14 +467,18 @@ static void test_align_j_inverse(void) {
     CHECK(host_us / 1000u >= 20000u);          // 越过旧 15s 门仍在继续（门已删除）
     // 结果结构只在正常返回时填写；本用例用逃生口中断，故 J 反解正确性由下面的
     // 首步指令方向（独立按 J^-1·(-e) 计算）核对，这比读 res 更接近"车实际怎么走"。
-    // 第一次修正走的方向 = (df,dr)/mag（heading=0 ⇒ 世界系与车体系同向），速度=80mm/s
+    // 第一次修正走的方向 = (df,dr)/mag（heading=0 ⇒ 世界系与车体系同向）。
+    // MoveOnce 位置闭环会在 80mm/s 上叠加 KP·Δs 的追赶量，幅值不再恒等于 80；
+    // 这里核对**方向**（归一化），幅值只要求 >0 且不超过剖面上限 1.5×80。
     float wvx = 0.0f, wvy = 0.0f, wmag = -1.0f;
     for (size_t i = 0; i < g_samp_vx.size(); ++i) {
         const float m = std::hypot(g_samp_vx[i], g_samp_vy[i]);
         if (m > wmag) { wmag = m; wvx = g_samp_vx[i]; wvy = g_samp_vy[i]; }
     }
-    CHECK_NEAR(wvx, exp_df / exp_mag * 80.0f, 0.5);
-    CHECK_NEAR(wvy, exp_dr / exp_mag * 80.0f, 0.5);
+    CHECK(wmag > 1.0f);
+    CHECK(wmag <= 80.0f * 1.5f + 0.5f);
+    CHECK_NEAR(wvx / wmag, exp_df / exp_mag, 1e-3);
+    CHECK_NEAR(wvy / wmag, exp_dr / exp_mag, 1e-3);
     std::printf("  align J^-1: expect df=%.3f dr=%.3f mm, world v=(%.1f,%.1f)\n",
                 (double)exp_df, (double)exp_dr, (double)wvx, (double)wvy);
 }

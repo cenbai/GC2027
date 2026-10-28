@@ -5,7 +5,7 @@
 // 三层边界（用户 2026-10-28 定案）：
 //   ① Avoid：雷达点 + 固定静态块 → 可通行区域/通道（骨架+半宽），只回答"哪些空间可通行"；
 //   ② Route：通道/站对模板（唯一一条路）→ **唯一一套**折线腿，含 w0/w1/tail/speed_eff 等
-//      腿级可执行性（本层预筛：真实扫掠用 Path 公开的静态 25mm 口径 + 雷达 75mm）；
+//      腿级可执行性（本层预筛：只用 Path 公开的静态块边朝向 25mm/0 口径；雷达只进 ①）；
 //   ③ Path ：逐腿**最终裁定**。本任务必须调 Chassis_Path_CompileLegToW（显式窗口/tail/速度），
 //      由 Path 用自己的最终 OBB 扫掠给结论；不得 BuildToW 后直接 PlanAddLeg 绕过。
 // 握手协议：单生产者（命令任务）/单消费者（本任务）
@@ -24,6 +24,7 @@
 
 #include "Chassis_Avoid.h"
 #include "Chassis_Route.h"
+#include "Chassis_RouteTask.h"
 #include "Chassis_Config.h"   // MOVE_SETTLE_MS / PATH_SPEED_DEFAULT_MM_S
 
 #define ROUTE_TASK_CORE      0      // core0 = 后台域（core1 是实时运动域）
@@ -84,19 +85,16 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
     }
     route_plan_t rp;
     memset(&rp, 0, sizeof(rp));
+    // 雷达只由 Avoid 消费：Route/Path 的签名里没有 obs（通道已含 Avoid 的雷达结论）。
     if (!Chassis_Route_Plan(from_st, station_id, sx_mm, sy_mm, sh_deg,
-                            &ch, obs, n_obs, speed_mm_s, &rp) || !rp.feasible) {
+                            &ch, speed_mm_s, &rp) || !rp.feasible) {
         out->reason = (rp.reason == 1) ? 1 : ((rp.reason == 2) ? 2 : 6);
         return false;
     }
     vTaskDelay(1);   // 让出 core0：Route 腿级搜索后喂任务看门狗
 
-    // ③ Path：逐腿**最终裁定**——显式窗口/tail/speed 编译，Path 用自己的 pth_sweep 复核。
-    chassis_path_obst_t pobs[16];
-    for (uint8_t i = 0; i < n_obs; ++i) {
-        pobs[i].x_mm = obs[i].x_mm;
-        pobs[i].y_mm = obs[i].y_mm;
-    }
+    // ③ Path：逐腿**最终裁定**——显式窗口/tail/speed 编译，Path 只用静态几何复核。
+    // 雷达点已在 ① Avoid 的通道里消费完；Path 不再拿雷达点降速/改判据。
     Chassis_Path_PlanReset(out);
     double lx = (double)sx_mm, ly = (double)sy_mm, lh = (double)sh_deg;
     for (uint8_t L = 0; L < rp.n_leg; ++L) {
@@ -105,8 +103,7 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
         memset(&pl, 0, sizeof(pl));
         if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
                                         (float)lx, (float)ly, (float)lh,
-                                        rl->end_h_deg, rl->tail_mm, rl->w0, rl->w1,
-                                        pobs, n_obs)) {
+                                        rl->end_h_deg, rl->tail_mm, rl->w0, rl->w1)) {
             memset(out, 0, sizeof(*out));
             out->reason = pl.reason ? pl.reason : 4;   // Path 如实给原因（最终裁定）
             out->n_leg = L;                            // 已确认可行的腿数（诊断）

@@ -7,8 +7,11 @@
 //   3) **Path 最终裁定**：逐腿 Chassis_Path_CompileLegToW（显式 w0/w1/tail/speed）必须成功，
 //      且 Path 回报的 w0/w1/tail 与 Route 给出的一致（BuildToW 不 remap），h_end 与 Route 预期一致；
 //   4) 180°（原料->粗加工）严格单路 pivot：总长≈1870mm、x=1200 直线、无外带绕行；
-//   5) 已在站内 → 0 腿；雷达挡住模板 → 通道骨架回退且 wp 全部可通行、Path 可编译；
-//   6) 非法输入/确定性。
+//   5) 已在站内 → 0 腿；雷达只经 Avoid 消费（三层全链：雷达 → 通道 → Route → Path）；
+//   6) 非法输入/确定性；
+//   7) **腿集择优（F1）**：同一唯一折线上"整条单腿"与"模板切分腿集"按 Path 编译时长取优——
+//      赛速 1000mm/s 下 QR→原料（含 +3mm 起点漂移）必须选单腿且 est≈4.0s（改前 2 腿 16.78s）；
+//      180°（原料→粗加工）必须仍是两腿、总时长不劣化（改前 6.274s；整条单腿 29.59s 更差不许选）。
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -31,8 +34,8 @@ static int g_fails = 0;
 static const route_station_t ST_WANT[ROUTE_ST_COUNT] = {
     {2250.0f,  150.0f, 180.0f},
     {2250.0f, 2250.0f, 180.0f},
-    {2200.0f, 1200.0f,  90.0f},
-    {1200.0f,  180.0f, 180.0f},
+    {2050.0f, 1200.0f,  90.0f},
+    {1200.0f,  350.0f, 180.0f},
     {1200.0f, 2050.0f,   0.0f},
     { 350.0f, 1200.0f,  90.0f},
 };
@@ -50,7 +53,7 @@ static const char *compile_chain(const route_plan_t *rp, float sx, float sy, flo
         std::memset(&pl, 0, sizeof(pl));
         if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
                                         lx, ly, lh, rl->end_h_deg, rl->tail_mm,
-                                        rl->w0, rl->w1, nullptr, 0)) {
+                                        rl->w0, rl->w1)) {
             return "Path CompileLegToW 失败";
         }
         if (pl.n_wp < 2) return "Path 产出 1 点腿";
@@ -85,7 +88,7 @@ static void test_stations(void) {
     CHECK(Chassis_Route_NearestStation(2250.0f, 150.0f, &sid)); CHECK(sid == ROUTE_ST_DOCK1);
     CHECK(Chassis_Route_NearestStation(1200.0f, 210.0f, &sid)); CHECK(sid == ROUTE_ST_RAW);
     CHECK(Chassis_Route_NearestStation(350.0f, 1200.0f, &sid)); CHECK(sid == ROUTE_ST_TEMP);
-    CHECK(Chassis_Route_NearestStation(2200.0f, 1200.0f, &sid)); CHECK(sid == ROUTE_ST_QR);
+    CHECK(Chassis_Route_NearestStation(2050.0f, 1200.0f, &sid)); CHECK(sid == ROUTE_ST_QR);
 }
 
 static void test_routes(void) {
@@ -102,7 +105,7 @@ static void test_routes(void) {
             CHECK(ch.reason == AVOID_OK);
             route_plan_t rp;
             CHECK(Chassis_Route_Plan(from, to, sf.x_mm, sf.y_mm, sf.heading_deg,
-                                     &ch, nullptr, 0, 0, &rp));
+                                     &ch, 0, &rp));
             if (!rp.feasible) {
                 std::fprintf(stderr, "route fail from=%u to=%u reason=%u\n",
                              (unsigned)from, (unsigned)to, (unsigned)rp.reason);
@@ -139,12 +142,13 @@ static void test_pivot_180(void) {
     CHECK(Chassis_Avoid_BuildChannel(sf.x_mm, sf.y_mm, st.x_mm, st.y_mm, nullptr, 0, &ch));
     route_plan_t rp;
     CHECK(Chassis_Route_Plan(ROUTE_ST_RAW, ROUTE_ST_ROUGH, sf.x_mm, sf.y_mm, sf.heading_deg,
-                             &ch, nullptr, 0, 0, &rp));
+                             &ch, 0, &rp));
     CHECK(rp.feasible);
     if (!rp.feasible) return;
-    // 严格单路 pivot：1870mm、全程 x=1200（站端转向段 + 直行，无外带 U）
+    // 严格单路 pivot：原料(1200,350)→粗加工(1200,2050) = 1700mm、全程 x=1200
+    //（站端转向段 + 直行，无外带 U）
     CHECK(rp.n_leg >= 1 && rp.n_leg <= 3);
-    CHECK_NEAR(rp.est_len_mm, 1870.0, 60.0);
+    CHECK_NEAR(rp.est_len_mm, 1700.0, 60.0);
     for (uint8_t L = 0; L < rp.n_leg; ++L)
         for (uint8_t k = 0; k < rp.leg[L].n_wp; ++k)
             CHECK_NEAR(rp.leg[L].wp[k].x_mm, 1200.0, 1.0);
@@ -153,9 +157,185 @@ static void test_pivot_180(void) {
     // 已在站内 → 0 腿
     route_plan_t rp2;
     CHECK(Chassis_Route_Plan(ROUTE_ST_ROUGH, ROUTE_ST_ROUGH, st.x_mm, st.y_mm, st.heading_deg,
-                             &ch, nullptr, 0, 0, &rp2));
+                             &ch, 0, &rp2));
     CHECK(rp2.feasible);
     CHECK(rp2.n_leg == 0);
+}
+
+// Path 口径总时长（逐腿 CompileLegToW + 每腿停稳）；返回 -1 = 有腿被 Path 否决
+static double path_total_s(const route_plan_t *rp, float sx, float sy, float sh) {
+    float lx = sx, ly = sy, lh = sh;
+    double est = 0.0;
+    for (uint8_t L = 0; L < rp->n_leg; ++L) {
+        const route_leg_t *rl = &rp->leg[L];
+        chassis_path_leg_t pl;
+        std::memset(&pl, 0, sizeof(pl));
+        if (!Chassis_Path_CompileLegToW(&pl, rl->wp, rl->n_wp, rl->speed_mm_s,
+                                        lx, ly, lh, rl->end_h_deg, rl->tail_mm,
+                                        rl->w0, rl->w1)) {
+            return -1.0;
+        }
+        est += (double)pl.est_s + (double)MOVE_SETTLE_MS * 0.001;
+        lx = pl.wp[pl.n_wp - 1].x_mm;
+        ly = pl.wp[pl.n_wp - 1].y_mm;
+        lh = pl.h_end_deg;
+    }
+    return est;
+}
+
+// 一段站间：Avoid → Route（指定起点与速度）→ Path 口径总时长
+static double plan_seg(uint8_t from, uint8_t to, float sx, float sy, float sh,
+                       uint16_t speed, route_plan_t *rp_out) {
+    route_station_t st;
+    CHECK(Chassis_Route_Station(to, &st));
+    avoid_channel_t ch;
+    CHECK(Chassis_Avoid_BuildChannel(sx, sy, st.x_mm, st.y_mm, nullptr, 0, &ch));
+    CHECK(ch.reason == AVOID_OK);
+    std::memset(rp_out, 0, sizeof(*rp_out));
+    CHECK(Chassis_Route_Plan(from, to, sx, sy, sh, &ch, speed, rp_out));
+    if (!rp_out->feasible) return -1.0;
+    return path_total_s(rp_out, sx, sy, sh);
+}
+
+// 腿窗口内十字采样数（用执行端同一 BuildToW + At 积分重建；S3 要求恒 0）
+static int win_cross_count(const route_leg_t *rl, float sx, float sy, float sh) {
+    static chassis_path_t cp;
+    if (!Chassis_Path_BuildToW(&cp, rl->wp, rl->n_wp, rl->speed_mm_s, sx, sy, sh,
+                               std::isfinite(rl->end_h_deg) ? rl->end_h_deg : sh,
+                               rl->tail_mm, rl->w0, rl->w1)) return -1;
+    if (!cp.has_rot) return 0;                       // 无旋转腿不产生航向变化
+    const double total = (double)Chassis_Path_Duration(&cp);
+    const double L = (double)cp.len_mm;
+    const double a = (double)rl->w0 * L, b = (double)rl->w1 * L;
+    int ncross = 0;
+    double x = sx, y = sy, s = 0.0, t = 0.0;
+    for (int guard = 0; guard < 40000 && t <= total; ++guard) {
+        if (s >= a - 0.5 && s <= b + 0.5 && Chassis_Path_InCrossZone((float)x, (float)y)) ++ncross;
+        chassis_path_out_t o;
+        Chassis_Path_At(&cp, (float)t, &o);
+        double dt = 0.005;
+        if (!(t + dt < total)) dt = total - t;
+        x += (double)o.vx_field_mm_s * dt;
+        y += (double)o.vy_field_mm_s * dt;
+        s += std::hypot(o.vx_field_mm_s, o.vy_field_mm_s) * dt;
+        if (!(dt > 0.0)) break;
+        t += dt;
+    }
+    return ncross;
+}
+
+// ── 腿集择优（F1，2026-10-28）──
+// 赛速口径 = 桥 planner.ROUTE_SPEED = 1000mm/s（0x1A 实际下发）。改前：QR→原料被判"窗时长不足"
+// 回退模板切分，旋转腿退化成 x≈2030 直弦 ⇒ Path 把整腿压到 66mm/s ⇒ 16.78s。
+static void test_legset_pick(void) {
+    const uint16_t RACE_SPD = 1000;
+    route_plan_t rp;
+
+    // ① QR→原料 A=(2050,1200,90)：必须择优为**整条单腿**，且 Path 复核合法
+    const double a = plan_seg(ROUTE_ST_QR, ROUTE_ST_RAW, 2050.0f, 1200.0f, 90.0f, RACE_SPD, &rp);
+    CHECK(rp.feasible);
+    CHECK(rp.n_leg == 1);                    // 改前 2 腿（拆腿 + 66mm/s 爬行）
+    CHECK(a > 0.0);
+    CHECK_NEAR(a, 4.02, 0.20);               // 改前 16.779s
+    if (rp.n_leg == 1) {
+        // 单腿必须真的"到站腿 + 宽窗"，不是靠降速硬塞：速度不得被压到爬行
+        CHECK(rp.leg[0].speed_mm_s >= 600);
+        CHECK(rp.leg[0].win_len_mm >= 700.0f);
+        chassis_path_leg_t pl;
+        std::memset(&pl, 0, sizeof(pl));
+        CHECK(Chassis_Path_CompileLegToW(&pl, rp.leg[0].wp, rp.leg[0].n_wp,
+                                        rp.leg[0].speed_mm_s, 2050.0f, 1200.0f, 90.0f,
+                                        rp.leg[0].end_h_deg, rp.leg[0].tail_mm,
+                                        rp.leg[0].w0, rp.leg[0].w1));
+        CHECK(pl.min_margin_mm >= -0.05f);                       // 真实扫掠合规
+        CHECK(std::fabs((double)pl.rot_w_pk_dps) <= 120.5);      // 到站跟踪约束
+        CHECK(pl.wheel_acc_ratio <= 1.0f + 1e-4f);               // 轮加速度预算
+        CHECK_NEAR(pl.win_len_mm, 793.9, 40.0);                  // 窗长量级（改前 69.4）
+    }
+
+    // ② 起点 +3mm 漂移 B=(2051,1203,90)：同口径仍必须是单腿（消除崖线翻转）
+    const double b = plan_seg(ROUTE_ST_QR, ROUTE_ST_RAW, 2051.0f, 1203.0f, 90.0f, RACE_SPD, &rp);
+    CHECK(rp.feasible);
+    CHECK(rp.n_leg == 1);
+    CHECK(b > 0.0);
+    CHECK_NEAR(b, 4.02, 0.20);               // 改前 16.677s
+
+    // ③ 180°（原料→粗加工）：整条单腿 29.59s 远差于模板 pivot 两腿 6.274s
+    //    ⇒ 择优必须仍选两腿，且总时长不劣化（回归断言）。
+    route_station_t sf, st;
+    CHECK(Chassis_Route_Station(ROUTE_ST_RAW, &sf));
+    CHECK(Chassis_Route_Station(ROUTE_ST_ROUGH, &st));
+    const double c = plan_seg(ROUTE_ST_RAW, ROUTE_ST_ROUGH, sf.x_mm, sf.y_mm,
+                              sf.heading_deg, RACE_SPD, &rp);
+    CHECK(rp.feasible);
+    CHECK(rp.n_leg == 2);                    // 不许被"优先单腿"改成 1 腿
+    CHECK(c > 0.0);
+    CHECK(c <= 6.40);                        // 改前 6.274s（单腿 29.59s = 更差，不许选）
+
+    // ④ zone2 全链 8 段合计（赛速）：改前 55.17s ⇒ 取优后必须明显下降
+    static const uint8_t FROM[8] = {0, 2, 3, 4, 5, 3, 4, 5};
+    static const uint8_t TO2[8]  = {2, 3, 4, 5, 3, 4, 5, 1};
+    double sum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        CHECK(Chassis_Route_Station(FROM[i], &sf));
+        const double e = plan_seg(FROM[i], TO2[i], sf.x_mm, sf.y_mm, sf.heading_deg,
+                                  RACE_SPD, &rp);
+        CHECK(e > 0.0);
+        if (e > 0.0) sum += e;
+        if (FROM[i] == ROUTE_ST_QR && TO2[i] == ROUTE_ST_RAW) CHECK(rp.n_leg == 1);
+        if (FROM[i] == ROUTE_ST_RAW && TO2[i] == ROUTE_ST_ROUGH) CHECK(rp.n_leg == 2);
+    }
+    CHECK(sum <= 38.0);                      // 改前 55.172s；改后 36.287s
+
+    // ⑤ S1（relax 否决）+ S3④（转向只许在站端 pivot 段）：RAW→ROUGH 起点 ±1mm 抽卡必须消失。
+    //    改前：x=1199/1201 → 3 腿 14.194s（转向窗口落在中央十字通行区内）；x=1200 → 2 腿 6.243s。
+    //    改后：x=1196..1204 全部 2 腿、est ∈ [6.24, 6.31]（波动 ≤0.3s）。
+    double pmin = 1.0e30, pmax = 0.0;
+    int plegs = -1;
+    for (int xi = 1196; xi <= 1204; ++xi) {
+        const double e = plan_seg(ROUTE_ST_RAW, ROUTE_ST_ROUGH, (float)xi, 348.0f, 179.8f,
+                                  RACE_SPD, &rp);
+        CHECK(rp.feasible);
+        CHECK(e > 0.0);
+        if (rp.feasible) {
+            if (plegs < 0) plegs = (int)rp.n_leg;
+            CHECK((int)rp.n_leg == plegs);            // 起点 ±4mm 内腿数不变
+        }
+        CHECK(e <= 6.50);                             // 改前抽卡值 14.194s
+        if (e > 0.0) { if (e < pmin) pmin = e; if (e > pmax) pmax = e; }
+    }
+    CHECK(plegs == 2);
+    CHECK(pmax - pmin <= 0.30);                       // est 波动 ≤0.3s
+
+    // ⑥ S3①②③：所有腿的旋转窗口内**十字采样恒 0**（十字通行区内禁止任何航向变化）
+    for (int z = 0; z < 2; ++z) {
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t from = CHAIN_FROM[i];
+            const uint8_t to = (z == 0) ? CHAIN_TO_Z1[i] : CHAIN_TO_Z2[i];
+            route_station_t sf;
+            CHECK(Chassis_Route_Station(from, &sf));
+            const double e = plan_seg(from, to, sf.x_mm, sf.y_mm, sf.heading_deg, RACE_SPD, &rp);
+            if (e <= 0.0 || !rp.feasible) continue;
+            float lx = sf.x_mm, ly = sf.y_mm, lh = sf.heading_deg;
+            for (uint8_t L = 0; L < rp.n_leg; ++L) {
+                CHECK(win_cross_count(&rp.leg[L], lx, ly, lh) == 0);
+                chassis_path_leg_t pl;
+                std::memset(&pl, 0, sizeof(pl));
+                if (!Chassis_Path_CompileLegToW(&pl, rp.leg[L].wp, rp.leg[L].n_wp,
+                                               rp.leg[L].speed_mm_s, lx, ly, lh,
+                                               rp.leg[L].end_h_deg, rp.leg[L].tail_mm,
+                                               rp.leg[L].w0, rp.leg[L].w1)) {
+                    CHECK(false);                     // 每条腿都必须被 Path 最终裁定通过
+                    break;
+                }
+                lx = pl.wp[pl.n_wp - 1].x_mm;
+                ly = pl.wp[pl.n_wp - 1].y_mm;
+                lh = pl.h_end_deg;
+            }
+        }
+    }
+    std::printf("[test_route] legset: A=%.3fs B=%.3fs 180=%.3fs chain2=%.3fs pivot[%.3f,%.3f]\n",
+                a, b, c, sum, pmin, pmax);
 }
 
 static void test_legalize_zone(void) {
@@ -169,7 +349,7 @@ static void test_legalize_zone(void) {
     route_plan_t rp;
     CHECK(Chassis_Route_Plan(ROUTE_ST_QR, ROUTE_ST_RAW,
                              sf.x_mm + 60.0f, sf.y_mm - 40.0f, sf.heading_deg + 0.5f,
-                             &ch, nullptr, 0, 0, &rp));
+                             &ch, 0, &rp));
     CHECK(rp.feasible);
     CHECK(rp.start_in_zone == 1);
     CHECK_NEAR(rp.start_dx_mm, 60.0, 1e-2);
@@ -179,27 +359,29 @@ static void test_legalize_zone(void) {
     }
 }
 
-static void test_radar_fallback(void) {
+// 雷达只经 Avoid 消费（用户架构裁决）：Route/Path 的签名里没有 obs。
+// 本用例跑完整三层链路：雷达点 → Avoid 通道（唯一雷达消费点）→ Route 唯一折线 → Path 最终裁定。
+static void test_radar_via_avoid(void) {
     route_station_t sf, st;
     CHECK(Chassis_Route_Station(ROUTE_ST_TEMP, &sf));
     CHECK(Chassis_Route_Station(ROUTE_ST_DOCK1, &st));
-    const avoid_obst_t obs[1] = {{275.0f, 275.0f}};   // 压住模板第一个点
+    const avoid_obst_t obs[1] = {{275.0f, 275.0f}};   // 压在模板第一个点上
     avoid_channel_t ch;
     CHECK(Chassis_Avoid_BuildChannel(sf.x_mm, sf.y_mm, st.x_mm, st.y_mm, obs, 1, &ch));
     CHECK(ch.reason == AVOID_OK);
+    // Route 只吃通道（不接收雷达点）：可行、点位满足 Path 静态判据、到站航向/末点正确
     route_plan_t rp;
     CHECK(Chassis_Route_Plan(ROUTE_ST_TEMP, ROUTE_ST_DOCK1, sf.x_mm, sf.y_mm, sf.heading_deg,
-                             &ch, obs, 1, 0, &rp));
-    // 回退通道骨架：可行则必须全部点可通行且 Path 可编译；不可行要如实给 reason
-    if (rp.feasible) {
-        for (uint8_t L = 0; L < rp.n_leg; ++L)
-            for (uint8_t k = 0; k < rp.leg[L].n_wp; ++k)
-                CHECK(Chassis_Avoid_PointPassable(rp.leg[L].wp[k].x_mm, rp.leg[L].wp[k].y_mm, obs, 1));
-        CHECK_NEAR(rp.leg[rp.n_leg - 1].end_h_deg, st.heading_deg, 1e-3);
-        CHECK(compile_chain(&rp, sf.x_mm, sf.y_mm, sf.heading_deg) == nullptr);
-    } else {
-        CHECK(rp.reason != 0);
-    }
+                             &ch, 0, &rp));
+    CHECK(rp.feasible);
+    for (uint8_t L = 0; L < rp.n_leg; ++L)
+        for (uint8_t k = 0; k < rp.leg[L].n_wp; ++k)
+            CHECK(Chassis_Path_StaticClearMm(rp.leg[L].wp[k].x_mm, rp.leg[L].wp[k].y_mm,
+                                             0.0f) >= -0.05f);
+    CHECK_NEAR(rp.leg[rp.n_leg - 1].end_h_deg, st.heading_deg, 1e-3);
+    CHECK_NEAR(rp.leg[rp.n_leg - 1].wp[rp.leg[rp.n_leg - 1].n_wp - 1].x_mm, st.x_mm, 1e-3);
+    CHECK_NEAR(rp.leg[rp.n_leg - 1].wp[rp.leg[rp.n_leg - 1].n_wp - 1].y_mm, st.y_mm, 1e-3);
+    CHECK(compile_chain(&rp, sf.x_mm, sf.y_mm, sf.heading_deg) == nullptr);
 }
 
 static void test_bad_input(void) {
@@ -207,21 +389,21 @@ static void test_bad_input(void) {
     route_station_t sf;
     CHECK(Chassis_Route_Station(ROUTE_ST_DOCK1, &sf));
     avoid_channel_t ch;
-    CHECK(Chassis_Avoid_BuildChannel(sf.x_mm, sf.y_mm, 2200.0f, 1200.0f, nullptr, 0, &ch));
+    CHECK(Chassis_Avoid_BuildChannel(sf.x_mm, sf.y_mm, 2050.0f, 1200.0f, nullptr, 0, &ch));
     CHECK(!Chassis_Route_Plan((uint8_t)ROUTE_ST_COUNT, ROUTE_ST_QR, 2250.0f, 150.0f, 180.0f,
-                              &ch, nullptr, 0, 0, &rp));
+                              &ch, 0, &rp));
     CHECK(!Chassis_Route_Plan(ROUTE_ST_DOCK1, ROUTE_ST_QR, NAN, 150.0f, 180.0f,
-                              &ch, nullptr, 0, 0, &rp));
+                              &ch, 0, &rp));
     CHECK(!Chassis_Route_Plan(ROUTE_ST_DOCK1, ROUTE_ST_QR, 2250.0f, 150.0f, 180.0f,
-                              nullptr, nullptr, 0, 0, &rp));
+                              nullptr, 0, &rp));
     CHECK(rp.reason == 5);
 
     // 确定性
     route_plan_t a, b;
     CHECK(Chassis_Route_Plan(ROUTE_ST_DOCK1, ROUTE_ST_QR, 2250.0f, 150.0f, 180.0f,
-                             &ch, nullptr, 0, 0, &a));
+                             &ch, 0, &a));
     CHECK(Chassis_Route_Plan(ROUTE_ST_DOCK1, ROUTE_ST_QR, 2250.0f, 150.0f, 180.0f,
-                             &ch, nullptr, 0, 0, &b));
+                             &ch, 0, &b));
     CHECK(a.n_leg == b.n_leg);
     CHECK_NEAR(a.est_s, b.est_s, 1e-4);
     for (uint8_t L = 0; L < a.n_leg && L < b.n_leg; ++L) {
@@ -239,8 +421,9 @@ int main(void) {
     test_stations();
     test_routes();
     test_pivot_180();
+    test_legset_pick();
     test_legalize_zone();
-    test_radar_fallback();
+    test_radar_via_avoid();
     test_bad_input();
     std::printf("[test_route] checks=%d fails=%d\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;

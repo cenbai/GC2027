@@ -330,6 +330,7 @@
           <div class="row">
             <button id="simBtn" type="button" title="模拟运行（调试）：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
             <button id="runRealBtn" type="button" disabled title="全图运行（赛时一键）：POST /run {zone}，桥按站点序列逐站发 0x1A，会驱动实车">全图运行</button>
+            <button id="fallbackRunBtn" type="button" disabled title="保底运行：POST /run {zone,mode:'fallback'}，逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），粗加工/暂存到站后做 0x16→0x20→0x17→0x06 重锚；会驱动实车">保底运行</button>
             <button id="stopBtn" type="button" title="POST /stop：全机急停（停轮+停臂+冻结序列）">急停</button>
           </div>
           <div class="row" id="runHint" style="font-size:12px;color:#aeb3b8">--</div>
@@ -339,7 +340,10 @@
             <strong>全图运行</strong> = <code>POST /run {"zone":1|2}</code>：桥按赛时站点序列逐站下发
             <code>0x1A GOTO_STATION</code>；<strong>ESP 内部 Avoid 可通行通道 → Route 唯一腿 → Path 逐腿最终优化</strong>，
             桥不规划路径、不保存/下发运动坐标。运行期间本页不轮询 <code>/plan</code>（避免桥 CPU 与串口/ESP 抢核）。
-            下方计划预览/模拟仅用于调试。
+            下方计划预览/模拟仅用于调试。<br>
+            <strong>保底运行</strong> = <code>POST /run {"zone":1|2,"mode":"fallback"}</code>：逐站
+            <code>0x1B</code>（Avoid 通道 → TURN_TO/MOVE_TO，不走 Route/C2）；<strong>粗加工/暂存到站后</strong>
+            做 <code>0x16→0x20→0x17→0x06</code> 重锚（0x16 失败按脚本容错继续，只写航向）。
           </div>
           <!-- ⑥ 报文预览：调试执行入口 POST /goto 的报文（赛时 /run 只发 {zone}） -->
           <details id="wireBox">
@@ -1063,8 +1067,11 @@ let ghost = null;            // 本地模拟预演车 {x,y,heading,active,steps,
 let showPlan = true;
 let dispatching = false;     // 真实运行（赛时 /run）在飞（禁重复点；急停仍可点）
 let runStartedAt = 0;
-let routineTimer = null;     // 赛时运行期间 GET /routine 轮询定时器
-let raceToken = null;        // 本次赛时运行在 /routine 快照里的 started_at（识别"是不是我们这趟"）
+let routineTimer = null;     // 运行期间 GET /routine 轮询定时器
+let raceToken = null;        // 本次运行在 /routine 快照里的 started_at（识别"是不是我们这趟"）
+let runMode = "race";        // "race" = 0x1A 全图运行；"fallback" = 0x1B 保底运行（带站点重锚）
+function runLabel() { return runMode === "fallback" ? "保底运行" : "赛时运行"; }
+function runUnit() { return runMode === "fallback" ? "步" : "站"; }
 let lastOkMs = -1e9;   // 最近一次成功拿到 /status 的 performance.now()
 let planBusy = false;
 
@@ -1107,6 +1114,7 @@ function renderRunState(rs) {
   const elWarn = document.getElementById("planWarn");
   const elHint = document.getElementById("runHint");
   const btnReal = document.getElementById("runRealBtn");
+  const btnFb = document.getElementById("fallbackRunBtn");
   const btnSim = document.getElementById("simBtn");
 
   // 链路徽标
@@ -1205,19 +1213,28 @@ function renderRunState(rs) {
   const frozenOk = rs.frozenMs <= 2000;
   const canReal = rs.executable && !dispatching && frozenOk;
   btnReal.disabled = !canReal;
+  btnFb.disabled = !canReal;
   btnSim.disabled = dispatching;
+  const gateWhy = (dispatching ? "已有序列在执行中"
+       : (!frozenOk ? "状态快照冻结 " + (rs.frozenMs / 1000).toFixed(1) + "s"
+          : (rs.blockers[0] || "闸门未过")));
   btnReal.title = canReal
     ? "POST /run {zone:" + rs.zone.id + "}（赛时一键）：桥只发站点序列（0x1A），" +
       "ESP 内部避障规划+轨迹生成+闭环"
-    : (dispatching ? "已有序列在执行中"
-       : (!frozenOk ? "状态快照冻结 " + (rs.frozenMs / 1000).toFixed(1) + "s"
-          : (rs.blockers[0] || "闸门未过")));
+    : gateWhy;
+  btnFb.title = canReal
+    ? "POST /run {zone:" + rs.zone.id + ",mode:'fallback'}（保底）：逐站 0x1B（Avoid 通道），" +
+      "粗加工/暂存到站后 0x16→0x20→0x17→0x06 重锚"
+    : gateWhy;
   document.getElementById("stopBtn").disabled = false;   // K1：任何时刻可用
 
   // 人话提示
   if (dispatching) {
-    elHint.textContent = "赛时运行中…桥只发站点序列；站间避障选路/轨迹/闭环在 ESP32。" +
-      "可点「急停」打断（运行中没有自动刹停）";
+    elHint.textContent = (runMode === "fallback")
+      ? "保底运行中…逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），粗加工/暂存到站后重锚。" +
+        "可点「急停」打断（运行中没有自动刹停）"
+      : "赛时运行中…桥只发站点序列；站间避障选路/轨迹/闭环在 ESP32。" +
+        "可点「急停」打断（运行中没有自动刹停）";
   } else if (rs.radar.nearEmergency) {
     elHint.textContent = "近距障碍 " + Math.round((rs.radar.planItems.find(
       (o) => o.confirmed && o.dist <= EMERGENCY_MM) || {}).dist || 0) + "mm，请勿发车";
@@ -1480,15 +1497,19 @@ function raceFinished(finish) {
   stopRoutinePoll();
   const used = (finish && finish.started_at && finish.finished_at)
     ? ("，用时 " + (finish.finished_at - finish.started_at).toFixed(1) + "s") : "";
+  const lbl = runLabel();
   if (finish && finish.error) {
-    setPlanMsg("赛时运行中止：" + finish.error + used +
+    setPlanMsg(lbl + "中止：" + finish.error + used +
       "。车可能仍在跑或已停：看地图上小车是否在动，必要时点「急停」");
   } else if (finish && finish.done) {
-    setPlanMsg("赛时运行完成：" + finish.total + " 站" + used +
-      "（桥只发站点序列；路线/轨迹/闭环由 ESP 完成）");
+    setPlanMsg(runMode === "fallback"
+      ? ("保底运行完成：" + finish.total + " 步（逐站 0x1B；粗加工/暂存到站后 0x16→0x20→0x17→0x06 重锚）" + used)
+      : ("赛时运行完成：" + finish.total + " 站" + used +
+         "（桥只发站点序列；路线/轨迹/闭环由 ESP 完成）"));
   } else {
-    setPlanMsg("桥没有赛时序列在跑（POST /run 可能未送达）：没有授权任何后续动作，" +
-      "看地图确认车未动；要重试请重新点「真实运行」");
+    setPlanMsg("桥没有" + lbl + "序列在跑（POST /run 可能未送达）：没有授权任何后续动作，" +
+      "看地图确认车未动；要重试请重新点「" +
+      (runMode === "fallback" ? "保底运行" : "全图运行") + "」");
   }
   replan("运行结束");
 }
@@ -1510,9 +1531,11 @@ async function pollRoutine() {
   if (!ours && !rt.running) { raceFinished(null); return; }
   if (rt.running) {
     const where = rt.step_label ? ("（" + rt.step_label + "）") : "";
-    setPlanMsg("赛时运行中：第 " + rt.step + "/" + rt.total + " 站" + where +
+    setPlanMsg(runLabel() + "中：第 " + rt.step + "/" + rt.total + runUnit() + where +
       " · 已用 " + Math.round((performance.now() - runStartedAt) / 1000) + "s" +
-      " · 桥只发站点序列，路线/轨迹/闭环在 ESP32");
+      (runMode === "fallback"
+        ? " · 逐站 0x1B，站点重锚由桥编排"
+        : " · 桥只发站点序列，路线/轨迹/闭环在 ESP32"));
     return;
   }
   raceFinished(rt);
@@ -1521,7 +1544,10 @@ async function pollRoutine() {
 // runRealBtn「真实运行」：**赛时一键启动**。只发 {"zone":N}——桥按站点序列逐站发
 // 0x1A GOTO_STATION；不再发送 legs/steps、不再要求 curPlan 可行、不再依赖 plan_id
 // （/plan 只用于下方调试预览/模拟）。参数/并发错误由桥同步 4xx 拒绝（未发任何帧）。
-async function dispatchReal() {
+async function dispatchReal(mode) {
+  mode = (mode === "fallback") ? "fallback" : "race";
+  const isFb = mode === "fallback";
+  const lbl = isFb ? "保底运行" : "赛时运行";
   if (dispatching) { setPlanMsg("已有序列在执行中（并发 /run 会被桥拒绝）"); return; }
   const rs = runState;
   if (!rs) { setPlanMsg("没有状态快照：不发请求"); return; }
@@ -1533,28 +1559,31 @@ async function dispatchReal() {
   if (rs.radar.nearEmergency) { setPlanMsg("近距障碍（≤" + EMERGENCY_MM + "mm），不发请求"); return; }
   if (performance.now() - lastOkMs > 2000) { setPlanMsg("状态快照冻结，不发请求"); return; }
   const zone = rs.zone.id;
-  const tip = "全图运行（赛时一键）：POST /run {zone:" + zone + "} 驱动实车\n" +
-    "桥只下发站点序列（0x1A GOTO_STATION）；Avoid 通道、Route 具体腿、Path 最终优化与闭环全在 ESP32\n" +
+  const tip = lbl + "：POST /run {zone:" + zone + (isFb ? ",mode:'fallback'" : "") + "} 驱动实车\n" +
+    (isFb
+      ? "逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO）；粗加工/暂存到站后做 0x16→0x20→0x17→0x06 重锚\n"
+      : "桥只下发站点序列（0x1A GOTO_STATION）；Avoid 通道、Route 具体腿、Path 最终优化与闭环全在 ESP32\n") +
     "发车区 " + zone + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
       (rs.zone.confidence === "medium" ? "，偏差偏大，建议先摆正" : "") + "）\n" +
     "运行中没有自动刹停，任何时刻可点「急停」。确认车已摆正、周围无人？";
   if (!confirm(tip)) { setPlanMsg("已取消（未发任何请求）"); return; }
   dispatching = true;
+  runMode = mode;
   runStartedAt = performance.now();
   raceToken = null;
-  setPlanMsg("赛时运行启动中（POST /run {zone:" + zone + "}；桥只发站点序列）…");
+  setPlanMsg(lbl + "启动中（POST /run {zone:" + zone + (isFb ? ",mode:'fallback'" : "") + "}）…");
   try {
     const r = await fetch(API + "/run", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ zone: zone }),
+      body: JSON.stringify(isFb ? { zone: zone, mode: "fallback" } : { zone: zone }),
     });
     let result = null;
     try { result = await r.json(); } catch (e) { result = null; }
     if (result && result.ok && result.started) {
       const rt = result.routine || {};
       raceToken = (rt.started_at != null) ? rt.started_at : null;
-      setPlanMsg("赛时运行中：第 " + (rt.step || 0) + "/" + (rt.total || "?") +
-        " 站 · 桥只发站点序列，路线/轨迹/闭环在 ESP32…");
+      setPlanMsg(lbl + "中：第 " + (rt.step || 0) + "/" + (rt.total || "?") + runUnit() +
+        (isFb ? " · 逐站 0x1B，站点重锚由桥编排…" : " · 桥只发站点序列，路线/轨迹/闭环在 ESP32…"));
       startRoutinePoll();
       return;                        // dispatching 由 pollRoutine 在结束时清除
     }
@@ -1597,7 +1626,8 @@ function planInit() {
     if (ghost) { stopSim(); setPlanMsg("已停止模拟（只停本地动画，不是急停）"); return; }
     simFromEval();
   });
-  document.getElementById("runRealBtn").addEventListener("click", dispatchReal);
+  document.getElementById("runRealBtn").addEventListener("click", () => dispatchReal("race"));
+  document.getElementById("fallbackRunBtn").addEventListener("click", () => dispatchReal("fallback"));
   document.getElementById("stopBtn").addEventListener("click", dispatchStop);
   document.getElementById("planToggle").addEventListener("change", (e) => { showPlan = e.target.checked; });
   replan("首次取计划");

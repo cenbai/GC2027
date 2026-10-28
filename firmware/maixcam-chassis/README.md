@@ -89,7 +89,11 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 `web/path-planning.html`，后者仍保留为纯离线规划器）：
 
 - 侧栏「赛时运行 / 路径调试预览」面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
-  `真实运行`（`POST /run {zone}`，赛时一键启动）、`急停`（`POST /stop`）。
+  `全图运行`（`POST /run {zone}`，赛时一键启动）、`保底运行`（`POST /run {zone,mode:"fallback"}`，
+  逐站 0x1B）、`急停`（`POST /stop`）。
+- **保底运行 = `POST /run {"zone":N,"mode":"fallback"}`**：逐站 `0x1B`（Avoid 通道→TURN_TO/MOVE_TO，
+  不经过 Route/C2）；到粗加工/暂存后按测量脚本口径做 `0x16→0x20→0x17→0x06` 重锚
+  （0x16 失败不中止，按脚本容错继续，只写航向）。运行期同样轮询 `GET /routine`，文案区分"步/站"。
 - **赛时执行链 = 桥只发站点序列**：`POST /run {"zone":N}` → [routine.py](app/routine.py) 赛时站点序列
   （唯一来源 = `planner.mission_station_sequence(zone)`）→ 逐站 `0x1A GOTO_STATION`。
   站间规划（core0 **Avoid→Route→Path**：可通行通道骨架+半宽 → 通道内具体折线腿（90° 站对模板/180° 站端 pivot）→ 逐腿 C2/窗口/tail/真实扫掠最终优化）与腿内闭环**全在 ESP32**，桥不规划路径、

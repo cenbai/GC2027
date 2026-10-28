@@ -31,10 +31,10 @@ int main() {
 
     // 1) 普通站：start2 -> QR，途经 (2250,1200)，到站转 90°。
     {
-        const float pts[][2] = {{2250.0f, 2250.0f}, {2250.0f, 1200.0f}, {2200.0f, 1200.0f}};
+        const float pts[][2] = {{2250.0f, 2250.0f}, {2250.0f, 1200.0f}, {2050.0f, 1200.0f}};
         avoid_channel_t ch = make_channel(pts, 3);
         memset(&p, 0, sizeof(p));
-        CHECK(Chassis_Fallback_Plan(2250, 2250, 180, 2200, 1200, 90,
+        CHECK(Chassis_Fallback_Plan(2250, 2250, 180, 2050, 1200, 90,
                                     &ch, NULL, 0, 600, &p));
         CHECK(p.feasible);
         CHECK(p.n_action >= 2);

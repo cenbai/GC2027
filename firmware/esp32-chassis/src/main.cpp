@@ -10,7 +10,8 @@
 
 #include "chassis/Chassis.h"
 #include "chassis/Chassis_Config.h"
-#include "chassis/Chassis_Route.h"     // 0x1A 站间规划（core0 规划任务 + 站点表）
+#include "chassis/Chassis_Route.h"     // 0x1A 站间规划（站点表/Route）
+#include "chassis/Chassis_RouteTask.h" // 0x1A 站间规划（core0 规划任务；雷达唯一入口）
 #include "chassis/Chassis_Fallback.h"  // 0x1B 保底跑图：Avoid 通道 → TURN_TO/MOVE_TO
 #include "chassis/Imu.h"
 #include "chassis/Map.h"
@@ -363,6 +364,12 @@ static void handle_command(const cmd_item_t *cmd) {
             obs[n_obs].y_mm = (float)fy;
             ++n_obs;
         }
+        // 只读诊断：把本拍实际送进规划的雷达障碍坐标打出来（不改行为，不 flush）。
+        Serial.printf("[R] obs n=%u", (unsigned)n_obs);
+        for (uint8_t i = 0; i < n_obs; ++i) {
+            Serial.printf(" (%.0f,%.0f)", (double)obs[i].x_mm, (double)obs[i].y_mm);
+        }
+        Serial.printf("\n");
 
         // 规划在 core0 路由任务（Chassis_RouteTask，优先级 2）里算，执行在 core1 命令任务
         // （本函数）里跑；两任务互不抢占（规范 §四：core1 = 实时运动域，core0 = 后台规划域），
