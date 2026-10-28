@@ -44,6 +44,8 @@ class Bridge:
         self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
         self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
+        self._crc_seen = 0              # 上次看到的 protocol 链路计数（CRC 失败）
+        self._crc_log_ts = 0.0          # CRC 失败日志降频（params.CRC_LOG_S）
         self._thread = None
         self.started_at = time.time()
         self.status = {"x": 0, "y": 0, "heading_deg": 0.0,
@@ -273,8 +275,29 @@ class Bridge:
             frames, buf, junk = protocol.split_reports_ex(buf)
             if junk:
                 self._note_raw(junk)
+            self._note_link_integrity()
             for frame in frames:
                 self._on_report(frame)
+
+    def _note_link_integrity(self):
+        """帧完整性告警（降频）：CRC 失败/非法 len 只计数丢帧，日志每 5s 最多一行。
+
+        为什么要留痕：错帧丢弃只保证"不把垃圾当数据"，但链路真的在丢字节这件事
+        必须看得见（实测现象 = /status 出现 (2250,43533) 这类值）。逐帧打印会刷屏，
+        所以按计数变化 + 时间门限降频。
+        """
+        st = protocol.link_stats()
+        errs = st["crc_err"] + st["bad_len"]
+        if errs == self._crc_seen:
+            return
+        now = time.time()
+        if now - self._crc_log_ts < params.CRC_LOG_S:
+            return          # 计数留到下一个窗口一起报（_crc_seen 不推进）
+        delta = errs - self._crc_seen
+        self._crc_seen = errs
+        self._crc_log_ts = now
+        self.log("USB 帧完整性：丢弃 %d 帧（CRC %d / 非法 len %d，累计 %d）"
+                 % (delta, st["crc_err"], st["bad_len"], errs))
 
     def _note_raw(self, data):
         """把帧流里的非帧字节当 ESP32 的文字日志收下来（按行切，环形保留）。"""

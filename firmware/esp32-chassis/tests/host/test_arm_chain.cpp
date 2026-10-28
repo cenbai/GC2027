@@ -190,7 +190,7 @@ static int run_chain_e2e(void) {
         return 1;
     }
     TEST_CHECK(arm_host_last_ack() == 1);
-    uint8_t f[15];
+    uint8_t f[HOST_REPORT_BYTES];
     TEST_CHECK(arm_host_find_frame(0x29, f));
     TEST_CHECK(f[4] == 7);          // action = CHAIN_PICK
     TEST_CHECK(f[5] == 0);          // result = OK

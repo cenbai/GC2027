@@ -53,22 +53,25 @@ static void budget_end(const char *what) {
     }
 }
 
-// 从串口字节流里按"AA 0D FE"帧头找 15B 上报帧（流里还有 4B ACK，不能按 15 对齐硬切）。
+// 从串口字节流里按"AA 0E FE"帧头找 16B 上报帧（流里还有 5B ACK，不能按帧长对齐硬切）。
+// 只导出 CRC 通过的帧：错帧不算上报帧（这就是帧完整性检查在 arm 用例里的守门点）。
 static void dump_frames(const char *tag) {
-    uint8_t buf[64][15];
+    uint8_t buf[64][HOST_REPORT_BYTES];
     int n = 0;
     const std::vector<uint8_t> &tx = Serial.tx;
-    for (size_t off = 0; off + 15 <= tx.size() && n < 64; ++off) {
-        if (tx[off] == 0xAA && tx[off + 1] == 0x0D && tx[off + 2] == 0xFE) {
-            for (int i = 0; i < 15; ++i) buf[n][i] = tx[off + i];
+    for (size_t off = 0; off + HOST_REPORT_BYTES <= tx.size() && n < 64; ++off) {
+        if (tx[off] == 0xAA && tx[off + 1] == LINK_REPORT_LEN && tx[off + 2] == 0xFE &&
+            tx[off + HOST_REPORT_BYTES - 1] ==
+                link_frame_crc8((uint8_t)LINK_REPORT_LEN, &tx[off + 2], LINK_REPORT_PAYLOAD)) {
+            for (int i = 0; i < HOST_REPORT_BYTES; ++i) buf[n][i] = tx[off + i];
             ++n;
-            off += 14;
+            off += HOST_REPORT_BYTES - 1;
         }
     }
     std::printf("# FRAMES %s n=%d\n", tag, n);
     for (int j = 0; j < n; ++j) {
         std::printf("FRAME ");
-        for (int i = 0; i < 15; ++i) std::printf("%02x", buf[j][i]);
+        for (int i = 0; i < HOST_REPORT_BYTES; ++i) std::printf("%02x", buf[j][i]);
         std::printf("\n");
     }
 }
@@ -94,7 +97,7 @@ int main(void) {
         const uint8_t p[] = { 0xFE, 0x25 };
         TEST_CHECK(send(p, sizeof(p)));
         TEST_CHECK(arm_host_last_ack() == 1);
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x30, f));
         std::printf("# ACAL flags=%u lift_reason=%u ext_reason=%u lift_pos=%d ext_pos=%d\n",
                     (unsigned)f[4], (unsigned)f[5], (unsigned)f[6],
@@ -109,7 +112,7 @@ int main(void) {
         const uint8_t q[] = { 0xFE, 0x27, 0 };
         arm_host_tx_reset();
         TEST_CHECK(send(q, sizeof(q)));
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x28, f));
         // flags 语义：bit0 在线 / bit1 闭环中 / bit2 上一条动作异常收尾 / bit3 已校准。
         std::printf("# APOS0 axis=%u flags=%u mm100=%d counts=%d failed=%d\n",
@@ -125,7 +128,7 @@ int main(void) {
         const uint8_t q[] = { 0xFE, 0x27, 2 };
         arm_host_tx_reset();
         TEST_CHECK(send(q, sizeof(q)));
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x28, f));
         std::printf("# APOS2 axis=%u flags=%u mm100=%d counts=%d\n",
                     (unsigned)f[4], (unsigned)f[5], arm_host_i32(&f[6]), arm_host_i32(&f[10]));
@@ -147,7 +150,7 @@ int main(void) {
         const uint8_t q[] = { 0xFE, 0x38, 2 };
         arm_host_tx_reset();
         TEST_CHECK(send(q, sizeof(q)));
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x39, f));
         std::printf("# ASCAN state=%u reason=%u psi_cmd=%u steps=%u rings_seen=%u "
                     "hints_pending=%u elapsed_s=%u\n",
@@ -166,7 +169,7 @@ int main(void) {
         const uint8_t q[] = { 0xFE, 0x2E, 2 };
         arm_host_tx_reset();
         TEST_CHECK(send(q, sizeof(q)));
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x31, f));
         std::printf("# AVIS state=%u reason=%u n_rings=%u iters=%u u_err=%d v_err=%d "
                     "w_px=%u ring_no=%u\n",
@@ -184,7 +187,7 @@ int main(void) {
         TEST_CHECK(send(ac, sizeof(ac)));
         budget_end("0x20 stow");
         TEST_CHECK(arm_host_last_ack() == 1);
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x29, f));
         std::printf("# ARES action=%u result=%u\n", (unsigned)f[4], (unsigned)f[5]);
         dump_frames("ares");

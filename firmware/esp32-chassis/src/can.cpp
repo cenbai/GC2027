@@ -16,6 +16,9 @@ static can_rx_cb_t g_rx_cb = NULL;
 static uint32_t g_tx_no_ack_cnt = 0;  // 诊断：TX_FAILED(无 ACK) 累计次数
 static uint32_t g_last_errpass_log_ms = 0;  // ERR_PASS 日志限流（详见告警任务注释）
 static uint32_t g_last_busoff_log_ms = 0;   // BUS_OFF 日志限流
+static uint32_t g_last_txfail_log_ms = 0;   // TX 失败日志限流（≤1Hz，见 can_send）
+static uint32_t g_txfail_suppressed = 0;    // 限流期间被压掉的条数（下一条打印时带出）
+static bool     g_txfail_logged = false;    // 故障段内是否已打过（第一条立即打）
 
 static twai_timing_config_t timing_for_baud(int baud_kbps) {
     twai_timing_config_t t = {0};
@@ -39,10 +42,17 @@ static twai_timing_config_t timing_for_baud(int baud_kbps) {
 }
 
 // 诊断：TWAI 告警任务，区分 BUS_OFF 成因（无 ACK vs 位错误）。
-// TX_FAILED 每帧失败都触发，只计数不打印，避免刷屏。
+// 打印纪律（2026-10-28，日志降噪）：[C!] 只报**状态变化**——进入/退出 ERR_PASSIVE、
+// 进入 BUS_OFF 各一行；持续期内最多每 5s 一行（带错误计数，用来看趋势）。
+// 为什么必须改：告警是电平式反复触发，总线掉线时实测每 25ms 一行，30s 内
+// 1188/1200 行都是 [C!]，把生活日志与帧流全冲掉了（关掉诊断又不允许——它是
+// 判断"无 ACK 还是位错误"的唯一依据）。TX_FAILED 每帧失败都触发，只计数不打印。
+static const uint32_t CAN_ALERT_LOG_MS = 5000;   // 持续期内的最低重复间隔
+
 static void can_alert_task(void *pv) {
     (void)pv;
     uint32_t alerts = 0;
+    bool errpass = false;   // 当前是否处于错误被动（只在变化时打印）
     while (true) {
         if (twai_read_alerts(&alerts, portMAX_DELAY) != ESP_OK) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -51,21 +61,30 @@ static void can_alert_task(void *pv) {
         if (alerts & TWAI_ALERT_TX_FAILED) {
             g_tx_no_ack_cnt++;
         }
+        if (alerts & TWAI_ALERT_ERR_ACTIVE) {
+            // 回到 error active = 退出错误被动：这一行标记"故障段结束"，
+            // 后面再出现 [C!] 就是新的一段，不会把两次故障看成一次。
+            if (errpass) {
+                errpass = false;
+                Serial.printf("[C!] 退出 ERR_PASSIVE（回到 error active）no_ack=%lu\n",
+                              (unsigned long)g_tx_no_ack_cnt);
+            }
+        }
         if (alerts & TWAI_ALERT_ERR_PASS) {
-            // 告警是"进入错误被动"的事件；总线恢复前可能连续/反复触发。rawlog 与桥
-            // 读线程按行转发，每 25ms 一行会把诊断日志和生活日志一起冲掉（实测 30s
-            // 内 1188/1200 行都是它）。这里限流为 2s 一行，保留错误计数以判断趋势。
             const uint32_t now = millis();
-            if (now - g_last_errpass_log_ms >= 2000u) {
+            const bool entering = !errpass;
+            if (entering || (now - g_last_errpass_log_ms) >= CAN_ALERT_LOG_MS) {
+                errpass = true;
                 g_last_errpass_log_ms = now;
                 twai_status_info_t info;
+                const char *what = entering ? "进入 ERR_PASSIVE" : "ERR_PASSIVE 持续";
                 if (twai_get_status_info(&info) == ESP_OK) {
-                    Serial.printf("[C!] ERR_PASSIVE tx_err=%u rx_err=%u no_ack=%lu\n",
+                    Serial.printf("[C!] %s tx_err=%u rx_err=%u no_ack=%lu\n", what,
                                   (unsigned)info.tx_error_counter,
                                   (unsigned)info.rx_error_counter,
                                   (unsigned long)g_tx_no_ack_cnt);
                 } else {
-                    Serial.printf("[C!] ERR_PASSIVE no_ack=%lu\n",
+                    Serial.printf("[C!] %s no_ack=%lu\n", what,
                                   (unsigned long)g_tx_no_ack_cnt);
                 }
             }
@@ -103,8 +122,9 @@ bool can_init(int tx_pin, int rx_pin, int baud_kbps) {
         twai_driver_uninstall();
         return false;
     }
+    // ERR_ACTIVE 用来识别"退出错误被动"（[C!] 只在状态变化时打印）。
     twai_reconfigure_alerts(TWAI_ALERT_TX_FAILED | TWAI_ALERT_ERR_PASS |
-                            TWAI_ALERT_BUS_OFF, NULL);
+                            TWAI_ALERT_ERR_ACTIVE | TWAI_ALERT_BUS_OFF, NULL);
     xTaskCreatePinnedToCore(can_alert_task, "can_alert", 4096, NULL, 10, NULL, 1);
 
     g_can_ok = true;
@@ -140,19 +160,34 @@ bool can_send(uint32_t can_id, const uint8_t *data, uint8_t len, bool extended) 
     if (err == ESP_OK) {
         s_tx_fail_streak = 0;
         s_bus_down = false;
+        g_txfail_logged = false;   // 新的故障段：下一条失败立即打印
     } else {
         if (++s_tx_fail_streak >= CAN_TX_DOWN_STREAK) s_bus_down = true;
         // 诊断：打印 TWAI 状态与错误计数，定位风暴发送失败（BUS-OFF/队列满）。
-        // 只在 TX 失败路径打印（成功路径静默），不会形成打印风暴。
-        twai_status_info_t info;
-        if (twai_get_status_info(&info) == ESP_OK) {
-            Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s\n",
-                   (unsigned long)can_id, (int)err, (int)info.state,
-                   (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
-                   s_bus_down ? " (bus-down fastpath)" : "");
+        // 限流 ≤1Hz（总线掉线时每个 TX 都失败，200Hz 的刷新任务会打满串口）：
+        // 故障段内第一条立即打，之后每秒最多一条并带出被压掉的条数。
+        const uint32_t now_ms = millis();
+        const bool log_now = !g_txfail_logged ||
+                             (uint32_t)(now_ms - g_last_txfail_log_ms) >= 1000u;
+        if (!log_now) {
+            g_txfail_suppressed++;
         } else {
-            Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)\n",
-                   (unsigned long)can_id, (int)err);
+            g_txfail_logged = true;
+            g_last_txfail_log_ms = now_ms;
+            const uint32_t suppressed = g_txfail_suppressed;
+            g_txfail_suppressed = 0;
+            twai_status_info_t info;
+            if (twai_get_status_info(&info) == ESP_OK) {
+                Serial.printf("[C!] TX fail id=0x%lX err=%d st=%d tx_err=%u rx_err=%u%s"
+                              "（前序压制 %lu 条）\n",
+                       (unsigned long)can_id, (int)err, (int)info.state,
+                       (unsigned)info.tx_error_counter, (unsigned)info.rx_error_counter,
+                       s_bus_down ? " (bus-down fastpath)" : "",
+                       (unsigned long)suppressed);
+            } else {
+                Serial.printf("[C!] TX fail id=0x%lX err=%d (no status)（前序压制 %lu 条）\n",
+                       (unsigned long)can_id, (int)err, (unsigned long)suppressed);
+            }
         }
     }
     return err == ESP_OK;

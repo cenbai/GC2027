@@ -55,7 +55,7 @@ int main(void) {
         const uint8_t q[] = { 0xFE, 0x27, 0 };
         arm_host_tx_reset();
         TEST_CHECK(arm_host_cmd(q, sizeof(q)));
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x28, f));
         TEST_CHECK(f[4] == 0);                              // axis
         const int32_t mm100 = arm_host_i32(&f[6]);

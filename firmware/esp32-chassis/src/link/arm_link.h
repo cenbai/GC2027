@@ -23,6 +23,9 @@ extern "C" {
 //   payload[0]=0xFE，payload[1]=msg_type（一律 < 0x20）；len 范围 1..127
 //   CRC-8/ATM：poly=0x07, init=0x00, refin/refout=false, xorout=0x00
 //   覆盖 payload[0..len-1]（含 0xFE；不含 0xAA/len/crc）
+//   ⚠ 与 USB 链路（link/link.h）的**帧格式不同**：USB 帧的 len 含 CRC 且 CRC 覆盖
+//     len 字节本身；本链路 len 只数 payload、CRC 只覆盖 payload。两条链路互不共用
+//     成帧代码，只共用 CRC 原语（link/crc8.h）。
 //   帧前允许任意噪声字节（ESP32 ROM 上电日志、相机启动日志），半帧超时复位。
 //
 // ⚠ CRC 的目标不是帧同步（那是 0xAA 重入 + 半帧超时的活），而是

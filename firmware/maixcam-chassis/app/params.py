@@ -29,6 +29,9 @@ ARM_CALIB_TIMEOUT_S = 100.0     # 完整校准 ACK 上限：固件同步阻塞�
 # 迟到应答，重发会在"等 ARRIVED"处错位。要重发必须先给 ACK 帧加命令号。
 CMD_ACK_RETRY = 0
 STATUS_TTL_S = 1.0              # 状态帧超过该时间未刷新 → connected=false
+# 帧 CRC 失败的日志降频（桥侧）：错帧一律丢弃并计数，但日志最多每 5s 一行——
+# 串口错位是成段发生的，逐帧打印会把真正要看的事件行冲掉。
+CRC_LOG_S = 5.0
 DEFAULT_SPEED_MM_S = 500        # /move 与 /goto 未带 speed 时的默认速度；
                                 # 赛时 /run 的 0x1A 腿速 = planner.ROUTE_SPEED（1000），不用本值
 EVENT_KEEP = 40                 # 内存事件环形缓冲（屏幕上只画最近几条）

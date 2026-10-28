@@ -16,7 +16,7 @@
 //   → 多圈命中匹配（质心 <RADAR_OBST_MATCH_MM 记 hits）→ hits>=MIN_HITS 才上报
 //   → 按到车距离升序，最多 RADAR_OBST_MAX_REPORT 条
 //
-// 上报帧（15B 定长，payload = 0xFE <cmd> + 11B，与 app/protocol.py 对齐、大端）：
+// 上报帧（线上 16B = AA 0E FE <cmd> + 11B + CRC8，与 app/protocol.py 对齐、大端）：
 //   0x2C 每条障碍一帧：
 //        [0]    idx       u8   本条序号
 //        [1..2] x         i16  场地系质心 x (mm)

@@ -8,9 +8,10 @@
 extern "C" {
 #endif
 
-// ── 底盘 → 上位机上报帧（0xAA 0x0D 0xFE <cmd> + 11B 数据，15 字节定长）──
-// 桥侧 protocol.py 的 split_reports_ex() 按硬编码帧头白名单 + REPORT_LEN=15
-// 定长切帧：少一个字节就会被当文字日志丢进 junk。故本文件每帧 payload 恒 13B。
+// ── 底盘 → 上位机上报帧（线上 16B：AA 0E FE <cmd> + 11B 数据 + CRC8）──────
+// 帧格式见 link/link.h：len 字段 = payload + 1（含 CRC），CRC 覆盖 len 字节 + payload。
+// 桥侧 protocol.py 的 split_reports_ex() 按帧内 len + CRC 切帧并要求每帧 payload
+// 定长 13B（REPORT_LEN=16）：CRC 不对的帧直接丢，长度的定长性仍由本文件保证。
 // 帧打包集中在此，main 只调语义化入口。
 
 // 0x05 状态帧：[x_i32 mm][y_i32 mm][heading_i16 0.01°][flags]

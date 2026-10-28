@@ -56,10 +56,12 @@
 // 航向链路（唯一规则，见 Chassis.h/Imu.h/Map.h）：IMU yaw 只在开机归零；Map 航向基准
 // 只在开机与 0x06 带航向（整机 odom 重置）写；航向目标由命令给出（0x04/0x08/0x0C 计划/
 // 0x06 带航向传命令值）；动作、停车、0x11/0x12 都不重取实测、不重锚。
-// 0x0C 载荷：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系 mm，len=5+4n，
-// 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S（Chassis_Path 契约）。
-// 命令/上报字节布局权威：firmware/maixcam-chassis/app/protocol.py
-// （桥按 15 字节定长切上报帧；ACK = 0xAA 0x02 0x01 status）。
+// 0x0C 载荷（payload，不含 CRC）：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系
+// mm，payload 长 5+4n，1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S。
+// 命令/上报字节布局权威：firmware/maixcam-chassis/app/protocol.py。
+// 帧完整性（见 link/link.h）：0xAA [len] [payload] [crc8]，len = payload + 1（含 CRC），
+// CRC 覆盖 len 字节 + payload；上报帧 payload 定长 13B ⇒ 线上 16B；
+// ACK = 0xAA 0x03 0x01 [status] [crc8]（5B）。CRC 不过的帧整帧丢弃，不交给命令分发。
 
 #define USB_BAUD_RATE  115200   // USB CDC 唯一上位机链路（PC 烧录与桥分时插拔）
 #define CAN_BAUD_KBPS  500      // ZDT 电机总线
@@ -248,7 +250,8 @@ static void handle_command(const cmd_item_t *cmd) {
 
     case 0x0C: { // PATH_LEG 连续路径（一条腿）：[n][speed_u16][(x_i16, y_i16)]×n
         // 点位为场地系 mm（起点 = 当前 Map 位姿，由 Chassis_RunPath 取）。
-        // len=5+4n 且 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 用默认腿速（Chassis_Path 契约）。
+        // payload 长 5+4n 且 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 用默认腿速（Chassis_Path 契约）。
+// 注：本文件的 len 变量一律是**payload 长度**（帧内 len 字段 = payload + CRC，见 link/link.h）。
         // ACK 先于阻塞动作：桥 CMD_TIMEOUT=1.5s，而一条腿可达数秒。
         // 正常走完 → ARRIVED(reason 0)；被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP 收尾）；
         // 无法执行（几何退化/IMU 停更）→ ARRIVED(reason 2)，桥按故障如实中止本序列。
@@ -681,6 +684,8 @@ static void on_usb_frame(const uint8_t *payload, uint8_t len) {
 static void status_task(void *) {
     uint32_t tick = 0;
     uint32_t last_gyro_ms = 0;
+    uint32_t last_link_ms = 0;
+    uint32_t last_crc_err = 0;
     // 20ms 一拍 → STATUS_PERIOD_MS 一帧（除零保护：周期配置 <20ms 时按 20ms 发）。
     const uint32_t status_ticks = (STATUS_PERIOD_MS / 20) > 0 ? (STATUS_PERIOD_MS / 20) : 1;
     for (;;) {
@@ -699,6 +704,20 @@ static void status_task(void *) {
         if (millis() - last_gyro_ms >= 5000) {
             last_gyro_ms = millis();
             app_send_gyro_scale_report();   // 0x0B：开机帧常丢，5s 补发真值
+        }
+        // USB 帧完整性：CRC 失败只计数丢帧，5s 内出现过才打一行（降频日志）——
+        // 频繁刷屏会挤掉真正要看的事件行，而"链路在丢帧"这件事必须留痕。
+        if (millis() - last_link_ms >= 5000) {
+            last_link_ms = millis();
+            const uint32_t errs = link_stats()->crc_err + link_stats()->bad_len;
+            if (errs != last_crc_err) {
+                Serial.printf("[L] USB 帧校验失败 %lu 帧（CRC %lu / 非法 len %lu，累计 %lu）：整帧丢弃，未当命令执行\n",
+                              (unsigned long)(errs - last_crc_err),
+                              (unsigned long)link_stats()->crc_err,
+                              (unsigned long)link_stats()->bad_len,
+                              (unsigned long)errs);
+                last_crc_err = errs;
+            }
         }
         app_send_attitude_report();   // 0x3D 姿态原始观测：与状态帧同拍（姿态通道要有时间序列）
         arm_cam_tick();   // 臂端相机链路统计（内部 1Hz 限流）：放本任务，命令任务阻塞时也跑

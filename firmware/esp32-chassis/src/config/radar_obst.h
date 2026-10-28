@@ -105,7 +105,7 @@
 #ifndef RADAR_OBST_MAX_CLUSTERS
 #define RADAR_OBST_MAX_CLUSTERS 8
 #endif
-// 单次上报最多几条（按最近距离优先）；每条约一帧 15B
+// 单次上报最多几条（按最近距离优先）；每条约一帧 16B
 #ifndef RADAR_OBST_MAX_REPORT
 #define RADAR_OBST_MAX_REPORT 4
 #endif

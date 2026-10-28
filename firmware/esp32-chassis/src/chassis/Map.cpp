@@ -43,7 +43,7 @@ static int   s_station_target = -1;      // 最近一次 0x1A 正常到站站号
 
 static float s_last_yaw_rad = 0.0f;            // 上一拍陀螺积分角（只在本任务写）
 static uint32_t s_last_kf_ms = 0;              // 上一拍时间（dt 用实际节拍）
-static uint32_t s_last_kf_log_ms = 0;          // 1Hz 诊断日志限频
+static uint32_t s_last_kf_log_ms = 0;          // [KF] 诊断日志限频（5s 一行）
 static uint32_t s_last_imu_bias_gen = 0;       // 上一次见到的 IMU 零偏窗结算计数（换值 → KF 残差归零）
 
 static const float DEG_PER_RAD = 180.0f / (float)M_PI;
@@ -61,7 +61,9 @@ static float heading_deg_from(const float origin_deg, const float yaw_rad) {
     return wrap180(origin_deg - yaw_rad * DEG_PER_RAD);
 }
 
-// 1Hz KF 诊断：航向/零偏 + 1σ。只打印，不参与任何判据（规范 §十三：KF 只估计、不决策）。
+// KF 诊断（每 5s 一行）：航向/零偏 + 1σ。只打印，不参与任何判据
+// （规范 §十三：KF 只估计、不决策）。1Hz 时代实测刷屏：KF 是慢变量，1s 一行看不出
+// 趋势却挤占 USB CDC 带宽与 rawlog 行数。
 static void log_kf_state(void) {
     float h, b, sh, sb;
     uint32_t n;
@@ -121,7 +123,7 @@ static void pose_task(void *) {
         }
         taskEXIT_CRITICAL(&s_mux);
 
-        if ((uint32_t)(now_ms - s_last_kf_log_ms) >= 1000) {
+        if ((uint32_t)(now_ms - s_last_kf_log_ms) >= 5000) {
             s_last_kf_log_ms = now_ms;
             if (s_kf_ready) log_kf_state();
         }

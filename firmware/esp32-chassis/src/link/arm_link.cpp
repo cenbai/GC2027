@@ -11,6 +11,7 @@
 #include <Arduino.h>
 
 #include "app/pins.h"
+#include "link/crc8.h"   // CRC-8/ATM 唯一实现（与 USB 链路共用参数，帧格式各自独立）
 
 enum { ST_HDR, ST_LEN, ST_DAT, ST_CRC };
 
@@ -29,17 +30,11 @@ static arm_link_frame_cb_t s_cb = NULL;
 const arm_link_stats_t *arm_link_stats(void) { return &s_st; }
 void arm_link_set_handler(arm_link_frame_cb_t cb) { s_cb = cb; }
 
-// CRC-8/ATM：poly=0x07, init=0x00, refin/refout=false, xorout=0x00
+// CRC-8/ATM：poly=0x07, init=0x00, refin/refout=false, xorout=0x00。
+// 实现放在 link/crc8.h（与 USB 链路共用同一个原语）；本链路语义不变：
+// CRC 只覆盖 payload（不含 len），见 arm_link.h §7.1。
 uint8_t arm_link_crc8(const uint8_t *data, uint16_t len) {
-    uint8_t crc = 0x00;
-    if (data == NULL) return crc;
-    for (uint16_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (uint8_t b = 0; b < 8; ++b) {
-            crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
-        }
-    }
-    return crc;
+    return link_crc8_calc(data, len);
 }
 
 // ── 大端读写（§7.1：字节序统一大端）──────────────────────────────────

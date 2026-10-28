@@ -66,10 +66,17 @@ def parse_expect(out):
 
 def expect_frame(frame, cmd, name):
     check(len(frame) == protocol.REPORT_LEN,
-          "%s: 帧长 %d != REPORT_LEN=%d" % (name, len(frame), protocol.REPORT_LEN))
-    check(frame[0] == protocol.HEAD and frame[1] == 0x0D and frame[2] == protocol.STREAM,
-          "%s: 帧头不是 AA 0D FE：%s" % (name, frame[:3].hex()))
+          "%s: 帧长 %d != REPORT_LEN=%d（AA len FE cmd 11B crc）"
+          % (name, len(frame), protocol.REPORT_LEN))
+    check(frame[1] == protocol.REPORT_LEN_BYTE,
+          "%s: len 字段 0x%02X != 0x%02X（len = payload + CRC）"
+          % (name, frame[1], protocol.REPORT_LEN_BYTE))
+    check(frame[0] == protocol.HEAD and frame[2] == protocol.STREAM,
+          "%s: 帧头不是 AA .. FE：%s" % (name, frame[:3].hex()))
     check(frame[3] == cmd, "%s: cmd=0x%02X 期望 0x%02X" % (name, frame[3], cmd))
+    check(frame[-1] == protocol.frame_crc8(frame[1], frame[2:-1]),
+          "%s: CRC 不符（帧内 %02X，桥算 %02X）"
+          % (name, frame[-1], protocol.frame_crc8(frame[1], frame[2:-1])))
 
 
 def main():
@@ -151,7 +158,26 @@ def main():
     check(got == [f for tag in ("apos0", "apos2", "ascan", "avis", "ares")
                   for f in frames.get(tag, [])],
           "split_reports_ex 切回帧与固件字节不一致")
-    check(junk + b"".join(got) + rest == stream, "切帧丢了/串了字节")
+    # 字节账：输入 = junk（文字日志）+ rest（未完成帧残片）+ 帧字节；不平说明丢/串了
+    check(len(junk) + len(rest) + protocol.REPORT_LEN * len(got) == len(stream),
+          "切帧字节账不平（丢/串字节）：junk=%d rest=%d frames=%d 输入=%d"
+          % (len(junk), len(rest), len(got), len(stream)))
+
+    # ── 新用例：翻一个字节 ⇒ 桥必须拒绝该帧（臂上报帧同一条成帧层）──
+    all_frames = [f for tag in ("apos0", "apos2", "ascan", "avis", "ares")
+                  for f in frames.get(tag, [])]
+    if all_frames:
+        real = all_frames[0]
+        protocol.reset_link_stats()
+        corrupt = bytearray(real)
+        corrupt[5] ^= 0x10                     # 翻 payload 中间一个 bit
+        got_c, rest_c, _junk_c = protocol.split_reports_ex(bytes(corrupt))
+        check(got_c == [], "翻字节的臂上报帧被当成有效帧：%r" % ([f.hex() for f in got_c],))
+        check(protocol.link_stats()["crc_err"] == 1,
+              "翻字节未计 CRC 失败：%r" % (protocol.link_stats(),))
+        # 错帧后紧跟干净帧 ⇒ 干净帧照常切出
+        got_d, _rest_d, _junk_d = protocol.split_reports_ex(bytes(corrupt) + real)
+        check(got_d == [real], "错帧后的干净帧未被正确切出：%r" % ([f.hex() for f in got_d],))
 
     # ── 命令布局：桥 pack_* == 固件实际受理的字节（ACK=1）──
     want = {

@@ -14,12 +14,14 @@
   4. test_kf        : src/est/Chassis_KF.cpp（航向 KF：预测/量测/NEES）
   5. test_station   : src/est/Station_Error.cpp（三点刚体拟合：转角/平移符号/退化拒绝）
   6. frame_dump + test_proto_cross.py：src/app/chassis_events.cpp + src/link/link.cpp 的
-     真实上报帧 → firmware/maixcam-chassis/app/protocol.py 逐字段回读
+     真实上报帧（16B，含 CRC8）→ firmware/maixcam-chassis/app/protocol.py 逐字段回读；
+     同一程序还自检固件解析器的帧完整性（翻字节/删字节/坏 len 必须拒收）
   7. arm 域（tests/host/stubs/arm_fakes.cpp 假 ZDT/舵机/相机，不编真驱动）：
      test_arm_geometry（安全地图/环几何纯函数）、test_arm_units（mm↔counts/rpm/脉冲/角度量化）、
      test_arm_servo（速度闭环/位置模式/准入拒绝）、test_arm_chain（13 步表结构 + 0x20 action=7 端到端）、
      test_arm_stop（0x02 STOP 打断阻塞动作）、arm_frame_dump + test_arm_proto_cross.py
-     （0x28/0x29/0x30/0x31/0x39 真实帧 ↔ 桥 protocol.py 逐字段回读 + 命令布局交叉）
+     （0x28/0x29/0x30/0x31/0x39 真实帧（含 CRC8）↔ 桥 protocol.py 逐字段回读 + 命令布局交叉
+     + 翻一个字节必须被桥拒绝）
 编译产物在 tests/host/.build/（临时，可删）。
 """
 import argparse

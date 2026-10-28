@@ -142,10 +142,11 @@ void arm_cam_tick(void) {
 
 #if ARM_CAM_VERBOSE
     static uint32_t next_ms = 0;
+    static uint32_t next_item_ms = 0;
     static uint32_t last_rx = 0xFFFFFFFFu, last_crc = 0xFFFFFFFFu;
     const uint32_t now = millis();
     if (now < next_ms) return;
-    next_ms = now + 1000;
+    next_ms = now + 1000;   // 统计行 1Hz（链路健康必须能及时看出来）
     const arm_link_stats_t *ls = arm_link_stats();
     const bool active = (ls->rx_frames != last_rx) || (ls->rx_crc_err != last_crc);
     last_rx = ls->rx_frames;
@@ -162,7 +163,10 @@ void arm_cam_tick(void) {
                   (unsigned long)s_st.hello, (unsigned long)s_st.vsync,
                   (unsigned long)s_st.event, (unsigned long)s_st.err,
                   (unsigned long)s_st.log);
-    if (s_st.n_items > 0) {
+    // item0 逐项明细降频到 5s：它只是"最新一帧观测长什么样"，1Hz 一行纯刷屏；
+    // 链路是否在收帧由上面的统计行负责（1Hz，含 vis/age）。
+    if (s_st.n_items > 0 && now >= next_item_ms) {
+        next_item_ms = now + 5000;
         const arm_cam_item_t *it = &s_st.items[0];
         LOG.printf("[AC] item0 cu=%.3f cv=%.3f w=%u h=%u score=%u no=%u fl=0x%02X\n",
                       (double)it->cu_px, (double)it->cv_px, it->w_px, it->h_px,

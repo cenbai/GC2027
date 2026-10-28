@@ -70,37 +70,50 @@ inline uint8_t arm_host_pack(uint8_t *out, uint8_t cmd, const void *args, uint8_
 
 inline void arm_host_tx_reset(void) { Serial.tx.clear(); }
 
-// 串口字节流里找最后一帧指定 cmd 的 15B 上报帧。
-inline bool arm_host_find_frame(uint8_t cmd, uint8_t out[15]) {
+// 上报帧线上字节数：AA len FE cmd + 11B + crc8 = 16（帧内 len 字段 = LINK_REPORT_LEN = 14）。
+static const int HOST_REPORT_BYTES = LINK_REPORT_LEN + 2;
+
+// 串口字节流里找指定 cmd 的上报帧（要求长度/CRC 都对：错帧不算命中）。
+inline bool arm_host_find_frame(uint8_t cmd, uint8_t out[HOST_REPORT_BYTES]) {
     const std::vector<uint8_t> &tx = Serial.tx;
-    for (size_t off = 0; off + 15 <= tx.size(); ++off) {
-        if (tx[off] == 0xAA && tx[off + 1] == 0x0D && tx[off + 2] == 0xFE && tx[off + 3] == cmd) {
-            for (int i = 0; i < 15; ++i) out[i] = tx[off + i];
+    for (size_t off = 0; off + HOST_REPORT_BYTES <= tx.size(); ++off) {
+        if (tx[off] == 0xAA && tx[off + 1] == LINK_REPORT_LEN &&
+            tx[off + 2] == 0xFE && tx[off + 3] == cmd &&
+            tx[off + HOST_REPORT_BYTES - 1] ==
+                link_frame_crc8((uint8_t)LINK_REPORT_LEN, &tx[off + 2], LINK_REPORT_PAYLOAD)) {
+            for (int i = 0; i < HOST_REPORT_BYTES; ++i) out[i] = tx[off + i];
             return true;
         }
     }
     return false;
 }
 
-// 取所有指定 cmd 的帧（按出现顺序）。
-inline int arm_host_collect_frames(uint8_t cmd, uint8_t out[][15], int max_frames) {
+// 取所有指定 cmd 的帧（按出现顺序；同样要求 CRC 通过）。
+inline int arm_host_collect_frames(uint8_t cmd, uint8_t (*out)[HOST_REPORT_BYTES],
+                                  int max_frames) {
     const std::vector<uint8_t> &tx = Serial.tx;
     int n = 0;
-    for (size_t off = 0; off + 15 <= tx.size() && n < max_frames; ++off) {
-        if (tx[off] == 0xAA && tx[off + 1] == 0x0D && tx[off + 2] == 0xFE && tx[off + 3] == cmd) {
-            for (int i = 0; i < 15; ++i) out[n][i] = tx[off + i];
+    for (size_t off = 0; off + HOST_REPORT_BYTES <= tx.size() && n < max_frames; ++off) {
+        if (tx[off] == 0xAA && tx[off + 1] == LINK_REPORT_LEN &&
+            tx[off + 2] == 0xFE && tx[off + 3] == cmd &&
+            tx[off + HOST_REPORT_BYTES - 1] ==
+                link_frame_crc8((uint8_t)LINK_REPORT_LEN, &tx[off + 2], LINK_REPORT_PAYLOAD)) {
+            for (int i = 0; i < HOST_REPORT_BYTES; ++i) out[n][i] = tx[off + i];
             ++n;
         }
     }
     return n;
 }
 
-// ACK 状态（字节流里最后一个）：0xAA 0x02 0x01 status。
+// ACK 状态（字节流里最后一个 CRC 通过的 ACK）：0xAA 0x03 0x01 [status] [crc8]。
 inline int arm_host_last_ack(void) {
     const std::vector<uint8_t> &tx = Serial.tx;
     int status = -1;
-    for (size_t off = 0; off + 4 <= tx.size(); ++off) {
-        if (tx[off] == 0xAA && tx[off + 1] == 0x02 && tx[off + 2] == 0x01) status = tx[off + 3];
+    for (size_t off = 0; off + LINK_ACK_LEN + 2 <= tx.size(); ++off) {
+        if (tx[off] == 0xAA && tx[off + 1] == LINK_ACK_LEN && tx[off + 2] == 0x01 &&
+            tx[off + 4] == link_frame_crc8((uint8_t)LINK_ACK_LEN, &tx[off + 2], LINK_ACK_PAYLOAD)) {
+            status = tx[off + 3];
+        }
     }
     return status;
 }

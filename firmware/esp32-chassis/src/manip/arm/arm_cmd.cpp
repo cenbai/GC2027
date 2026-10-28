@@ -22,7 +22,7 @@
 #include "manip/mast.h"          // mast_set
 #include "devices/servo/servo.h" // servo_set_us
 
-// ── 上报辅助（15 字节定长：AA 0D FE <cmd> + 11B，与桥 protocol.py 一致）─────
+// ── 上报辅助（线上 16B：AA 0E FE <cmd> + 11B + CRC8，与桥 protocol.py 一致）──
 
 // 0x28 轴回读应答：[axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
 // flags bit0=在线 bit1=闭环中 bit2=上一条动作异常收尾（动作结果位，不是锁存）

@@ -33,31 +33,53 @@ def get_frames(binary):
     frames = []
     order = []
     consts = {}
+    selfcheck = {}
     for line in out.splitlines():
         if line.startswith("# link_max_payload "):
             consts["link_max_payload"] = int(line.split()[-1])
+        elif line.startswith("# link_max_frame_len "):
+            consts["link_max_frame_len"] = int(line.split()[-1])
+        elif line.startswith("# link_report_len "):
+            consts["link_report_len"] = int(line.split()[-1])
+        elif line.startswith("# link_report_bytes "):
+            consts["link_report_bytes"] = int(line.split()[-1])
+        elif line.startswith("# link_ack_len "):
+            consts["link_ack_len"] = int(line.split()[-1])
         elif line.startswith("# path_max_wp "):
             consts["path_max_wp"] = int(line.split()[-1])
         elif line.startswith("# path_corner_r_mm "):
             consts["path_corner_r_mm"] = float(line.split()[-1])
+        elif line.startswith("# parser "):
+            # 固件侧解析器自检（成帧 → 喂回 → 通过 / 翻字节 → 拒收 / 超时复位）
+            for p in line[2:].split()[1:]:
+                k, v = p.split("=")
+                selfcheck[k] = int(v)
         elif line.startswith("# "):
             order.append(line[2:].strip())
         elif line.startswith("FRAME "):
             frames.append(bytes.fromhex(line[6:].strip()))
-    return frames, order, consts
+    return frames, order, consts, selfcheck
 
 
 def expect_cmd(frame, cmd, name):
     check(len(frame) == protocol.REPORT_LEN,
-          "%s: 帧长 %d != REPORT_LEN=%d" % (name, len(frame), protocol.REPORT_LEN))
-    check(frame[0] == protocol.HEAD and frame[1] == 0x0D and frame[2] == protocol.STREAM,
-          "%s: 帧头不是 AA 0D FE：%s" % (name, frame[:3].hex()))
+          "%s: 帧长 %d != REPORT_LEN=%d（AA len FE cmd 11B crc）"
+          % (name, len(frame), protocol.REPORT_LEN))
+    check(frame[1] == protocol.REPORT_LEN_BYTE,
+          "%s: len 字段 0x%02X != 0x%02X（len = payload + CRC）"
+          % (name, frame[1], protocol.REPORT_LEN_BYTE))
+    check(frame[0] == protocol.HEAD and frame[2] == protocol.STREAM,
+          "%s: 帧头不是 AA .. FE：%s" % (name, frame[:3].hex()))
     check(frame[3] == cmd, "%s: cmd=0x%02X 期望 0x%02X" % (name, frame[3], cmd))
+    # 固件算的 CRC 必须能被桥的 crc8 复现（CRC 参数两端口径一致）
+    check(frame[-1] == protocol.frame_crc8(frame[1], frame[2:-1]),
+          "%s: CRC 不符（帧 %s，桥算 %02X）"
+          % (name, frame[-1:].hex(), protocol.frame_crc8(frame[1], frame[2:-1])))
 
 
 def main():
     binary = sys.argv[1]
-    frames, order, fw_consts = get_frames(binary)
+    frames, order, fw_consts, selfcheck = get_frames(binary)
 
     # ── 固件协议常量 ↔ 桥常量交叉核对（0x0C PATH_LEG 单帧上限/载荷上限）──
     check(fw_consts.get("link_max_payload") is not None, "frame_dump 未导出 LINK_MAX_PAYLOAD")
@@ -69,13 +91,44 @@ def main():
     if fw_consts.get("link_max_payload") is not None:
         need = 5 + 4 * protocol.MAX_PATH_LEG_POINTS
         check(need <= fw_consts["link_max_payload"],
-              "0x0C 满载帧长 %d > 固件 LINK_MAX_PAYLOAD=%d" % (need, fw_consts["link_max_payload"]))
+              "0x0C 满载 payload %d > 固件 LINK_MAX_PAYLOAD=%d" % (need, fw_consts["link_max_payload"]))
+        check(protocol.MAX_PAYLOAD == fw_consts["link_max_payload"],
+              "桥 MAX_PAYLOAD=%d != 固件 LINK_MAX_PAYLOAD=%d"
+              % (protocol.MAX_PAYLOAD, fw_consts["link_max_payload"]))
+    # ── 帧长/CRC 口径交叉核对（len 语义、上报帧定长、ACK 线长）──
+    if fw_consts.get("link_max_frame_len") is not None:
+        check(protocol.MAX_FRAME_LEN == fw_consts["link_max_frame_len"],
+              "桥 MAX_FRAME_LEN=%d != 固件 LINK_MAX_FRAME_LEN=%d"
+              % (protocol.MAX_FRAME_LEN, fw_consts["link_max_frame_len"]))
+    if fw_consts.get("link_report_len") is not None:
+        check(protocol.REPORT_LEN_BYTE == fw_consts["link_report_len"],
+              "桥 REPORT_LEN_BYTE=%d != 固件 LINK_REPORT_LEN=%d"
+              % (protocol.REPORT_LEN_BYTE, fw_consts["link_report_len"]))
+        check(protocol.REPORT_LEN_BYTE == protocol.REPORT_PAYLOAD + protocol.CRC_LEN,
+              "上报帧 len 字段 %d != payload %d + CRC %d"
+              % (protocol.REPORT_LEN_BYTE, protocol.REPORT_PAYLOAD, protocol.CRC_LEN))
+    if fw_consts.get("link_report_bytes") is not None:
+        check(protocol.REPORT_LEN == fw_consts["link_report_bytes"],
+              "桥 REPORT_LEN=%d != 固件线上帧长 %d"
+              % (protocol.REPORT_LEN, fw_consts["link_report_bytes"]))
+    if fw_consts.get("link_ack_len") is not None:
+        check(protocol.ACK_LEN_BYTE == fw_consts["link_ack_len"],
+              "桥 ACK_LEN_BYTE=%d != 固件 LINK_ACK_LEN=%d"
+              % (protocol.ACK_LEN_BYTE, fw_consts["link_ack_len"]))
     # 注：圆弧半径不再是跨端常量——固件连续路径已改为 κ 连续圆角（PATH_KAPPA_DOT_*），
     # 桥 params.CORNER_R_MM 只服务桥内 0x0C 调试通路的走廊复核，与固件几何不再同口径。
     # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B) / attitude(3D) / turnmeas(3E)
     check(len(frames) == 8, "预期 8 帧，实得 %d" % len(frames))
     if len(frames) != 8:
         print("FAIL test_proto_cross: 帧数不符"); return 1
+
+    # ── 固件解析器自检（真实 link.cpp：成帧 → 喂回 → 通过；翻字节 → 拒收）──
+    check(bool(selfcheck), "frame_dump 未输出解析器自检行")
+    for k in ("shape", "clean", "corrupt_rejected", "resync_crc", "len_rejected",
+              "after_len", "short_rejected", "resync_timeout"):
+        check(selfcheck.get(k) == 1, "固件解析器自检 %s=%r（应为 1）" % (k, selfcheck.get(k)))
+    check(selfcheck.get("crc_err", 0) >= 1, "固件解析器未记录 CRC 失败：%r" % (selfcheck,))
+    check(selfcheck.get("timeout_drop", 0) >= 1, "固件解析器未记录半帧超时：%r" % (selfcheck,))
 
     boot, boot_gyro, status, arrived, gyro, align, attitude, turnmeas = frames
     expect_cmd(boot, protocol.RPT_BOOT, "0x0A")
@@ -92,11 +145,14 @@ def main():
              b"[Z] A1 STATUS=0x00\n"
     got, rest, junk = protocol.split_reports_ex(stream)
     check(got == frames, "split_reports_ex 切回帧与固件字节不一致")
-    # 桥侧语义：末尾 <=KEEP_TAIL 字节作为"可能是跨读取帧头残片"留在 rest，
-    # 之前的文字日志进 junk。这里两者都必须只是日志文本、不能吞掉任何帧字节。
-    check(junk + b"".join(got) + rest == stream, "切帧把帧字节丢了/串了（junk/frames/rest 拼不回原流）")
+    # 桥侧语义：帧外的字节全部当文字日志进 junk（错帧字节按设计丢弃，不进 junk）；
+    # rest 只留"可能是跨读取帧头残片"的未完成帧。这里做一个精确的字节账：
+    #   输入总字节 = junk + rest + 所有帧字节（一帧 16B）⇒ 没有丢/串任何帧字节。
+    check(len(junk) + len(rest) + protocol.REPORT_LEN * len(got) == len(stream),
+          "切帧字节账不平（丢/串字节）：junk=%d rest=%d frames=%d 输入=%d"
+          % (len(junk), len(rest), len(got), len(stream)))
     check(b"[M] Map seeded" in junk, "junk 未收集到串口文字日志：%r" % junk)
-    check(b"[Z] A1 STATUS" in rest + junk, "尾部日志未保留：%r" % rest)
+    check(b"[Z] A1 STATUS" in junk + rest, "尾部日志未保留：%r" % (junk + rest))
 
     # ── 0x0A BOOT ──
     r = protocol.parse_report(boot)
@@ -158,14 +214,24 @@ def main():
     check(near(r["dy_mm"], 4.7, 1e-9) and near(r["rmse_mm"], 1.6, 1e-9),
           "0x3E dy/rmse=%r/%r" % (r["dy_mm"], r["rmse_mm"]))
 
-    # ── ACK：0xAA 0x02 0x01 status 独立于 15B 定长帧 ──
+    # ── ACK：0xAA 0x03 0x01 status crc8（5B），独立于 16B 定长上报帧 ──
     ack = b"junk" + protocol.wrap(bytes([0x01, 1])) + b"tail"
+    check(len(protocol.wrap(bytes([0x01, 1]))) == protocol.ACK_LEN,
+          "ACK 线长 %d != ACK_LEN=%d" % (len(protocol.wrap(bytes([0x01, 1]))), protocol.ACK_LEN))
     status_byte, rest_ack = protocol.extract_ack(ack)
     check(status_byte == 1, "ACK status=%r" % status_byte)
     check(rest_ack == b"junktail", "ACK 剩余=%r" % rest_ack)
+    # ACK 的 CRC 被改坏 ⇒ 不算 ACK（错帧绝不能冒充"命令已执行"）
+    bad_ack = bytearray(protocol.wrap(bytes([0x01, 1])))
+    bad_ack[-1] ^= 0xFF
+    n0 = protocol.link_stats()["ack_crc_err"]
+    st_bad, _rest_bad = protocol.extract_ack(bytes(bad_ack))
+    check(st_bad is None, "CRC 错的 ACK 被当成有效 ACK：status=%r" % (st_bad,))
+    check(protocol.link_stats()["ack_crc_err"] == n0 + 1, "ACK CRC 失败未计数")
 
     # ── 命令字节布局：桥 pack_* vs 固件 main.cpp 的 len 口径 ────────────────
-    # 期望值 = firmware/esp32-chassis/src/main.cpp 中每个 case 的 len（含 FE、cmd 共 2B）。
+    # 期望值 = firmware/esp32-chassis/src/main.cpp 中每个 case 的 len（含 FE、cmd 共 2B，
+    # 即 **payload 长度**；帧内 len 字段 = payload + CRC = 该值 + 1）。
     pack_cases = [
         ("0x01 MOVE(rel)", protocol.pack_move(120, -30, 400),     12, 0x01),
         ("0x02 STOP",    protocol.pack_stop(),                    2, 0x02),
@@ -209,10 +275,40 @@ def main():
               "%s: payload len=%d，固件分发要求 %d" % (name, len(payload), want_len))
         check(payload[0] == protocol.STREAM and payload[1] == want_cmd,
               "%s: 帧体首两字节=%s" % (name, payload[:2].hex()))
+        # 线帧 = 0xAA [len=payload+CRC] payload crc8 ⇒ 长度 = payload + 3
         wrapped = protocol.wrap(payload)
-        check(len(wrapped) == want_len + 2 and wrapped[0] == protocol.HEAD
-              and wrapped[1] == want_len,
+        check(len(wrapped) == want_len + 1 + protocol.CRC_LEN + 1 and
+              wrapped[0] == protocol.HEAD and wrapped[1] == want_len + 1,
               "%s: wrap() 帧头/长度不对：%s" % (name, wrapped[:2].hex()))
+        check(wrapped[-1] == protocol.frame_crc8(wrapped[1], payload),
+              "%s: wrap() CRC 不对：%s" % (name, wrapped.hex()))
+        check(wrapped[2:-1] == payload, "%s: wrap() 改动了 payload：%s" % (name, wrapped.hex()))
+
+    # ── 新用例：故意翻一个字节 ⇒ 桥必须拒绝该帧（不得当有效帧解析）──────────
+    # 真实固件帧（0x05 状态帧）翻一个 payload 字节：这正是实测中 /status 变垃圾的形态。
+    protocol.reset_link_stats()
+    corrupt = bytearray(status)
+    corrupt[9] ^= 0x40                      # 翻 y_i32 中间一个 bit
+    n0 = protocol.link_stats()["crc_err"]
+    got, rest, junk = protocol.split_reports_ex(bytes(corrupt))
+    check(got == [], "翻字节的帧被当成有效帧切出来了：%r" % (got,))
+    check(protocol.link_stats()["crc_err"] == n0 + 1,
+          "翻字节的帧未计 CRC 失败：%r" % (protocol.link_stats(),))
+    check(rest == b"", "错帧字节不该留在缓冲里：%r" % (rest,))
+    # 错帧后面紧跟干净帧 ⇒ 干净帧照常收（重同步成立），且只收到 1 帧
+    got2, rest2, _junk2 = protocol.split_reports_ex(bytes(corrupt) + status)
+    check(len(got2) == 1 and got2[0] == status,
+          "错帧后的干净帧未被正确切出：%r" % ([f.hex() for f in got2],))
+    # 同样翻帧头 len 字节 ⇒ 不能切出错帧（非法 len 只做单字节重同步）
+    bad_len_frame = bytearray(status)
+    bad_len_frame[1] = 0xFF
+    got3, _rest3, _junk3 = protocol.split_reports_ex(bytes(bad_len_frame) + status)
+    check(got3 == [status], "len 被改坏的帧未被丢弃：%r" % ([f.hex() for f in got3],))
+    # 翻 CRC 字节本身 ⇒ 同样拒收
+    bad_crc = bytearray(status)
+    bad_crc[-1] ^= 0x01
+    got4, _rest4, _junk4 = protocol.split_reports_ex(bytes(bad_crc))
+    check(got4 == [], "CRC 字节被改的帧仍被接受：%r" % ([f.hex() for f in got4],))
 
     # ── 0x0C PATH_LEG 逐字节布局（与 main.cpp case 0x0C 的解析偏移对齐）──
     # 固件解析：d[2]=n；d[3..4]=speed_u16；点 i 在 d[5+4i]=x_i16、d[6+4i]=y_i16；len=5+4n。
@@ -290,6 +386,51 @@ def main():
     )
     for pat in active_patterns:
         check(re.search(pat, bridge_src) is None, "桥源码仍有已删除命令的活引用：%r" % pat)
+
+    # ── 静态守卫：不存在绕过 CRC 的帧构造 ──────────────────────────────────
+    # 1) 桥侧唯一成帧出口 = protocol.wrap()：串口只被 bridge.send() 里的
+    #    ser.write(protocol.wrap(payload)) 写过，其它模块只能产出 payload。
+    bridge_writes = []
+    for fn in os.listdir(APP):
+        if not fn.endswith(".py"):
+            continue
+        src = open(os.path.join(APP, fn), encoding="utf-8").read()
+        for ln, line in enumerate(src.splitlines(), 1):
+            if re.search(r"\bser\.write\s*\(|self\._ser\.write\s*\(", line):
+                bridge_writes.append("%s:%d" % (fn, ln))
+                check("wrap(payload)" in line or "frame" in line,
+                      "桥侧串口写不是经 wrap 组好的帧：%s %s" % (fn, line.strip()))
+    check([w.split(":")[0] for w in bridge_writes] == ["bridge.py"],
+          "桥侧串口写入口不止/不在 bridge.py 的 send()：%r" % (bridge_writes,))
+    check(len(re.findall(r"protocol\.wrap\(", bridge_src)) == 1,
+          "bridge.py 里 wrap() 调用次数 %d != 1（成帧出口应唯一）"
+          % len(re.findall(r"protocol\.wrap\(", bridge_src)))
+    # 2) 固件唯一 USB 成帧写出口 = link/link.cpp 的 link_tx_usb()：
+    #    Serial.write 只允许出现在那里（臂端 UART0 走 Serial0，是另一条链路）。
+    fw_src_root = os.path.abspath(os.path.join(HERE, "..", "..", "src"))
+    serial_write_files = []
+    tx_call_files = set()
+    for root, _dirs, files in os.walk(fw_src_root):
+        for fn in files:
+            if not fn.endswith((".c", ".cpp")):     # 只查实现文件（头文件只有声明）
+                continue
+            p = os.path.join(root, fn)
+            rel = os.path.relpath(p, fw_src_root).replace("\\", "/")
+            src = open(p, encoding="utf-8", errors="replace").read()
+            if re.search(r"\bSerial\.write\s*\(", src):
+                serial_write_files.append(rel)
+            if re.search(r"\blink_tx_usb\s*\(", src):
+                tx_call_files.add(rel)
+    check(sorted(serial_write_files) == ["link/link.cpp"],
+          "USB 口写字节的地方不止 link/link.cpp：%r" % (serial_write_files,))
+    # 3) 所有上报帧都经 link_tx_usb（它内部加 CRC）——上报实现文件清单固定，
+    #    新增上报路径必须落在这些文件里（否则就是绕过了成帧层）。
+    allowed_tx = {"link/link.cpp", "app/chassis_events.cpp", "radar_obst.cpp",
+                  "manip/arm/arm_cmd.cpp"}
+    check(tx_call_files <= allowed_tx,
+          "有上报帧不经 link_tx_usb 的成帧层：%r" % sorted(tx_call_files - allowed_tx))
+    check({"app/chassis_events.cpp", "radar_obst.cpp", "manip/arm/arm_cmd.cpp"} <= tx_call_files,
+          "上报帧实现文件未全部走 link_tx_usb：%r" % sorted(tx_call_files))
 
     if FAILS:
         print("FAIL test_proto_cross:")

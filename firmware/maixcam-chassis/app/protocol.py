@@ -1,29 +1,38 @@
 # -*- coding: utf-8 -*-
 """ESP32 串口帧协议：组帧 + 切帧（与 firmware/esp32-chassis/src/main.cpp 对齐）。
 
-线格式：`0xAA [len] [payload...]`，len = payload 字节数（含 payload 首字节 0xFE）。
-长度上限由固件 LINK_MAX_PAYLOAD 决定，这里只发短帧。
+线格式（与固件 link/link.cpp 逐位对齐）：
+    `0xAA [len] [payload...] [crc8]`
+    · len   = **len 字节之后到帧尾（含 CRC）的字节数** = payload 长度 + 1；线长 = len + 2；
+    · crc8  = CRC-8/ATM（poly=0x07, init=0x00, refin/refout=False, xorout=0x00），
+      覆盖 **len 字节 + 整个 payload**（即除 0xAA 与 CRC 自身外的全部字节）；
+    · payload[0]=0xFE 为命令/上报帧体；payload[0]=0x01 为 ACK（见文件尾）；
+    · 长度上限 MAX_PAYLOAD=64（= 固件 LINK_MAX_PAYLOAD），这里只发短帧；
+    · **CRC 不通过的帧整帧丢弃**（计数 + 降频日志），绝不当有效帧解析。
+      为什么（2026-10-28 实测）：/status 读到过 (2250,43533)、(2250,11144702)、
+      heading −4.5/156.2 这类垃圾值，而 ESP 侧日志里的标定值一直是 (2250,2250,180)
+      —— 0x05 状态帧在串口上被错位/丢字节，旧协议没有任何校验，错帧被当成有效数据。
 
-上报帧（15 字节定长，payload = FE <cmd> + 11B）：
+上报帧（线上 16 字节定长 = AA 0E FE <cmd> + 11B + crc8；payload 13 字节）：
   0x05 状态帧  [x_i32][y_i32][yaw_i16 0.01°][flags]  flags bit0=moving bit1=calibrated
                                                       bit2=radar_pose_ok（舵机确定位，雷达外参成立）
   0x09 到位事件[reason][x_i32][y_i32][yaw_i16]       reason 0=平移/连续腿 1=转向 2=无法执行（几何退化/传感器无数据）
   0x0A BOOT    [reason][seq_i32]
-  0x0B 陀螺标度[scale_i16 ×10000]  单值（改完/BOOT 时上报真值；固定 15B 帧，其余字节 0）
+  0x0B 陀螺标度[scale_i16 ×10000]  单值（改完/BOOT 时上报真值；定长 16B 帧，其余字节 0）
   0x2C 障碍物  [idx][x_i16][y_i16][w_cm][h_cm][n][dist_u16][flags]  每条一帧，
         场地系 mm（外参/聚类都在 ESP32，见 firmware/esp32-chassis/src/radar_obst.cpp）；
         flags bit0=本批最后一帧 bit1=多圈确认
   0x2D 雷达统计[rx_i16][ry_i16][blind_u8 ×10mm][pts_u16][rej_u16][ncls][flags]
         每次更新一帧：雷达场地位置 + 自身回波扇区剔除距离上限 + 本圈点数/剔除数/簇数；
         保留数由 pts-rej 推导（固件里恒等）；flags bit0=已标定 bit1=本批结束
-命令帧（`0xAA [len] <payload>`，payload 首字节 0xFE）：
+命令帧（`0xAA [len] <payload> [crc8]`，payload 首字节 0xFE）：
   0x0C PATH_LEG 一条腿连续路径 [FE][0C][n_u8][speed_u16][(x_i16, y_i16)]×n
-                 n≤14（LINK_MAX_PAYLOAD=64 ⇒ len=5+4n≤61），点位场地系 mm、
+                 n≤14（MAX_PAYLOAD=64 ⇒ payload=5+4n≤61，len=payload+1≤62），点位场地系 mm、
                  不含起点（起点=固件当前 Map 位姿）；固件腿内不停车、位置走
                  C2 连续曲线（折线+κ 连续圆角）、航向与平移解耦；腿末停稳后回 0x09
                  ARRIVED(reason=0)，被 0x02 STOP 中止则不发；无法执行（几何退化/IMU 停更）
                  回 ARRIVED(reason=2)，桥按本腿失败如实中止。
-ACK（4 字节，独立于定长帧）：0xAA 0x02 0x01 [status]  status 1=执行 0=拒绝
+ACK（5 字节，独立于定长帧）：0xAA 0x03 0x01 [status] [crc8]  status 1=执行 0=拒绝
 """
 
 import struct
@@ -31,8 +40,40 @@ import struct
 HEAD = 0xAA
 STREAM = 0xFE
 RAD2DEG = 57.29577951308232   # 原始观测（mrad）→ 度的唯一换算系数
-REPORT_LEN = 15
-ACK_LEN = 4
+
+# ── 帧完整性（与固件 link/link.h 同批维护；参数改一处必须两处同改）──────
+# 帧：0xAA [len] [payload] [crc8]，len = payload + CRC = payload + 1，线长 = len + 2。
+CRC_LEN = 1
+FRAME_MIN_LEN = 2                        # len 字段最小值（1B payload + CRC）
+MAX_PAYLOAD = 64                         # = 固件 LINK_MAX_PAYLOAD
+MAX_FRAME_LEN = MAX_PAYLOAD + CRC_LEN    # len 字段上限（payload 上限 + CRC）
+REPORT_PAYLOAD = 13                      # 上报帧 payload 定长：FE + cmd + 11B
+REPORT_LEN_BYTE = REPORT_PAYLOAD + CRC_LEN   # 上报帧 len 字段值 = 14
+REPORT_LEN = 2 + REPORT_LEN_BYTE         # 上报帧线上字节数 = 16
+ACK_PAYLOAD = 2                          # ACK payload = {0x01, status}
+ACK_LEN_BYTE = ACK_PAYLOAD + CRC_LEN     # ACK len 字段值 = 3
+ACK_LEN = 2 + ACK_LEN_BYTE               # ACK 线上字节数 = 5
+CRC8_POLY = 0x07
+CRC8_INIT = 0x00
+
+
+def crc8(data):
+    """CRC-8/ATM：poly=0x07, init=0x00, refin/refout=False, xorout=0x00。
+
+    与固件 src/link/crc8.h 的 link_crc8_* 逐位一致（主机回归
+    tests/host/test_proto_cross.py 用真实固件帧交叉核对）。
+    """
+    crc = CRC8_INIT
+    for b in bytes(data):
+        crc ^= b
+        for _ in range(8):
+            crc = ((crc << 1) ^ CRC8_POLY) & 0xFF if (crc & 0x80) else ((crc << 1) & 0xFF)
+    return crc
+
+
+def frame_crc8(length, payload):
+    """帧 CRC：覆盖「len 字节 + payload」（成帧与校验共用这一处，不许各写一遍）。"""
+    return crc8(bytes((length,)) + bytes(payload))
 
 RPT_ACK = 0x01
 RPT_STATUS = 0x05
@@ -93,10 +134,51 @@ STATION_ALIGN_CODE = {
 }
 
 
+# 切帧器认的上报帧登记表（payload[1] = cmd）。⚠ 新增上报类型必须同时登记在这里
+# 和 parse_report()：切帧器靠它判"这是不是上报帧"，漏登记的帧会被当非上报帧丢弃
+# （症状：命令 ACK 正常，但 snapshot 里对应字段永远是 None）。
+REPORT_CMDS = (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
+               RPT_OBST, RPT_RADAR, RPT_ARM_POS, RPT_ARM_CALIB, RPT_ARM_VIS,
+               RPT_ACTION_RESULT, RPT_ARM_SCAN, RPT_STATION_ALIGN,
+               RPT_ATTITUDE, RPT_TURNMEAS)
+
+# 链路计数（CRC 失败/非法帧）：只统计，不参与任何动作决策。
+# 桥的 _reader 每轮读一眼差值做降频日志（"CRC 失败 N 帧，已丢弃"）。
+LINK_STATS = {
+    "rx_frames": 0,      # CRC 通过且登记过的上报帧
+    "crc_err": 0,        # CRC 校验失败 ⇒ 整帧丢弃
+    "bad_len": 0,        # len 字段非法（<2 或 >MAX_FRAME_LEN）⇒ 单字节重同步
+    "non_report": 0,     # CRC 通过但不是上报帧（ACK 等）
+    "unknown_report": 0, # 已登记 cmd 但长度不是定长上报帧
+    "ack_crc_err": 0,    # ACK 候选 CRC 不对（不算 ACK）
+}
+
+
+def link_stats():
+    """链路计数快照（dict 副本）。"""
+    return dict(LINK_STATS)
+
+
+def reset_link_stats():
+    for _k in LINK_STATS:
+        LINK_STATS[_k] = 0
+
+
 def wrap(payload):
-    """加帧头与长度字节。"""
-    payload = bytes(payload)
-    return bytes([HEAD, len(payload)]) + payload
+    """加帧头 + 长度字节 + CRC-8。
+
+    **桥侧唯一的成帧出口**：bridge.send() 只用本函数把 payload 变线帧，
+    所有 pack_* 只产出 payload ⇒ 没有任何路径能绕过 CRC（主机回归有断言）。
+    len 字段 = payload 长度 + CRC(1)。
+    """
+    body = bytes(payload)
+    if not body:
+        raise ValueError("帧体不能为空（0xAA len 之后至少要有 1 字节 payload）")
+    length = len(body) + CRC_LEN
+    if length > MAX_FRAME_LEN:
+        raise ValueError("payload %d 字节超出上限（len 上限 %d = payload %d + CRC）"
+                         % (len(body), MAX_FRAME_LEN, MAX_PAYLOAD))
+    return bytes([HEAD, length]) + body + bytes((frame_crc8(length, body),))
 
 
 def pack_calibrate(x, y, heading_c=None):
@@ -166,7 +248,7 @@ def pack_turn(delta_deg):
     return struct.pack(">BBi", STREAM, CMD_TURN, int(delta_deg))
 
 
-# 0x0C 单帧点位数上限：固件 CHASSIS_PATH_MAX_WP=14、LINK_MAX_PAYLOAD=64（len=5+4n≤61）。
+# 0x0C 单帧点位数上限：固件 CHASSIS_PATH_MAX_WP=14、MAX_PAYLOAD=64（payload=5+4n≤61）。
 # 超出不是"截断到 14"的场景：调用方必须报错（基础设施不支持，静默截断会偷偷改路径）。
 MAX_PATH_LEG_POINTS = 14
 
@@ -175,7 +257,8 @@ def pack_path_leg(points, speed_mm_s):
     """0x0C PATH_LEG：一条腿的点位序列（场地系 mm），固件连续执行、腿内不停车。
 
     线格式（大端）：
-      `AA [len=5+4n] FE 0C [n_u8][speed_u16][(x_i16, y_i16)] × n`
+      `AA [len=6+4n] FE 0C [n_u8][speed_u16][(x_i16, y_i16)] × n [crc8]`
+      （payload = 5+4n 字节，len 字段 = payload + CRC）
 
     - n = 1..MAX_PATH_LEG_POINTS；点位列**不含起点**：起点 = 固件当前 Map 位姿
       （腿起点航向不对时固件先原地转向，见 Chassis_Path）。
@@ -242,7 +325,8 @@ def pack_fallback_goto_station(station_id, speed_mm_s=0):
 def pack_goto_station(station_id, speed_mm_s=0):
     """0x1A GOTO_STATION：只下发站点 ID，站间折线/腿拆分/C2 圆角全在固件内生成。
 
-    线格式（大端）：`AA [len=5] FE 1A [station_id_u8][speed_u16]`
+    线格式（大端）：`AA [len=6] FE 1A [station_id_u8][speed_u16] [crc8]`
+    （payload 5 字节，len 字段 = payload + CRC）
 
     - station_id 见 GOTO_STATIONS（固件同名枚举同批维护）。
     - speed = 腿内速度上限 mm/s（u16；0 = 固件 PATH_SPEED_DEFAULT_MM_S）。
@@ -462,9 +546,9 @@ def pack_arm_move_mm_pos(axis, mm, rpm):
 def pack_station_align(op, param_id=None, value=None):
     """0x16 STATION_ALIGN：站点精定位闭环（视觉环心 → 底盘位移）。
 
-    帧布局与固件 len 口径对齐：
-      op=0/2：FE 16 op ⇒ len=3
-      op=1  ：FE 16 01 param f32(4B) ⇒ len=8（参数只存 RAM，复位回固件默认）
+    帧布局与固件 payload 口径对齐（固件判的是 payload 长度，CRC 由成帧层加）：
+      op=0/2：FE 16 op ⇒ payload 3 字节（len 字段 4）
+      op=1  ：FE 16 01 param f32(4B) ⇒ payload 8 字节（len 字段 9；参数只存 RAM，复位回固件默认）
     参数 id / 结果码语义见固件 chassis/Chassis.h 与 chassis/Chassis_Config.h：
       0..3 = J0..J3（车体系 px/mm）、4 = tol_mm、5 = speed_mm_s（只有这六个）
     """
@@ -491,7 +575,7 @@ def pack_station_heading(target_heading_cdeg, ref_psi_cdeg=None):
     """
     if ref_psi_cdeg is None:
         return struct.pack(">BBh", STREAM, CMD_STATION_HEADING, int(target_heading_cdeg))
-    # len==6：顺便把参考线角标定为 ref_psi_cdeg（车按站点摆正时测得的 psi，见固件 0x17）
+    # payload 6 字节：顺便把参考线角标定为 ref_psi_cdeg（车按站点摆正时测得的 psi，见固件 0x17）
     return struct.pack(">BBhh", STREAM, CMD_STATION_HEADING,
                        int(target_heading_cdeg), int(ref_psi_cdeg))
 
@@ -583,61 +667,91 @@ def pack_servo_set(servo_id, angle_deg):
 
 
 def extract_ack(buf):
-    """提取第一个 ACK 帧，返回 (status|None, 剩余缓冲)。"""
-    tag = bytes([HEAD, 0x02, RPT_ACK])
-    i = buf.find(tag)
-    if i < 0 or i + ACK_LEN > len(buf):
-        return None, buf
-    return buf[i + 3], buf[:i] + buf[i + ACK_LEN:]
+    """提取第一个 **CRC 通过** 的 ACK 帧，返回 (status|None, 剩余缓冲)。
 
-
-# 保底的"可能的帧头残片"长度：一帧 15 字节，头部 4 字节，留够跨界拼接的余量
-KEEP_TAIL = 32
+    ACK 线格式：`0xAA 0x03 0x01 [status] [crc8]`。
+    CRC 不对的候选不算 ACK（留在缓冲里，由 split_reports_ex 按"非上报帧"丢掉）：
+    错帧绝不能冒充"命令已执行"。半帧（字节不够）原样留着等后续读取。
+    """
+    tag = bytes([HEAD, ACK_LEN_BYTE, RPT_ACK])
+    i = 0
+    while True:
+        i = buf.find(tag, i)
+        if i < 0:
+            return None, buf
+        if i + ACK_LEN > len(buf):
+            return None, buf
+        payload = buf[i + 2:i + 2 + ACK_PAYLOAD]
+        if frame_crc8(buf[i + 1], payload) != buf[i + ACK_LEN - 1]:
+            LINK_STATS["ack_crc_err"] += 1
+            i += 1
+            continue
+        return buf[i + 3], buf[:i] + buf[i + ACK_LEN:]
 
 
 def split_reports_ex(buf):
-    """按 15 字节定长切上报帧，返回 (frames, 剩余缓冲, junk)。
+    """按帧内 len + CRC 切上报帧，返回 (frames, 剩余缓冲, junk)。
 
-    junk = 确定不属于任何上报帧的字节：ESP32 用同一个 USB CDC 打印的文字日志
+    junk = 确定不属于任何帧的字节：ESP32 用同一个 USB CDC 打印的文字日志
     （[C] CAN OK / [Z] CAN bus not operational / [M] Motors ENABLE ...）就混在
     帧流里。以前这些字节被静默丢弃，排查"命令 ACK 了但底盘不动"时等于瞎猜；
     现在原样交回调用方，由 bridge 收集成可读文本。
 
-    只认白名单里的已知帧头；找不到帧头时除尾部 KEEP_TAIL 字节（可能是跨读取的帧头残片）
-    外都算 junk。
+    切帧规则（不再按 15 字节硬切 —— 那个口径假设"字节一个不丢"，实测会切出错位帧）：
+      · 找 0xAA → 读 len → 等够 2+len 字节 → 校验 CRC（覆盖 len 字节 + payload）；
+      · CRC 通过 + payload[0]==0xFE + cmd 已登记 + len==14 ⇒ 收一帧上报；
+        CRC 通过但不是上报帧（ACK/未登记）⇒ 静默丢字节（二进制，不进 junk 文本）；
+      · CRC 不通过 ⇒ **整帧丢弃并计数**（典型成因：串口错位/丢字节），继续往后找
+        下一个 0xAA（半帧超时与 0xAA 重入负责帧同步）；
+      · 字节不够一帧 ⇒ 作为跨读取残片留在返回的缓冲里，下次拼接再判。
+    丢掉的错帧字节**不进 junk**（它们不是文本）。字节账：干净流上恒有
+    `len(junk) + len(rest) + REPORT_LEN*len(frames) == 输入字节数`（不丢、不串、不重复）；
+    只有 CRC/len 不合格的候选帧会被**主动丢弃**（并计数），此时账目少掉的就是丢弃量。
+    junk 会同时含帧前与帧后的日志字节（日志要即时上报，不压到下次读取）。
     """
     frames = []
-    junk = b""
-    # ⚠ 新增上报类型必须同时登记在这里和 parse_report()：本函数按**硬编码帧头
-    #   白名单**切帧，漏登记的帧不会被当帧，而是被当文字日志丢进 junk（症状：
-    #   命令 ACK 正常，但 snapshot 里对应字段永远是 None）。
-    tags = [bytes([HEAD, 0x0D, STREAM, c])
-            for c in (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
-                      RPT_OBST, RPT_RADAR, RPT_ARM_POS,
-                      RPT_ARM_CALIB, RPT_ARM_VIS, RPT_ACTION_RESULT,
-                      RPT_ARM_SCAN, RPT_STATION_ALIGN, RPT_ATTITUDE, RPT_TURNMEAS)]
-    while True:
-        i = -1
-        for tag in tags:
-            j = buf.find(tag)
-            if j >= 0 and (i < 0 or j < i):
-                i = j
+    junk = bytearray()
+    n = len(buf)
+    pos = 0
+    while pos < n:
+        i = buf.find(HEAD, pos)
         if i < 0:
-            if len(buf) > KEEP_TAIL:
-                junk += buf[:-KEEP_TAIL]
-                buf = buf[-KEEP_TAIL:]
-            return frames, buf, junk
-        if i > 0:
-            junk += buf[:i]
-            buf = buf[i:]
-        if len(buf) < REPORT_LEN:
-            return frames, buf, junk
-        frames.append(buf[:REPORT_LEN])
-        buf = buf[REPORT_LEN:]
+            junk += buf[pos:]
+            break
+        if i > pos:
+            junk += buf[pos:i]
+        if n - i < 2:
+            return frames, bytes(buf[i:]), bytes(junk)      # 只有 0xAA：等后续字节
+        length = buf[i + 1]
+        if length < FRAME_MIN_LEN or length > MAX_FRAME_LEN:
+            # len 字段非法：可能真帧头被噪声改写，也可能是文本里的偶发 0xAA。
+            # 只丢 1 字节重同步（整段吞掉会把紧跟的真帧一起吃掉）。
+            LINK_STATS["bad_len"] += 1
+            pos = i + 1
+            continue
+        total = 2 + length
+        if n - i < total:
+            return frames, bytes(buf[i:]), bytes(junk)      # 半帧：留作跨读取残片
+        payload = buf[i + 2:i + 1 + length]                 # 不含 CRC
+        if frame_crc8(length, payload) != buf[i + 1 + length]:
+            LINK_STATS["crc_err"] += 1
+            pos = i + total          # 整帧丢弃：CRC 已证明这段不是有效帧
+            continue
+        if len(payload) >= 2 and payload[0] == STREAM and payload[1] in REPORT_CMDS:
+            if length == REPORT_LEN_BYTE:
+                LINK_STATS["rx_frames"] += 1
+                frames.append(bytes(buf[i:i + total]))
+            else:
+                # 已登记的上报 cmd 但不是定长帧：结构不符，不当上报（也提醒同批改）
+                LINK_STATS["unknown_report"] += 1
+        else:
+            LINK_STATS["non_report"] += 1     # ACK / 未登记帧：不是上报
+        pos = i + total
+    return frames, b"", bytes(junk)
 
 
 def parse_report(frame):
-    """解析 15 字节上报帧 → dict。"""
+    """解析 16 字节上报帧（AA 0E FE <cmd> + 11B + crc8）→ dict。"""
     cmd = frame[3]
     if cmd == RPT_ARM_CALIB:
         # payload(13) = FE 30 flags lift_reason ext_reason lift_pos_i32 ext_pos_i32

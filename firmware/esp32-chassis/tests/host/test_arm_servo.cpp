@@ -91,7 +91,7 @@ int main(void) {
         arm_host_tx_reset();
         // 校准前先记录位置：成功校准后两轴零点即当前位置（假器件从 0 起步，顶住即置 0）。
         TEST_CHECK(arm_host_calibrate());
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x30, f));
         TEST_CHECK((f[4] & 0x01) != 0);                     // bit0 已执行
         TEST_CHECK((f[4] & 0x02) != 0);                     // bit1 升降命中

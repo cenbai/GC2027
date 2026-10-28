@@ -100,7 +100,7 @@ int main(void) {
         TEST_CHECK(g_stop_fired);
         TEST_CHECK((uint32_t)(host_us / 1000u) - g_stop_ms <= 3);
         // 冻结语义：不回报 0x29
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(!arm_host_find_frame(0x29, f));
         // 轴停住（后续 10ms 无位移）
         const int32_t z = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
@@ -128,7 +128,7 @@ int main(void) {
         TEST_CHECK(r.handled);
         TEST_CHECK(r.ack == 1);                       // 校准命令已执行（不是被拒）
         TEST_CHECK(r.elapsed_ms < 5000);              // 远小于 45s 超时
-        uint8_t f[15];
+        uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(arm_host_find_frame(0x30, f));
         TEST_CHECK((f[4] & 0x01) != 0);               // bit0 已执行
         TEST_CHECK((f[4] & 0x02) == 0);               // bit1 升降未命中

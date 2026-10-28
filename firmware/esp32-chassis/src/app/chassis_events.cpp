@@ -13,7 +13,7 @@
 #include "manip/mast.h"        // mast_state_known / mast_is_settling（0x05 flags bit2）
 #include "../link/link.h"      // link_tx_usb
 
-// ── 大端打包辅助：15 字节定长帧的 11 字节数据段 ─────────────────────
+// ── 大端打包辅助：上报帧 payload（FE cmd + 11B）的数据段 ───────────────
 static void put_i32(uint8_t *p, int32_t v) {
     p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
@@ -70,7 +70,7 @@ void app_send_gyro_scale_report(void) {
     const int16_t scale_i = (int16_t)lroundf(Imu_GetScale() * 10000.0f);
     uint8_t f[13] = {0xFE, 0x0B};
     put_i16(&f[2], scale_i);
-    // f[4..12] 保持 0：桥按 15B 定长切帧，9 字节预留。
+    // f[4..12] 保持 0：上报帧 payload 定长 13B（FE cmd + 11B），9 字节预留。
     link_tx_usb(f, sizeof f);
 }
 
@@ -107,6 +107,6 @@ void app_send_turnmeas_report(int16_t dpsi_cdeg, int16_t dx_dmm, int16_t dy_dmm,
     put_i16(&f[6], dy_dmm);
     put_i16(&f[8], rmse_dmm);
     f[10] = flags & 0x01u;
-    // f[11..12] 保持 0：桥按 15B 定长切帧。
+    // f[11..12] 保持 0：上报帧 payload 定长 13B（FE cmd + 11B）。
     link_tx_usb(f, sizeof f);
 }
