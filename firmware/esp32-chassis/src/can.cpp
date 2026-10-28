@@ -61,34 +61,11 @@ static void can_alert_task(void *pv) {
         if (alerts & TWAI_ALERT_TX_FAILED) {
             g_tx_no_ack_cnt++;
         }
-        if (alerts & TWAI_ALERT_ERR_ACTIVE) {
-            // 回到 error active = 退出错误被动：这一行标记"故障段结束"，
-            // 后面再出现 [C!] 就是新的一段，不会把两次故障看成一次。
-            if (errpass) {
-                errpass = false;
-                Serial.printf("[C!] 退出 ERR_PASSIVE（回到 error active）no_ack=%lu\n",
-                              (unsigned long)g_tx_no_ack_cnt);
-            }
-        }
-        if (alerts & TWAI_ALERT_ERR_PASS) {
-            const uint32_t now = millis();
-            const bool entering = !errpass;
-            if (entering || (now - g_last_errpass_log_ms) >= CAN_ALERT_LOG_MS) {
-                errpass = true;
-                g_last_errpass_log_ms = now;
-                twai_status_info_t info;
-                const char *what = entering ? "进入 ERR_PASSIVE" : "ERR_PASSIVE 持续";
-                if (twai_get_status_info(&info) == ESP_OK) {
-                    Serial.printf("[C!] %s tx_err=%u rx_err=%u no_ack=%lu\n", what,
-                                  (unsigned)info.tx_error_counter,
-                                  (unsigned)info.rx_error_counter,
-                                  (unsigned long)g_tx_no_ack_cnt);
-                } else {
-                    Serial.printf("[C!] %s no_ack=%lu\n", what,
-                                  (unsigned long)g_tx_no_ack_cnt);
-                }
-            }
-        }
+        // 错误被动（ERR_PASSIVE）只记状态、不打印：总线抖动时该告警是电平式反复触发，
+        // 进入/退出会以每 25ms 一行刷屏（30s 内 1188/1200 行都是它），把动作日志与帧流冲掉。
+        // 计数仍保留（g_tx_no_ack_cnt/tx_err 可经 BUS_OFF 行或状态帧看到趋势）。
+        if (alerts & TWAI_ALERT_ERR_ACTIVE) errpass = false;
+        if (alerts & TWAI_ALERT_ERR_PASS) errpass = true;
         if (alerts & TWAI_ALERT_BUS_OFF) {
             const uint32_t now = millis();
             if (now - g_last_busoff_log_ms < 1000u) continue;
