@@ -53,8 +53,9 @@ def run(objs, colors=None, classify_no=True, color_enabled=True):
     orig = getattr(mod, "sample_lab", None)
     return d, mod
 
-# ── 1. 三类分派 + 环框 h=min(h,w) + ball/物料语义 ──
-objs = [Obj(0, 10, 20, 200, 240),      # ring：h>w，输出应改成 h=w
+# ── 1. 三类分派 + 框形保真 + ball/物料语义 ──
+# 环框不得正方化（契约见 test_boxshape.py）；这里只验长宽比原样透传。
+objs = [Obj(0, 10, 20, 200, 240),      # ring：h>w，必须原样保留 200x240
         Obj(1, 100, 100, 90, 88),      # ball：环心白盘
         Obj(2, 200, 200, 40, 42)]      # material：正常尺寸
 d = RingMaterialDetector(classify_no=True, color_enabled=False)
@@ -62,7 +63,8 @@ d._det = FakeYolo(objs); d._cls = object(); d._digit_labels = ["1", "2", "3"]
 d._read_digit = lambda crop: (3, 0.8)
 rings, balls, mats, ms = d.detect(FakeImg())
 check("ring 数", len(rings) == 1, str(len(rings)))
-check("ring h 被夹成 w", rings[0][3] == 200, "h=%d" % rings[0][3])
+check("ring 框形保真（h 不被压成 w）", rings[0][2] == 200 and rings[0][3] == 240,
+      "%dx%d" % (rings[0][2], rings[0][3]))
 check("ring 带环号", rings[0][5] == 3, str(rings[0][5]))
 check("ball 数", len(balls) == 1)
 check("ball ring_no 为 None", balls[0][5] is None)

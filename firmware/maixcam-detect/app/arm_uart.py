@@ -88,12 +88,47 @@ def build_frame(msg_type, body=b"", flags=0, dst=SRC_ESP32, seq=0, ts_ms=None):
     return bytes([0xAA, len(payload)]) + payload + bytes([crc8_atm(payload)])
 
 
+ITEM_WH_LIMIT = 255   # 协议里 w/h 是 u8
+
+
+def fit_wh_u8(w_px, h_px, limit=ITEM_WH_LIMIT):
+    """把框的宽高压进协议 u8 上限，**以框中心为不动点等比缩放**。
+
+    为什么不能按维各自饱和（旧口径 max(0,min(255,x))）：
+      画面 320x320 而 u8 上限 255，模型会给出 293、323 这类尺寸。按维饱和会把
+      w=323 压成 255 而 h=200 原样保留，**长宽比被篡改成 1.275**；再加上 cu/cv 是
+      相机单独上报的（不由 w/h 反算），饱和后「中心」与「尺寸」互相矛盾，ESP32 的
+      精修窗按尺寸估 σ 就会与实际散布对不上（历史事故：σ 超抖动门 → 死锁）。
+      等比缩放同时保住长宽比与中心，中心与尺寸永远自洽。
+
+    代价：尺寸被低估（最大 255/320 = 80%）。ESP32 侧 ARM_VIS_MAX_W_PX(230) /
+      ARM_VIS_BOX_MAX_PX(255) 本就是「框太大 = 离太近/不可信」的门，被压到 255 仍
+      会命中该门，语义不变。
+
+    返回 (w, h)，均已 clamp 到 [0, limit]。
+    """
+    w = int(round(float(w_px)))
+    h = int(round(float(h_px)))
+    if w < 0:
+        w = 0
+    if h < 0:
+        h = 0
+    m = w if w > h else h
+    if m <= limit or m == 0:
+        return w, h
+    s = float(limit) / float(m)
+    w = int(round(w * s))
+    h = int(round(h * s))
+    return (limit if w > limit else w), (limit if h > limit else h)
+
+
 def pack_item(cu_px, cv_px, w_px, h_px, score_pct, target_slot, ring_no, flags,
               dx_0p1mm=0, dy_0p1mm=0, x_0p1mm=0, y_0p1mm=0, center_q4=False):
     """一项 = 18 字节（§7.3）。cu/cv 是外接框中心（画面坐标），是本地闭环的直接测量。"""
+    ww, hh = fit_wh_u8(w_px, h_px)
     return struct.pack(">hhhhBBBBBBhh",
                        int(dx_0p1mm), int(dy_0p1mm), int(x_0p1mm), int(y_0p1mm),
-                       max(0, min(255, int(w_px))), max(0, min(255, int(h_px))), int(score_pct) & 0xFF,
+                       ww, hh, int(score_pct) & 0xFF,
                        int(target_slot) & 0xFF, int(ring_no) & 0xFF, int(flags) & 0xFF,
                        int(round(float(cu_px) * 16)) if center_q4 else int(cu_px),
                        int(round(float(cv_px) * 16)) if center_q4 else int(cv_px))

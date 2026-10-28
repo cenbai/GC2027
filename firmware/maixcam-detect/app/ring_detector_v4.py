@@ -103,6 +103,28 @@ class RingDigitDetector:
         return None, 0.0
 
     @staticmethod
+    def _clip_box(box, W, H):
+        """把框裁到画面可见范围，**不碰长宽比**；保证框心必落在画面内。"""
+        x, y, w, h = box
+        x0 = int(round(float(x)))
+        y0 = int(round(float(y)))
+        x1 = int(round(float(x) + float(w)))
+        y1 = int(round(float(y) + float(h)))
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > W:
+            x1 = W
+        if y1 > H:
+            y1 = H
+        if x1 <= x0:
+            x1 = min(W, x0 + 1)
+        if y1 <= y0:
+            y1 = min(H, y0 + 1)
+        return (x0, y0, x1 - x0, y1 - y0)
+
+    @staticmethod
     def _center(box):
         return box[0] + box[2] * 0.5, box[1] + box[3] * 0.5
 
@@ -164,23 +186,17 @@ class RingDigitDetector:
                 else:
                     num["digit"], num["digit_score"] = None, 0.0
             self._associate(rings, nums)
-        out = [(r["box"][0], r["box"][1], r["box"][2], min(r["box"][3], r["box"][2]),
-                r["score"], r.get("ring_no")) for r in rings]
-        # ⚠ 环框 h = min(h, w)：圆环外接框几何上 h<=w（直径=宽），而模型对下边界的
-        #   估计会偏大（实测 293 > 255，占 78% 的帧）。偏大的 h 经 u8 钳位污染 ESP32
-        #   纵向判据，使精修窗 σ 超抖动门而死锁。
-        #
-        #   为什么必须是 min(h,w) 而**不是**无条件 h=w：
-        #     当圆环被画面下缘裁掉时 h<w 是**真实的**（现场实测框 (1,249,252,69)，
-        #     环只有上半部可见）。无条件令 h=w=252 会把框心从 cv=283.5 推到 **375**，
-        #     而画面只有 320 —— ESP32 侧 align_core.cpp 对 cu/cv **没有画面边界检查**，
-        #     会据此下达大幅纵向动作（历史上正是"纵向回收"把伸缩轴推过几何包络）。
-        #   min(h,w) 只可能让中心**上移**（cv=y+h/2，h 变小则 cv 变小，且 cv>=y>=0），
-        #   因此不可能把原本在画面内的中心推出画面 —— 可证安全。
-        #   874 帧真实 trace 实测：修前/修后越界中心均为 0；大环 s.v 标准差 9.65 -> 2.05 px。
-        #   只改 rings；nums（数字框本身瘦长）与 balls 不动。
-        out_balls = [(b["box"][0], b["box"][1], b["box"][2], b["box"][3],
-                      b["score"], None) for b in balls]
+        # 只报「画面内可见范围」：裁到图像边界，**不改长宽比**。
+        # 历史上这里曾是 h=min(h,w)，用来绕开「w/h 是 u8、画面 320 装不下」的协议缺陷；
+        # 代价是长宽比被钳成 1.0，而 ESP32 的 ARM_VIS_BOX_ASPECT_MAX(1.15) 是唯一可靠的
+        # 截断/碎片防线（实测垃圾框原本 100% 被拒，钳制后只剩 10.6% 被拒），且框心上移
+        # 中位 2.2 px / P90 20.8 px 直接进纵向闭环。u8 现在在协议边界用等比缩放解决
+        # （arm_uart.fit_wh_u8，保中心保比例），所以这里必须恢复真实框形。
+        W, H = img.width(), img.height()
+        out = [self._clip_box(r["box"], W, H) + (r["score"], r.get("ring_no"))
+               for r in rings]
+        out_balls = [self._clip_box(b["box"], W, H) + (b["score"], None)
+                     for b in balls]
         return out, out_balls, (time.monotonic() - t0) * 1000.0
 
 

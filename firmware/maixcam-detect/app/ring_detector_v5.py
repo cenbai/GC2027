@@ -180,6 +180,43 @@ class RingMaterialDetector:
         return self._read_digit(img.crop(x0, y0, x1 - x0, y1 - y0))
 
     @staticmethod
+    def _clip_box(box, W, H):
+        """把框裁到画面可见范围，**不碰长宽比**。返回 (x, y, w, h) 整数。
+
+        为什么必须裁：画面外的部分物理上不存在，报出去就是伪造观测。裁完之后
+        x>=0、y>=0、x+w<=W、y+h<=H，于是框心必然落在 [0,W]x[0,H] —— 这是比任何
+        "只往上挪" 的偏方都更强的安全保证（ESP32 的 align_core 对 cu/cv 没有画面
+        边界检查，历史上无边界检查 + 伪造中心曾把伸缩轴推过几何包络）。
+
+        为什么不能钳成正方形（h=min(h,w)）：ESP32 的 ARM_VIS_BOX_ASPECT_MAX(1.15)
+        是**唯一可靠的截断/碎片防线**（align_core.cpp: "半环是长方形(≈2:1)被宽高比
+        门拦下"）。实测 v3.mp4：长宽比 >1.6 的垃圾框原本 100% 被该门拒，钳成正方形
+        后只剩 10.6% 被拒 —— 89.4% 的碎片被洗成 "合格环"；真实环里原本 18.0% 会被
+        拒，钳制后只剩 4.6%。同时框心上移中位 2.2 px / P90 20.8 px（框宽中位 134 px），
+        直接进纵向对中闭环。
+
+        u8 压不下这件事在协议边界解决（arm_uart.fit_wh_u8 等比缩放、保中心保比例）。
+        """
+        x, y, w, h = box
+        x0 = int(round(float(x)))
+        y0 = int(round(float(y)))
+        x1 = int(round(float(x) + float(w)))
+        y1 = int(round(float(y) + float(h)))
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > W:
+            x1 = W
+        if y1 > H:
+            y1 = H
+        if x1 <= x0:
+            x1 = min(W, x0 + 1)
+        if y1 <= y0:
+            y1 = min(H, y0 + 1)
+        return (x0, y0, x1 - x0, y1 - y0)
+
+    @staticmethod
     def _center(box):
         return box[0] + box[2] * 0.5, box[1] + box[3] * 0.5
 
@@ -261,13 +298,13 @@ class RingMaterialDetector:
         else:
             colors = [None] * len(mats)
 
-        # 环框 h = min(h, w)：模型对下边界估计偏大，偏大的 h 经 u8 钳位会污染
-        # ESP32 侧纵向判据（详见 ring_detector_v4.py 同一段的完整论证）。
-        out_rings = [(r["box"][0], r["box"][1], r["box"][2],
-                      min(r["box"][3], r["box"][2]), r["score"], r.get("ring_no"))
+        # 三个类都只报「画面内可见范围」：裁到图像边界，**不改长宽比**。
+        # 详见 _clip_box 的论证；不得再引入 h=min(h,w) 之类改写。
+        W, H = img.width(), img.height()
+        out_rings = [self._clip_box(r["box"], W, H) + (r["score"], r.get("ring_no"))
                      for r in rings]
-        out_balls = [(b["box"][0], b["box"][1], b["box"][2], b["box"][3],
-                      b["score"], None) for b in balls]
-        out_mats = [(m["box"][0], m["box"][1], m["box"][2], m["box"][3],
-                     m["score"], c) for m, c in zip(mats, colors)]
+        out_balls = [self._clip_box(b["box"], W, H) + (b["score"], None)
+                     for b in balls]
+        out_mats = [self._clip_box(m["box"], W, H) + (m["score"], c)
+                    for m, c in zip(mats, colors)]
         return out_rings, out_balls, out_mats, (time.monotonic() - t0) * 1000.0
