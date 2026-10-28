@@ -10,11 +10,23 @@ import re
 import struct
 import subprocess
 import sys
+import time
+
+# Windows 控制台默认 GBK：用例输出里的 °/帧/乱码替换符会让 print 直接崩
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-APP = os.path.abspath(os.path.join(HERE, "..", "..", "..", "maixcam-chassis", "app"))
-sys.path.insert(0, APP)
-import protocol  # noqa: E402  （真实桥协议实现）
+CHASSIS = os.path.abspath(os.path.join(HERE, "..", "..", "..", "maixcam-chassis"))
+APP = os.path.join(CHASSIS, "app")
+# 用**包导入**（app.protocol / app.bridge）：bridge 内部是 `from . import protocol`，
+# 与顶层 import protocol 会是两个模块实例（LINK_STATS 分家）⇒ 必须统一成 app.protocol。
+sys.path.insert(0, CHASSIS)
+from app import protocol          # noqa: E402  （真实桥协议实现）
+from app.bridge import Bridge     # noqa: E402  （真实桥状态机，混合流用例用）
 
 FAILS = []
 
@@ -75,6 +87,31 @@ def expect_cmd(frame, cmd, name):
     check(frame[-1] == protocol.frame_crc8(frame[1], frame[2:-1]),
           "%s: CRC 不符（帧 %s，桥算 %02X）"
           % (name, frame[-1:].hex(), protocol.frame_crc8(frame[1], frame[2:-1])))
+
+
+class FakeSerial:
+    """假串口：write() 记下命令线帧并立刻投一条真实 ACK 回桥（等价真机 ACK）。
+
+    为什么要它：混合流用例必须证明"ACK 会计入 cmds.acked"，那就得走真实的
+    bridge.send() 路径（写命令 → reader/consume → _ack → acked++），不能只测
+    protocol 层。这里把"ACK 从串口进来"这一步同步投回 _consume 即可。
+    """
+
+    def __init__(self, bridge, ack_status=1):
+        self.bridge = bridge
+        self.ack_status = ack_status
+        self.written = bytearray()
+
+    def write(self, data):
+        self.written += bytes(data)
+        self.bridge._consume(protocol.wrap(bytes([protocol.RPT_ACK, self.ack_status])))
+        return len(data)
+
+    def read(self, _n):
+        return b""
+
+    def close(self):
+        pass
 
 
 def main():
@@ -295,6 +332,7 @@ def main():
     check(protocol.link_stats()["crc_err"] == n0 + 1,
           "翻字节的帧未计 CRC 失败：%r" % (protocol.link_stats(),))
     check(rest == b"", "错帧字节不该留在缓冲里：%r" % (rest,))
+    check(junk == b"", "形态像帧的错帧字节不该塞进 rawlog 文本：%r" % (junk,))
     # 错帧后面紧跟干净帧 ⇒ 干净帧照常收（重同步成立），且只收到 1 帧
     got2, rest2, _junk2 = protocol.split_reports_ex(bytes(corrupt) + status)
     check(len(got2) == 1 and got2[0] == status,
@@ -386,6 +424,137 @@ def main():
     )
     for pat in active_patterns:
         check(re.search(pat, bridge_src) is None, "桥源码仍有已删除命令的活引用：%r" % pat)
+
+    # ── 混合流端到端（实机回归守门用例：文本 / 0x05 / 0x09 / ACK / 坏帧）─────
+    # 输入顺序严格按现场形态：文本 + 0x05帧 + 文本 + 0x09帧 + 文本 + ACK帧 + 坏CRC帧 + 文本。
+    # 走**真实 Bridge 实例 + 真实 _consume()**（与 reader 线程同一入口），断言四件事：
+    #   ① 文本行按序全部进 rawlog（一个字节都不丢）；② 0x05/0x09 入快照（含 arrived.at）；
+    #   ③ ACK 经真实 send() 计入 cmds.acked；④ 坏 CRC 帧丢弃 + 计数，且不影响后面的文本与帧。
+    bridge = Bridge()
+    bridge._ser = FakeSerial(bridge)          # send() 走真实路径，ACK 由假串口投回
+    bridge_events = []                        # 收桥事件日志（不往 stdout 打，避免污染回归输出）
+    bridge.log = lambda text: bridge_events.append(text)
+    txt = [
+        b"[R] Route task OK (core0)\n",
+        b"[M] Map seeded (2250, 2250) heading 180 deg\n",
+        "[KF] h=180.00 b=-0.0400 sig=(1.00,0.0200) n=1234\n".encode("utf-8"),
+        # 含中文：「验」= E9 AA 8C ⇒ 日志里真的会出现 0xAA 字节（帧头误判的来源）
+        "[L] USB 帧校验失败 3 帧（CRC 3）\n".encode("utf-8"),
+    ]
+    f05 = protocol.wrap(bytes([0xFE, 0x05])
+                        + (2250).to_bytes(4, "big", signed=True)
+                        + (150).to_bytes(4, "big", signed=True)
+                        + (18000).to_bytes(2, "big", signed=True) + b"\x06")
+    f09 = protocol.wrap(bytes([0xFE, 0x09, 0])
+                        + (2038).to_bytes(4, "big", signed=True)
+                        + (1203).to_bytes(4, "big", signed=True)
+                        + (9000).to_bytes(2, "big", signed=True))
+    ack_frame = protocol.wrap(bytes([protocol.RPT_ACK, 1]))
+    bad_frame = bytearray(f05)
+    bad_frame[9] ^= 0x40                      # 翻一个 bit ⇒ CRC 不过
+    stream = (txt[0] + f05 + txt[1] + f09 + txt[2] + ack_frame
+              + bytes(bad_frame) + txt[3])
+
+    protocol.reset_link_stats()
+    t_before = time.time()
+    for _i in range(0, len(stream), 3):       # 3 字节一块：最狠的跨读边界
+        bridge._consume(stream[_i:_i + 3])
+
+    # ① 文本行：按顺序、逐字不差地进 rawlog
+    got_lines = [text for _ts, text in bridge.raw_lines]
+    check(got_lines == [t.decode("utf-8").rstrip() for t in txt],
+          "混合流 rawlog 行不符：%r" % (got_lines,))
+    check(bridge.raw_bytes == sum(len(t) for t in txt),
+          "混合流 rawlog 字节数不符：%r != %r"
+          % (bridge.raw_bytes, sum(len(t) for t in txt)))
+    # ② 0x05 → status；0x09 → arrived（reason/x/y/yaw + at 时间戳更新）
+    check(bridge.status["x"] == 2250 and bridge.status["y"] == 150
+          and abs(bridge.status["heading_deg"] - 180.0) < 1e-6,
+          "混合流 0x05 未进 status：%r" % (bridge.status,))
+    check(bridge.arrived is not None, "混合流 0x09 未进 arrived")
+    if bridge.arrived:
+        check(bridge.arrived["reason"] == 0 and bridge.arrived["x"] == 2038
+              and bridge.arrived["y"] == 1203
+              and abs(bridge.arrived["yaw_deg"] - 90.0) < 1e-6,
+              "混合流 0x09 字段不符：%r" % (bridge.arrived,))
+        check(bridge.arrived["at"] >= t_before, "混合流 0x09 的 at 没更新")
+        la = bridge.last_arrived()
+        check(la is not None and la.get("at") == bridge.arrived["at"],
+              "last_arrived() 没带 at：%r" % (la,))
+    # ③ ACK：真实 send() 必须 acked=1（不是 timeout）
+    written, acked, st_ack = bridge.send("TEST_STOP", protocol.pack_stop())
+    check(written and acked and st_ack == 1,
+          "混合流 ACK 未计入 acked：written=%r acked=%r status=%r"
+          % (written, acked, st_ack))
+    check(bridge.cmds["acked"] == 1 and bridge.cmds["timeouts"] == 0,
+          "混合流 ACK 计数不符：%r" % (bridge.cmds,))
+    # ④ 坏 CRC 帧：丢弃 + 计数，且后面的文本行/帧都不受影响
+    st_ls = protocol.link_stats()
+    check(st_ls["crc_err"] == 1, "混合流坏帧计数不符：%r" % (st_ls,))
+    check(st_ls["rx_frames"] == 2, "混合流上报帧计数不符：%r" % (st_ls,))
+    check(st_ls["ack_frames"] >= 1, "混合流 ACK 帧计数不符：%r" % (st_ls,))
+    check(st_ls["bad_len"] >= 1,
+          "混合流没走到「文本里的 0xAA ⇒ 单字节重同步」路径：%r" % (st_ls,))
+    # 快照里的完整性计数（排障入口：下次实机看这里就能区分"ACK 没来 vs ACK 来了没认"）
+    snap = bridge.snapshot()
+    check(snap["serial"]["integrity"]["crc_err"] == 1,
+          "/status.serial.integrity 未暴露 CRC 计数：%r" % (snap["serial"]["integrity"],))
+    check("pending" in snap["raw"], "/status.raw 缺 pending（未成行文本尾巴）")
+
+    # ── 混合流用例 B：中文日志里的 0xAA + "合法 len 字节" ⇒ 旧实现会吞掉 34 字节 ──
+    # 「个」= E4 B8 AA，紧跟一个空格(0x20) ⇒ 解析器看到 "AA 20"：
+    #   len 字段 = 0x20 = 32（合法范围 2..65）⇒ 候选帧 34 字节。
+    # 旧实现（CRC 不过就整段吞）会把后面紧跟的 ACK 与 0x09 帧头一起吃掉，
+    # 症状正是实机那种「只有 10/50Hz 的状态帧活着，ACK/ARRIVED 全断」。
+    # 新实现：形态不像帧（payload[0] 不是 0xFE）⇒ 只丢 0xAA 这 1 字节。
+    zh = "[X] 3 个 32 字节\n".encode("utf-8")      # 含 E4 B8 AA 20
+    check(b"\xaa\x20" in zh, "用例前提不成立：样例文本里没有 0xAA 后跟 0x20")
+
+    def _old_rule(stream_bytes):
+        """旧实现的字节处置（整段吞候选帧）——只用来证明旧写法会丢 ACK，不参与被测路径。"""
+        out_frames, out_junk, pos = [], b"", 0
+        while pos < len(stream_bytes):
+            i = stream_bytes.find(protocol.HEAD, pos)
+            if i < 0:
+                out_junk += stream_bytes[pos:]
+                break
+            out_junk += stream_bytes[pos:i]
+            if len(stream_bytes) - i < 2:
+                break
+            length = stream_bytes[i + 1]
+            if not (protocol.FRAME_MIN_LEN <= length <= protocol.MAX_FRAME_LEN):
+                pos = i + 1
+                continue
+            total = 2 + length
+            if len(stream_bytes) - i < total:
+                break
+            payload = stream_bytes[i + 2:i + 1 + length]
+            if protocol.frame_crc8(length, payload) == stream_bytes[i + 1 + length]:
+                out_frames.append(bytes(stream_bytes[i:i + total]))
+                pos = i + total
+            else:
+                pos = i + total          # ← 旧行为：整段吞
+        return out_frames, out_junk
+
+    case_b = zh + f09 + txt[2] + ack_frame
+    old_frames, _old_junk = _old_rule(case_b)
+    check(not any(f[3] == protocol.RPT_ARRIVED for f in old_frames),
+          "旧规则模拟没复现吞帧（用例失效）：%r" % ([f.hex() for f in old_frames],))
+    b2 = Bridge()
+    b2.log = lambda text: None
+    protocol.reset_link_stats()
+    for _i in range(0, len(case_b), 1):     # 逐字节喂：最狠的边界
+        b2._consume(case_b[_i:_i + 1])
+    check(b2.arrived is not None and b2.arrived["x"] == 2038,
+          "中文 0xAA 后的 ARRIVED 被吞：arrived=%r" % (b2.arrived,))
+    check(protocol.link_stats()["ack_frames"] == 1,
+          "中文 0xAA 后的 ACK 被吞：%r" % (protocol.link_stats(),))
+    check(protocol.link_stats()["resync"] >= 1 and protocol.link_stats()["crc_err"] == 0,
+          "文本里的假帧头应走「单字节重同步」而不是「整段丢弃」：%r"
+          % (protocol.link_stats(),))
+    check([t for _ts, t in b2.raw_lines] == [zh.decode("utf-8").rstrip(),
+                                             txt[2].decode("utf-8").rstrip()],
+          "中文 0xAA 后的文本行被吞/残缺：%r" % ([t for _ts, t in b2.raw_lines],))
 
     # ── 静态守卫：不存在绕过 CRC 的帧构造 ──────────────────────────────────
     # 1) 桥侧唯一成帧出口 = protocol.wrap()：串口只被 bridge.send() 里的

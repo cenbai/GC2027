@@ -44,8 +44,9 @@ class Bridge:
         self._port_closed = threading.Event()   # 句柄已真正关闭（烧录方可安全接管）
         self._port_closed.set()                 # 初始无串口 = 已释放
         self._ack = None
-        self._crc_seen = 0              # 上次看到的 protocol 链路计数（CRC 失败）
-        self._crc_log_ts = 0.0          # CRC 失败日志降频（params.CRC_LOG_S）
+        self._rx_buf = b""              # 串口半帧残片（跨读取拼接；只有 reader 线程碰）
+        self._crc_seen = 0              # 上次看到的 protocol 链路计数（完整性异常）
+        self._crc_log_ts = 0.0          # 完整性日志降频（params.CRC_LOG_S）
         self._thread = None
         self.started_at = time.time()
         self.status = {"x": 0, "y": 0, "heading_deg": 0.0,
@@ -104,7 +105,7 @@ class Bridge:
         # 结果是"命令 ACK=1 但底盘不动"时无处可查；现在收集起来给 /rawlog 与屏幕。
         self.raw_lines = deque(maxlen=params.RAWLOG_LINES)
         self.raw_bytes = 0
-        self._raw_text = ""
+        self._raw_tail = b""    # 未成行的字节（按字节累积，见 _note_raw）
 
     # ── 生命周期 ──────────────────────────────────────────
     def start(self):
@@ -165,6 +166,7 @@ class Bridge:
             self.link["reopens"] += 1
             self.link["last_error"] = None
         self._port_closed.clear()
+        self._rx_buf = b""    # 新设备会话：不跨重连拼接残片（防旧半帧吃新帧头）
         self.log("串口已连接 %s @%d" % (port, params.SERIAL_BAUD))
 
     def _close_ser(self):
@@ -265,29 +267,41 @@ class Bridge:
                 continue
             if not data:
                 continue
-            buf += data
-            while True:
-                status, buf = protocol.extract_ack(buf)
-                if status is None:
-                    break
-                with self._ack_lock:
-                    self._ack = status
-            frames, buf, junk = protocol.split_reports_ex(buf)
-            if junk:
-                self._note_raw(junk)
-            self._note_link_integrity()
-            for frame in frames:
-                self._on_report(frame)
+            self._consume(data)
+
+    def _consume(self, data):
+        """吃一段串口字节：ACK → _ack、上报帧 → 快照、其余字节 → rawlog。
+
+        **唯一解析入口**：reader 线程与主机回归（tests/host/test_proto_cross.py 喂
+        混合流）都走这里，回归不复制任何解析逻辑。
+
+        为什么单趟（2026-10-28 实机回归）：旧写法先 extract_ack（到处找 AA 03 01 再
+        删 5 字节）、再 split_reports_ex（按 15B/整段吞）——ACK 与文本行会互相踩：
+        候选帧整段吞掉会把后面的文本行换行符、ACK、ARRIVED 一起吃，症状是只有
+        10/50Hz 的 0x05/0x3D 活着。现在文本字节永不丢、帧永不互相吞。
+        """
+        self._rx_buf += data
+        frames, acks, junk, self._rx_buf = protocol.split_stream_ex(self._rx_buf)
+        if junk:
+            self._note_raw(junk)
+        if acks:
+            with self._ack_lock:
+                self._ack = acks[-1]     # 只留最新一条：send() 等的是"刚发出那条"
+        self._note_link_integrity()
+        for frame in frames:
+            self._on_report(frame)
+        return len(frames)
 
     def _note_link_integrity(self):
-        """帧完整性告警（降频）：CRC 失败/非法 len 只计数丢帧，日志每 5s 最多一行。
+        """帧完整性告警（降频）：CRC 失败/非法 len/坏 ACK 只计数丢帧，5s 最多一行。
 
         为什么要留痕：错帧丢弃只保证"不把垃圾当数据"，但链路真的在丢字节这件事
         必须看得见（实测现象 = /status 出现 (2250,43533) 这类值）。逐帧打印会刷屏，
         所以按计数变化 + 时间门限降频。
+        同一份计数也出现在 /status.serial.integrity，排障不用再猜"ACK 到底来没来"。
         """
         st = protocol.link_stats()
-        errs = st["crc_err"] + st["bad_len"]
+        errs = st["crc_err"] + st["bad_len"] + st["ack_crc_err"]
         if errs == self._crc_seen:
             return
         now = time.time()
@@ -296,21 +310,28 @@ class Bridge:
         delta = errs - self._crc_seen
         self._crc_seen = errs
         self._crc_log_ts = now
-        self.log("USB 帧完整性：丢弃 %d 帧（CRC %d / 非法 len %d，累计 %d）"
-                 % (delta, st["crc_err"], st["bad_len"], errs))
+        self.log("USB 帧完整性：丢弃 %d 帧（CRC %d / 非法 len %d / 坏 ACK %d，累计 %d；"
+                 "已收 ACK %d 帧、文本 %d 字节）"
+                 % (delta, st["crc_err"], st["bad_len"], st["ack_crc_err"], errs,
+                    st["ack_frames"], st["rx_text_bytes"]))
 
     def _note_raw(self, data):
-        """把帧流里的非帧字节当 ESP32 的文字日志收下来（按行切，环形保留）。"""
+        """把帧流里的非帧字节当 ESP32 的文字日志收下来（按行切，环形保留）。
+
+        ⚠ **按字节累积、整行再解码**：串口一次 read 常把多字节 UTF-8 汉字劈成两半，
+        逐块 decode 会把行尾汉字变成替换符（实测症状：中文日志行残缺成 "（CRC 3\ufffd\ufffd\ufffd"）。
+        """
         with self._lock:
             self.raw_bytes += len(data)
-        text = self._raw_text + data.decode("utf-8", errors="replace")
-        lines = text.split("\n")
-        self._raw_text = lines.pop()[-params.RAWLOG_TEXT_MAX:]
+        pending = self._raw_tail + data
+        lines = pending.split(b"\n")
+        self._raw_tail = lines.pop()[-params.RAWLOG_TEXT_MAX:]
         if not lines:
             return
         now = time.time()
+        decoded = [ln.decode("utf-8", errors="replace") for ln in lines]
         with self._lock:
-            for line in lines:
+            for line in decoded:
                 line = line.rstrip("\r").rstrip()
                 if not line:
                     continue
@@ -599,13 +620,18 @@ class Bridge:
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
             raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
             raw_bytes = self.raw_bytes
+            # 尚未收到换行的文本尾巴（文本"还在来"的证据；字节 → 安全解码）
+            raw_pending = self._raw_tail[-200:].decode("utf-8", errors="replace")
+            integrity = protocol.link_stats()     # 帧/ACK/文本字节计数（只读排障用）
             requests = self.http_requests
 
         age = (now - link["last_frame_ts"]) if link["last_frame_ts"] else None
         link["frame_age_s"] = age
         snap["connected"] = bool(link["open"] and age is not None
                                  and age <= params.STATUS_TTL_S)
-        snap["serial"] = link
+        # 链路计数（帧/ACK/文本字节）与链路状态一起给：排障时"ACK 到底来没来、
+        # 文本有没有到"直接看这里，不用再猜（2026-10-28 实机回归的教训）。
+        snap["serial"] = dict(link, integrity=integrity)
         snap["cmds"] = cmds
         snap["http"] = {"bind": params.HTTP_BIND, "port": params.HTTP_PORT,
                         "requests": requests}
@@ -634,6 +660,6 @@ class Bridge:
         snap["locate"] = locate
         snap["locate_log"] = locate_log
         snap["events"] = events
-        snap["raw"] = {"lines": raw, "bytes": raw_bytes}
+        snap["raw"] = {"lines": raw, "bytes": raw_bytes, "pending": raw_pending}
         snap["uptime_s"] = now - self.started_at
         return snap

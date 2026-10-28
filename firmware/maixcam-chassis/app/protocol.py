@@ -8,7 +8,10 @@
       覆盖 **len 字节 + 整个 payload**（即除 0xAA 与 CRC 自身外的全部字节）；
     · payload[0]=0xFE 为命令/上报帧体；payload[0]=0x01 为 ACK（见文件尾）；
     · 长度上限 MAX_PAYLOAD=64（= 固件 LINK_MAX_PAYLOAD），这里只发短帧；
-    · **CRC 不通过的帧整帧丢弃**（计数 + 降频日志），绝不当有效帧解析。
+    · **CRC 不通过的帧不解析**（计数 + 降频日志），绝不当有效帧；且**文本字节一个都不丢**：
+      切帧是"逐字节分类"（split_stream_ex），候选形态不对时只丢 1 字节重同步，不整段吞
+      —— ESP32 日志是 UTF-8，中文续字节会落在 0xAA（个=E4 B8 AA / 验=E9 AA 8C），
+      整段吞会连带吃掉后面的文本行、ACK 与 ARRIVED（2026-10-28 实机回归）。
       为什么（2026-10-28 实测）：/status 读到过 (2250,43533)、(2250,11144702)、
       heading −4.5/156.2 这类垃圾值，而 ESP 侧日志里的标定值一直是 (2250,2250,180)
       —— 0x05 状态帧在串口上被错位/丢字节，旧协议没有任何校验，错帧被当成有效数据。
@@ -142,15 +145,18 @@ REPORT_CMDS = (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                RPT_ACTION_RESULT, RPT_ARM_SCAN, RPT_STATION_ALIGN,
                RPT_ATTITUDE, RPT_TURNMEAS)
 
-# 链路计数（CRC 失败/非法帧）：只统计，不参与任何动作决策。
-# 桥的 _reader 每轮读一眼差值做降频日志（"CRC 失败 N 帧，已丢弃"）。
+# 链路计数（帧完整性/字节归类）：只统计，不参与任何决策。
+# bridge 每轮读差值做降频日志；/status.serial.integrity 读同一份（排障不用猜）。
 LINK_STATS = {
-    "rx_frames": 0,      # CRC 通过且登记过的上报帧
-    "crc_err": 0,        # CRC 校验失败 ⇒ 整帧丢弃
+    "rx_text_bytes": 0,  # 判为文字日志的字节数（= 送进 rawlog 的字节）
+    "rx_frames": 0,      # CRC 通过且已登记的上报帧
+    "ack_frames": 0,     # CRC 通过的 ACK 帧
+    "crc_err": 0,        # CRC 不过且**形态就是帧** ⇒ 该帧不解析（真帧被写坏）
+    "resync": 0,         # 形态不像帧的候选（文本里的偶发 0xAA）⇒ 只丢 1 字节重同步
     "bad_len": 0,        # len 字段非法（<2 或 >MAX_FRAME_LEN）⇒ 单字节重同步
-    "non_report": 0,     # CRC 通过但不是上报帧（ACK 等）
-    "unknown_report": 0, # 已登记 cmd 但长度不是定长上报帧
-    "ack_crc_err": 0,    # ACK 候选 CRC 不对（不算 ACK）
+    "non_report": 0,     # CRC 通过但结构不认识（丢弃）
+    "unknown_report": 0, # 已登记 cmd 但长度不是定长上报帧（丢弃）
+    "ack_crc_err": 0,    # extract_ack 单用时的 ACK-CRC 失败计数
 }
 
 
@@ -670,8 +676,11 @@ def extract_ack(buf):
     """提取第一个 **CRC 通过** 的 ACK 帧，返回 (status|None, 剩余缓冲)。
 
     ACK 线格式：`0xAA 0x03 0x01 [status] [crc8]`。
-    CRC 不对的候选不算 ACK（留在缓冲里，由 split_reports_ex 按"非上报帧"丢掉）：
-    错帧绝不能冒充"命令已执行"。半帧（字节不够）原样留着等后续读取。
+    CRC 不对的候选不算 ACK：错帧绝不能冒充"命令已执行"。半帧（字节不够）原样留着。
+
+    ⚠ 这是**离线工具用的独立提取器**（只删这 5 字节）。桥主链路不用它：reader 必须
+    用 split_stream_ex 单趟分类 —— 否则"先到处找 AA 03 01 再删 5 字节"会在撞上帧内
+    字节时把上报帧切坏，且 ACK 与上报帧的切割会互相踩（2026-10-28 实机回归）。
     """
     tag = bytes([HEAD, ACK_LEN_BYTE, RPT_ACK])
     i = 0
@@ -689,29 +698,60 @@ def extract_ack(buf):
         return buf[i + 3], buf[:i] + buf[i + ACK_LEN:]
 
 
-def split_reports_ex(buf):
-    """按帧内 len + CRC 切上报帧，返回 (frames, 剩余缓冲, junk)。
+def _looks_like_frame(length, payload):
+    """错帧的"形态判定"：决定 CRC 不过的候选是整段丢弃、还是当文本。
 
-    junk = 确定不属于任何帧的字节：ESP32 用同一个 USB CDC 打印的文字日志
-    （[C] CAN OK / [Z] CAN bus not operational / [M] Motors ENABLE ...）就混在
-    帧流里。以前这些字节被静默丢弃，排查"命令 ACK 了但底盘不动"时等于瞎猜；
-    现在原样交回调用方，由 bridge 收集成可读文本。
+    背景：ESP32 日志是 UTF-8 中文，续字节可能落在 0xAA（实测 51/299 条打印字面量
+    含 0xAA）⇒ 文本里也会出现"0xAA + 字节"的假候选。两种候选要区别对待：
+      · 真帧被写坏：payload 首字节仍几乎必然是 0xFE（上报/命令）或 0x01（ACK）；
+        UTF-8 文本里不会出现 0xFE/0x01 这类控制字节 ⇒ 可靠区分；
+      · 文本里的假候选：形态对不上 ⇒ 只丢 0xAA、其余字节留给下一轮当文本。
+    返回 True = 形态像帧（整段丢弃，字节是二进制，不污染 rawlog 文本）。
+    """
+    if length == REPORT_LEN_BYTE:                 # 16B 上报帧形态
+        return len(payload) >= 2 and payload[0] == STREAM
+    if length == ACK_LEN_BYTE:                    # 5B ACK 形态
+        return len(payload) >= 1 and payload[0] == RPT_ACK
+    return False
 
-    切帧规则（不再按 15 字节硬切 —— 那个口径假设"字节一个不丢"，实测会切出错位帧）：
-      · 找 0xAA → 读 len → 等够 2+len 字节 → 校验 CRC（覆盖 len 字节 + payload）；
-      · CRC 通过 + payload[0]==0xFE + cmd 已登记 + len==14 ⇒ 收一帧上报；
-        CRC 通过但不是上报帧（ACK/未登记）⇒ 静默丢字节（二进制，不进 junk 文本）；
-      · CRC 不通过 ⇒ **整帧丢弃并计数**（典型成因：串口错位/丢字节），继续往后找
-        下一个 0xAA（半帧超时与 0xAA 重入负责帧同步）；
-      · 字节不够一帧 ⇒ 作为跨读取残片留在返回的缓冲里，下次拼接再判。
-    丢掉的错帧字节**不进 junk**（它们不是文本）。字节账：干净流上恒有
-    `len(junk) + len(rest) + REPORT_LEN*len(frames) == 输入字节数`（不丢、不串、不重复）；
-    只有 CRC/len 不合格的候选帧会被**主动丢弃**（并计数），此时账目少掉的就是丢弃量。
-    junk 会同时含帧前与帧后的日志字节（日志要即时上报，不压到下次读取）。
+
+def split_stream_ex(buf):
+    """单趟解析串口字节流：把每个字节归入「上报帧 / ACK / 文本」三类。
+
+    返回 (frames, acks, junk, rest)：
+      frames = CRC 通过且已登记的上报帧（16B）
+      acks   = CRC 通过的 ACK 状态字节（按出现顺序）
+      junk   = 不属于任何帧的字节 = ESP32 的文字日志（**一个字节都不丢**，交 rawlog）
+      rest   = 尾部未完成的候选帧（跨读取残片，下次拼接再判）
+
+    字节处置规则（2026-10-28 实机回归定稿：实机只剩 0x05/0x3D 活着，ACK、ARRIVED、
+    rawlog 全断 —— 根因是旧写法把"候选帧"**整段吞掉**）：
+      · 0xAA 后 len 非法           ⇒ 0xAA 当文本，前进 1 字节（bad_len++）
+      · 0xAA 后 len 合法但 CRC 不过 ⇒ **该帧不解析**（crc_err++），0xAA 当文本，
+        前进 1 字节。绝不整段吞：整段吞会把紧随其后的文本行换行符（rawlog 卡死在
+        旧行）、ACK（5B）、ARRIVED（0x09）一起吃掉，而 10/50Hz 的 0x05/0x3D 因为
+        密度高、总有幸存帧 ⇒ 症状就是"只有状态帧正常"。
+      · CRC 通过 + payload[0]=0xFE + cmd 已登记 + len=14 ⇒ 上报帧
+      · CRC 通过 + payload[0]=0x01 + len=3              ⇒ ACK（status=payload[1]）
+      · CRC 通过但结构不认识                            ⇒ 丢弃 + 计数（字节不进文本）
+      · 字节不够一帧                                    ⇒ rest
+
+    为什么 ACK 也在这里判：ACK 与上报帧共用 0xAA 引导。拆成两个函数时 ACK 提取只能
+    "在缓冲里到处找 AA 03 01 再删 5 字节"（撞上帧内字节就把上报帧切坏），而先跑的
+    ACK 提取失败后，上报帧切割又会把 ACK 当"非上报帧"丢掉。单趟分类后每个字节
+    要么属于帧、要么属于文本，不存在"从帧里挖字节"的破坏性操作。
     """
     frames = []
+    acks = []
     junk = bytearray()
     n = len(buf)
+
+    def _done(rest_bytes=b""):
+        # 计数在每个出口都累加（否则 rest 提前返回的那部分文本字节不会被计入）
+        if junk:
+            LINK_STATS["rx_text_bytes"] += len(junk)
+        return frames, acks, bytes(junk), bytes(rest_bytes)
+
     pos = 0
     while pos < n:
         i = buf.find(HEAD, pos)
@@ -720,34 +760,57 @@ def split_reports_ex(buf):
             break
         if i > pos:
             junk += buf[pos:i]
+            pos = i
         if n - i < 2:
-            return frames, bytes(buf[i:]), bytes(junk)      # 只有 0xAA：等后续字节
+            return _done(buf[i:])    # 只有 0xAA：等后续字节
         length = buf[i + 1]
         if length < FRAME_MIN_LEN or length > MAX_FRAME_LEN:
-            # len 字段非法：可能真帧头被噪声改写，也可能是文本里的偶发 0xAA。
-            # 只丢 1 字节重同步（整段吞掉会把紧跟的真帧一起吃掉）。
+            # len 非法：可能是真帧头被噪声改写，也可能是文本里的偶发 0xAA
+            # （ESP32 日志是 UTF-8，中文续字节会落在 0xAA）。只丢 0xAA 本身。
             LINK_STATS["bad_len"] += 1
+            junk += buf[i:i + 1]
             pos = i + 1
             continue
         total = 2 + length
         if n - i < total:
-            return frames, bytes(buf[i:]), bytes(junk)      # 半帧：留作跨读取残片
-        payload = buf[i + 2:i + 1 + length]                 # 不含 CRC
+            return _done(buf[i:])    # 半帧：跨读取残片
+        payload = buf[i + 2:i + 1 + length]                     # 不含 CRC
         if frame_crc8(length, payload) != buf[i + 1 + length]:
-            LINK_STATS["crc_err"] += 1
-            pos = i + total          # 整帧丢弃：CRC 已证明这段不是有效帧
-            continue
-        if len(payload) >= 2 and payload[0] == STREAM and payload[1] in REPORT_CMDS:
-            if length == REPORT_LEN_BYTE:
-                LINK_STATS["rx_frames"] += 1
-                frames.append(bytes(buf[i:i + total]))
+            if _looks_like_frame(length, payload):
+                # 形态就是上报帧/ACK ⇒ 几乎必然是"真帧被写坏"：整段丢弃（帧不解析），
+                # 字节是二进制，不塞进 rawlog 文本（否则会把下一行日志糊成乱码）。
+                LINK_STATS["crc_err"] += 1
+                pos = i + total
             else:
-                # 已登记的上报 cmd 但不是定长帧：结构不符，不当上报（也提醒同批改）
-                LINK_STATS["unknown_report"] += 1
+                # 形态不像帧（多半是文本里的偶发 0xAA）⇒ 只丢 0xAA 本身，其余字节
+                # 下一轮重新判定 ⇒ 文本行/ACK/上报帧一个都不会被吞。
+                LINK_STATS["resync"] += 1
+                junk += buf[i:i + 1]
+                pos = i + 1
+            continue
+        if len(payload) == ACK_PAYLOAD and payload[0] == RPT_ACK:
+            LINK_STATS["ack_frames"] += 1
+            acks.append(payload[1])
+        elif (len(payload) >= 2 and payload[0] == STREAM
+              and payload[1] in REPORT_CMDS and length == REPORT_LEN_BYTE):
+            LINK_STATS["rx_frames"] += 1
+            frames.append(bytes(buf[i:i + total]))
+        elif len(payload) >= 2 and payload[0] == STREAM and payload[1] in REPORT_CMDS:
+            LINK_STATS["unknown_report"] += 1    # 已登记 cmd 但不是定长帧
         else:
-            LINK_STATS["non_report"] += 1     # ACK / 未登记帧：不是上报
+            LINK_STATS["non_report"] += 1        # 未登记的二进制帧：丢弃
         pos = i + total
-    return frames, b"", bytes(junk)
+    return _done()
+
+
+def split_reports_ex(buf):
+    """兼容包装：只要上报帧的调用方用，返回 (frames, 剩余缓冲, junk)。
+
+    ⚠ **ACK 会被本包装静默丢弃**。桥主链路（bridge._consume）必须用
+    split_stream_ex —— 否则 ACK 就丢（2026-10-28 实机回归的形态）。
+    """
+    frames, _acks, junk, rest = split_stream_ex(buf)
+    return frames, rest, junk
 
 
 def parse_report(frame):
