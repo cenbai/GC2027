@@ -314,6 +314,7 @@ typedef struct {
     double       rot_w_pk_dps;     // 旋转 ω 峰值（有符号；到站腿跟踪约束诊断）
     double       win_s_min;        // 旋转窗口 45° 包络最小余量 mm（G8 口径）
     double       win_len_mm;       // 旋转窗口弧长 mm（w0/w1 之间）
+    uint8_t      pure_turn;        // 1 = 站端原地转腿（位移 0；不进腿合并，win_len 无意义）
 } rt_legsel_t;
 
 typedef struct {
@@ -456,11 +457,56 @@ static bool rt_make_leg(rt_legsel_t *sel, const chassis_wp_t *wp, uint8_t n,
     sel->rot_w_pk_dps = (double)g_cp.rot_w_pk_dps;
     sel->win_s_min = 0.0;
     sel->win_len_mm = 0.0;
+    sel->pure_turn = 0u;
     double L = hypot((double)wp[0].x_mm - sx, (double)wp[0].y_mm - sy);
     for (uint8_t k = 1; k < n; ++k)
         L += hypot((double)wp[k].x_mm - (double)wp[k - 1].x_mm,
                    (double)wp[k].y_mm - (double)wp[k - 1].y_mm);
     sel->len_mm = L;
+    return true;
+}
+
+// ── B（Lead 2026-10-28）：180° 站端 pivot 的**原地转腿**（位移 0，航向交给 Path 的时间域剖面）──
+// 为什么：原 pivot 腿"边走边转 152mm"，转完正好把 45° 包络压到禁行区边界（余量仅 7.2mm）；
+//   站心实测 45° 余量 41.8mm（x=1200,y=348 探针），原地转完再满速直行 ⇒ 更安全也更快。
+// 硬约束一个不放宽：站心必须"45° 包络余量 ≥ ROUTE_WIN_S_MIN_MM(2mm)"**且**不在中央十字通行区；
+//   真实安全性仍由 Path 的逐拍 OBB 扫掠在**旋转全过程逐姿态**复核（P=站心不动、航向从 sh 转到 gh）。
+// 返回 false = 这条腿不适合原地转（角度不接近 180° / 站心转身空间不够 / 在十字内 / 无角速度解）。
+static bool rt_make_turn_leg(rt_legsel_t *sel, double sx, double sy, double sh, double gh,
+                             double speed) {
+    const double dh_s = rt_wrap180(gh - sh);
+    const double dh = fabs(dh_s);
+    if (!(dh >= (double)CHASSIS_PATH_TURN_MAX_DEG)) { g_rt_why = 10; return false; }
+    const double rot_m = (double)Chassis_Path_StaticRotMargin((float)sx, (float)sy);
+    if (!(rot_m >= (double)ROUTE_WIN_S_MIN_MM)) { g_rt_why = 11; g_rt_m = rot_m; return false; }
+    if (Chassis_Path_InCrossZone((float)sx, (float)sy)) { g_rt_why = 12; return false; }
+    const float dur = Chassis_Path_RotDurDegAt((float)dh, PATH_ROT_W_TURN_TARGET_DPS);
+    if (!(dur > 0.0f)) { g_rt_why = 13; return false; }
+    sel->n_wp = 2;
+    sel->wp[0].x_mm = (float)sx;
+    sel->wp[0].y_mm = (float)sy;
+    sel->wp[1].x_mm = (float)sx;
+    sel->wp[1].y_mm = (float)sy;
+    sel->end_h_deg = (float)gh;
+    sel->w0 = 0.0f;
+    sel->w1 = 1.0f;
+    sel->tail_mm = 0.0f;
+    sel->dur_s = (double)dur;
+    sel->margin_mm = rot_m;
+    sel->min_static_mm = rot_m;
+    sel->wheel_acc_ratio = (double)PATH_W_DOT_TARGET * RT_DEG2RAD *
+                           (double)PATH_WHEEL_LEVER_MM / (double)PATH_WHEEL_ACC_MM_S2;
+    sel->speed_mm_s = speed;   // 纯转向腿不使用平移速度（Path 按 ω 目标编译）；保留请求值供诊断
+    // 诊断用 ω 峰值（梯形反解；真值以 Path 回报为准）
+    const double w_dot = (double)PATH_W_DOT_TARGET;
+    const double disc = (double)dur * (double)dur - 4.0 * dh / w_dot;
+    const double wpk = (disc > 0.0) ? (0.5 * w_dot * ((double)dur - sqrt(disc)))
+                                    : (dh / (double)dur);
+    sel->rot_w_pk_dps = (dh_s >= 0.0) ? wpk : -wpk;
+    sel->win_s_min = rot_m;
+    sel->win_len_mm = 0.0;
+    sel->len_mm = 0.0;
+    sel->pure_turn = 1u;
     return true;
 }
 
@@ -660,6 +706,85 @@ static void rt_poly_trim_tail(rt_poly_t *p, double min_last_mm) {
     }
 }
 
+// ── 转角窗（A 阶段，Lead 2026-10-28 裁决）：旋转窗口钉在**路径转角**上 ──────────
+// 为什么：rt_find_windows 取的是"45° 包络最宽的安全段"，与路径转角脱钩 ⇒ 车在直段上就把
+//   90° 转完、再横着车身高速推进（实机观感"外廊拐角往外猛拐"）。这里改成：
+//   · 窗口**中心** = 折线上转角最大的内点（曲率峰）在探针轨迹上的弧长；
+//   · 窗口**长度** = v·T(Δψ @ PATH_ROT_W_TURN_TARGET_DPS=90°/s)·PATH_TURN_WIN_MARGIN(1.25)，
+//     并受"转角到两侧合法边界的对称可用弧长"限制（保证**中心**不偏离转角）；
+//   · 该窗的**转弯腿速度** = min(请求速度, 窗长/T90) ⇒ ω_pk ≤ 90°/s（硬上限 120 仍由 Path 复核）。
+// 硬约束一个不少：窗口必须整段落在"45° 余量合规 且 非中央十字通行区"的连续段内（g_sok && !g_scross），
+//   内缩口径与 rt_find_windows 相同；tail 规则不变（窗口不得侵占末段入位）。
+// 返回 false = 该腿没有转角（内点转角都 < PATH_TURN_MIN_DEG），或转角附近可用弧长不足
+//   ⇒ 调用方回退既有"最宽安全段"选窗（无转角腿 = 直段上转向，只能按时长选窗）。
+static bool rt_win_center_at_corner(const chassis_wp_t *wp, uint8_t n, double sx, double sy,
+                                    double speed, double dh, double *w0_out, double *w1_out,
+                                    double *v_out) {
+    if (n < 2 || !(g_L > 1.0) || g_ns < 8) return false;
+    // 1) 折线上转角最大的内点（起点 + wp[0..n-2] 都是可能的内点），记其折线弧长与折线总长
+    double best_turn = 0.0, s_corner_poly = 0.0, L_poly = 0.0;
+    {
+        double px = sx, py = sy, acc = 0.0;
+        for (uint8_t i = 0; i < (uint8_t)(n - 1); ++i) {
+            const double vx = (double)wp[i].x_mm, vy = (double)wp[i].y_mm;
+            acc += hypot(vx - px, vy - py);
+            const double nx = (i + 1 < n) ? (double)wp[i + 1].x_mm : vx;
+            const double ny = (i + 1 < n) ? (double)wp[i + 1].y_mm : vy;
+            const double turn = fabs(rt_turn_deg(vx - px, vy - py, nx - vx, ny - vy));
+            if (turn > best_turn) { best_turn = turn; s_corner_poly = acc; }
+            px = vx;
+            py = vy;
+        }
+        L_poly = acc + hypot((double)wp[n - 1].x_mm - px, (double)wp[n - 1].y_mm - py);
+    }
+    if (!(best_turn >= (double)PATH_TURN_MIN_DEG)) return false;   // 无转角 ⇒ 回退"最宽安全段"
+    // 2) 折线弧长 → 探针轨迹弧长（按长度比例映射）：C2 圆角把角点切掉、探针腿比折线短 ~4%。
+    //    为什么不按采样点位置找最近点：那需要保留每个采样点的 (x,y)（g_sx/g_sy 各 9.6KB 静态，
+    //    此前是"只写不读"被链接器回收）——为一次定位多占 19.2KB RAM 不值；比例映射在单转角
+    //    折线上误差 ≤~11mm（4→5、5→1 实测），远小于 60mm 判据。
+    if (!(L_poly > 1.0) || !(g_L > 1.0)) return false;
+    const double s_c = s_corner_poly * g_L / L_poly;
+    int ic = 0;
+    while (ic + 1 < g_ns && (double)g_sarc[ic + 1] < s_c) ++ic;
+    // 3) 该采样点所在的"合法连续段"（45° 余量合规 且 非十字）与内缩口径同 rt_find_windows：
+    //    类①（余量 ≥ ROUTE_WIN_S_MIN_MM=2mm）优先，转角点不在类①时退回类②（余量 ≥ 0）。
+    //    **不允许**为了让窗口变长而把窗口伸出类①段（G8 生产要求 2mm 是硬约束）。
+    if (!g_sok[ic] || g_scross[ic]) return false;
+    const bool cls0 = ((double)g_smar[ic] >= (double)ROUTE_WIN_S_MIN_MM);
+    int i0 = ic, i1 = ic;
+    while (i0 - 1 >= 0 && g_sok[i0 - 1] && !g_scross[i0 - 1] &&
+           (!cls0 || (double)g_smar[i0 - 1] >= (double)ROUTE_WIN_S_MIN_MM)) --i0;
+    while (i1 + 1 < g_ns && g_sok[i1 + 1] && !g_scross[i1 + 1] &&
+           (!cls0 || (double)g_smar[i1 + 1] >= (double)ROUTE_WIN_S_MIN_MM)) ++i1;
+    float smin = g_smar[i0];
+    for (int i = i0 + 1; i <= i1; ++i) if (g_smar[i] < smin) smin = g_smar[i];
+    double inset = ((double)smin >= (double)ROUTE_WIN_S_MIN_MM) ? (RT_WIN_INSET_MM * 0.3)
+                                                               : RT_WIN_INSET_MM;
+    const double s_lo = (double)g_sarc[i0] + inset;
+    const double s_hi = (double)g_sarc[i1] - inset;
+    const double half = (s_c - s_lo < s_hi - s_c) ? (s_c - s_lo) : (s_hi - s_c);
+    if (!(half > 6.0)) return false;
+    // 4) 窗长 = ω 目标反解（再留 25% 余量），受对称可用弧长限制
+    const double t90 = (double)Chassis_Path_RotDurDegAt((float)dh, PATH_ROT_W_TURN_TARGET_DPS);
+    if (!(t90 > 0.0)) return false;
+    const double L_want = speed * t90 * (double)PATH_TURN_WIN_MARGIN;
+    const double L_win = (L_want < 2.0 * half) ? L_want : (2.0 * half);
+    if (!(L_win > 12.0)) return false;
+    double wa = (s_c - 0.5 * L_win) / g_L;
+    double wb = (s_c + 0.5 * L_win) / g_L;
+    if (wa < 0.0) wa = 0.0;
+    if (wb > 1.0) wb = 1.0;
+    if (!(wb - wa > 0.004)) return false;
+    *w0_out = wa;
+    *w1_out = wb;
+    // 5) 转弯腿速度：窗内要转完 Δψ 且 ω_pk ≤ 90°/s（硬上限 120 仍由 Path 跟踪约束复核）
+    double v = (double)((float)L_win / (float)t90);
+    if (!(v < speed)) v = speed;
+    if (v < 10.0) v = 10.0;
+    *v_out = v;
+    return true;
+}
+
 static bool rt_try_single(const rt_poly_t *poly_in, double sx, double sy, double sh, double gh,
                           double speed, rt_legsel_t *out) {
     g_pTry = *poly_in;
@@ -708,6 +833,36 @@ static bool rt_try_single(const rt_poly_t *poly_in, double sx, double sy, double
     for (int k = 0; k < nw; ++k) RT_TRACE(" [%.3f,%.3f]", a0[k], a1[k]);
     RT_TRACE("\n");
     static const double TFRAC[4] = {1.0, 0.6, 0.3, 0.0};
+
+    // ── A：先把旋转窗口钉到**路径转角**上（Lead 2026-10-28）──
+    // 转角窗优先；它编译不过（例如 tail 装不下 / 端点校验）时才回退"最宽安全段"。
+    {
+        double cw0 = 0.0, cw1 = 0.0, v_turn = speed;
+        if (rt_win_center_at_corner(wp, n, sx, sy, speed, dh, &cw0, &cw1, &v_turn)) {
+            bool tail_related = false;
+            for (int ti = 0; ti < 4; ++ti) {
+                const double tail = tail0 * TFRAC[ti];
+                const double w_end = 1.0 - tail / g_L;
+                double wa = cw0, wb = cw1;
+                if (wb > w_end) wb = w_end;          // tail 规则不变：窗口不得侵占末段入位
+                if (wa >= wb) break;
+                if (rt_make_leg(out, wp, n, sx, sy, sh, gh, tail, wa, wb, v_turn, -RT_EPS_MM)) {
+                    out->win_s_min = rt_win_smin(wa, wb);
+                    out->win_len_mm = (wb - wa) * g_L;
+                    RT_TRACE("   [try] corner win[%.3f,%.3f] len=%.0f v=%.0f tail=%.0f\n",
+                             wa, wb, out->win_len_mm, v_turn, tail);
+                    return true;
+                }
+                if (g_rt_why == 2 || g_rt_why == 7) tail_related = true;
+                RT_TRACE("   [try] corner win[%.3f,%.3f] v=%.0f tail=%.0f fail why=%d\n",
+                         wa, wb, v_turn, tail, g_rt_why);
+            }
+            if (!tail_related) {
+                RT_TRACE("   [try] corner window failed (why=%d) -> fallback widest\n", g_rt_why);
+            }
+        }
+    }
+
     for (int ti = 0; ti < 4; ++ti) {
         const double tail = tail0 * TFRAC[ti];
         const double w_end = 1.0 - tail / g_L;
@@ -872,7 +1027,9 @@ static void rt_merge_pass(rt_legset_t *c, double sx, double sy, double sh, doubl
         rt_legsel_t *a = &c->leg[i];
         const rt_legsel_t *b = &c->leg[i + 1];
         // 只合并无旋转相邻腿：含旋转的合并要重搜长窗（探针成本高且几乎不可能通过时间容差）
-        if (a->win_len_mm <= 0.0 && b->win_len_mm <= 0.0 &&
+        // 纯转向腿（pure_turn）永不参与合并：它位移 0，并进去会变成"边走边转"（正是要消灭的形态）。
+        if (!a->pure_turn && !b->pure_turn &&
+            a->win_len_mm <= 0.0 && b->win_len_mm <= 0.0 &&
             (int)a->n_wp + (int)b->n_wp <= CHASSIS_PATH_MAX_WP) {
             static rt_poly_t mp;
             mp.n = 0;
@@ -1303,8 +1460,30 @@ static bool rt_plan_core(uint8_t from, uint8_t to,
                 rt_legset_submit(&plan, sx_p, sy_p, sh, &g_best_set, &best_est);
             }
         }
-        // ② 模板内点优先固定切分（模板内点 = 唯一路的设计转向点；按顺序取第一个 Path 编译通过者）
         bool have_split = false;
+        // ①' 站端**原地转**候选（B 阶段，Lead 2026-10-28；由 ROUTE_PIVOT_IN_PLACE 同批开关控制）：
+        //   180° pivot 模板（模板 ≥2 段）声明"站端把航向转完" ⇒ 站心原地转（位移 0）+ 定航向直行。
+        //   与 ①/②③ 一样是"同一条唯一折线"的切分方式，走同一 Path 编译 + 取优框架（F1）。
+        //   注释里写清：路线仍是唯一一条折线，只是把它切成"原地转腿 + 直行腿"，不是候选选路。
+#if ROUTE_PIVOT_IN_PLACE
+        if (n_tpl_leg >= 2 && dh >= (double)CHASSIS_PATH_TURN_MAX_DEG) {
+            rt_legsel_t turn;
+            if (rt_make_turn_leg(&turn, sx_p, sy_p, sh, gh, speed)) {
+                static rt_legset_t straight;
+                rt_legset_reset(&straight);
+                if (rt_emit_fixed(&straight, &base, sx_p, sy_p, gh, speed) &&
+                    straight.n_leg > 0) {
+                    rt_legset_reset(&plan);
+                    rt_legset_add(&plan, &turn);
+                    rt_legset_append(&plan, &straight);
+                    have_split = rt_legset_submit(&plan, sx_p, sy_p, sh, &g_best_set, &best_est);
+                }
+            }
+            RT_TRACE("   [pivot] in-place turn ok=%d why=%d m=%.2f\n",
+                     (int)have_split, g_rt_why, g_rt_m);
+        }
+#endif
+        // ② 模板内点优先固定切分（模板内点 = 唯一路的设计转向点；按顺序取第一个 Path 编译通过者）
         for (uint8_t sp = 0; sp < n_split && !have_split; ++sp) {
             const double s_cut = rt_arc_of_point(&base, split_pt[sp].x_mm, split_pt[sp].y_mm);
             if (!(s_cut > 30.0) || s_cut > rt_poly_len(&base) - 30.0) continue;

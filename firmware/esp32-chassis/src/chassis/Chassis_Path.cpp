@@ -96,18 +96,29 @@ static double path_trap_rate_d(double dur, double ramp, double wpk, double t) {
 }
 
 // 带 ω̇ 参数的旋转时长下界（轮加速度预算不足时会下调 ω̇ 重算；公式同 path_rot_duration_d）。
-static double path_rot_duration_wd(double dh_abs_deg, double w_dot_dps2) {
+// w_cap_dps = ω 峰值上限（° /s）：物理上限 PATH_ROT_W_MAX_DPS，或调用方给的更严目标。
+static double path_rot_duration_cap(double dh_abs_deg, double w_dot_dps2, double w_cap_dps) {
     if (!(dh_abs_deg >= (double)PATH_TURN_MIN_DEG) || !(w_dot_dps2 > 0.0)) return 0.0;
-    const double w_cap = (double)PATH_ROT_W_MAX_DPS;
+    if (!(w_cap_dps > 0.0)) w_cap_dps = (double)PATH_ROT_W_MAX_DPS;
     const double d_slope = 2.0 * sqrt(dh_abs_deg / w_dot_dps2);
-    const double d_cap = dh_abs_deg / w_cap + w_cap / w_dot_dps2;
+    const double d_cap = dh_abs_deg / w_cap_dps + w_cap_dps / w_dot_dps2;
     return (d_slope > d_cap) ? d_slope : d_cap;
+}
+static double path_rot_duration_wd(double dh_abs_deg, double w_dot_dps2) {
+    return path_rot_duration_cap(dh_abs_deg, w_dot_dps2, (double)PATH_ROT_W_MAX_DPS);
 }
 
 // 梯形 ω 最短时长（物理下界：|ω|≤180°/s、|ω̇|≤PATH_W_DOT_TARGET）。route 选窗用该口径；
 // 到站腿的跟踪约束（ω_pk≤PATH_ROT_W_TRACK_MAX_DPS）由 route 层逐腿降速实现（见 rt_make_leg）。
 float Chassis_Path_RotDurDeg(float dh_abs_deg) {
     const double r = path_rot_duration_wd(fabs((double)dh_abs_deg), (double)PATH_W_DOT_TARGET);
+    return (float)(r * 1.002 + 1.0e-5);
+}
+
+// 指定 ω 上限的梯形 ω 最短时长（route 的"转角窗长度/转弯腿速度"反解；口径同 RotDurDeg）。
+float Chassis_Path_RotDurDegAt(float dh_abs_deg, float w_cap_dps) {
+    const double r = path_rot_duration_cap(fabs((double)dh_abs_deg),
+                                           (double)PATH_W_DOT_TARGET, (double)w_cap_dps);
     return (float)(r * 1.002 + 1.0e-5);
 }
 
@@ -326,6 +337,59 @@ static void path_geom_at(const chassis_path_t *plan, float s, float *tan_deg, fl
 }
 
 // ══ 编译主体 ═══════════════════════════════════════════════════════════════
+// ── 纯转向腿（原地转，B 阶段 Lead 2026-10-28）：位移恒 0 + 时间域梯形航向剖面 ──────
+// 出现在"点位序列与起点重合"（折线长 ≈ 0）且到站航向差 ≥ PATH_TURN_MIN_DEG 的腿上：
+//   · 位移恒 0（len_mm = 0、v_samp 全 0）⇒ Chassis_Path_At 只给 v = 0 + 航向/ω；
+//   · 航向 = 梯形 ω 在 [0, total_s] 内转完（∫ω dt = Δψ 严格），total_s 由 ω 目标
+//     PATH_ROT_W_TURN_TARGET_DPS 反解（ω̇ ≤ PATH_W_DOT_TARGET 仍生效）⇒ 轮加速度需求 |ω̇|·216mm；
+//   · 为什么必须显式支持：常规腿是"弧长窗口 + TAtS(s)"，len = 0 时弧长永不前进 ⇒ 航向永远不动。
+// 位置由执行端"纯转向分支"（时间域航向 + 零平移）负责；本函数只给计划。
+static bool path_build_turn(chassis_path_t *plan, float sh, float end_h) {
+    const float dh = path_dh_rot(end_h, sh);          // ±180 方向确定性同全腿口径
+    const double dh_abs = fabs((double)dh);
+    if (!(dh_abs >= (double)PATH_TURN_MIN_DEG)) return false;
+    const double w_dot = (double)PATH_W_DOT_TARGET;
+    const double dur = path_rot_duration_cap(dh_abs, w_dot, (double)PATH_ROT_W_TURN_TARGET_DPS);
+    if (!(dur > 0.0)) return false;
+    const double disc = dur * dur - 4.0 * dh_abs / w_dot;
+    const double wpk = (disc > 0.0) ? (0.5 * w_dot * (dur - sqrt(disc))) : (dh_abs / dur);
+    const double wramp = wpk / w_dot;
+    if (!(wpk > 0.0) || !(wramp > 0.0) || !isfinite(wpk) || !isfinite(wramp)) return false;
+    memset(plan, 0, sizeof(*plan));
+    plan->built = true;
+    plan->n_wp = 2;
+    plan->n_piece = 1;
+    plan->piece[0].len_mm = 0.0f;
+    plan->piece[0].k0_1_mm = 0.0f;
+    plan->piece[0].k1_1_mm = 0.0f;
+    plan->n_samp = 1;
+    plan->t_samp[0] = 0.0f;
+    plan->t_samp[1] = (float)dur;
+    plan->v_samp[0] = 0u;
+    plan->v_samp[1] = 0u;
+    plan->total_s = (float)dur;
+    plan->len_mm = 0.0f;
+    plan->v_scale = 1.0f;
+    plan->v_max_mm_s = 0.0f;
+    plan->h_start_deg = (float)Chassis_Path_Wrap180(sh);
+    plan->h_end_deg = (float)Chassis_Path_Wrap180((float)((double)sh + (double)dh));
+    plan->tan_start_deg = (float)sh;      // 位移 0 ⇒ 切向无意义；保持起点航向（执行端零平移）
+    plan->rot_t0_s = 0.0f;
+    plan->rot_t1_s = (float)dur;
+    plan->rot_w_pk_dps = (float)((dh < 0.0f) ? -wpk : wpk);
+    plan->rot_w_ramp_s = (float)wramp;
+    plan->rot_dh_deg = dh;
+    plan->rot_w_dot_dps2 = (float)w_dot;
+    plan->wheel_acc_demand_mm_s2 =
+        (float)(w_dot * (double)PATH_DEG2RAD * (double)PATH_WHEEL_LEVER_MM);
+    plan->wheel_acc_ratio = plan->wheel_acc_demand_mm_s2 / PATH_WHEEL_ACC_MM_S2;
+    plan->has_rot = 1u;
+    plan->kappa_slope_max_1_mm2 = 0.0f;
+    plan->kappa_peak_1_mm = 0.0f;
+    plan->max_inset_mm = 0.0f;
+    return true;
+}
+
 static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
                                   float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg,
                                   float end_h_deg, float straight_tail_mm,
@@ -336,6 +400,22 @@ static bool Chassis_Path_BuildTo_(chassis_path_t *plan, const chassis_wp_t *wps,
     if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
     for (uint8_t i = 0; i < n; ++i)
         if (!isfinite(wps[i].x_mm) || !isfinite(wps[i].y_mm)) return false;
+
+    // ── 0) 纯转向腿（原地转）：点位相对起点位移 < CHASSIS_PATH_INPLACE_LEN_MM ──
+    // 这是"站端原地转"的编译入口（B 阶段）：位移恒 0、航向在时间域按梯形 ω 转完。
+    // 与常规腿互斥（常规腿要求每段长 > 0 且折线长 ≥ PATH_MIN_LEN_MM），故放在几何检查之前。
+    {
+        float max_disp = 0.0f;
+        for (uint8_t i = 0; i < n; ++i) {
+            const float dd = sqrtf((wps[i].x_mm - sx_mm) * (wps[i].x_mm - sx_mm) +
+                                   (wps[i].y_mm - sy_mm) * (wps[i].y_mm - sy_mm));
+            if (dd > max_disp) max_disp = dd;
+        }
+        if (max_disp < CHASSIS_PATH_INPLACE_LEN_MM) {
+            if (!isfinite(end_h_deg)) return false;   // 无到站航向 ⇒ 退化输入（不当原地转）
+            return path_build_turn(plan, sh_deg, end_h_deg);
+        }
+    }
 
     // ── 1) 折线：节点/段长/段方向/内点转角 ─────────────────────────────────
     float node_x[CHASSIS_PATH_MAX_NODE], node_y[CHASSIS_PATH_MAX_NODE];
@@ -1332,10 +1412,18 @@ static bool pth_make_leg(chassis_path_leg_t *out,
     if (n < 2 || n > CHASSIS_PATH_MAX_WP) { s_why = 1; return false; }
     const bool arrival_leg = isfinite(end_h);
     double speed_eff = speed;
+    // 纯转向腿（原地转，位移 ≈ 0）：没有平移可降速，速度/窗口时长都无意义 ⇒ 跳过"到站跟踪约束"
+    // 的降速（否则会把速度压到下限 10mm/s，日志上看起来像爬行）。安全性仍由下面的 pth_sweep
+    // （旋转全过程逐姿态 OBB）与 G1/轮加速度判据裁定。
+    bool inplace_turn = true;
+    for (uint8_t k = 0; k < n; ++k) {
+        if (hypot((double)wp[k].x_mm - sx, (double)wp[k].y_mm - sy) >=
+            (double)CHASSIS_PATH_INPLACE_LEN_MM) { inplace_turn = false; break; }
+    }
 
     // 到站腿跟踪约束（Lead 2026-10-26 确定性策略）：窗内 ω 峰值 ≤ PATH_ROT_W_TRACK_MAX_DPS，
     // 否则按比例降低**该腿**速度（窗时长随之变长 ⇒ ω_pk 下降），到不可行再如实拒绝。
-    if (arrival_leg) {
+    if (arrival_leg && !inplace_turn) {
         const double dh_a = fabs(pth_wrap180(end_h - sh));
         if (dh_a >= (double)PATH_TURN_MIN_DEG) {
             const double w_tr = (double)PATH_ROT_W_TRACK_MAX_DPS;
@@ -1357,7 +1445,7 @@ static bool pth_make_leg(chassis_path_leg_t *out,
         s_why = 2;
         return false;
     }
-    if (arrival_leg && s_cp.has_rot) {
+    if (arrival_leg && s_cp.has_rot && !inplace_turn) {
         const double w_tr = (double)PATH_ROT_W_TRACK_MAX_DPS;
         const double dh_abs_a = fabs(pth_wrap180(end_h - sh));
         const double D_tr = (dh_abs_a / w_tr + w_tr / (double)PATH_W_DOT_TARGET) * 1.02;

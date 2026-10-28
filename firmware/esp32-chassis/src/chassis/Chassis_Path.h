@@ -97,6 +97,11 @@ typedef struct {
 // 的梯形 ω 最短时长。route 层用它判断"窗口裁到匀速段后是否仍装得下转角"（选窗决策）。
 float Chassis_Path_RotDurDeg(float dh_abs_deg);
 
+// 同上，但 ω 峰值上限由调用方给定（° /s）：route 层用 PATH_ROT_W_TURN_TARGET_DPS(90) 反解
+// "转角窗长度"与"转弯腿速度"（窗口钉在路径转角，Lead 2026-10-28）。w_cap_dps 必须 >0；
+// 物理下界（ω̇ ≤ PATH_W_DOT_TARGET）仍然生效，故结果 ≥ Chassis_Path_RotDurDeg 的值。
+float Chassis_Path_RotDurDegAt(float dh_abs_deg, float w_cap_dps);
+
 bool Chassis_Path_Build(chassis_path_t *plan, const chassis_wp_t *wps, uint8_t n,
                         float speed_cap_mm_s, float sx_mm, float sy_mm, float sh_deg);
 
@@ -184,6 +189,9 @@ static inline float Chassis_Path_Wrap180(float d) {
 #define CHASSIS_PATH_TURN_MAX_DEG    179.5f  // 单点转角绝对值上限：> 此值 = 折返尖点（不可执行）。
                                              // 唯一来源 = 本模块的折返判据；Route 的 relax 否决
                                              // 与"整条单腿尝试"门槛同用这一个口径。
+#define CHASSIS_PATH_INPLACE_LEN_MM     1.0f  // 纯转向腿（原地转）判据：点位相对起点位移 < 此值
+                                             // ⇒ 按"零位移 + 时间域航向剖面"编译（见
+                                             // Chassis_Path_BuildToW 的 turn 分支）。唯一来源。
 
 typedef struct {
     uint8_t      n_wp;                              // 2..CHASSIS_PATH_MAX_WP（Path 不产 1 点腿）

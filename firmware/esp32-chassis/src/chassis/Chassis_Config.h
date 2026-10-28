@@ -31,7 +31,7 @@
 #define MOVE_GAIN_F         0.9790f  // 前进方向：实际位移/编码器读数
 #endif
 #ifndef MOVE_GAIN_L
-#define MOVE_GAIN_L         0.8800f  // 横向（车体左）：实际位移/编码器读数
+#define MOVE_GAIN_L         0.9170f  // 横向（车体左）：实际位移/编码器读数（2026-10-28 卷尺：395 ÷ (379/0.88)）
                                      // 2026-10-28 600mm/s、MoveOnce 里程闭环后按两端 0x16
                                      // 残差反解（P/O≈0.95，k=0.9252×0.95≈0.88）
 #endif
@@ -48,7 +48,9 @@
 // ── 节拍 ──────────────────────────────────────────────────
 #define CTRL_PERIOD_MS      2        // 控制任务周期（参考 zpclyn 2ms 一拍）
 #define MOTOR_REFRESH_MS    10       // 四轮帧刷新周期（参考 TIM6 1.5ms×6 槽 ≈ 9ms）
-#define MECANUM_ODOM_DELTA_MAX_MM 80.0f  // 单组(20ms)里程增量物理上限：约 4000mm/s，远超车速；
+#define MECANUM_ODOM_DELTA_MAX_MM 1200.0f // 单组里程增量合理性上限（只挡编码器天文数字读数）：
+                                          // 20ms 正常组 ≤20mm@1000mm/s；CAN 抖动时一组可能延迟到 ~1s，
+                                          // 80mm 会把合法增量当异常丢掉（实测 600mm/s 蟹行丢掉 82.9mm ⇒ Map 少 83mm）。
                                         // 超过即判编码器异常读数，丢弃该组并重新锁存基准（否则一拍能把 Map 打到几亿毫米）
 #define ODOM_PERIOD_MS      20       // 编码器轮询/位姿积分周期
 #define STATUS_PERIOD_MS    100      // 0x05 状态帧周期
@@ -68,7 +70,8 @@
 // 平移位置闭环：v_cmd = v_ff(t) + KP·(s_plan(t) − s_meas)，全程按里程闭环，
 // 不做"末尾再爬一段"的补足（爬行本身会把已到位的车带偏）。剖面结束即停。
 #define MOVE_POS_KP           3.0f   // 位置误差→速度补偿（1/s）
-#define MOVE_POS_VMAX_SCALE   1.5f   // 速度指令上限 = 剖面速度 × 该值（追赶滞后用）
+#define MOVE_POS_VMAX_SCALE   1.0f   // 速度指令上限 = 剖面速度 × 该值（1.0 = 只许减速追赶，不许超速：
+                                     // 实测 1.5 会在横向把末速顶到 1.5×剖面、停表滑行多走 ~26%）
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
@@ -103,6 +106,17 @@
                                         // 依据：航向环 τ≈80ms ⇒ 滞后 ≈ω_pk·τ；ω_pk≤120° 时 ≈9.6°（旧 180° 时
                                         // ≈14~20° 会把平移方向掰弯）。等价"窗时长 ≥ 1.15×最短旋转时长"量级
                                         // （90° 时 1.15×0.863=0.993s vs 120°档 0.992s；180° 时 1.742s > 1.567s）。
+#define PATH_ROT_W_TURN_TARGET_DPS 90.0f // 转弯段 ω 目标（Lead 2026-10-28 裁决）：旋转窗口的**长度**与
+                                        // 转弯腿**速度**都由它反解（不再由"最宽安全段"决定窗口）。
+                                        // 硬上限仍是 PATH_ROT_W_TRACK_MAX_DPS(120)：本值只决定"窗口多长 / 腿多快"，
+                                        // 放慢转弯是为了让车身在**路径转角处**转完，而不是在直段上提前横过来。
+#define PATH_TURN_WIN_MARGIN     1.25f // 转角窗时长余量：窗口长 = v·T_ω90·1.25 ⇒ 几何允许时 ω_pk ≈ 72°/s
+// ── 站端原地转（B 阶段，Lead 2026-10-28）──
+// 1 = Route 为 180° 站端 pivot 输出"纯转向腿（位移 0）+ 定航向直行"；Path 按零位移航向剖面编译，
+// 执行端 Chassis_RunPathTo 走时间域纯转向分支。三处必须**同批**（只开 Route 会停在转向腿上）。
+#ifndef ROUTE_PIVOT_IN_PLACE   // 探针可用 -D 覆盖
+#define ROUTE_PIVOT_IN_PLACE     1
+#endif
 #define PATH_W_DOT_TARGET       495.5f  // 航向角加速度目标 °/s²（物理上限 496.0，float32 留余量）
 #define PATH_WHEEL_ACC_MM_S2    1870.0f // 轮速加速度上限（实机标定；ω̇_max = 1870/216 = 496.03 °/s²）
 #define PATH_WHEEL_LEVER_MM     216.0f  // 轮加速度杠杆：ω̇(rad/s²)×216mm = 轮线加速度 mm/s²
