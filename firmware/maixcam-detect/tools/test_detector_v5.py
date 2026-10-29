@@ -71,7 +71,7 @@ check("ball ring_no 为 None", balls[0][5] is None)
 check("material 数", len(mats) == 1)
 check("material 未定色时为 None", mats[0][5] is None)
 
-# ── 2. 物料形状过滤：贴边细条 / 极端长宽比被滤掉 ──
+# ── 2. 物料形状过滤：贴边细条 / 极端长宽比 / 贴边小碎块被滤掉 ──
 objs2 = [Obj(2, 312, 180, 7, 23, 0.395),    # 实测出现的贴边细条
          Obj(2, 100, 100, 40, 8),           # 扁条
          Obj(2, 50, 50, 30, 32)]            # 正常物料
@@ -79,6 +79,17 @@ d2 = RingMaterialDetector(classify_no=False, color_enabled=False)
 d2._det = FakeYolo(objs2); d2._cls = object(); d2._digit_labels = ["1","2","3"]
 _, _, mats2, _ = d2.detect(FakeImg())
 check("细条被滤掉，只剩 1 个物料", len(mats2) == 1, str(mats2))
+
+# 2b. 贴边小碎块（实测画面四角渐晕被误判）必须滤掉；大块物料贴着边要保留
+objs2b = [Obj(2, 0, 281, 38, 39, 0.781),    # 实测左下角假阳性
+          Obj(2, 275, 285, 44, 35, 0.27),   # 实测右下角假阳性
+          Obj(2, 0, 40, 120, 119, 0.6)]     # 整块物料被左边缘切掉（面积大，必须保留）
+d2b = RingMaterialDetector(classify_no=False, color_enabled=False)
+d2b._det = FakeYolo(objs2b); d2b._cls = object(); d2b._digit_labels = ["1","2","3"]
+_, _, mats2b, _ = d2b.detect(FakeImg())
+kept = [m[:4] for m in mats2b]
+check("贴边小碎块被滤掉、被切的整块物料保留", len(mats2b) == 1 and mats2b[0][2] == 120,
+      str(kept))
 
 # ── 3. 定色配对结果按物料顺序回填 ──
 objs3 = [Obj(2, 10, 10, 40, 40), Obj(2, 100, 10, 40, 40), Obj(2, 200, 10, 40, 40)]

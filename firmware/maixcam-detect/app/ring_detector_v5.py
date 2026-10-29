@@ -52,7 +52,8 @@ class RingMaterialDetector:
                  classify_no=True, color_enabled=True, expected_colors=None,
                  assoc_frac=1.3,
                  digit_roi=(0.90, 0.75), digit_margin=1.12,
-                 mat_min_side=10, mat_min_area=260, mat_max_aspect=3.0):
+                 mat_min_side=10, mat_min_area=260, mat_max_aspect=3.0,
+                 mat_edge_area=4000, mat_edge_margin=2):
         self.dual_buff = bool(dual_buff)
         self.conf_th = float(conf_th)
         self.iou_th = float(iou_th)
@@ -86,6 +87,11 @@ class RingMaterialDetector:
         self.mat_min_side = int(mat_min_side)
         self.mat_min_area = int(mat_min_area)
         self.mat_max_aspect = float(mat_max_aspect)
+        # 贴边小碎块：画面四角渐晕会被判成 material（实测两例面积 1482/1540、都贴角、
+        # score 0.781/0.27；同帧真物料面积 14000+）。靠判据剔除而非改裁切——裁切非单调
+        # 且右移会把参考点推到左侧、示教位姿下环框被左裁。见 params.DET_MAT_EDGE_AREA。
+        self.mat_edge_area = int(mat_edge_area)
+        self.mat_edge_margin = int(mat_edge_margin)
         # 是否读环号（第二级分类器）。闭环不用环号时关掉省 ~5ms/框。
         self.classify_no = bool(classify_no)
         # 是否定色。定色只服务日志/上屏，闭环不消费；关掉省 2~4ms/物料。
@@ -244,9 +250,9 @@ class RingMaterialDetector:
                 ring["ring_no"] = best[1].get("ring_no")
                 ring["digit_score"] = best[1].get("digit_score", 0.0)
 
-    def _mat_ok(self, box):
-        """物料框形状过滤：贴边细条 / 极端长宽比不算物料。"""
-        w, h = box[2], box[3]
+    def _mat_ok(self, box, W=0, H=0):
+        """物料框形状过滤：贴边细条 / 极端长宽比 / 贴边小碎块都不算物料。"""
+        x, y, w, h = box[0], box[1], box[2], box[3]
         if min(w, h) < self.mat_min_side:
             return False
         if w * h < self.mat_min_area:
@@ -254,7 +260,15 @@ class RingMaterialDetector:
         if h <= 0:
             return False
         ar = w / float(h)
-        return (1.0 / self.mat_max_aspect) <= ar <= self.mat_max_aspect
+        if not ((1.0 / self.mat_max_aspect) <= ar <= self.mat_max_aspect):
+            return False
+        # 贴边小碎块：画面四角渐晕/阴影会被判成 material。给出 W/H 时才判（主机回归可直接
+        # 用 320x320）。整块物料被画面边缘切掉时面积远大于 mat_edge_area，不受影响。
+        if W > 0 and H > 0 and w * h < self.mat_edge_area:
+            m = self.mat_edge_margin
+            if (x <= m or y <= m or x + w >= W - m or y + h >= H - m):
+                return False
+        return True
 
     # ── 主入口 ──────────────────────────────────────────────────
     def detect(self, img):
@@ -262,6 +276,7 @@ class RingMaterialDetector:
         if self._det is None or self._cls is None:
             raise RuntimeError("detect() 前必须先 load()")
         t0 = time.monotonic()
+        W, H = img.width(), img.height()
         objs = self._det.detect(img, conf_th=self.conf_th, iou_th=self.iou_th)
         names = self._det.labels
 
@@ -275,7 +290,7 @@ class RingMaterialDetector:
             elif name == BALL:
                 balls.append(item)
             elif name == MATERIAL:
-                if self._mat_ok(box):
+                if self._mat_ok(box, W, H):
                     mats.append(item)
 
         # 环号：每个 ball 框裁图分类（ball 就是环心白盘，与 v4 的 num 框等价），
@@ -300,7 +315,6 @@ class RingMaterialDetector:
 
         # 三个类都只报「画面内可见范围」：裁到图像边界，**不改长宽比**。
         # 详见 _clip_box 的论证；不得再引入 h=min(h,w) 之类改写。
-        W, H = img.width(), img.height()
         out_rings = [self._clip_box(r["box"], W, H) + (r["score"], r.get("ring_no"))
                      for r in rings]
         out_balls = [self._clip_box(b["box"], W, H) + (b["score"], None)

@@ -78,7 +78,9 @@ class DetectOnly(Component):
             digit_margin=params.DET_DIGIT_MARGIN,
             mat_min_side=params.DET_MAT_MIN_SIDE,
             mat_min_area=params.DET_MAT_MIN_AREA,
-            mat_max_aspect=params.DET_MAT_MAX_ASPECT)
+            mat_max_aspect=params.DET_MAT_MAX_ASPECT,
+            mat_edge_area=params.DET_MAT_EDGE_AREA,
+            mat_edge_margin=params.DET_MAT_EDGE_MARGIN)
         self._detector_ready = False
         self._next_model_retry = 0.0
         self._next_link_retry = 0.0
