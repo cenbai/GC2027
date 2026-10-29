@@ -10,6 +10,8 @@
 
 #include "Chassis_Correct.h"
 
+#include "app/breadcrumb.h"
+
 #include <Arduino.h>
 #include <math.h>
 #include <string.h>
@@ -174,6 +176,11 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         Map_ClearStationTarget();
         return false;
     }
+    // 事务进度打点（只读）：每一步进来打一行，卡在哪一步一眼可见（2026-10-29 实机卡死取证）
+    const uint32_t tx_t0 = millis();
+    Bc_Note("TX  ", 0);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=observe @%lums\n",
+                  (unsigned)station_id, (unsigned long)millis());
     // ① 摆到 0x16 标定观测位姿（J/参考像素只在该位姿成立；漏了会"测不到环"）
     if (!correct_arm_observe()) {
         Serial.println("[A!] 站点事务：观测位姿摆位被拒");
@@ -181,12 +188,16 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         return false;
     }
     // ② 0x16 像素伺服（位置纠偏）+ 成功后按站点标称重播种位置/odom
+    Bc_Note("TX  ", 1);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=align16 @%lums\n", (unsigned)station_id, (unsigned long)millis());
     chassis_align_result_t res;
     if (!Chassis_Correct_AlignStation(&res)) {
         Serial.printf("[M!] 站点事务：精定位未进带 code=%u\n", (unsigned)res.code);
         return false;                          // AlignStation 内部已清站号
     }
     // ③ 三环批量定位（航向真值来源）
+    Bc_Note("TX  ", 2);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=locate20 @%lums\n", (unsigned)station_id, (unsigned long)millis());
     if (!arm_action_start(ARM_ACT_LOCATE_RINGS, 0)) {
         Serial.println("[A!] 站点事务：三环定位启动被拒");
         Map_ClearStationTarget();
@@ -194,6 +205,8 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
     }
     arm_action_wait();
     // ④ 量航向 → 声明基准（唯一写点之一）→ 物理转到站点航向
+    Bc_Note("TX  ", 3);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=heading17 @%lums\n", (unsigned)station_id, (unsigned long)millis());
     float e_deg = 0.0f, h_true = 0.0f;
     if (!Chassis_Correct_MeasureHeading(st.heading_deg, &e_deg, &h_true,
                                         NULL, NULL, NULL, NULL)) {
@@ -209,6 +222,8 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
     }
     // ⑤ 收尾：把基准落到站点标称（位置+航向一起，等价原 0x06 三参数那一步）
     Map_CalibrateHeading(st.x_mm, st.y_mm, st.heading_deg);
+    Serial.printf("[C] tx sid=%u done total=%lums\n",
+                  (unsigned)station_id, (unsigned long)(millis() - tx_t0));
     Serial.printf("[M] 站点事务完成 sid=%u e=%.2f° z=(%.1f,%.1f,%.1f)\n",
                   (unsigned)station_id, (double)e_deg,
                   (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);

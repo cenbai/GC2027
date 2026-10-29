@@ -61,7 +61,10 @@ void app_send_boot_report(void) {
     uint8_t f[13] = {0xFE, 0x0A, reason};
     put_i32(&f[3], (int32_t)seq);
     link_tx_usb(f, sizeof f);
-    Serial.printf("[B] BOOT reason=%u seq=%lu\n", (unsigned)reason, (unsigned long)seq);
+    // 原始复位原因（Bc_InitAtBoot 已在 setup 最前面打过一次；这里带 seq 再留一条进日志环）：
+    //   0=UNKNOWN 1=POWERON 2=EXT 3=SW 4=PANIC 5=INT_WDT 6=TASK_WDT 7=WDT 9=BROWNOUT
+    Serial.printf("[B] BOOT reason=%u raw=%d seq=%lu\n",
+                  (unsigned)reason, (int)rr, (unsigned long)seq);
     app_send_gyro_scale_report();   // 复位后标度回宏值：立刻上报真值
 }
 

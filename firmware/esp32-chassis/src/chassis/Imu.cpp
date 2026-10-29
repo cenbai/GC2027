@@ -249,9 +249,19 @@ static void imu_bias_track(float resid_dps, uint32_t now_ms) {
         if (fabsf(step) >= IMU_BIAS_TRACK_STEP_MIN_DPS) {
             s_bias_dps += step;
             ++s_bias_gen;   // 零偏换值 ⇒ KF 的残差零偏归零（同一物理量只允许一个权威）
-            Serial.printf("[I] 零偏在线微调 %+.4f ⇒ %.4f dps (残差均值 %+.4f, n=%u, span=%.3f, gen=%lu)\n",
-                          (double)step, (double)s_bias_dps, (double)mean,
-                          (unsigned)n, (double)span, (unsigned long)s_bias_gen);
+            // 限流（2026-10-29）：微调每 ~3s 一次，逐条打印会把日志环冲满，导致臂/事务等
+            // 真正的事件行被挤掉、现场无法定位。改为"零偏变化 >0.02 dps 或每 60s"才打。
+            static uint32_t s_bias_log_ms = 0;
+            static float    s_bias_log_dps = 0.0f;
+            const bool log_now = (millis() - s_bias_log_ms >= 60000u) ||
+                                 (fabsf(s_bias_dps - s_bias_log_dps) >= 0.02f);
+            if (log_now) {
+                s_bias_log_ms = millis();
+                s_bias_log_dps = s_bias_dps;
+                Serial.printf("[I] 零偏在线微调 %+.4f ⇒ %.4f dps (残差均值 %+.4f, n=%u, span=%.3f, gen=%lu)\n",
+                              (double)step, (double)s_bias_dps, (double)mean,
+                              (unsigned)n, (double)span, (unsigned long)s_bias_gen);
+            }
         }
     } else {
         // 被拒 = "这一段不是静止"（转动/振动/被撞）。长期被拒 ⇒ 零偏退化成冻结常量，

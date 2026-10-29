@@ -25,6 +25,7 @@
 #include "link/arm_cam.h"
 #include "link/arm_link.h"
 
+#include "app/breadcrumb.h"   // 复位面包屑（RTC 保留）
 #include "app/cmd.h"          // 命令域：唯一命令入口 + 排队 + 流水账
 #include "app/pins.h"
 #include "app/chassis_events.h"
@@ -649,7 +650,8 @@ static void on_can_rx(uint32_t can_id, const uint8_t *data, uint8_t len, bool ex
 // ── setup：初始化顺序即依赖顺序 ───────────────────────────────────────
 void setup() {
     Serial.begin(USB_BAUD_RATE);
-    delay(1500);   // USB CDC 枚举/桥重连窗口（与旧固件一致）
+    delay(1500);
+    Bc_InitAtBoot();   // 第一件事：把上次复位前的面包屑打出来（取证）
     Serial.println("\n=== ESP32 Chassis Controller ===");
 
     // 1) CAN + 事件路由（四轮与臂共用总线；必须在 StepMotor/arm 之前）

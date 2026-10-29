@@ -587,8 +587,14 @@ class Bridge:
             time.sleep(0.005)
 
     # ── 快照 ──────────────────────────────────────────────
-    def snapshot(self):
-        """一次性读走当前状态（含派生字段：帧龄、connected、运行时长）。"""
+    def snapshot(self, include_raw=False, raw_tail=None):
+        """一次性读走当前状态（含派生字段：帧龄、connected、运行时长）。
+
+        include_raw=False（默认）：只带 raw 的**计数与最后几行**——原来 /status 把整个
+        1084 行日志环一次性 JSON 化，响应体约 980KB、往返 5~34s，直接把桥的 HTTP 线程占住，
+        表现为"主机↔桥延迟巨大"以及后续请求 504（2026-10-29 实测）。
+        需要完整日志时走 GET /rawlog?tail=N（include_raw=True + 截断）。
+        """
         now = time.time()
         with self._lock:
             self.link["maintenance"] = self._maintenance   # 与真值同步（UI 靠它显示）
@@ -618,7 +624,13 @@ class Bridge:
             if boot:
                 boot["age_s"] = now - boot["at"]      # 复位闸门要用（C §4.2）
             events = [{"age_s": now - ts, "text": text} for ts, text in self.events]
-            raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
+            if include_raw:
+                raw = [{"age_s": now - ts, "text": text} for ts, text in self.raw_lines]
+                if raw_tail is not None and raw_tail > 0:
+                    raw = raw[-raw_tail:]
+            else:
+                # 默认只给最后 5 行（够判断"ESP 还在说话吗"），完整日志走 /rawlog
+                raw = [{"age_s": now - ts, "text": text} for ts, text in list(self.raw_lines)[-5:]]
             raw_bytes = self.raw_bytes
             # 尚未收到换行的文本尾巴（文本"还在来"的证据；字节 → 安全解码）
             raw_pending = self._raw_tail[-200:].decode("utf-8", errors="replace")
@@ -660,6 +672,8 @@ class Bridge:
         snap["locate"] = locate
         snap["locate_log"] = locate_log
         snap["events"] = events
-        snap["raw"] = {"lines": raw, "bytes": raw_bytes, "pending": raw_pending}
+        snap["raw"] = {"lines": raw, "bytes": raw_bytes, "pending": raw_pending,
+                       "total_lines": len(self.raw_lines),
+                       "truncated": not include_raw}
         snap["uptime_s"] = now - self.started_at
         return snap

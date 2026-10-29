@@ -101,8 +101,14 @@ static void pose_task(void *) {
                 s_last_imu_bias_gen = bias_gen;
                 if (s_kf_ready) {
                     Chassis_KF_ResetBias(&s_kf);
-                    Serial.printf("[KF] 零偏残差归零（IMU 零偏换值 gen=%lu, imu_bias=%.4f dps）\n",
-                                  (unsigned long)bias_gen, (double)Imu_BiasDps());
+                    // 限流（2026-10-29）：IMU 零偏每次微调都会让 gen 变，逐条打印会把日志环冲满。
+                    // 只在"距上次打印 ≥60s"时留痕；KF 行为本身不受影响。
+                    static uint32_t s_bias_log_ms = 0;
+                    if (millis() - s_bias_log_ms >= 60000u) {
+                        s_bias_log_ms = millis();
+                        Serial.printf("[KF] 零偏残差归零（IMU 零偏换值 gen=%lu, imu_bias=%.4f dps）\n",
+                                      (unsigned long)bias_gen, (double)Imu_BiasDps());
+                    }
                 }
             }
         }

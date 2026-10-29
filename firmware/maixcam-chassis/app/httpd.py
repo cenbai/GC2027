@@ -194,9 +194,18 @@ def make_server(bridge, panel, flash=None):
                                        "df0_mm": h.get("df0_mm"), "dr0_mm": h.get("dr0_mm"),
                                        "note": h.get("note")} for h in hist]})
             elif self.path.startswith("/rawlog"):
-                # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里
-                snap = bridge.snapshot()
+                # ESP32 串口文字日志（printf）：命令 ACK 了但底盘不动时看这里。
+                # ?tail=N 只取最后 N 行（默认 200）：整环可达 2 万行/近 1MB，
+                # 一次性取回会把 HTTP 线程占住好几秒（2026-10-29 实测 4~7s）。
+                tail = 200
+                try:
+                    if "tail=" in self.path:
+                        tail = max(1, min(5000, int(self.path.split("tail=", 1)[1].split("&", 1)[0])))
+                except Exception:
+                    tail = 200
+                snap = bridge.snapshot(include_raw=True, raw_tail=tail)
                 self._json({"ok": True, "bytes": snap["raw"]["bytes"],
+                            "total_lines": snap["raw"]["total_lines"],
                             "lines": snap["raw"]["lines"]})
             elif self.path.startswith("/esp/state"):
                 if not self._esp_enabled():
