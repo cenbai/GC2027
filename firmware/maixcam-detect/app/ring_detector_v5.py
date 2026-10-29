@@ -35,7 +35,7 @@ import time
 
 _MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
-DET_MUD = os.path.join(_MODEL_DIR, "v5-4.mud")
+DET_MUD = os.path.join(_MODEL_DIR, "v5-5.mud")
 CLS_MUD = os.path.join(_MODEL_DIR, "v4-2-cls-ls.mud")
 
 RING, BALL, MATERIAL = "ring", "ball", "material"
@@ -64,7 +64,7 @@ class RingMaterialDetector:
         #
         #   为什么：v4-2-cls 这个分类器**是这样训出来的**（temp/dataset/ring/make_v4cls_fix.py）：
         #   拿 v4-2 检测器的 `num` 框（数字框）按 margin=1.12/1.30/1.60 裁，数字几乎占满画面。
-        #   而 V5 系列（v5-3 / v5-4）没有 `num` 类，推理时手里只有 `ball` 框（环心白盘）。
+        #   而 V5 系列（v5-3 / v5-4 / v5-5）没有 `num` 类，推理时手里只有 `ball` 框（环心白盘）。
         #   直接拿 ball 整框去喂，
         #   数字只占画面的 66% x 47%，与训练分布差太远 —— 实测 546 个真值样本上只有 **87.5%**，
         #   这正是「板端分类器效果不行」的真因（不是模型不行）。

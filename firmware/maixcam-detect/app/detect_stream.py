@@ -21,6 +21,12 @@ from .ring_detector_v5 import RingMaterialDetector
 SNAP_REQ = "/maixapp/tmp/snap.req"
 SNAP_JPG = "/maixapp/tmp/snap.jpg"
 
+# 原始帧落盘（攒素材用）：存在 dump.on 时，每 DUMP_EVERY_N 帧把**画框之前**的模型输入帧
+# 存到 DUMP_DIR。画框之后的帧会污染训练数据，所以必须在 draw_result 之前保存。
+# 用目录里的文件数当计数，进程重启也能接着攒；达到 DUMP_MAX 自动停（防写满 flash）。
+DUMP_ON = "/maixapp/tmp/dump.on"
+DUMP_DIR = "/maixapp/tmp/dump"
+
 
 def draw_result(img, rings, balls, mats, im):
     """把检测结果画到 img 上。
@@ -121,6 +127,8 @@ class DetectOnly(Component):
         self._cam_streak = 0      # 连续取帧失败计数（达阈值触发重建相机，不设上限）
         self._cam_reopen = 0      # 相机重建次数
         self._crop_warned = False  # 裁切失败告警只报一次
+        self._dump_cnt = -1        # 素材落盘计数（-1 = 还没初始化）
+        self._dump_warned = False
         self._det_err = 0         # 检测抛异常次数
         self._link_err = 0        # 链路 poll 异常次数
         self._health_ms = 0.0
@@ -410,6 +418,9 @@ class DetectOnly(Component):
         self._frame_idx += 1
         disp_due = (self._disp is not None and
                     (self._frame_idx % params.DISP_EVERY_N) == 0)
+        # ── 原始帧落盘：必须在 draw_result 之前（画了框的帧不能进训练集）──
+        if (self._frame_idx % params.DUMP_EVERY_N) == 0:
+            self._dump_frame(img)
         if disp_due or snap_want:
             # 绘制细节在 draw_result()：Color 必须带 FMT_RGB888
             # （默认 FMT_GRAYSCALE 只取 ch1，实测 (0,255,0) 画成全黑）
@@ -520,6 +531,29 @@ class DetectOnly(Component):
             maix_app.set_exit_flag(True)   # 与"退出按钮"同一路径：走正常 teardown
         except Exception as exc:
             print("[mem!] 设置退出标志失败: %r" % (exc,), flush=True)
+
+    def _dump_frame(self, img):
+        """dump.on 存在时把当前（未画框）帧存盘；达到 DUMP_MAX 就自动停。
+
+        纯采集用：素材攒够后主机侧删 dump.on 即可停止。任何失败都不影响检测主流程。
+        """
+        import os as _os
+        try:
+            if not _os.path.exists(DUMP_ON):
+                return
+            if self._dump_cnt < 0:
+                _os.makedirs(DUMP_DIR, exist_ok=True)
+                self._dump_cnt = len([f for f in _os.listdir(DUMP_DIR) if f.endswith('.jpg')])
+            if self._dump_cnt >= params.DUMP_MAX:
+                return
+            img.save(_os.path.join(DUMP_DIR, 'd%06d.jpg' % self._dump_cnt))
+            self._dump_cnt += 1
+            if self._dump_cnt == 1 or self._dump_cnt % 50 == 0:
+                print('[dump] 已存 %d 帧' % self._dump_cnt, flush=True)
+        except Exception as exc:
+            if not self._dump_warned:
+                self._dump_warned = True
+                print('[dump!] 落盘失败，停用: %r' % (exc,), flush=True)
 
     def _crop_frame(self, img):
         """把请求帧裁到模型输入（CAM_CROP）。透明失败：尺寸不符就原样返回并报一次。

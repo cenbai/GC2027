@@ -111,6 +111,12 @@ DET_MAT_MAX_ASPECT = 3.0
 DET_MAT_EDGE_AREA = 4000
 DET_MAT_EDGE_MARGIN = 2
 
+# 素材落盘（攒臂端数据集用，正常检测不受影响）：dump.on 存在时每 DUMP_EVERY_N 帧存一帧
+# 未画框的模型输入到 /maixapp/tmp/dump。30fps 下 N=10 ⇒ 3 帧/s。
+# DUMP_MAX 上限防写满 flash（1500 帧 320x320 JPEG ≈ 40MB）。
+DUMP_EVERY_N = 10
+DUMP_MAX = 1500
+
 
 # 输出防抖（SimpleSmoother）：只做"与上一帧就近配对 + EMA 位置平滑"，不做
 # 3 帧确认、不抑制、不保活，新目标立即出现。关掉 = 直接看模型原始输出。
