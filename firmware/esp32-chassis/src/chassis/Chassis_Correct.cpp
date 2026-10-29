@@ -109,19 +109,56 @@ bool Chassis_Correct_AlignStation(chassis_align_result_t *res) {
 }
 
 // ── 摆 0x16 标定观测位姿 ─────────────────────────────────────────────
-// 顺序 = 桥侧验证过的四步：先到安全深度 → 伸缩 → 转臂 → 最后降到观测深度。
+// 顺序 = 桥侧验证过的四步：先抬到安全高度 → 伸缩 → 转臂 → 最后降到观测深度。
 // 为什么不能直接下发绝对位姿：LOCATE/取放结束时臂可能停在环工作深度，包络判据只在
 // lower>72mm 生效，带着工作深度直接伸缩会被机构/包络卡死（实机 2026-10-22）。
-// 只用 arm.h 的公开单轴入口（arm 模块零改动）。
+// 为什么用**相对移动 0x26 + 回读算增量**而不是位置模式 0x3C：位置模式有"停住未到目标"
+// 的已知缺陷（见 arm 模块 AGENTS 的 FIXME「运动帧不周期重发」），一旦停下不到目标就置
+// s_ax[].fail，而 getring 对中一开始就检查该位、直接判 ALIGN_R_MOVE_FAIL ⇒ 整个三环定位
+// 报废（2026-10-29 实机：sid=5 事务失败，升降停在 103940counts≈62.8mm、目标 100mm）。
+// 桥侧 _arm_goto 用的正是相对移动这条路，多年实机验证过。
+// 只用 arm.h 的公开入口（arm_axis_mm / arm_move_mm / arm_servo_set_deg / arm_axis_failed）。
 static bool correct_arm_observe(void) {
-    if (!arm_move_mm_pos(0, ARM_LIFT_TURNTABLE_SAFE_MM, ARM_MOVE_RPM)) return false;
-    arm_wait_axes_idle();
-    if (!arm_move_mm_pos(1, ALIGN_OBS_RETRACT_MM, ARM_MOVE_RPM)) return false;
-    arm_wait_axes_idle();
+    const float cur_low = arm_axis_mm(0);
+    const float cur_ret = arm_axis_mm(1);
+    // ① 先抬到安全高度：绝不带着工作深度去伸缩/转臂（safe = min(当前, 目标, 45mm)）
+    const float safe_low = fminf(fminf(cur_low, ALIGN_OBS_LOWER_MM), ARM_LIFT_TURNTABLE_SAFE_MM);
+    if (cur_low > safe_low + 1.0f) {
+        if (!arm_move_mm(0, (uint16_t)lroundf(cur_low - safe_low))) return false;      // 0=上升
+        arm_wait_axes_idle();
+    }
+    // ② 在安全高度上伸缩（retract 读数越大 = 越回缩）
+    if (ALIGN_OBS_RETRACT_MM > cur_ret + 1.0f) {
+        if (!arm_move_mm(3, (uint16_t)lroundf(ALIGN_OBS_RETRACT_MM - cur_ret))) {
+            return false;                                                              // 3=收回
+        }
+        arm_wait_axes_idle();
+    } else if (ALIGN_OBS_RETRACT_MM < cur_ret - 1.0f) {
+        if (!arm_move_mm(2, (uint16_t)lroundf(cur_ret - ALIGN_OBS_RETRACT_MM))) {
+            return false;                                                              // 2=伸长
+        }
+        arm_wait_axes_idle();
+    }
+    // ③ 转臂（无位置反馈：与桥侧同一口径等机械响应）
     if (!arm_servo_set_deg(0, ALIGN_OBS_PSI_DEG)) return false;
-    vTaskDelay(pdMS_TO_TICKS(500));        // 转臂无位置反馈：与桥侧同一口径等机械响应
-    if (!arm_move_mm_pos(0, ALIGN_OBS_LOWER_MM, ARM_MOVE_RPM)) return false;
-    arm_wait_axes_idle();
+    vTaskDelay(pdMS_TO_TICKS(500));
+    // ④ 最后降到观测深度（按抬升后的实际回读算）
+    const float now_low = arm_axis_mm(0);
+    if (ALIGN_OBS_LOWER_MM > now_low + 1.0f) {
+        if (!arm_move_mm(1, (uint16_t)lroundf(ALIGN_OBS_LOWER_MM - now_low))) return false;  // 1=降低
+        arm_wait_axes_idle();
+    } else if (ALIGN_OBS_LOWER_MM < now_low - 1.0f) {
+        if (!arm_move_mm(0, (uint16_t)lroundf(now_low - ALIGN_OBS_LOWER_MM))) return false;  // 0=上升
+        arm_wait_axes_idle();
+    }
+    // 到位如实判：arm_axis_failed 是 arm 的公开"本步动作结果位"（每条动作开始时清零）。
+    // 这里若异常就如实返回 false —— 否则后面的 0x20 对中会把它当成 MOVE_FAIL、连真值都取不到。
+    if (arm_axis_failed(0) || arm_axis_failed(1)) {
+        Serial.printf("[A!] 观测位姿未到位：lift=%d ext=%d 现值 low=%.1f ret=%.1f\n",
+                      (int)arm_axis_failed(0), (int)arm_axis_failed(1),
+                      (double)arm_axis_mm(0), (double)arm_axis_mm(1));
+        return false;
+    }
     return true;
 }
 
