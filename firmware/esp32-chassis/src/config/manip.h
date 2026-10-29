@@ -383,7 +383,14 @@
 
 // 圆环对齐参考：固定位姿下 50 帧检出框几何中心均值（px），来源
 // docs/calibration/arm_ring_center_2026-10-10.json；相机/夹爪装配变化须重标。
-#define ARM_VIS_CX_PX      129.65f
+//
+// CX 口径：相机侧把裁切窗口横向平移了 +30.35 px（params.CAM_CROP），使「工具轴在画面里的
+// 落点」回到画面中心。原标定值 129.65 是旧口径（未平移）的数，同批换算为 129.65+30 = 159.65。
+// 实测依据：448×320 请求的实测窗口 原生 x=[135.5,1143.5]（NCC 峰 136、ECC 偏中心 −0.52px），
+// 从输出 x=34 起裁 320 → 参考点落点 159.7 px；新旧帧互相关位移 +30 px（NCC 0.986）。
+// ⚠ 与 firmware/maixcam-detect/app/params.py 的 CAM_REQ_WIDTH/CAM_CROP 是同一口径，
+//   必须同批改、同批上线；只改一侧会让横向对中固定偏 30 px。
+#define ARM_VIS_CX_PX      159.65f
 #define ARM_VIS_CY_PX      154.53f
 
 // 实测增益（B01 实机，ψ=180°、z=5.1mm、d=0；三轴近解耦 ⇒ 三条独立比例律）。

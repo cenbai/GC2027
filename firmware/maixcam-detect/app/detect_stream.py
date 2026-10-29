@@ -118,6 +118,7 @@ class DetectOnly(Component):
         self._cam_err = 0         # read() 抛异常的次数
         self._cam_streak = 0      # 连续取帧失败计数（达阈值触发重建相机，不设上限）
         self._cam_reopen = 0      # 相机重建次数
+        self._crop_warned = False  # 裁切失败告警只报一次
         self._det_err = 0         # 检测抛异常次数
         self._link_err = 0        # 链路 poll 异常次数
         self._health_ms = 0.0
@@ -168,7 +169,8 @@ class DetectOnly(Component):
         self._im = image
         self._load_font()
         self._recover_detector()
-        self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
+        self._cam = camera.Camera(params.CAM_REQ_WIDTH, params.CAM_REQ_HEIGHT,
+                                  image.Format.FMT_RGB888)
         if self._show_display:
             self._disp = display.Display()
             self._disp_w = self._disp.width()
@@ -517,10 +519,31 @@ class DetectOnly(Component):
         except Exception as exc:
             print("[mem!] 设置退出标志失败: %r" % (exc,), flush=True)
 
+    def _crop_frame(self, img):
+        """把请求帧裁到模型输入（CAM_CROP）。透明失败：尺寸不符就原样返回并报一次。
+
+        裁切是**纯像素搬移**，不缩放、不改长宽比：输出 px 与原生 px 的比例保持 2.25，
+        所以所有尺度类标定都不受影响。见 params.CAM_REQ_WIDTH 的完整论证。
+        """
+        cx, cy, cw, ch = params.CAM_CROP
+        try:
+            if img.width() == cw and img.height() == ch:
+                return img
+            out = img.crop(cx, cy, cw, ch)
+            if out is not None and out.width() == cw and out.height() == ch:
+                return out
+        except Exception as exc:
+            if not self._crop_warned:
+                self._crop_warned = True
+                print("[cam!] 裁切失败，退化为整帧: %r" % (exc,), flush=True)
+        return img
+
     def _read_frame(self):
         """取帧，异常/None 都计数；连续失败达阈值触发相机重建（含恢复路径）。"""
         try:
             img = self._cam.read()
+            if img is not None:
+                img = self._crop_frame(img)
         except Exception as exc:
             self._cam_err += 1
             self._cam_streak += 1
@@ -551,7 +574,8 @@ class DetectOnly(Component):
                 except Exception:
                     pass
             from maix import camera, image
-            self._cam = camera.Camera(self._w, self._h, image.Format.FMT_RGB888)
+            self._cam = camera.Camera(params.CAM_REQ_WIDTH, params.CAM_REQ_HEIGHT,
+                                      image.Format.FMT_RGB888)
             self._send_error(1)      # 通知 ESP32：本机刚发生过相机故障
         except Exception as exc:
             print("[cam!] 重建失败（下一拍继续试）: %r" % (exc,), flush=True)
