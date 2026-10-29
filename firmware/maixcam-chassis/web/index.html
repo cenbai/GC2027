@@ -330,7 +330,7 @@
           <div class="row">
             <button id="simBtn" type="button" title="模拟运行（调试）：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
             <button id="runRealBtn" type="button" disabled title="全图运行（赛时一键）：POST /run {zone}，桥按站点序列逐站发 0x1A，会驱动实车">全图运行</button>
-            <button id="fallbackRunBtn" type="button" disabled title="保底运行：POST /run {zone,mode:'fallback'}，逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），粗加工/暂存到站后做 0x16→0x20→0x17→0x06 重锚；会驱动实车">保底运行</button>
+            <button id="fallbackRunBtn" type="button" disabled title="保底运行：POST /run {zone,mode:'fallback'}，逐站 0x1B（固件固定走廊路网执行）；到站重锚/纠偏由固件按站点真值自己完成；会驱动实车">保底运行</button>
             <button id="stopBtn" type="button" title="POST /stop：全机急停（停轮+停臂+冻结序列）">急停</button>
           </div>
           <div class="row" id="runHint" style="font-size:12px;color:#aeb3b8">--</div>
@@ -1223,15 +1223,15 @@ function renderRunState(rs) {
       "ESP 内部避障规划+轨迹生成+闭环"
     : gateWhy;
   btnFb.title = canReal
-    ? "POST /run {zone:" + rs.zone.id + ",mode:'fallback'}（保底）：逐站 0x1B（Avoid 通道），" +
-      "粗加工/暂存到站后 0x16→0x20→0x17→0x06 重锚"
+    ? "POST /run {zone:" + rs.zone.id + ",mode:'fallback'}（保底）：逐站 0x1B（固件固定走廊路网），" +
+      "到站后由固件按站点真值纠位置/航向"
     : gateWhy;
   document.getElementById("stopBtn").disabled = false;   // K1：任何时刻可用
 
   // 人话提示
   if (dispatching) {
     elHint.textContent = (runMode === "fallback")
-      ? "保底运行中…逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），粗加工/暂存到站后重锚。" +
+      ? "保底运行中…逐站 0x1B（固件固定走廊路网）；到站后由固件纠位置/航向。" +
         "可点「急停」打断（运行中没有自动刹停）"
       : "赛时运行中…桥只发站点序列；站间避障选路/轨迹/闭环在 ESP32。" +
         "可点「急停」打断（运行中没有自动刹停）";
@@ -1503,7 +1503,7 @@ function raceFinished(finish) {
       "。车可能仍在跑或已停：看地图上小车是否在动，必要时点「急停」");
   } else if (finish && finish.done) {
     setPlanMsg(runMode === "fallback"
-      ? ("保底运行完成：" + finish.total + " 步（逐站 0x1B；粗加工/暂存到站后 0x16→0x20→0x17→0x06 重锚）" + used)
+      ? ("保底运行完成：" + finish.total + " 步（逐站 0x1B；到站纠偏由固件执行）" + used)
       : ("赛时运行完成：" + finish.total + " 站" + used +
          "（桥只发站点序列；路线/轨迹/闭环由 ESP 完成）"));
   } else {
@@ -1534,7 +1534,7 @@ async function pollRoutine() {
     setPlanMsg(runLabel() + "中：第 " + rt.step + "/" + rt.total + runUnit() + where +
       " · 已用 " + Math.round((performance.now() - runStartedAt) / 1000) + "s" +
       (runMode === "fallback"
-        ? " · 逐站 0x1B，站点重锚由桥编排"
+        ? " · 逐站 0x1B，站点重锚由固件执行"
         : " · 桥只发站点序列，路线/轨迹/闭环在 ESP32"));
     return;
   }
@@ -1561,7 +1561,7 @@ async function dispatchReal(mode) {
   const zone = rs.zone.id;
   const tip = lbl + "：POST /run {zone:" + zone + (isFb ? ",mode:'fallback'" : "") + "} 驱动实车\n" +
     (isFb
-      ? "逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO）；粗加工/暂存到站后做 0x16→0x20→0x17→0x06 重锚\n"
+      ? "逐站 0x1B（固件固定走廊路网）；到站后由固件按站点真值纠位置/航向\n"
       : "桥只下发站点序列（0x1A GOTO_STATION）；Avoid 通道、Route 具体腿、Path 最终优化与闭环全在 ESP32\n") +
     "发车区 " + zone + "（偏差 " + Math.round(rs.zone.errMm) + "mm" +
       (rs.zone.confidence === "medium" ? "，偏差偏大，建议先摆正" : "") + "）\n" +
@@ -1583,7 +1583,7 @@ async function dispatchReal(mode) {
       const rt = result.routine || {};
       raceToken = (rt.started_at != null) ? rt.started_at : null;
       setPlanMsg(lbl + "中：第 " + (rt.step || 0) + "/" + (rt.total || "?") + runUnit() +
-        (isFb ? " · 逐站 0x1B，站点重锚由桥编排…" : " · 桥只发站点序列，路线/轨迹/闭环在 ESP32…"));
+        (isFb ? " · 逐站 0x1B，站点重锚由固件执行…" : " · 桥只发站点序列，路线/轨迹/闭环在 ESP32…"));
       startRoutinePoll();
       return;                        // dispatching 由 pollRoutine 在结束时清除
     }

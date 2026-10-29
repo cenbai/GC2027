@@ -221,48 +221,20 @@ def _validate_zone(zone):
     return z
 
 
-def race_steps(zone):
-    """赛时站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
+def _route_speed():
+    """赛时 0x1A 腿速唯一来源 = planner.ROUTE_SPEED（1000mm/s；本模块不复制数值）。"""
+    from . import planner
+    return int(planner.ROUTE_SPEED)
 
-    只产生站点级移动步骤 ("GOTO", sid)：桥只发站点 ID（0x1A GOTO_STATION），站间避障
-    选路、C2 轨迹生成与闭环全在 ESP32；桥不保存、不下发任何场地坐标。站点动作表落地前
-    只走站（不加 LOCATE/ARM 等站点动作）。
+
+def station_steps(zone):
+    """站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
+
+    只有一步一个站：("GOTO", sid)。**不出现场地坐标、不出现锚定/收臂等执行层动作**：
+    - 站间怎么走 = ESP32 的事（0x1A 走 Avoid→Route→Path；0x1B 走固定走廊路网）；
+    - 到站后要不要重锚（把位置/航向偏移纠回正确值）= ESP32 的事（按站点表 has_ring 自己判断），
+      桥只等 ARRIVED；ARRIVED 的语义 = 到位 **且**（有真值时）两笔偏移已纠回、基准已落。
     zone/序列参数错在**发任何命令前**抛 RoutineError（HTTP 4xx）。
-    """
-    z = _validate_zone(zone)
-    try:
-        from . import planner
-    except Exception as exc:
-        raise RoutineError("赛时序列来源 planner 不可用：%s" % exc)
-    try:
-        ids = planner.mission_station_sequence(z)
-    except Exception as exc:
-        raise RoutineError("赛时站点序列生成失败（mission_station_sequence(%d)）：%s"
-                           % (z, exc))
-    # 赛时速度 = planner.ROUTE_SPEED（1000mm/s，与调试/验收同口径；唯一来源在 planner.py）。
-    spd = int(planner.ROUTE_SPEED)
-    steps = []
-    for sid in ids or ():
-        try:
-            sid = int(sid)
-        except Exception:
-            raise RoutineError("赛时站点序列含非法站点 ID：%r" % (sid,))
-        if sid not in protocol.GOTO_STATIONS:
-            raise RoutineError("赛时站点序列含未知站点 ID %r（协议站点表 %s）"
-                               % (sid, sorted(protocol.GOTO_STATIONS)))
-        steps.append(("GOTO", sid, spd))
-    if not steps:
-        raise RoutineError("赛时站点序列为空（mission_station_sequence(%d) 返回空）" % z)
-    return steps
-
-
-def fallback_steps(zone):
-    """保底跑图序列：站点级移动走 0x1B（Avoid 通道→TURN_TO/MOVE_TO），
-    到粗加工/暂存（唯一有 0x16 环参考的站点）后做站点精定位重锚（含航向）。
-
-    站点序列与赛时同源（planner.mission_station_sequence）；重锚站集合与站点位姿/
-    到站航向唯一来源 = params.ALIGN_STATION_IDS / STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG。
-    其它站（启停区/二维码/原料区）无 0x16 目标：只到站，不重锚。
     """
     z = _validate_zone(zone)
     try:
@@ -272,36 +244,20 @@ def fallback_steps(zone):
     try:
         ids = planner.mission_station_sequence(z)
     except Exception as exc:
-        raise RoutineError("保底站点序列生成失败（mission_station_sequence(%d)）：%s"
+        raise RoutineError("赛时站点序列生成失败（mission_station_sequence(%d)）：%s"
                            % (z, exc))
-    spd = int(params.DEFAULT_SPEED_MM_S)
     steps = []
-    # 出站口：启停区出入站口 = planner.DOCK_EDGES 的最后一段终点（唯一来源；
-    # zone1=(2050,350)、zone2=(2050,2050)）。发车后先 MOVE_TO 出站口，
-    # 后续长腿沿轴对齐走廊走，避免从发车区直接斜切。
-    try:
-        gate = planner.DOCK_EDGES[z][-1][1]
-        steps.append(("MOVE", int(round(gate[0])), int(round(gate[1])), spd))
-    except Exception as exc:
-        raise RoutineError("找不到启停区%d 的出站口（planner.DOCK_EDGES）：%s" % (z, exc))
     for sid in ids or ():
         try:
             sid = int(sid)
         except Exception:
-            raise RoutineError("保底站点序列含非法站点 ID：%r" % (sid,))
+            raise RoutineError("站点序列含非法站点 ID：%r" % (sid,))
         if sid not in protocol.GOTO_STATIONS:
-            raise RoutineError("保底站点序列含未知站点 ID %r" % (sid,))
-        steps.append(("FALLBACK", sid, spd))
-        if sid in params.ALIGN_STATION_IDS:
-            x, y = params.STATION_POS_MM[sid]
-            hd = float(params.STATION_ARRIVAL_HEADING_DEG[sid])
-            # 与 script/measure_straight_crab.py 的 align_reanchor 同序同容错：
-            # arm_observe(在 _align_station 内) → 0x16 → 0x20 → 0x17 → 0x06 → 0x08。
-            # 0x16 失败不中止（脚本就是继续扫三环）；有位置才写站点名义位姿，
-            # 没位置时只写航向（0x17 的 0x06 用当前地图 x/y）。
-            steps.append(("ANCHOR", int(round(x)), int(round(y)), hd))
+            raise RoutineError("站点序列含未知站点 ID %r（协议站点表 %s）"
+                               % (sid, sorted(protocol.GOTO_STATIONS)))
+        steps.append(("GOTO", sid))
     if not steps:
-        raise RoutineError("保底站点序列为空（mission_station_sequence(%d) 返回空）" % z)
+        raise RoutineError("站点序列为空（mission_station_sequence(%d) 返回空）" % z)
     return steps
 
 
@@ -744,10 +700,10 @@ class Routine:
 
         参数/来源错误在**发任何命令前**抛 RoutineError（HTTP 4xx）。
         """
-        if name == "race":
-            return race_steps(zone)
-        if name == "fallback":
-            return fallback_steps(zone)
+        if name in ("race", "fallback"):
+            # 两种模式**同一条序列**：区别只在每个站点发 0x1A 还是 0x1B（执行方式），
+            # 不是两条序列（2026-10-29 用户裁决：保底不该自带坐标/锚定步骤）。
+            return station_steps(zone)
         if name not in SEQUENCES:
             raise RoutineError("未知序列 %r（可选：%s）"
                                % (name, ",".join(sorted(list(SEQUENCES) + ["race", "fallback"]))))
@@ -809,29 +765,29 @@ class Routine:
             for i, step in enumerate(steps):
                 op = step[0]
                 if op == "GOTO":
-                    label = "去" + protocol.GOTO_STATIONS[step[1]]
-                elif op == "FALLBACK":
-                    label = "保底去" + protocol.GOTO_STATIONS[step[1]]
+                    label = ("保底去" if name == "fallback" else "去") + \
+                            protocol.GOTO_STATIONS[step[1]]
                 else:
                     label = None
                 self._set(step=i + 1, step_op=op, step_label=label)
-                if op == "FALLBACK":
+                if op == "GOTO":
+                    # 同一站点、两种执行方式：race → 0x1A（core0 规划），fallback → 0x1B（固定路网）。
+                    # 桥只发站号（0x1B 只多一个速度上限），不参与选路/坐标/锚定。
                     sid = int(step[1])
-                    spd = int(step[2]) if len(step) > 2 else int(params.DEFAULT_SPEED_MM_S)
-                    since = (bridge.last_arrived() or {}).get("at", 0.0)
-                    _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
-                          % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
-                          protocol.pack_fallback_goto_station(sid, spd))
-                    arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
-                    if int(arr.get("reason", -1)) == 2:
-                        raise RoutineError(
-                            "保底到站失败（reason=2：通道/动作不可行或传感器无数据）")
-                    obs.append({"fallback": {"station_id": sid, "arrived": arr}})
-                    self._set(observations=list(obs))
-                elif op == "GOTO":
-                    sid = int(step[1])
-                    spd = int(step[2]) if len(step) > 2 else None
-                    _goto_station(bridge, sid, speed=spd, context=context)
+                    if name == "fallback":
+                        spd = int(params.DEFAULT_SPEED_MM_S)
+                        since = (bridge.last_arrived() or {}).get("at", 0.0)
+                        _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
+                              % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
+                              protocol.pack_fallback_goto_station(sid, spd))
+                        arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
+                        if int(arr.get("reason", -1)) == 2:
+                            raise RoutineError(
+                                "保底到站失败（reason=2：走不通，或站点事务未把位姿纠回）")
+                        obs.append({"fallback": {"station_id": sid, "arrived": arr}})
+                        self._set(observations=list(obs))
+                    else:
+                        _goto_station(bridge, sid, speed=_route_speed(), context=context)
                 elif op == "STOW":
                     _arm_stow(bridge)
                 elif op == "MOVE":

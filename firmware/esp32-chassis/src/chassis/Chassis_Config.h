@@ -38,6 +38,10 @@
 
 // ── ZDT 驱动器参数 ────────────────────────────────────────
 #define MOTOR_ACCEL         200      // ZDT 加减速档（手册 §5.3.7；200 ≈ 1870mm/s²）
+// 加减速档 → 轮线加速度（mm/s²）：与 MOTOR_ACCEL 同一件事的线量纲写法，供平移剖面的
+// 刹车包线使用。改档必须同批改本值：剖面的减速度比驱动器能力更陡 ⇒ 轮子跟不上，
+// 包围律算出的"刚好停在目标"会变成"冲过目标还在滑行"。
+#define MOTOR_ACC_MM_S2     1870.0f
 // 编码器计数/圈：唯一权威定义在 zdt_motor.h（ZDT_EMM_COUNTS_PER_REV，与 0xFD 命令脉冲
 // ZDT_CMD_PULSE_PER_REV 同源），此处只按底盘里程计的 float 口径引用，不复制数值。
 #define ENCODER_COUNTS_PER_REV ((float)ZDT_EMM_COUNTS_PER_REV)
@@ -64,14 +68,26 @@
 #define YAW_SETTLE_TICKS    2        // 误差连续进带拍数（参考"连续两拍误差为 0"）
 
 // ── 动作时间参数（参考 zpclyn MoveOnce/GuiWei）──────────────
-#define MOVE_RAMP_MS        200      // 加/减速时长（正弦剖面）
+#define MOVE_RAMP_MS        200      // 起步加段时长（正弦剖面；只用于起步，减速由刹车包线给）
 #define MOVE_SETTLE_MS      100      // 动作末端归位（参考 GuiWei 50 拍×2ms）
 #define MOVE_DEFAULT_MM_S   300      // 协议速度缺省
-// 平移位置闭环：v_cmd = v_ff(t) + KP·(s_plan(t) − s_meas)，全程按里程闭环，
-// 不做"末尾再爬一段"的补足（爬行本身会把已到位的车带偏）。剖面结束即停。
-#define MOVE_POS_KP           3.0f   // 位置误差→速度补偿（1/s）
-#define MOVE_POS_VMAX_SCALE   1.0f   // 速度指令上限 = 剖面速度 × 该值（1.0 = 只许减速追赶，不许超速：
-                                     // 实测 1.5 会在横向把末速顶到 1.5×剖面、停表滑行多走 ~26%）
+// 平移收口（位置判据）：速度律 v = min(正弦起步前馈, √(2·MOVE_BRAKE_MARGIN·MOTOR_ACC_MM_S2·剩余距离))，
+// 完成判据 = 里程位置到目标（|剩余距离| ≤ MOVE_END_TOL_MM）。
+// 为什么减速必须由**剩余距离**反解：驱动器按 MOTOR_ACCEL 跟随，剖面若按墙钟减速、
+// 且减速度比 MOTOR_ACC_MM_S2 更陡，轮子跟不上 —— 剖面结束时车还在滑行，位置判据
+// 无从生效（受限 plant 实测：500mm/s 下 250mm 命令实走 271mm、直行/蟹行同幅 +21mm）。
+// 500mm/s 时正弦峰值加速度 = π/2·V/T_ramp = 3925mm/s²，是驱动器能力的 2.1 倍。
+#define MOVE_BRAKE_MARGIN     0.5f   // 刹车包线裕量：v_brk = √(2·a_brake·剩距)，
+                                     // a_brake = 裕量·MOTOR_ACC_MM_S2 / 轮速杠杆。
+                                     // 1.0 时命令减速度恰好等于驱动器能力 ⇒ 速率环永远饱和、
+                                     // 跟不上曲线（受限 plant 实测 +9.4mm 过冲）；留裕量后
+                                     // 命令减速度 < 驱动器能力，轮速才能真正贴合包线。
+                                     // 杠杆 = |车体系前分量|+|车体系左分量|（纯直行/蟹行 1.0，
+                                     // 45° 斜行 √2）：驱动器限幅加在轮上，四轮速是两分量之和。
+                                     // 0.5 ⇒ a_brake=935mm/s²：2026-10-29 实机反推驱动器实际减速度
+                                     // ≈1000mm/s²（0.7 档 1309 时每段冲过 2.5~4%、20~40mm）。
+#define MOVE_END_TOL_MM       1.5f   // 到位容差（里程位置与目标的差；与 PATH_TRACK_END_TOL_MM 同口径）
+#define MOVE_CREEP_MIN_MM_S   25.0f  // 起步/收尾最小速度（抵消静摩擦；与 PATH_TRACK_CREEP_MIN_MM_S 同口径）
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
@@ -87,6 +103,12 @@
 #define ALIGN_J3            1.832f   // ∂v/∂r
 #define ALIGN_REF_U_PX      133.0f   // 环心参考像素 u
 #define ALIGN_REF_V_PX      174.0f   // 环心参考像素 v
+// 0x16 的标定观测位姿（臂）：J 与参考像素**只在该位姿成立**，进 0x16 前必须先摆到这里
+// （换臂/重标 J 时本组与上面的 ALIGN_J*/ALIGN_REF_* 同批标定；同一组标定参数不拆两处）。
+// 与桥 app/routine.py 的 OBS_PSI_DEG/OBS_RETRACT_MM/OBS_LOWER_MM 同值（桥侧仅调试端点用）。
+#define ALIGN_OBS_PSI_DEG    180.0f   // 转臂命令角
+#define ALIGN_OBS_RETRACT_MM 80.0f    // 伸缩收回读数
+#define ALIGN_OBS_LOWER_MM   100.0f   // 升降下降深度
 #define ALIGN_TOL_MM        8.0f     // 收手量（验收 1cm，留 2mm 余量）
 #define ALIGN_SPEED_MM_S    80       // 修正移动限速
 #define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）

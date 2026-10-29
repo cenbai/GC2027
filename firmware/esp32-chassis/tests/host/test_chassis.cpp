@@ -206,6 +206,12 @@ static void align_frame_hook(void) {
     // 同时采样控制量：精定位里唯一一次修正移动的指令方向由它观察
     g_samp_vx.push_back((float)s_vx_field_mm_s);
     g_samp_vy.push_back((float)s_vy_field_mm_s);
+    // 里程增量（理想 plant：实际=指令）：MoveOnce 的完成判据是**里程位置**，
+    // 没有里程增量会按"编码器/CAN 无数据"如实中止（旧口径是墙钟到点，故以前不需要）。
+    const float h = Map_HeadingDeg() * 0.017453292519943295f;
+    const float c = std::cos(h), sn = std::sin(h);
+    g_odom_dx.push_back((float)(((double)s_vx_field_mm_s * c + (double)s_vy_field_mm_s * sn) * 0.002));
+    g_odom_dy.push_back((float)(((double)s_vx_field_mm_s * sn - (double)s_vy_field_mm_s * c) * 0.002));
 }
 static float g_turn_step = 0.0f, g_turn_target = 0.0f;
 static void turn_converge_hook(void) {
@@ -277,10 +283,12 @@ static void test_move_profile_long(void) {
     const int cruise = (int)std::count_if(g_samp_vx.begin(), g_samp_vx.end(),
         [V](float v) { return v >= V * 0.98f && v <= V * 1.02f; });
     CHECK(cruise > 100);   // 长距必须有匀速平台
+    // 完成判据 = 里程位置到目标（MOVE_END_TOL_MM），指令积分距离因此比设定距离少一个容差；
+    // 墙钟不再是判据——时长只做量级核对（正弦起步 + 刹车包线 + 归位 100ms）。
     const double moved = integrate_translation(g_samp_vx, g_samp_vy);
-    CHECK_NEAR(moved, dist, dist * 0.01);                     // 积分距离 = 设定距离（1%）
-    // 总时长 = 2*Tramp + Tc + MOVE_SETTLE_MS = 2*0.2 + (200-120)/300 + 0.1 s
-    CHECK_NEAR((double)host_us / 1000.0, 966.67, 6.0);
+    CHECK_NEAR(moved, dist - (double)MOVE_END_TOL_MM, 1.0);
+    const double elapsed_ms = (double)host_us / 1000.0;
+    CHECK(elapsed_ms > 800.0 && elapsed_ms < 1100.0);
     std::printf("  long: moved=%.2fmm (set %.0f) cruise_samples=%d elapsed=%.1fms\n",
                 moved, (double)dist, cruise, (double)host_us / 1000.0);
 }
@@ -293,11 +301,9 @@ static void test_move_profile_short(void) {
     const bool ok = Chassis_MoveOnce(V, 0.0f, dist);
     host_on_tick = nullptr;
     CHECK(ok);
-    // 三角剖面：没有**持续**匀速平台。注意 MOVE_POS_VMAX_SCALE=1.0（不许超速）后，
-    // 顶点那一拍的指令会被夹在 V 上，所以判据是"连续落在 V 的采样数 ≤1"，而不是"绝不为 V"。
-    // 判据改成两条更贴契约的：
-    //  ① 指令**永不超过** V（MOVE_POS_VMAX_SCALE=1.0：位置环只许减速追赶，不许超速）；
-    //  ② 落在 V 上的采样不超过 25%（三角剖面不得出现长匀速平台；顶点被上限夹住属预期）。
+    // 短距不放匀速平台。两条契约：
+    //  ① 指令**永不超过** V；
+    //  ② 落在 V 上的采样不超过 25%（峰值由刹车包线决定 ⇒ 正常到不了 V）。
     int run = 0, plateau = 0, at_v = 0;
     for (float s : g_samp_vx) {
         if (s > V + 1.0e-3f) CHECK(false);
@@ -305,10 +311,14 @@ static void test_move_profile_short(void) {
     }
     CHECK(plateau <= (int)(g_samp_vx.size() / 4));
     const double moved = integrate_translation(g_samp_vx, g_samp_vy);
-    CHECK_NEAR(moved, dist, dist * 0.01);                 // 三角剖面同样"积分距离 = dist"
-    CHECK_NEAR((double)host_us / 1000.0, 2.0 * dist / V * 1000.0 + 100.0, 6.0);
+    CHECK_NEAR(moved, dist - (double)MOVE_END_TOL_MM, 1.0);   // 同样按里程位置收口
+    // 峰值不再取 V：短距的峰值由**刹车包线** √(2·裕量·a·剩距) 决定（取 V 会要求
+    // π/2·V²/dist 的加速度，40mm 档是 3534mm/s²，驱动器交付不出来 ⇒ 收不了口）。
     const float peak = *std::max_element(g_samp_vx.begin(), g_samp_vx.end());
-    CHECK_NEAR(peak, V, V * 0.01);                        // 峰值 = V
+    CHECK(peak <= V);
+    CHECK(peak > 150.0f);
+    const double elapsed_ms = (double)host_us / 1000.0;
+    CHECK(elapsed_ms > 300.0 && elapsed_ms < 560.0);
     std::printf("  short: moved=%.2fmm (set %.0f) peak=%.1f elapsed=%.1fms\n",
                 moved, (double)dist, (double)peak, (double)host_us / 1000.0);
 }
@@ -419,7 +429,7 @@ static void test_body_world_direction(void) {
     double sum_vx = 0.0, sum_vy = 0.0;
     for (size_t i = 0; i < g_samp_vx.size(); ++i) { sum_vx += g_samp_vx[i] * 0.002; sum_vy += g_samp_vy[i] * 0.002; }
     CHECK_NEAR(sum_vx, 0.0, 0.5);
-    CHECK_NEAR(sum_vy, 100.0, 1.0);
+    CHECK_NEAR(sum_vy, 100.0 - (double)MOVE_END_TOL_MM, 1.0);
 
     reset_all();
     g_map_x = 0.0f; g_map_y = 0.0f; g_map_h_deg = 0.0f;
@@ -429,7 +439,130 @@ static void test_body_world_direction(void) {
     double s_vx = 0.0, s_vy = 0.0;
     for (size_t i = 0; i < g_samp_vx.size(); ++i) { s_vx += g_samp_vx[i] * 0.002; s_vy += g_samp_vy[i] * 0.002; }
     CHECK_NEAR(s_vx, 0.0, 0.5);
-    CHECK_NEAR(s_vy, 100.0, 1.0);
+    CHECK_NEAR(s_vy, 100.0 - (double)MOVE_END_TOL_MM, 1.0);
+}
+
+// ══ 6b) 平移终点精度：驱动器加减速受限的 plant（过冲回归）═══════════════════
+// 为什么要有这个 plant：MoveOnce 的完成判据曾是"正弦剖面时长到点"，速度上限又恰好是 V
+// （只许减速追赶）；而驱动器按 MOTOR_ACCEL=200（≈MOTOR_ACC_MM_S2）跟随，500mm/s 下正弦
+// 减速段要求 π/2·V/T_ramp = 3925mm/s²（能力的 2.1 倍）——轮子跟不上，剖面结束时车还在
+// 滑行，位置环已退出、无从修正。实测（本 plant）：250mm 命令实走 271mm，直行/蟹行同幅
+// +20.7mm，与实机保底到站 9~30mm 的过冲同量级。改后（距离域刹车包线 + 位置判据）：
+// 同一 plant 同一命令误差 +1.0mm。
+// plant 只建模三件已定事实：① 轮速按 MOTOR_ACC_MM_S2 跟随；② 里程 20ms 成组；
+// ③ Map 位姿由另一个 20ms 任务消费增量环 ⇒ 观测比物理滞后一组。
+static float g_pa_mm_s2 = MOTOR_ACC_MM_S2;      // 驱动器实际加/减速度（可调低模拟弱驱动器）
+static float g_pw[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // 四轮实际速度（每轮独立限幅）
+static float g_pvx_f = 0.0f, g_pvy_l = 0.0f;    // 车体实际速度
+static float g_ppx = 0.0f, g_ppy = 0.0f;        // 物理位置（世界系）
+static std::vector<float> g_ph_x, g_ph_y;       // 已上报位置历史（Map 观测滞后用）
+static float g_pacc_x = 0.0f, g_pacc_y = 0.0f;
+static int   g_pacc_n = 0;
+static float g_pv_peak = 0.0f;
+
+static void move_plant_hook(void) {
+    const float dt = 0.002f;
+    const float h = g_map_h_deg * 0.017453292519943295f;
+    const float c = std::cos(h), sn = std::sin(h);
+    const float cf = (float)s_vx_field_mm_s * c + (float)s_vy_field_mm_s * sn;
+    const float cl = (float)s_vx_field_mm_s * sn - (float)s_vy_field_mm_s * c;
+    // 车体指令 → 四轮速度（与 Mecanum 同一份逆解；含命令侧增益预补偿），**每轮独立限幅**。
+    // 为什么必须逐轮限：斜行时四个轮速是 |vx|+|vy| 的组合（45° = 1.414×车速），
+    // 驱动器限幅加在轮上 ⇒ 车身可用加速度被杠杆 |u_f|+|u_l| 压低。按车身矢量限幅
+    // 会把斜行段的刹车能力高估 √2 倍（实机出站口 45° 斜行 283mm 命令实走 ~332mm）。
+    const float vxc = cf / MOVE_GAIN_F, vyc = cl / MOVE_GAIN_L;
+    const float wcmd[4] = {-(vxc + vyc), (-vxc + vyc), (-vxc + vyc), -(vxc + vyc)};
+    const float dw_max = g_pa_mm_s2 * dt;
+    for (int i = 0; i < 4; ++i) {
+        const float dw = wcmd[i] - g_pw[i];
+        g_pw[i] += (dw > dw_max) ? dw_max : ((dw < -dw_max) ? -dw_max : dw);
+    }
+    // 正运动学（与 Mecanum 里程计同一套极性）→ 轮速隐含车体速度 → 乘增益 = 车体实际速度
+    const float vx_imp = -(g_pw[0] + g_pw[1] + g_pw[2] + g_pw[3]) / 4.0f;
+    const float vy_imp = (-g_pw[0] + g_pw[1] + g_pw[2] - g_pw[3]) / 4.0f;
+    g_pvx_f = vx_imp * MOVE_GAIN_F;
+    g_pvy_l = vy_imp * MOVE_GAIN_L;
+    g_pv_peak = std::fmax(g_pv_peak, std::sqrt(g_pvx_f * g_pvx_f + g_pvy_l * g_pvy_l));
+    const float dxw = g_pvx_f * c + g_pvy_l * sn;
+    const float dyw = g_pvx_f * sn - g_pvy_l * c;
+    g_ppx += dxw * dt;
+    g_ppy += dyw * dt;
+    g_pacc_x += g_pvx_f * dt;
+    g_pacc_y += g_pvy_l * dt;
+    if (++g_pacc_n >= 10) {                     // ODOM_PERIOD_MS = 20ms 一组
+        g_odom_dx.push_back(g_pacc_x);
+        g_odom_dy.push_back(g_pacc_y);
+        g_pacc_x = g_pacc_y = 0.0f;
+        g_pacc_n = 0;
+        g_ph_x.push_back(g_ppx);
+        g_ph_y.push_back(g_ppy);
+        const int n = (int)g_ph_x.size() - 1;
+        const int idx = (n > 0) ? (n - 1) : 0;   // Map 滞后一组（20ms）
+        g_map_x = g_ph_x[(size_t)idx];
+        g_map_y = g_ph_y[(size_t)idx];
+    }
+}
+
+static void move_plant_reset(float acc_mm_s2) {
+    g_pa_mm_s2 = acc_mm_s2;
+    g_pw[0] = g_pw[1] = g_pw[2] = g_pw[3] = 0.0f;
+    g_pvx_f = g_pvy_l = 0.0f;
+    g_ppx = g_ppy = 0.0f;
+    g_ph_x.clear(); g_ph_y.clear();
+    g_pacc_x = g_pacc_y = 0.0f; g_pacc_n = 0;
+    g_pv_peak = 0.0f;
+    g_map_x = g_map_y = 0.0f;
+    g_map_h_deg = 0.0f;
+}
+
+// 跑一段（沿 +x 或 +y 的直行/蟹行），返回物理终点沿程误差（正=冲过目标）
+static double move_plant_run(float v, float dist, float acc_mm_s2, bool crab, int n_seg) {
+    reset_all();
+    move_plant_reset(acc_mm_s2);
+    host_on_tick = move_plant_hook;
+    for (int k = 1; k <= n_seg; ++k) {
+        const float d = dist * (float)k / (float)n_seg;
+        if (crab) Chassis_MoveTo(0, (int32_t)std::lround(d), (uint16_t)v);
+        else      Chassis_MoveTo((int32_t)std::lround(d), 0, (uint16_t)v);
+    }
+    host_on_tick = nullptr;
+    return (crab ? g_ppy : g_ppx) - (double)dist;
+}
+
+static void test_move_endpoint_accuracy(void) {
+    // ① 驱动器能力与 MOTOR_ACC_MM_S2 一致（真实工况）：终点误差必须在毫米级
+    for (bool crab : {false, true}) {
+        const double e1 = move_plant_run(500, 250, MOTOR_ACC_MM_S2, crab, 1);
+        const double e3 = move_plant_run(500, 750, MOTOR_ACC_MM_S2, crab, 3);
+        const double e9 = move_plant_run(500, 900, MOTOR_ACC_MM_S2, crab, 1);
+        const double e10 = move_plant_run(1000, 1700, MOTOR_ACC_MM_S2, crab, 1);
+        std::printf("  endpoint %s: 1x250=%+.1fmm 3x250=%+.1fmm 1x900=%+.1fmm 1x1700@1000=%+.1fmm\n",
+                    crab ? "蟹行" : "直行", e1, e3, e9, e10);
+        CHECK_NEAR(e1, 0.0, 3.0);
+        CHECK_NEAR(e3, 0.0, 3.0);
+        CHECK_NEAR(e9, 0.0, 3.0);
+        CHECK_NEAR(e10, 0.0, 3.0);
+    }
+    // ①b 斜行（45°）：轮速是 |vx|+|vy| 组合，车身加速度上限被杠杆压到 a/√2。
+    // 实机出站口那条 MOVE 就是 45° 斜行：283mm 命令实走 ~332mm，车停在静态余量带里。
+    {
+        reset_all();
+        move_plant_reset(MOTOR_ACC_MM_S2);
+        host_on_tick = move_plant_hook;
+        Chassis_MoveTo(200, 200, 500);          // 45° 斜行 283mm（与实机同距）
+        host_on_tick = nullptr;
+        const double e = std::hypot((double)g_ppx - 200.0, (double)g_ppy - 200.0);
+        std::printf("  endpoint 斜行45° 283mm: 终点=(%.1f,%.1f) 偏差=%.1fmm\n",
+                    (double)g_ppx, (double)g_ppy, e);
+        CHECK(e <= 4.0);
+    }
+
+    // ② 弱驱动器（实际加速度只有配置值的一半）：仍应停在目标附近而不是冲过去。
+    //    这是 MOTOR_ACC_MM_S2 必须与 MOTOR_ACCEL 同批维护的原因（口径单一来源）。
+    const double weak = move_plant_run(500, 900, MOTOR_ACC_MM_S2 * 0.5f, false, 1);
+    std::printf("  endpoint 弱驱动器(a=%.0f): %+.1fmm（超差=配置口径与实机不符，先校 MOTOR_ACCEL）\n",
+                (double)(MOTOR_ACC_MM_S2 * 0.5f), weak);
+    CHECK(weak < 80.0);
 }
 
 // ══ 7) AlignRing：J 反解与出口 ══════════════════════════════════════════
@@ -1062,6 +1195,7 @@ int main(void) {
     test_turn_to_imu_stale();
     test_ctrl_task_signs();
     test_body_world_direction();
+    test_move_endpoint_accuracy();
     test_align_j_inverse();
     test_align_converged();
     test_align_no_vision();

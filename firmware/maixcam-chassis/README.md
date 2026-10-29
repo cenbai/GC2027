@@ -91,7 +91,7 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 - 侧栏「赛时运行 / 路径调试预览」面板：`发车区`自动判定、`模拟运行`（本地预演，不动实车）、
   `全图运行`（`POST /run {zone}`，赛时一键启动）、`保底运行`（`POST /run {zone,mode:"fallback"}`，
   逐站 0x1B）、`急停`（`POST /stop`）。
-- **保底运行 = `POST /run {"zone":N,"mode":"fallback"}`**：逐站 `0x1B`（Avoid 通道→TURN_TO/MOVE_TO，
+- **保底运行 = `POST /run {"zone":N,"mode":"fallback"}`**：逐站 `0x1B`（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO，
   不经过 Route/C2）；到粗加工/暂存后按测量脚本口径做 `0x16→0x20→0x17→0x06` 重锚
   （0x16 失败不中止，按脚本容错继续，只写航向）。运行期同样轮询 `GET /routine`，文案区分"步/站"。
 - **赛时执行链 = 桥只发站点序列**：`POST /run {"zone":N}` → [routine.py](app/routine.py) 赛时站点序列

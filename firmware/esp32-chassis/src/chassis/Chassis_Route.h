@@ -49,7 +49,12 @@ typedef enum {
 #define ROUTE_ST_ZONE_DEG    1.0f                    // 站点声明区航向容差
 #define ROUTE_WIN_S_MIN_MM   2.0f                    // 旋转窗口 45° 包络余量下限（G8 生产要求）
 
-typedef struct { float x_mm, y_mm, heading_deg; } route_station_t;
+// 站点表条目。has_ring = 该站有环真值（能锚定：像素纠位置 + 三环纠航向）；
+// 没有真值的站点到站后不做任何"纠偏"——没有真值就没有可纠的东西（用户 2026-10-29 裁决）。
+typedef struct {
+    float   x_mm, y_mm, heading_deg;
+    uint8_t has_ring;
+} route_station_t;
 typedef struct { float x0_mm, y0_mm, x1_mm, y1_mm; } route_zone_t; // 站点声明区（±ZONE 方形）
 
 // 折线腿契约（Route 的唯一输出）：腿级可执行性字段必须随腿下发，执行端/RouteTask 直接使用，

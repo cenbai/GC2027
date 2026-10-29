@@ -365,7 +365,7 @@ def make_server(bridge, panel, flash=None):
                 if mode == "fallback":
                     self._json({"ok": True, "started": True, "mode": "fallback", "zone": zone,
                                 "routine": st,
-                                "note": "保底跑图：逐站 0x1B（Avoid 通道→TURN_TO/MOVE_TO），"
+                                "note": "保底跑图：逐站 0x1B（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO），"
                                         "粗加工/暂存到站后做 0x20/0x17/0x16/0x06 重锚；"
                                         "进度轮询 GET /routine，中止用 POST /stop"})
                 else:

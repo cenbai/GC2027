@@ -1,14 +1,17 @@
-// ══ 保底跑图：Avoid 通道 → 最简单逐段动作（MOVE_TO / TURN_TO）══
-// 不经过 Route 模板折线、不生成 C2、不做窗口/tail；只保证"能沿 Avoid 给的路走到站"。
-// 转向只在最终站点做（且不得在中央十字区）；中途保持航向直接平移。
+// ══ 保底跑图：固定走廊路网 → 轴对齐动作（不做选路/通道/障碍判据）══
+// 职责与契约见 Chassis_Fallback.h。实现只有三步：吸附到走廊线 → 一个 L → 到站转向。
+// 为什么不需要更多：场地与站点是常量，沿常量线的轴对齐段横向余量是常量（50mm），
+// 所以"走得过去"是算术结论，不是运行时判断（规范 §一.3：安全来自结构，不来自护栏）。
+// 禁止：选路/候选/评分/可行性分级/逐段抽样/雷达点参与裁定/重试/安全网。
 
 #include "Chassis_Fallback.h"
 
+#include <Arduino.h>
 #include <math.h>
 
 #include "Chassis.h"
 #include "Chassis_Config.h"
-#include "Chassis_Path.h"
+#include "Map.h"
 
 static float fb_wrap180(float d) {
     while (d > 180.0f) d -= 360.0f;
@@ -16,109 +19,88 @@ static float fb_wrap180(float d) {
     return d;
 }
 
-static bool fb_same_point(float ax, float ay, float bx, float by) {
-    return hypotf(ax - bx, ay - by) < 0.5f;
+// 最近走廊线：两轴共用同一组常量线（350/1200/2050）。停靠线 2250 不在其中——
+// 它是沿墙车道，只允许出现在"停靠位 ↔ 出站口"那 200mm 支路上。
+static float fb_snap(float v) {
+    static const float s_line[3] = {CHASSIS_FB_LINE0_MM, CHASSIS_FB_LINE1_MM,
+                                    CHASSIS_FB_LINE2_MM};
+    float best = s_line[0];
+    float best_d = fabsf(v - best);
+    for (int i = 1; i < 3; ++i) {
+        const float d = fabsf(v - s_line[i]);
+        if (d < best_d) { best_d = d; best = s_line[i]; }
+    }
+    return best;
 }
 
-// 直线段按 50mm 抽检 Avoid 的 300x300 方形可通行判据（通道骨架之间不得切角）。
-static bool fb_line_ok(float ax, float ay, float bx, float by,
-                       const avoid_obst_t *obs, uint8_t n_obs) {
-    const float d = hypotf(bx - ax, by - ay);
-    int n = (int)ceilf(d / 50.0f);
-    if (n < 1) n = 1;
-    for (int i = 0; i <= n; ++i) {
-        const float t = (float)i / (float)n;
-        if (!Chassis_Avoid_PointPassable(ax + (bx - ax) * t, ay + (by - ay) * t,
-                                         obs, n_obs)) {
-            return false;
+// 启停区停靠位 ↔ 出站口（常量表；出站口 = (2050, 停靠位 y)）。
+static const chassis_fb_dock_t s_dock[CHASSIS_FB_DOCK_N] = {
+    {2250.0f,  150.0f, CHASSIS_FB_LINE2_MM,  350.0f},   // 启停区1 → 出站口 (2050,350)
+    {2250.0f, 2250.0f, CHASSIS_FB_LINE2_MM, 2050.0f},   // 启停区2 → 出站口 (2050,2050)
+};
+
+// 端点是否落在某个停靠位附近（±50mm 视为停靠位：车停得再歪也还是从那儿进出）
+static int fb_dock_near(float x, float y) {
+    for (int i = 0; i < CHASSIS_FB_DOCK_N; ++i) {
+        if (fabsf(x - s_dock[i].dock_x_mm) <= 50.0f &&
+            fabsf(y - s_dock[i].dock_y_mm) <= 50.0f) {
+            return i;
         }
     }
-    return true;
+    return -1;
+}
+
+// 追加一段轴对齐 MOVE（位移 < 0.5mm 直接跳过，避免空动作）
+static void fb_push_move(chassis_fb_plan_t *p, float x, float y, uint16_t spd,
+                         float *px, float *py) {
+    if (p->n_action >= CHASSIS_FB_MAX_ACTION) return;
+    if (hypotf(x - *px, y - *py) < 0.5f) return;
+    p->action[p->n_action].type = CHASSIS_FB_MOVE;
+    p->action[p->n_action].x_mm = x;
+    p->action[p->n_action].y_mm = y;
+    p->action[p->n_action].speed_mm_s = spd;
+    p->action[p->n_action].heading_deg = 0.0f;
+    ++p->n_action;
+    *px = x;
+    *py = y;
 }
 
 bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
                            float gx_mm, float gy_mm, float gh_deg,
-                           const avoid_channel_t *channel,
-                           const avoid_obst_t *obs, uint8_t n_obs,
                            uint16_t speed_mm_s, chassis_fb_plan_t *out) {
-    if (!out || !channel || channel->n < 2 || channel->n > AVOID_CH_MAX_PT) return false;
+    if (!out) return false;
     if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg) ||
         !isfinite(gx_mm) || !isfinite(gy_mm) || !isfinite(gh_deg)) return false;
-    if (!obs) n_obs = 0;
-    if (n_obs > 16) n_obs = 16;
 
-    out->feasible = false;
-    out->reason = 1;
     out->n_action = 0;
-
     const uint16_t spd = (speed_mm_s > 0) ? speed_mm_s : (uint16_t)PATH_SPEED_DEFAULT_MM_S;
-
     float px = sx_mm, py = sy_mm;
-    // 通道骨架逐点 MOVE_TO（保持航向）；重复点跳过。
-    for (uint8_t i = 0; i < channel->n; ++i) {
-        const float qx = channel->pt[i].x_mm;
-        const float qy = channel->pt[i].y_mm;
-        if (fb_same_point(px, py, qx, qy)) continue;
-        if (out->n_action >= CHASSIS_FB_MAX_ACTION - 1u) { out->reason = 5; return false; }
-        if (!fb_line_ok(px, py, qx, qy, obs, n_obs)) { out->reason = 4; return false; }
-        // 直线段按当前航向逐 50mm 复核静态边朝向余量（外廊 25mm / 十字侧 0；Path 唯一口径）。
-        {
-            const float d = hypotf(qx - px, qy - py);
-            int n = (int)ceilf(d / 50.0f);
-            if (n < 1) n = 1;
-            for (int k = 0; k <= n; ++k) {
-                const float t = (float)k / (float)n;
-                const float x = px + (qx - px) * t;
-                const float y = py + (qy - py) * t;
-                if (Chassis_Path_StaticClearMm(x, y, sh_deg) < 0.0f) {
-                    out->reason = 4;
-                    return false;
-                }
-            }
-        }
-        out->action[out->n_action].type = CHASSIS_FB_MOVE;
-        out->action[out->n_action].x_mm = qx;
-        out->action[out->n_action].y_mm = qy;
-        out->action[out->n_action].speed_mm_s = spd;
-        out->action[out->n_action].heading_deg = 0.0f;
-        ++out->n_action;
-        px = qx;
-        py = qy;
-    }
 
-    // 通道末点未必等于站点坐标：补最后一小段。
-    if (!fb_same_point(px, py, gx_mm, gy_mm)) {
-        if (out->n_action >= CHASSIS_FB_MAX_ACTION - 1u) { out->reason = 5; return false; }
-        if (!fb_line_ok(px, py, gx_mm, gy_mm, obs, n_obs)) { out->reason = 4; return false; }
-        {
-            const float d = hypotf(gx_mm - px, gy_mm - py);
-            int n = (int)ceilf(d / 50.0f);
-            if (n < 1) n = 1;
-            for (int k = 0; k <= n; ++k) {
-                const float t = (float)k / (float)n;
-                const float x = px + (gx_mm - px) * t;
-                const float y = py + (gy_mm - py) * t;
-                if (Chassis_Path_StaticClearMm(x, y, sh_deg) < 0.0f) {
-                    out->reason = 4;
-                    return false;
-                }
-            }
-        }
-        out->action[out->n_action].type = CHASSIS_FB_MOVE;
-        out->action[out->n_action].x_mm = gx_mm;
-        out->action[out->n_action].y_mm = gy_mm;
-        out->action[out->n_action].speed_mm_s = spd;
-        out->action[out->n_action].heading_deg = 0.0f;
-        ++out->n_action;
-        px = gx_mm;
-        py = gy_mm;
+    // 0) 端点若在启停区停靠位：起/止都换成出站口，进出各走**一段直线**（与原桥那一步
+    //    MOVE 出站口同一条）；停靠线 x=2250 贴墙，绝不做进场段（否则沿墙冲场角）。
+    const int dock_s = fb_dock_near(sx_mm, sy_mm);
+    if (dock_s >= 0) {
+        fb_push_move(out, s_dock[dock_s].gate_x_mm, s_dock[dock_s].gate_y_mm, spd, &px, &py);
     }
+    const int dock_g = fb_dock_near(gx_mm, gy_mm);
+    const float tx_mm = (dock_g >= 0) ? s_dock[dock_g].gate_x_mm : gx_mm;
+    const float ty_mm = (dock_g >= 0) ? s_dock[dock_g].gate_y_mm : gy_mm;
 
-    // 到站航向：只在终点站转，且不得在中央十字区。
-    if (fabsf(fb_wrap180(gh_deg - sh_deg)) > 0.5f) {
-        if (Chassis_Path_InCrossZone(px, py)) { out->reason = 3; return false; }
-        if (Chassis_Path_StaticRotMargin(px, py) < 0.0f) { out->reason = 3; return false; }
-        if (out->n_action >= CHASSIS_FB_MAX_ACTION) { out->reason = 5; return false; }
+    // 1) 吸附到走廊线：先 x 后 y。
+    //    第一段的 y 是"车当前所在走廊带内的实际值"——车既然到了那儿，这一段就还在同一条带里；
+    //    之后每一步都严格沿常量线走，横向余量有常量保证。
+    fb_push_move(out, fb_snap(px), py, spd, &px, &py);
+    fb_push_move(out, px, fb_snap(py), spd, &px, &py);
+
+    // 2) 一个 L 走到目标：先 x 后 y（两段的固定坐标都在常量线上）。
+    fb_push_move(out, tx_mm, py, spd, &px, &py);
+    fb_push_move(out, px, ty_mm, spd, &px, &py);
+
+    // 3) 目标在停靠位：出站口 → 停靠位（一段直线，与发车那一步同一条）
+    if (dock_g >= 0) fb_push_move(out, gx_mm, gy_mm, spd, &px, &py);
+
+    // 4) 到站航向：站点全在中央十字通行区之外，原地转合法。
+    if (fabsf(fb_wrap180(gh_deg - sh_deg)) > 0.5f && out->n_action < CHASSIS_FB_MAX_ACTION) {
         out->action[out->n_action].type = CHASSIS_FB_TURN;
         out->action[out->n_action].heading_deg = gh_deg;
         out->action[out->n_action].x_mm = px;
@@ -126,14 +108,13 @@ bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
         out->action[out->n_action].speed_mm_s = 0;
         ++out->n_action;
     }
-
-    out->feasible = true;
-    out->reason = 0;
     return true;
 }
 
+// 执行：按动作顺序调用 TurnTo/MoveTo。
+// 返回 0=全部完成；1=被 STOP/传感器无数据中止；2=动作表非法（由调用方如实上报）。
 int Chassis_Fallback_Run(const chassis_fb_plan_t *plan) {
-    if (!plan || !plan->feasible) return 2;
+    if (!plan) return 2;
     for (uint8_t i = 0; i < plan->n_action; ++i) {
         const chassis_fb_action_t *a = &plan->action[i];
         if (a->type == CHASSIS_FB_TURN) {

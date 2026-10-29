@@ -17,7 +17,7 @@
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
 #include "chassis/StepMotor.h"
-#include "est/Station_Heading.h"   // 站点三环线航向测量（0x17）
+#include "chassis/Chassis_Correct.h"  // 到站纠偏：0x16/0x17 量测核 + 0x1A/0x1B 到站锚定
 #include "est/Station_Error.h"     // 站点点集刚体拟合（0x18 转向误差量测）
 #include "config/manip.h"          // ARM_RING_PITCH_MM（三环环心距，唯一来源）
 
@@ -54,7 +54,7 @@
 // 一条腿（先 ACK 后执行；被 0x02 STOP 中止不发 ARRIVED）、0x11/0x12/0x13/0x16
 // 设备与标定；其余 0x20+ 机械臂/舵机命令交给 arm_cmd_handle（其内部回 ACK）。
 // 航向链路（唯一规则，见 Chassis.h/Imu.h/Map.h）：IMU yaw 只在开机归零；Map 航向基准
-// 只在开机与 0x06 带航向（整机 odom 重置）写；航向目标由命令给出（0x04/0x08/0x0C 计划/
+// 只在开机、0x06 带航向（整机 odom 重置）、站点事务（按量测真值）三处写；航向目标由命令给出（0x04/0x08/0x0C 计划/
 // 0x06 带航向传命令值）；动作、停车、0x11/0x12 都不重取实测、不重锚。
 // 0x0C 载荷（payload，不含 CRC）：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系
 // mm，payload 长 5+4n，1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S。
@@ -81,9 +81,6 @@ static volatile uint8_t s_q_count = 0;
 static volatile uint32_t s_q_drops = 0;
 static portMUX_TYPE s_q_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// 站点三环航向测量状态（0x17）：参考线角 = 标定常量，开机装入；RAM，复位回常量。
-static station_heading_t s_station_heading;
-
 // 转向误差标定状态（0x18）：参考点集 + 同一时刻的 IMU/轮速/地图航向快照。
 // 为什么要快照：0x18 比的是"相对参考点的刚体变换"，IMU/轮速通道只有相对增量有意义；
 // 0x06/0x17 会重置轮速航向累加器（Mecanum_ResetOdom），所以参考点必须在最后一次重锚之后建。
@@ -92,20 +89,6 @@ static float s_err_ref_yaw_imu;
 static float s_err_ref_yaw_enc;
 static float s_err_ref_heading;
 
-// 读 arm action=8 交付的三条已验证环位姿（臂系平面坐标 mm）。返回条数（0..3）。
-// 0x17/0x18 共用：几何换算只在 arm 门面内，本文件不复制半径公式。
-static uint8_t read_ring_points(float *px, float *py) {
-    uint8_t n = 0;
-    for (uint8_t i = 0; i < 3; ++i) {
-        float x = 0.0f, y = 0.0f;
-        if (arm_locate_ring_get(i, &x, &y, NULL)) {
-            px[n] = x;
-            py[n] = y;
-            ++n;
-        }
-    }
-    return n;
-}
 
 static void cmd_push(const uint8_t *payload, uint8_t len) {
     if (payload == NULL || len == 0 || len > LINK_MAX_PAYLOAD) return;
@@ -278,9 +261,9 @@ static void handle_command(const cmd_item_t *cmd) {
         break;
     }
 
-    case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：Avoid 通道 → 逐段动作
-        // 与 0x1A 完全独立：不经过 Route 模板折线，不生成 C2/窗口/tail；
-        // 只执行 TURN_TO(到站航向) + MOVE_TO(沿 Avoid 通道骨架，保持航向)。
+    case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：固定走廊路网 → 轴对齐动作
+        // 与 0x1A 完全独立：不经过 Avoid/Route/Path，不选路、不建通道、不读雷达点；
+        // 只发 MOVE_TO(沿常量走廊线，轴对齐) + TURN_TO(到站航向)，几何见 Chassis_Fallback.h。
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
@@ -292,46 +275,29 @@ static void handle_command(const cmd_item_t *cmd) {
 
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
         Map_Pose(&sx, &sy, &sh);
-        avoid_obst_t obs[16];
-        uint8_t n_obs = 0;
-        const uint8_t n_radar = radar_obst_count();
-        for (uint8_t i = 0; i < n_radar && n_obs < 16; ++i) {
-            int32_t fx = 0, fy = 0;
-            if (!radar_obst_get(i, &fx, &fy, NULL, NULL, NULL, NULL)) continue;
-            obs[n_obs].x_mm = (float)fx;
-            obs[n_obs].y_mm = (float)fy;
-            ++n_obs;
-        }
-
-        avoid_channel_t ch;
-        memset(&ch, 0, sizeof(ch));
-        const uint32_t t0 = micros();
-        if (!Chassis_Avoid_BuildChannel(sx, sy, st.x_mm, st.y_mm, obs, n_obs, &ch)) {
-            Serial.printf("[F!] FALLBACK sid=%u 通道无解 reason=%u\n",
-                          (unsigned)sid, (unsigned)ch.reason);
-            send_arrived(2);
-            break;
-        }
         chassis_fb_plan_t fb;
         memset(&fb, 0, sizeof(fb));
-        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg,
-                                   &ch, obs, n_obs, spd, &fb) || !fb.feasible) {
-            Serial.printf("[F!] FALLBACK sid=%u 不可行 reason=%u\n",
-                          (unsigned)sid, (unsigned)fb.reason);
+        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg, spd, &fb)) {
+            Serial.printf("[F!] FALLBACK sid=%u 入参非法 start=(%.1f,%.1f,%.1f)\n",
+                          (unsigned)sid, (double)sx, (double)sy, (double)sh);
             send_arrived(2);
             break;
         }
-        const float plan_ms = (float)(micros() - t0) * 0.001f;
-        Serial.printf("[F] FALLBACK sid=%u acts=%u plan_ms=%.2f start=(%.0f,%.0f,%.1f) "
-                      "goal=(%.0f,%.0f,%.1f)\n",
-                      (unsigned)sid, (unsigned)fb.n_action, (double)plan_ms,
+        Serial.printf("[F] FALLBACK sid=%u acts=%u start=(%.1f,%.1f,%.1f) goal=(%.1f,%.1f,%.1f)\n",
+                      (unsigned)sid, (unsigned)fb.n_action,
                       (double)sx, (double)sy, (double)sh,
                       (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);
 
         const int rc = Chassis_Fallback_Run(&fb);
         if (rc == 0) {
-            Map_NoteStationTarget(sid);
-            send_arrived(0);
+            // 到站 = 走到 + 一次到站纠偏（有真值才纠位置/航向）；纠完才 ARRIVED。
+            if (Chassis_Correct_StationArrive(sid)) {
+                send_arrived(0);
+            } else {
+                Serial.printf("[F!] FALLBACK sid=%u 到站纠偏失败（未纠回正确位姿）\n",
+                              (unsigned)sid);
+                send_arrived(2);
+            }
         } else if (rc == 2) {
             send_arrived(2);
         }
@@ -458,9 +424,14 @@ static void handle_command(const cmd_item_t *cmd) {
             if (rc != 0) aborted = true;   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
         }
         if (aborted) break;
-        // 正常到站：记录目标站号（隐式量测触发，无协议改动；0x16 成功后用它查标称位姿）。
-        Map_NoteStationTarget(sid);
-        send_arrived(0);
+        // 到站 = 走到 + 一次到站纠偏（有真值才纠位置/航向）；纠完才 ARRIVED。
+        if (Chassis_Correct_StationArrive(sid)) {
+            send_arrived(0);
+        } else {
+            Serial.printf("[R!] GOTO_STATION sid=%u 到站纠偏失败（未纠回正确位姿）\n",
+                          (unsigned)sid);
+            send_arrived(2);
+        }
         break;
     }
 
@@ -494,26 +465,9 @@ static void handle_command(const cmd_item_t *cmd) {
         if (op == 0 && len == 3) {
             link_ack(1);   // ACK 先于阻塞精定位；结果看 0x3B
             chassis_align_result_t res;
-            Chassis_AlignRing(&res);
-            // 站点绝对重锚（Lead/用户 2026-10-26 裁决）：0x16 成功 = 已视觉对准该站参考位姿，
-            // 直接把 Map 位姿/odom 重播种到站点标称（等价旧 0x06 位置重锚语义，KF 同步 Reset）。
-            // 为什么不用"KF 量测写回 Map"：每站残差会被带回、逐轮累计（实测 194~240mm/站）。
-            // 航向基准不写（唯一写点仍是 Map_Init 与 0x06 带航向）；KF 只在站间做预测。
-            const int meas_sid = Map_StationTarget();
-            if (res.code == 0 && meas_sid >= 0) {
-                route_station_t meas_st;
-                if (Chassis_Route_Station((uint8_t)meas_sid, &meas_st)) {
-                    Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
-                    Serial.printf("[M] 0x16 站点重锚 sid=%d z=(%.1f,%.1f)\n",
-                                  meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
-                } else {
-                    Serial.printf("[M!] 0x16 站号 %d 无效（站点表查不到），不重锚\n", meas_sid);
-                }
-            } else if (res.code != 0) {
-                // 精定位失败不重锚；同时清站号，避免后续误用该站目标（成功路径由 Map_Calibrate 清）。
-                Map_ClearStationTarget();
-                Serial.printf("[M!] 0x16 未成功 code=%u，不重锚（站号已清）\n", (unsigned)res.code);
-            }
+            // 体与到站事务共用同一份实现（Chassis_Correct_AlignStation）：像素伺服 + 成功后
+            // 按站点标称重播种位置/odom；航向基准不在这里写（到站事务由量测真值写）。
+            Chassis_Correct_AlignStation(&res);
             app_send_align_report(res.code, res.iters,
                                           (int16_t)lroundf(res.du_px * 100.0f),
                                           (int16_t)lroundf(res.dv_px * 100.0f),
@@ -531,7 +485,8 @@ static void handle_command(const cmd_item_t *cmd) {
     case 0x17: { // STATION_HEADING [target_heading_cdeg_i16] —— 站点三环线航向量测
         // 前置：arm action=8（三环批量定位）已完成，三环已验证位姿在 getring 环表里。
         // 流程：读三环臂系坐标 → 线角/质量校验 → 航向误差 e → KF heading 量测 → 复用 0x3E 上报。
-        // 纯量测：不动车、不写航向基准（基准唯一写点是 0x06 带航向）；物理纠偏由桥发 0x08 TURN_TO。
+        // 纯量测：不动车、不写航向基准（本命令只喂 KF）；物理纠偏由 0x08 TURN_TO 或
+        // 固件站点事务（到站后按量测真值纠航向）完成。
         // 只做一次（不迭代）；环不足/量测不合格/线退化就如实回 ARRIVED(2)，不量测。
         // len==4：[target]；len==6：[target][ref_psi_cdeg] = 顺便把参考线角标定为该值（RAM）。
         // 为什么需要能写：参考线角是"臂系安装常数 + 站点朝向"的一次性基准，只能在车按站点
@@ -539,47 +494,30 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 4 && len != 6) { link_ack(0); break; }
         const float target_deg = (float)link_read_i16(&d[2]) / 100.0f;
         if (len == 6) {
-            Station_Heading_SetRef(&s_station_heading,
-                                   (float)link_read_i16(&d[4]) / 100.0f);
-            Serial.printf("[ST] 参考线角标定 = %.2f°（RAM）\n",
-                          (double)s_station_heading.ref_psi_deg);
+            const float ref_psi = (float)link_read_i16(&d[4]) / 100.0f;
+            Chassis_Correct_SetHeadingRef(ref_psi);
+            Serial.printf("[ST] 参考线角标定 = %.2f°（RAM）\n", (double)ref_psi);
         }
         link_ack(1);
-        float px[3], py[3];
-        const uint8_t n = read_ring_points(px, py);
-        if (n < 3) {
-            Serial.printf("[ST!] 三环定位不足：%u/3（不量测）\n", (unsigned)n);
-            send_arrived(2);
-            break;
-        }
         float psi = 0.0f, p32 = 0.0f, p21 = 0.0f, coll = 0.0f;
-        if (!Station_Heading_Line(px, py, &psi, &p32, &p21, &coll)) {
-            Serial.println("[ST!] 三环线退化（不量测）");
+        float e_deg = 0.0f, h_true = 0.0f;
+        // 量测体与站点事务共用同一份实现（station_measure_heading）。
+        if (!Chassis_Correct_MeasureHeading(target_deg, &e_deg, &h_true,
+                                           &psi, &p32, &p21, &coll)) {
             send_arrived(2);
             break;
         }
-        if (fabsf(p32 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
-            fabsf(p21 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
-            coll > STATION_HEADING_COLLINEAR_TOL_MM) {
-            Serial.printf("[ST!] 三环量测不合格 p32=%.1f p21=%.1f coll=%.1f（不量测）\n",
-                          (double)p32, (double)p21, (double)coll);
-            send_arrived(2);
-            break;
-        }
-        const float e_deg = Station_Heading_Error(&s_station_heading, psi);
-        const float h_true = Chassis_Wrap180(target_deg + e_deg);
         Map_NoteStationHeading(h_true);          // 0x17 的唯一职责：KF 航向量测
         // 量测结果上报（复用 0x3E：dpsi:=e、dx/dy:=环心距、rmse:=共线残差；flags bit1 = 0x17 来源）。
-        // **不写航向基准、不动车**：基准唯一写点是 0x06 带航向（整机 odom 重置），物理纠偏
-        // 由桥在声明之后发 0x08 TURN_TO —— 见 docs/KF航向量测口径决策.md 方案 A。
+        // **不写航向基准、不动车**：本命令只喂 KF 量测，物理纠偏由 0x08 TURN_TO 或固件
+        // 站点事务完成 —— 见 docs/KF航向量测口径决策.md 方案 A。
         app_send_turnmeas_report((int16_t)lroundf(e_deg * 100.0f),
                                  (int16_t)lroundf(p32 * 10.0f),
                                  (int16_t)lroundf(p21 * 10.0f),
                                  (int16_t)lroundf(coll * 10.0f),
                                  0x03);   // bit0=量测有效 bit1=来源 0x17
-        Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f（纯量测）\n",
-                      (double)psi, (double)s_station_heading.ref_psi_deg,
-                      (double)e_deg, (double)h_true, (double)target_deg);
+        // 量测核已打印 psi/ref/e/h_true/target；这里只补"纯量测"的语义。
+        Serial.printf("[ST] 纯量测完成 e=%.2f（不写基准、不动车）\n", (double)e_deg);
         send_arrived(0);   // 量测完成（reason=0）：不动车、不改基准
         break;
     }
@@ -592,7 +530,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 3) { link_ack(0); break; }
         const uint8_t op = d[2];
         float px[3], py[3];
-        const uint8_t n = read_ring_points(px, py);
+        const uint8_t n = Chassis_Correct_RingPoints(px, py);
         if (n < 3) {
             Serial.printf("[TE!] 三环不足 %u/3（op=%u）\n", (unsigned)n, (unsigned)op);
             link_ack(0);
@@ -766,7 +704,7 @@ void setup() {
 
     // 3) 定位层：播种启停区1/朝西 + 启动 20ms 位姿积分任务
     Map_Init();
-    Station_Heading_Init(&s_station_heading);   // 三环航向参考角：装 STATION_HEADING_REF_PSI_DEG 常量
+    Chassis_Correct_Init();   // 到站纠偏模块：装入三环航向参考线角常量
     Station_Error_Init(&s_station_err_ref);     // 转向误差参考点集（0x18 op=0 建立）
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）

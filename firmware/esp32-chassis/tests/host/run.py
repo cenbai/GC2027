@@ -70,10 +70,9 @@ TARGETS = [
     # 可通行区域/通道（C 变体）：纯逻辑，自检测试（无 planner 夹具）
     ("test_avoid", ["test_avoid.cpp", os.path.join(SRC, "chassis", "Chassis_Avoid.cpp")]),
     # 保底跑图（0x1B）：Avoid 通道 → TURN_TO/MOVE_TO，不经过 Route/C2
+    # 保底跑图（0x1B）：固定走廊路网 → 轴对齐 MOVE_TO/TURN_TO，不经过 Avoid/Route/Path
     ("test_fallback", ["test_fallback.cpp",
-                       os.path.join(SRC, "chassis", "Chassis_Fallback.cpp"),
-                       os.path.join(SRC, "chassis", "Chassis_Avoid.cpp"),
-                       os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
+                       os.path.join(SRC, "chassis", "Chassis_Fallback.cpp")]),
     # 通道内具体路径（C 变体：90° 通道模板 + 180° 站端 pivot）+ Path 最终优化：纯逻辑，
     # 不链接 Chassis_RouteTask.cpp；Route 用 Avoid 的可通行判据做通道校验，所以必须同链接。
     ("test_route", ["test_route.cpp",

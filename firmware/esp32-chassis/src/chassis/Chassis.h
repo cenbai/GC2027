@@ -17,8 +17,9 @@
 // ── 航向链路生命周期（全固件唯一规则；与 Imu.h / Map.h 同一条）──────────
 // 1) IMU yaw 零位只在 Imu_Init（开机）建立；运行时不重置、不重采零位
 //    （0x11/0x12 只改零偏/标度模型，不属于重锚）。
-// 2) 场地航向基准（Map heading origin）只在 Map_Init（开机播种）与
-//    Map_CalibrateHeading（0x06 带航向 = 整机 odom 重置）写；两参数 0x06 只锚位置。
+// 2) 场地航向基准（Map heading origin）只在三处写：Map_Init（开机播种）、
+//    Map_CalibrateHeading（0x06 带航向 = 整机 odom 重置）、**站点事务**（到站后按三环量测
+//    真值把基准纠回站点航向；用户 2026-10-29 裁决）。两参数 0x06 只锚位置。
 // 3) 本文件的航向目标只在开机播种、动作命令（SetHeading/TurnTo/TurnBy/路径计划）
 //    与 0x06 带航向（main 传命令值）写。**动作结束、停车、校准都不得用实测航向
 //    重定义目标**——参考队 Chassis_AnglePID.Need_Value 只累加命令增量，从不取实测。
@@ -61,6 +62,8 @@ static inline float Chassis_Wrap180(float d) {
 
 // ── 阻塞动作返回值：true=正常完成；false=被用户 STOP / 硬件无数据中止（电机已停）──
 // 按世界系速度 (vx, vy) 平移 dist_mm；期间保持当前航向目标（不重取实测）。dist<=0 直接返回 true。
+// 速度律 = min(正弦起步前馈, √(2·MOVE_BRAKE_MARGIN·MOTOR_ACC_MM_S2·剩余距离))（距离域刹车包线）；
+// **完成判据 = 轮里程位置到目标**（|剩余距离| ≤ MOVE_END_TOL_MM），不是墙钟到点。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm);
 // 地图系点到点移动（保持当前航向目标）。方向/距离由 Map 当前位姿算得（位姿只作规划输入）。
 bool Chassis_MoveTo(int32_t x_mm, int32_t y_mm, uint16_t speed_mm_s);

@@ -1,7 +1,7 @@
 // ══ 底盘运动原语 + 2ms 控制任务 ═══════════════════════════════════════════
 // 职责：世界系速度 →（实测航向旋到车体）→ 麦轮逆解，航向 PID 的 ω_ccw 叠加进四轮；
 //       阻塞动作（MoveOnce/MoveTo/MoveBody/TurnTo/TurnBy/AlignRing）在命令任务里
-//       按正弦剖面 + 轮里程位置闭环推进，期间控制任务照常运行。
+//       按"正弦起步 + 距离域刹车包线 + 轮里程位置判据"推进，期间控制任务照常运行。
 // 坐标系/单位：场地系 x 右 y 下（航向 0=东 90=南 180=西 270=北）；车体系 +X 车头前、
 //       +Y 车体左；速度 mm/s、距离 mm、角度 deg、ω_ccw 逆时针为正（d(heading)/dt = −ω）。
 // 依赖：Map（实测航向/位姿）、Mecanum（逆解+停车）、arm_cam（精定位视觉帧）。
@@ -169,70 +169,45 @@ static bool action_tick(void) {
     return s_stop_req;
 }
 
-// 正弦速度剖面的瞬时速度（mm/s）：0→v_max 平滑加速 → 匀速 → v_max→0 平滑减速。
-// t_s：动作开始后的秒数；ramp_s：单段加/减速时长；total_s：整段时长。
-static float sine_speed_at(float t_s, float v_max, float ramp_s, float total_s) {
-    if (t_s < ramp_s) {
-        return v_max * (0.5f - 0.5f * cosf(CH_PI * t_s / ramp_s));
-    }
-    if (t_s < total_s - ramp_s) return v_max;
-    return v_max * (0.5f - 0.5f * cosf(CH_PI * (total_s - t_s) / ramp_s));
-}
-
-// 正弦剖面的解析位移 s(t)=∫₀ᵗ v dτ：位置闭环的参考轨迹（与 sine_speed_at 同一剖面）。
-static float sine_dist_at(float t_s, float v_max, float ramp_s, float total_s) {
-    const float d_total = v_max * (total_s - ramp_s);   // 整段位移
-    if (t_s <= 0.0f) return 0.0f;
-    if (t_s <= ramp_s) {
-        return v_max * (0.5f * t_s - (ramp_s / (2.0f * CH_PI)) * sinf(CH_PI * t_s / ramp_s));
-    }
-    const float half_ramp = 0.5f * v_max * ramp_s;
-    if (t_s <= total_s - ramp_s) {
-        return half_ramp + v_max * (t_s - ramp_s);
-    }
-    if (t_s >= total_s) return d_total;
-    const float tau = total_s - t_s;
-    return d_total - v_max * (0.5f * tau - (ramp_s / (2.0f * CH_PI)) * sinf(CH_PI * tau / ramp_s));
-}
-
 // ══ 阻塞动作 ══════════════════════════════════════════════════════════
 // 阻塞：按世界系方向 (vx,vy) 平移 dist_mm，期间保持"当前航向目标"。
 // 不重新取实测航向：目标只由命令/标定给出，动作内用估计值重定义它会把估计误差
 // 固化进下一动作（参考队 Need_Value 只累加命令增量，从不取实测）。
-// 完成判据 = 正弦剖面时长到点；全程用轮里程做位置闭环（v = v_ff + KP·(s_plan−s)），
-// 不追加"末尾爬行补足"——爬行会把已经到位的车再次带偏。
-// 0=正常走完；1=被用户 STOP 中止（此时电机已停）。dist<=0 直接返回 0。
+//
+// 速度律（**距离域闭环**）：v = min(正弦起步前馈, 刹车包线 √(2·a·剩余距离))
+//   · 起步段按时间查正弦剖面（参考队 MoveOnce：速度连续、起步不打滑）；
+//   · 减速段由**剩余距离**反解：车在目标点速度自然降到 0，不存在"墙钟到点、车还在
+//     滑行"——那是过冲的根。a 取 MOTOR_ACC_MM_S2（驱动器加减速档的线加速度）：
+//     包线绝不比驱动器更陡，否则"刚好停在目标"的加速度轮子交付不出来。
+//     反例（改前口径，受限 plant 实测）：500mm/s 下正弦峰值得 π/2·V/T_ramp =
+//     3925mm/s²（驱动器 1870 的 2.1 倍），250mm 命令实走 271mm，直行/蟹行同幅 +21mm。
+//   · 起步/收尾都保底 MOVE_CREEP_MIN_MM_S：正弦起步在 t≈0 时速度≈0、√包线在剩距≈0
+//     时速度≈0，低于静摩擦就永远动不了/永远收不了口。
+// 完成判据 = 里程位置到目标（|剩余距离| ≤ MOVE_END_TOL_MM），不是剖面时长到点：
+// 欠交付多走一会、超交付立刻停，终点精度与墙钟解耦（与 Chassis_RunPathTo 同口径）。
+// 不追加"末尾爬行补足"：刹车包线本身就是收口律，不需要事后补一段。
+// 返回 true=到位；false=被用户 STOP / 里程增量停更（编码器/CAN 无数据）中止（电机已停）。
 bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
-    const float v = hypotf(vx_field_mm_s, vy_field_mm_s);
-    if (dist_mm <= 0.0f || v <= 0.0f) return true;   // 没有方向/距离可走
-    const float ux = vx_field_mm_s / v;              // 世界系单位方向，整段不变
-    const float uy = vy_field_mm_s / v;
+    const float v_max = hypotf(vx_field_mm_s, vy_field_mm_s);
+    if (dist_mm <= 0.0f || v_max <= 0.0f) return true;   // 没有方向/距离可走
+    const float ux = vx_field_mm_s / v_max;              // 世界系单位方向，整段不变
+    const float uy = vy_field_mm_s / v_max;
+    const float T_ramp = (float)MOVE_RAMP_MS * 0.001f;   // 起步正弦段时长
 
-    // ── 时间剖面（世界系方向恒定，只按距离算时间）──────────────────
-    // 正弦加/减速段 v(t) = V·(0.5 − 0.5·cos(πt/T_r))，单段位移
-    //     ∫₀^{T_r} v dt = V·T_r/2，
-    // 所以"加速段 + 减速段"合计走 V·T_r。
-    //  · 长距（dist > V·T_r）：T_r = MOVE_RAMP_MS/1000，中间补匀速段
-    //    T_c = (dist − V·T_r)/V，总时长 = 2T_r + T_c。
-    //  · 短距（dist ≤ V·T_r，放不下两个标称 ramp）：退化为三角剖面——峰值仍取 V，
-    //    把 ramp 缩短到 T_r′ = dist/V，于是两段合计位移 V·T_r′ = dist，
-    //    总时长 = 2T_r′ = 2·dist/V（无匀速段）。
-    const float T_ramp_nom = (float)MOVE_RAMP_MS * 0.001f;
-    const float d_ramp = v * T_ramp_nom;
-    float T_ramp, T_total;
-    if (dist_mm <= d_ramp) {
-        T_ramp  = dist_mm / v;
-        T_total = 2.0f * T_ramp;
-    } else {
-        T_ramp  = T_ramp_nom;
-        T_total = 2.0f * T_ramp + (dist_mm - d_ramp) / v;
-    }
+    // 轮速杠杆：驱动器限幅加在**轮**上，而麦轮四轮速 = |v_车体系前|+|v_车体系左|，
+    // 所以车身可用加速度 = 驱动器加速度 / 杠杆（纯直行/纯蟹行 1.0，45° 斜行 √2）。
+    // 刹车包线必须按杠杆折减：否则斜行段的"刚好停在目标"实际要求 1.414 倍的轮加速度，
+    // 交付不出来就冲过目标（实机出站口 45° 斜行 283mm 命令实走 ~332mm，车停进静态余量带；
+    // 主机逐轮限幅 plant 同形复现 12.3mm）。
+    // 航向在一段平移内由航向环保持，故杠杆按段首航向算一次即可。
+    const float h0 = Map_HeadingDeg() * CH_DEG2RAD;
+    float lever = fabsf(ux * cosf(h0) + uy * sinf(h0)) + fabsf(ux * sinf(h0) - uy * cosf(h0));
+    if (lever < 1.0f) lever = 1.0f;
+    const float a_brake = MOVE_BRAKE_MARGIN * MOTOR_ACC_MM_S2 / lever;
 
-    // 位置闭环（不爬行）：v_cmd = v_ff(t) + KP·(s_plan(t) − s_meas)。
-    // s_plan 是同一正弦剖面的解析位移；s_meas 是 20ms 轮里程沿动作方向的投影。
-    // 剖面时长到点即停，不追加补足段——闭环在运动过程中完成，不靠末尾爬行凑数。
     const uint32_t t0_us = micros();
     uint32_t odom_cursor = Mecanum_DeltaSeq();   // 只消费本动作开始后的增量
+    uint32_t odom_last_ms = millis();            // 最近一次收到里程增量的时刻
     float traveled_mm = 0.0f;
 
     for (;;) {
@@ -241,6 +216,7 @@ bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
         // 多消费者环：Map/Path 各持自己的 cursor，这里只读本动作新增的轮里程。
         float dxf = 0.0f, dyl = 0.0f;
         if (Mecanum_ReadDelta(&odom_cursor, &dxf, &dyl)) {
+            odom_last_ms = millis();
             const float h = Map_HeadingDeg() * CH_DEG2RAD;
             const float c = cosf(h), sn = sinf(h);
             // 车体系 (f 前, l 左) → 场地系：车头=(c,s)、车体左=(s,−c)
@@ -248,15 +224,23 @@ bool Chassis_MoveOnce(float vx_field_mm_s, float vy_field_mm_s, float dist_mm) {
             const float dyw = dxf * sn - dyl * c;
             traveled_mm += dxw * ux + dyw * uy;
         }
+        // 里程增量停更 = 编码器/CAN 无数据（真实故障）：位置判据永不成立，继续下发速度会跑飞。
+        if ((uint32_t)(millis() - odom_last_ms) > (uint32_t)ODOM_STALE_ABORT_MS) {
+            Chassis_Stop();
+            Serial.printf("[C!] MoveOnce 中止：里程增量停更 > %dms（编码器/CAN 无数据）\n",
+                          (int)ODOM_STALE_ABORT_MS);
+            return false;
+        }
+
+        const float remain_mm = dist_mm - traveled_mm;
+        if (remain_mm <= MOVE_END_TOL_MM) break;    // 到位（含已被推过目标：超前只停，不反走）
+
         const float t_s = (float)(uint32_t)(micros() - t0_us) * 1.0e-6f;
-        if (t_s >= T_total) break;
-        const float sp_ff = sine_speed_at(t_s, v, T_ramp, T_total);
-        const float s_plan = sine_dist_at(t_s, v, T_ramp, T_total);
-        float sp = sp_ff + MOVE_POS_KP * (s_plan - traveled_mm);
-        if (sp < 0.0f) sp = 0.0f;                       // 超前只减速，不反走
-        const float sp_max = v * MOVE_POS_VMAX_SCALE;
-        if (sp > sp_max) sp = sp_max;
-        Chassis_SetSpeed(ux * sp, uy * sp);
+        float v = (t_s < T_ramp) ? (v_max * (0.5f - 0.5f * cosf(CH_PI * t_s / T_ramp))) : v_max;
+        const float v_brk = sqrtf(2.0f * a_brake * remain_mm);
+        if (v > v_brk) v = v_brk;
+        if (v < MOVE_CREEP_MIN_MM_S) v = MOVE_CREEP_MIN_MM_S;
+        Chassis_SetSpeed(ux * v, uy * v);
     }
 
     // 收尾：先零平移、再以 MOVE_SETTLE_MS 保当前航向目标让车头收稳
