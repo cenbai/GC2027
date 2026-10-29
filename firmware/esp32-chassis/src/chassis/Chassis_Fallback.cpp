@@ -1,8 +1,9 @@
-// ══ 保底跑图：固定走廊路网 → 轴对齐动作（不做选路/通道/障碍判据）══
-// 职责与契约见 Chassis_Fallback.h。实现只有三步：吸附到走廊线 → 一个 L → 到站转向。
-// 为什么不需要更多：场地与站点是常量，沿常量线的轴对齐段横向余量是常量（50mm），
-// 所以"走得过去"是算术结论，不是运行时判断（规范 §一.3：安全来自结构，不来自护栏）。
-// 禁止：选路/候选/评分/可行性分级/逐段抽样/雷达点参与裁定/重试/安全网。
+// ══ 保底跑图：把 Avoid 的节点序列展开成最少的轴对齐动作（不做选路/障碍判据）══
+// 职责与契约见 Chassis_Fallback.h。实现只有三步：
+//   端点吸附支路 → 相邻节点间 MOVE_TO → 到站 TURN_TO。
+// 为什么不需要更多：走廊与节点都是常量，节点连线全是 850mm 轴对齐段，横向余量是常量 50mm，
+// 所以"走得过去"是算术结论；而"该走哪条路（含绕过障碍）"由 Avoid 的节点序列决定。
+// 禁止：选路/候选/评分/可行性分级/逐段抽样/雷达点参与/重试/安全网。
 
 #include "Chassis_Fallback.h"
 
@@ -19,38 +20,7 @@ static float fb_wrap180(float d) {
     return d;
 }
 
-// 最近走廊线：两轴共用同一组常量线（350/1200/2050）。停靠线 2250 不在其中——
-// 它是沿墙车道，只允许出现在"停靠位 ↔ 出站口"那 200mm 支路上。
-static float fb_snap(float v) {
-    static const float s_line[3] = {CHASSIS_FB_LINE0_MM, CHASSIS_FB_LINE1_MM,
-                                    CHASSIS_FB_LINE2_MM};
-    float best = s_line[0];
-    float best_d = fabsf(v - best);
-    for (int i = 1; i < 3; ++i) {
-        const float d = fabsf(v - s_line[i]);
-        if (d < best_d) { best_d = d; best = s_line[i]; }
-    }
-    return best;
-}
-
-// 启停区停靠位 ↔ 出站口（常量表；出站口 = (2050, 停靠位 y)）。
-static const chassis_fb_dock_t s_dock[CHASSIS_FB_DOCK_N] = {
-    {2250.0f,  150.0f, CHASSIS_FB_LINE2_MM,  350.0f},   // 启停区1 → 出站口 (2050,350)
-    {2250.0f, 2250.0f, CHASSIS_FB_LINE2_MM, 2050.0f},   // 启停区2 → 出站口 (2050,2050)
-};
-
-// 端点是否落在某个停靠位附近（±50mm 视为停靠位：车停得再歪也还是从那儿进出）
-static int fb_dock_near(float x, float y) {
-    for (int i = 0; i < CHASSIS_FB_DOCK_N; ++i) {
-        if (fabsf(x - s_dock[i].dock_x_mm) <= 50.0f &&
-            fabsf(y - s_dock[i].dock_y_mm) <= 50.0f) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-// 追加一段轴对齐 MOVE（位移 < 0.5mm 直接跳过，避免空动作）
+// 追加一段 MOVE（位移 < 0.5mm 直接跳过，避免空动作）
 static void fb_push_move(chassis_fb_plan_t *p, float x, float y, uint16_t spd,
                          float *px, float *py) {
     if (p->n_action >= CHASSIS_FB_MAX_ACTION) return;
@@ -67,39 +37,38 @@ static void fb_push_move(chassis_fb_plan_t *p, float x, float y, uint16_t spd,
 
 bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
                            float gx_mm, float gy_mm, float gh_deg,
-                           uint16_t speed_mm_s, chassis_fb_plan_t *out) {
+                           uint16_t speed_mm_s,
+                           const avoid_route_t *seq, chassis_fb_plan_t *out) {
     if (!out) return false;
+    if (!seq || seq->n == 0 || seq->reason != AVOID_OK) return false;
     if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg) ||
         !isfinite(gx_mm) || !isfinite(gy_mm) || !isfinite(gh_deg)) return false;
 
     out->n_action = 0;
     const uint16_t spd = (speed_mm_s > 0) ? speed_mm_s : (uint16_t)PATH_SPEED_DEFAULT_MM_S;
     float px = sx_mm, py = sy_mm;
+    float nx = 0.0f, ny = 0.0f;
 
-    // 0) 端点若在启停区停靠位：起/止都换成出站口，进出各走**一段直线**（与原桥那一步
-    //    MOVE 出站口同一条）；停靠线 x=2250 贴墙，绝不做进场段（否则沿墙冲场角）。
-    const int dock_s = fb_dock_near(sx_mm, sy_mm);
-    if (dock_s >= 0) {
-        fb_push_move(out, s_dock[dock_s].gate_x_mm, s_dock[dock_s].gate_y_mm, spd, &px, &py);
+    // ① 出站/起点吸附支路：起点不在首节点上就补一段直线。
+    //    停靠位 (2250,150)/(2250,2250) 不在节点上，最近节点正是各自的出站口 (2050,350)/(2050,2050)，
+    //    于是"进出启停区一律走出站口"由这条规则自动满足（与桥原先发车那一步同一条直线）。
+    if (!Chassis_Avoid_NodeXY(seq->node[0], &nx, &ny)) return false;
+    if (hypotf(nx - px, ny - py) > CHASSIS_FB_NODE_SNAP_MM) {
+        fb_push_move(out, nx, ny, spd, &px, &py);
     }
-    const int dock_g = fb_dock_near(gx_mm, gy_mm);
-    const float tx_mm = (dock_g >= 0) ? s_dock[dock_g].gate_x_mm : gx_mm;
-    const float ty_mm = (dock_g >= 0) ? s_dock[dock_g].gate_y_mm : gy_mm;
 
-    // 1) 吸附到走廊线：先 x 后 y。
-    //    第一段的 y 是"车当前所在走廊带内的实际值"——车既然到了那儿，这一段就还在同一条带里；
-    //    之后每一步都严格沿常量线走，横向余量有常量保证。
-    fb_push_move(out, fb_snap(px), py, spd, &px, &py);
-    fb_push_move(out, px, fb_snap(py), spd, &px, &py);
+    // ② 逐节点：序列是相邻节点链（Avoid 保证）⇒ 每段都是轴对齐的走廊段。
+    for (uint8_t i = 1; i < seq->n; ++i) {
+        if (!Chassis_Avoid_NodeXY(seq->node[i], &nx, &ny)) return false;
+        fb_push_move(out, nx, ny, spd, &px, &py);
+    }
 
-    // 2) 一个 L 走到目标：先 x 后 y（两段的固定坐标都在常量线上）。
-    fb_push_move(out, tx_mm, py, spd, &px, &py);
-    fb_push_move(out, px, ty_mm, spd, &px, &py);
+    // ③ 进站支路：目标不在末节点上就补一段直线（停靠位回站走的就是这条）。
+    if (hypotf(gx_mm - px, gy_mm - py) > CHASSIS_FB_NODE_SNAP_MM) {
+        fb_push_move(out, gx_mm, gy_mm, spd, &px, &py);
+    }
 
-    // 3) 目标在停靠位：出站口 → 停靠位（一段直线，与发车那一步同一条）
-    if (dock_g >= 0) fb_push_move(out, gx_mm, gy_mm, spd, &px, &py);
-
-    // 4) 到站航向：站点全在中央十字通行区之外，原地转合法。
+    // ④ 到站航向：站点全在中央十字通行区之外，原地转合法。
     if (fabsf(fb_wrap180(gh_deg - sh_deg)) > 0.5f && out->n_action < CHASSIS_FB_MAX_ACTION) {
         out->action[out->n_action].type = CHASSIS_FB_TURN;
         out->action[out->n_action].heading_deg = gh_deg;

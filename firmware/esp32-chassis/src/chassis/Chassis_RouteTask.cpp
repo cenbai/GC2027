@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "Chassis_Avoid.h"
+#include "Chassis_Avoid_Radar.h"   // 雷达点唯一消费点（模块内适配层）
 #include "Chassis_Route.h"
 #include "Chassis_RouteTask.h"
 #include "Chassis_Config.h"   // MOVE_SETTLE_MS / PATH_SPEED_DEFAULT_MM_S
@@ -34,8 +35,6 @@
 // 请求/应答槽（单生产者/单消费者，靠序号握手，不加锁语义上的"互斥"）
 static uint8_t        s_req_station;
 static float          s_req_sx, s_req_sy, s_req_sh;
-static avoid_obst_t   s_req_obs[16];
-static uint8_t        s_req_n_obs;
 static uint16_t       s_req_speed;
 
 static chassis_path_plan_t s_plan_res;       // 结果槽
@@ -50,15 +49,12 @@ static portMUX_TYPE s_route_mux = portMUX_INITIALIZER_UNLOCKED;
 // ── 流水线：Avoid → Route → Path ─────────────────────────────────────────
 // 返回 false = 不可行（out->reason 给原因，调用方回 ARRIVED(2)）；不做任何重试/兜底。
 static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                            const avoid_obst_t *obs, uint8_t n_obs,
                             uint16_t speed_mm_s, chassis_path_plan_t *out) {
     memset(out, 0, sizeof(*out));
     out->reason = 1;
     route_station_t st;
     if (!Chassis_Route_Station(station_id, &st)) return false;
     if (!isfinite(sx_mm) || !isfinite(sy_mm) || !isfinite(sh_deg)) return false;
-    if (!obs) n_obs = 0;
-    if (n_obs > 16) n_obs = 16;
 
     // 已在站内（Route 判据）：没有腿可执行；到站航向由 main 用既有 TurnTo 补齐。
     if (hypotf(sx_mm - st.x_mm, sy_mm - st.y_mm) <= ROUTE_STATION_OK_MM) {
@@ -71,7 +67,7 @@ static bool route_task_plan(uint8_t station_id, float sx_mm, float sy_mm, float 
     // ① Avoid：当前位姿 → 目标站点 的可通行通道（骨架 + 半宽，不含转向判断）
     avoid_channel_t ch;
     memset(&ch, 0, sizeof(ch));
-    if (!Chassis_Avoid_BuildChannel(sx_mm, sy_mm, st.x_mm, st.y_mm, obs, n_obs, &ch)) {
+    if (!Chassis_Avoid_BuildChannelRadar(sx_mm, sy_mm, st.x_mm, st.y_mm, &ch)) {
         out->reason = 6;   // NO_PATH：无连通可通行路径
         return false;
     }
@@ -145,8 +141,6 @@ static void route_task(void *) {
             // 拷请求（这段时间命令任务在忙等，不会改请求槽）
             uint8_t sid;
             float sx, sy, sh;
-            avoid_obst_t obs[16];
-            uint8_t n_obs;
             uint16_t spd;
             const uint32_t seq = s_req_seq;
             taskENTER_CRITICAL(&s_route_mux);
@@ -154,13 +148,11 @@ static void route_task(void *) {
             sx = s_req_sx;
             sy = s_req_sy;
             sh = s_req_sh;
-            n_obs = s_req_n_obs;
-            memcpy(obs, s_req_obs, sizeof(avoid_obst_t) * (size_t)n_obs);
             spd = s_req_speed;
             taskEXIT_CRITICAL(&s_route_mux);
 
             chassis_path_plan_t plan;
-            const bool ok = route_task_plan(sid, sx, sy, sh, obs, n_obs, spd, &plan);
+            const bool ok = route_task_plan(sid, sx, sy, sh, spd, &plan);
 
             taskENTER_CRITICAL(&s_route_mux);
             s_plan_res = plan;
@@ -188,7 +180,6 @@ bool Chassis_RouteTask_Start(void) {
 }
 
 bool Chassis_RouteTask_Plan(uint8_t station_id, float sx_mm, float sy_mm, float sh_deg,
-                            const avoid_obst_t *obs, uint8_t n_obs,
                             uint16_t speed_mm_s, chassis_path_plan_t *out) {
     if (!out) return false;
     if (!s_task_started) {
@@ -198,17 +189,12 @@ bool Chassis_RouteTask_Plan(uint8_t station_id, float sx_mm, float sy_mm, float 
         out->reason = 1;
         return false;
     }
-    if (n_obs > 16) n_obs = 16;
-    if (!obs) n_obs = 0;
-
     // 填请求槽 → 递增序号（发布点）。命令任务是唯一生产者，所以不需要 CAS。
     taskENTER_CRITICAL(&s_route_mux);
     s_req_station = station_id;
     s_req_sx = sx_mm;
     s_req_sy = sy_mm;
     s_req_sh = sh_deg;
-    s_req_n_obs = n_obs;
-    if (n_obs) memcpy(s_req_obs, obs, sizeof(avoid_obst_t) * (size_t)n_obs);
     s_req_speed = speed_mm_s;
     ++s_req_seq;
     const uint32_t want = s_req_seq;

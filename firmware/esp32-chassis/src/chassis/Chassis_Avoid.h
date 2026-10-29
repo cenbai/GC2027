@@ -47,6 +47,34 @@ typedef struct {
 bool Chassis_Avoid_PointPassable(float x_mm, float y_mm,
                                  const avoid_obst_t *obs, uint8_t n_obs);
 
+// ── 3×3 节点图与站点行驶序列（选路唯一决策点）────────────────────────────
+// 场地可通行空间能摆出的最密规整网格就是 3×3：每轴三条走廊中线 {350,1200,2050}，
+// 9 个节点全部落在走廊中线（离四角块/墙 >=150mm），12 条相邻边都是 850mm 走廊段。
+// 两个节点之间常有多条可行序列（对角最多 6 条），**选哪条由本模块决定**（避障的唯一落点）；
+// 下游（Route / 保底执行器）只消费节点序列，不再做任何选路。
+#define AVOID_GRID_N           3                                        // 每轴走廊线条数
+#define AVOID_GRID_NODE_N      (AVOID_GRID_N * AVOID_GRID_N)            // 9 个节点
+#define AVOID_ROUTE_MAX_NODE   8                                        // 序列上限（含首末；3×3 最长 5）
+#define AVOID_ROUTE_SAMPLE_MM  50.0f                                    // 边可用性采样步距
+
+// 节点索引 = row * AVOID_GRID_N + col（row -> y，col -> x，升序）。
+bool Chassis_Avoid_NodeXY(uint8_t idx, float *x_mm, float *y_mm);
+// 就近节点：x/y 各自吸附到最近的走廊线（纯几何；不做可行性判断）。
+bool Chassis_Avoid_NearestNode(float x_mm, float y_mm, uint8_t *idx);
+
+// 站点行驶序列：起点节点 -> 目标节点的**最短可通行节点序列**。
+// 边可用性 = 沿恒定走廊段每 AVOID_ROUTE_SAMPLE_MM 采样 Chassis_Avoid_PointPassable
+// （几何判据仍只有这一处）。不可行如实返回 false（out->reason）。
+typedef struct {
+    uint8_t n;                                  // 1..AVOID_ROUTE_MAX_NODE
+    uint8_t node[AVOID_ROUTE_MAX_NODE];          // 节点索引序列（含首末节点）
+    uint8_t reason;                              // AVOID_OK / AVOID_ERR_*
+} avoid_route_t;
+
+bool Chassis_Avoid_PlanRoute(uint8_t start_node, uint8_t goal_node,
+                             const avoid_obst_t *obs, uint8_t n_obs,
+                             avoid_route_t *out);
+
 // 规划一条"可通行通道"：起点位姿 -> 目标站点坐标。
 //   obs：雷达点障碍（可为 NULL/0）；越界/NaN 输入返回 false（out->reason）。
 //   out：通道骨架 + 每点半宽；false = 不可行（out->reason 给原因）。

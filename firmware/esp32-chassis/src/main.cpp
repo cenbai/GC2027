@@ -25,6 +25,7 @@
 #include "link/arm_cam.h"
 #include "link/arm_link.h"
 
+#include "app/cmd.h"          // 命令域：唯一命令入口 + 排队 + 流水账
 #include "app/pins.h"
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
@@ -34,6 +35,7 @@
 #include "manip/arm/arm_cmd.h"
 #include "manip/mast.h"
 #include "radar_obst.h"
+#include "chassis/Chassis_Avoid_Radar.h"  // 雷达唯一消费点（Avoid 适配层）
 
 // ══ 组合根：初始化 + 命令队列/分发 + 阻塞动作调用 ══════════════════════════
 // 不含任何控制逻辑：控制拍在 chassis/、驱动刷新在 StepMotor/、位姿积分在 Map。
@@ -66,20 +68,7 @@
 #define USB_BAUD_RATE  115200   // USB CDC 唯一上位机链路（PC 烧录与桥分时插拔）
 #define CAN_BAUD_KBPS  500      // ZDT 电机总线
 
-#define CMD_QUEUE_DEPTH 16      // 命令帧环形队列（满丢最旧）
 
-// ── 命令队列（单生产者=USB RX 任务，单消费者=命令任务；临界区只保护指针/拷贝）──
-typedef struct {
-    uint8_t len;
-    uint8_t data[LINK_MAX_PAYLOAD];
-} cmd_item_t;
-
-static cmd_item_t s_queue[CMD_QUEUE_DEPTH];
-static volatile uint8_t s_q_head = 0;    // 写入位置
-static volatile uint8_t s_q_tail = 0;    // 读出位置
-static volatile uint8_t s_q_count = 0;
-static volatile uint32_t s_q_drops = 0;
-static portMUX_TYPE s_q_mux = portMUX_INITIALIZER_UNLOCKED;
 
 // 转向误差标定状态（0x18）：参考点集 + 同一时刻的 IMU/轮速/地图航向快照。
 // 为什么要快照：0x18 比的是"相对参考点的刚体变换"，IMU/轮速通道只有相对增量有意义；
@@ -89,42 +78,6 @@ static float s_err_ref_yaw_imu;
 static float s_err_ref_yaw_enc;
 static float s_err_ref_heading;
 
-
-static void cmd_push(const uint8_t *payload, uint8_t len) {
-    if (payload == NULL || len == 0 || len > LINK_MAX_PAYLOAD) return;
-    taskENTER_CRITICAL(&s_q_mux);
-    if (s_q_count == CMD_QUEUE_DEPTH) {
-        // 满：丢最旧。桥是请求-响应模型，正常不会堆积；堆积时执行新命令更符合
-        // "命令表达的是当前意图"。真发生时留一行日志（限频），避免静默藏问题。
-        s_q_tail = (uint8_t)((s_q_tail + 1) % CMD_QUEUE_DEPTH);
-        s_q_count--;
-        s_q_drops++;
-        const bool log_now = (s_q_drops % 16u) == 1u;   // 每 16 次打一行（1ms 内可频繁发生）
-        taskEXIT_CRITICAL(&s_q_mux);
-        if (log_now) Serial.printf("[L] cmd queue full：丢最旧（累计 %lu）\n",
-                                   (unsigned long)s_q_drops);
-        taskENTER_CRITICAL(&s_q_mux);
-    }
-    cmd_item_t *it = &s_queue[s_q_head];
-    it->len = len;
-    memcpy(it->data, payload, len);
-    s_q_head = (uint8_t)((s_q_head + 1) % CMD_QUEUE_DEPTH);
-    s_q_count++;
-    taskEXIT_CRITICAL(&s_q_mux);
-}
-
-static bool cmd_pop(cmd_item_t *out) {
-    bool ok = false;
-    taskENTER_CRITICAL(&s_q_mux);
-    if (s_q_count > 0) {
-        *out = s_queue[s_q_tail];
-        s_q_tail = (uint8_t)((s_q_tail + 1) % CMD_QUEUE_DEPTH);
-        s_q_count--;
-        ok = true;
-    }
-    taskEXIT_CRITICAL(&s_q_mux);
-    return ok;
-}
 
 // ── 位置/航向 → ARRIVED 帧（场地系 mm / 0.01°）──────────────────────
 static void send_arrived(uint8_t reason) {
@@ -141,6 +94,13 @@ static void handle_command(const cmd_item_t *cmd) {
 
     if (len < 2 || d[0] != 0xFE) {
         link_ack(0);
+        return;
+    }
+
+    // 内部一次性动作（不入 USB 协议表）：上电臂自动校准。
+    // 走同一条串行通道 ⇒ 与桥命令不会并发碰臂，且在 [Q] 流水账里可见。
+    if (cmd->src == CMD_SRC_INTERNAL && d[1] == CMD_INTERNAL_ARM_BOOT) {
+        arm_boot_service();
         return;
     }
 
@@ -277,16 +237,38 @@ static void handle_command(const cmd_item_t *cmd) {
         Map_Pose(&sx, &sy, &sh);
         chassis_fb_plan_t fb;
         memset(&fb, 0, sizeof(fb));
-        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg, spd, &fb)) {
-            Serial.printf("[F!] FALLBACK sid=%u 入参非法 start=(%.1f,%.1f,%.1f)\n",
+        // 走哪条路由 Avoid 决定（雷达点也只有 Avoid 消费）：先拍一次点快照，再要一条节点序列。
+        // 本层不选路、不碰雷达点、不做几何。
+        Chassis_Avoid_RadarCapture();
+        uint8_t n_start = 0, n_goal = 0;
+        avoid_route_t seq;
+        memset(&seq, 0, sizeof(seq));
+        if (!Chassis_Avoid_NearestNode(sx, sy, &n_start) ||
+            !Chassis_Avoid_NearestNode(st.x_mm, st.y_mm, &n_goal) ||
+            !Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq)) {
+            Serial.printf("[F!] FALLBACK sid=%u 节点序列不可行 reason=%u start_n=%u goal_n=%u"
+                          "（起点 %.1f,%.1f,%.1f）\n",
+                          (unsigned)sid, (unsigned)seq.reason, (unsigned)n_start, (unsigned)n_goal,
+                          (double)sx, (double)sy, (double)sh);
+            send_arrived(2);   // 两条以上走廊被封 = 真的不可行，如实上报
+            break;
+        }
+        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg, spd, &seq, &fb)) {
+            Serial.printf("[F!] FALLBACK sid=%u 动作表展开失败 start=(%.1f,%.1f,%.1f)\n",
                           (unsigned)sid, (double)sx, (double)sy, (double)sh);
             send_arrived(2);
             break;
         }
-        Serial.printf("[F] FALLBACK sid=%u acts=%u start=(%.1f,%.1f,%.1f) goal=(%.1f,%.1f,%.1f)\n",
-                      (unsigned)sid, (unsigned)fb.n_action,
+        // obs = 进入 Avoid 的规划集点数（只增不减并集）；batch = 本次雷达发布表原始点数。
+        // 两者不同说明去重/并集在起作用；obs=0 说明规划时"没有障碍信息"（验收必须能一眼看出）。
+        Serial.printf("[F] FALLBACK sid=%u acts=%u nodes=%u obs=%u batch=%u start=(%.1f,%.1f,%.1f)"
+                      " goal=(%.1f,%.1f,%.1f) seq=",
+                      (unsigned)sid, (unsigned)fb.n_action, (unsigned)seq.n,
+                      (unsigned)Chassis_Avoid_RadarCount(), (unsigned)Chassis_Avoid_RadarBatchCount(),
                       (double)sx, (double)sy, (double)sh,
                       (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);
+        for (uint8_t i = 0; i < seq.n; ++i) Serial.printf("%u%s", (unsigned)seq.node[i],
+                                                          (i + 1u < seq.n) ? "->" : "\n");
 
         const int rc = Chassis_Fallback_Run(&fb);
         if (rc == 0) {
@@ -319,33 +301,19 @@ static void handle_command(const cmd_item_t *cmd) {
         // 位姿重锚点唯一：0x16 成功时的站点绝对重锚（见 0x16 分支）；入口不再写 Map。
         Map_ClearStationTarget();
 
-        // 规划输入：当前位姿（Map 唯一权威）+ 雷达点障碍（场地系，最多 16 条）。
+        // 规划输入：当前位姿（Map 唯一权威）。**雷达点不在本层取**——雷达的唯一消费者是 Avoid
+        // （chassis/Chassis_Avoid_Radar.cpp）；这里只让 Avoid 拍一次点快照，规划任务读同一份。
         // 位姿只作规划输入，不进入控制环（动作仍按"方向+距离+航向"执行）。
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
         Map_Pose(&sx, &sy, &sh);
-        avoid_obst_t obs[16];
-        uint8_t n_obs = 0;
-        const uint8_t n_radar = radar_obst_count();
-        for (uint8_t i = 0; i < n_radar && n_obs < 16; ++i) {
-            int32_t fx = 0, fy = 0;
-            if (!radar_obst_get(i, &fx, &fy, NULL, NULL, NULL, NULL)) continue;
-            obs[n_obs].x_mm = (float)fx;
-            obs[n_obs].y_mm = (float)fy;
-            ++n_obs;
-        }
-        // 只读诊断：把本拍实际送进规划的雷达障碍坐标打出来（不改行为，不 flush）。
-        Serial.printf("[R] obs n=%u", (unsigned)n_obs);
-        for (uint8_t i = 0; i < n_obs; ++i) {
-            Serial.printf(" (%.0f,%.0f)", (double)obs[i].x_mm, (double)obs[i].y_mm);
-        }
-        Serial.printf("\n");
+        Chassis_Avoid_RadarCapture();
 
         // 规划在 core0 路由任务（Chassis_RouteTask，优先级 2）里算，执行在 core1 命令任务
         // （本函数）里跑；两任务互不抢占（规范 §四：core1 = 实时运动域，core0 = 后台规划域），
         // 所以这里**只读**测规划墙钟（micros 包围一次投递+取结果），不改任何行为/判据。
         chassis_path_plan_t plan;
         const uint32_t plan_t0_us = micros();
-        const bool plan_ok = Chassis_RouteTask_Plan(sid, sx, sy, sh, obs, n_obs, spd, &plan);
+        const bool plan_ok = Chassis_RouteTask_Plan(sid, sx, sy, sh, spd, &plan);
         const float plan_ms = (float)(micros() - plan_t0_us) * 0.001f;
         if (!plan_ok || !plan.feasible) {
             // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
@@ -353,7 +321,8 @@ static void handle_command(const cmd_item_t *cmd) {
             Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u plan_ms=%.2f"
                           "（起点 %.0f,%.0f,%.0f 障碍=%u）\n",
                           (unsigned)sid, (unsigned)plan.reason, (double)plan_ms,
-                          (double)sx, (double)sy, (double)sh, (unsigned)n_obs);
+                          (double)sx, (double)sy, (double)sh,
+                          (unsigned)Chassis_Avoid_RadarCount());
             send_arrived(2);
             break;
         }
@@ -614,7 +583,7 @@ static void on_usb_frame(const uint8_t *payload, uint8_t len) {
             Chassis_RequestStop();      // 0x16 op=2：中止精定位
         }
     }
-    cmd_push(payload, len);
+    Cmd_Push(payload, len);
 }
 
 // ── 状态帧任务：0x05 / 0x0B / CAN 总线恢复 ─────────────────────────────
@@ -686,6 +655,7 @@ void setup() {
     // 1) CAN + 事件路由（四轮与臂共用总线；必须在 StepMotor/arm 之前）
     //    app_zdt_event = 0x36 位置应答 → StepMotor/臂域 + 串口诊断（app/zdt_events）。
     zdt_set_event_callback(app_zdt_event);
+    Serial.printf("[B1 CAN] @%lums\n", (unsigned long)millis());
     if (can_init(CAN_TX_PIN, CAN_RX_PIN, CAN_BAUD_KBPS)) {
         can_set_rx_callback(on_can_rx);
         can_start_rx_task();
@@ -698,20 +668,24 @@ void setup() {
     // 顺序即"零偏窗的现场"：Mecanum_Init 内部 StepMotor_Enable(true)（四轮使能 = 电气状态变化），
     // 必须先于 Imu_Init 的开机零偏窗，否则窗横跨使能时刻，均值是两状态的混合（实测开机零偏
     // 在 −0.0042~−0.0625 dps 之间散，正好 1 LSB=3.66°/min ⇒ 漂移在 0.05~3.5°/min 抽签）。
+    Serial.printf("[B2 StepMotor] @%lums\n", (unsigned long)millis());
     StepMotor_Init();
     Serial.println(Mecanum_Init() ? "[M] Mecanum OK" : "[M] Mecanum init FAIL");
     Serial.println(Imu_Init() ? "[I] IMU OK" : "[I] IMU init FAIL");
 
     // 3) 定位层：播种启停区1/朝西 + 启动 20ms 位姿积分任务
+    Serial.printf("[B3 Map] @%lums\n", (unsigned long)millis());
     Map_Init();
     Chassis_Correct_Init();   // 到站纠偏模块：装入三环航向参考线角常量
     Station_Error_Init(&s_station_err_ref);     // 转向误差参考点集（0x18 op=0 建立）
 
     // 4) 运动层：启动 2ms 控制任务（依赖 Mecanum/StepMotor/Imu/Map）
+    Serial.printf("[B4 Chassis(2ms)] @%lums\n", (unsigned long)millis());
     Chassis_Init();
 
     // 4b) 站间规划任务（core0）：0x1A 要用。必须在命令链路前起好——
     //     Chassis_RouteTask_Plan 只投递/取结果，任务没起来就如实返回失败（不在 core1 偷算）。
+    Serial.printf("[B5 RouteTask] @%lums\n", (unsigned long)millis());
     Serial.println(Chassis_RouteTask_Start() ? "[R] Route task OK (core0)"
                                              : "[R] Route task init FAIL");
 
@@ -719,24 +693,33 @@ void setup() {
     link_set_cmd_handler(on_usb_frame);
 
     // 6) 雷达（UART2 收流 + M_CTR PWM）
+    Serial.printf("[B6 x3_lidar] @%lums\n", (unsigned long)millis());
     if (!x3_lidar_init()) Serial.println("[X3] !! UART init FAIL");
 
     // 7) 操纵域：舵机 4 路 → 雷达收放 → 臂（arm_cmd 注册 0x29/0x30 回调）
+    Serial.printf("[B7 servo/mast/arm] @%lums\n", (unsigned long)millis());
     Serial.println(servo_init() ? "[S] Servo x4 OK" : "[S] Servo init FAIL");
     Serial.println(mast_init() ? "[S] MAST OK" : "[S] MAST init FAIL");
     Serial.println(arm_cmd_init() ? "[A] arm init OK" : "[A] arm init FAIL");
 
     // 8) 臂端相机链路（UART0 = GPIO43/44）
+    Serial.printf("[B8 arm_cam] @%lums\n", (unsigned long)millis());
     const bool arm_cam_ok = arm_link_init();
     arm_cam_init();
     Serial.println(arm_cam_ok ? "[AC] ArmCam UART0 OK" : "[AC] ArmCam init FAIL");
 
     // 9) 两个独立任务：USB 收帧、状态帧（命令任务 = loop 本身）
+    Serial.printf("[B9 任务已建] @%lums\n", (unsigned long)millis());
     xTaskCreate(usb_rx_task, "usb_rx", 4096, NULL, 4, NULL);
     xTaskCreate(status_task, "status", 3072, NULL, 2, NULL);
     xTaskCreate(radar_task, "radar", 4096, NULL, 2, NULL);
 
     // 固件身份行：烧录后先核对这一行，再谈任何实机结论。
+    // 命令域：注入执行回调（= 本文件的分发），并把上电臂自动校准排成一条内部排队项。
+    Cmd_Init(handle_command);
+    Cmd_PushInternal(CMD_INTERNAL_ARM_BOOT, ARM_CAL_AUTO_DELAY_MS);
+    Serial.printf("[B10] Cmd 域就绪 @%lums\n", (unsigned long)millis());
+
     Serial.println("[M] FW build 2026-10-23 chassis_plus rewrite=linear-actions "
                    "map=field-pose cmdq=16 path=0x0C kf=on stn=0x17 turnmeas=0x18 imu=bias2");
     Serial.println("Ready.");
@@ -746,14 +729,9 @@ void setup() {
 
 // ── loop() = 命令任务：出队 → 执行；空闲时推进旧 loop 的周期项 ─────────
 void loop() {
-    cmd_item_t cmd;
-    if (cmd_pop(&cmd)) {
-        handle_command(&cmd);   // 可能阻塞数秒；STOP 由 USB RX 任务打断
-        return;
-    }
-
-    // 空闲周期项只剩"上电启动动作"（一次性自动校准）。臂的控制拍在 ctrl 的独立
-    // 任务里跑，臂的定位/取放编排在命令任务的阻塞动作里推进——loop 不再有周期控制。
-    arm_boot_service();
+    // 唯一命令消费者：出队 → 执行（可能阻塞数秒；STOP 由 USB RX 任务打断）。
+    // 上电臂自动校准是**排队项**（setup 里 Cmd_PushInternal），不再藏在空闲分支里——
+    // 任何一次性长动作都必须以排队项出现，否则就是隐藏阻塞源（2026-10-29 事故教训）。
+    if (Cmd_Poll()) return;
     delay(1);
 }

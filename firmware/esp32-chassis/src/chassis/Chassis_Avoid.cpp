@@ -229,3 +229,194 @@ bool Chassis_Avoid_BuildChannel(float sx_mm, float sy_mm, float gx_mm, float gy_
     out->reason = AVOID_OK;
     return true;
 }
+
+// ── 3×3 节点图：常量走廊中线（与 RT_ST 站点坐标同源：站点 2/3/4/5 正落在节点上）──
+static const float AV_LINE[AVOID_GRID_N] = { 350.0f, 1200.0f, 2050.0f };
+
+bool Chassis_Avoid_NodeXY(uint8_t idx, float *x_mm, float *y_mm) {
+    if (idx >= AVOID_GRID_NODE_N) return false;
+    if (x_mm) *x_mm = AV_LINE[idx % AVOID_GRID_N];
+    if (y_mm) *y_mm = AV_LINE[idx / AVOID_GRID_N];
+    return true;
+}
+
+bool Chassis_Avoid_NearestNode(float x_mm, float y_mm, uint8_t *idx) {
+    if (!idx || !isfinite(x_mm) || !isfinite(y_mm)) return false;
+    uint8_t col = 0, row = 0;
+    float best = 1.0e30f;
+    for (uint8_t i = 0; i < AVOID_GRID_N; ++i) {
+        const float d = fabsf(x_mm - AV_LINE[i]);
+        if (d < best) { best = d; col = i; }
+    }
+    best = 1.0e30f;
+    for (uint8_t i = 0; i < AVOID_GRID_N; ++i) {
+        const float d = fabsf(y_mm - AV_LINE[i]);
+        if (d < best) { best = d; row = i; }
+    }
+    *idx = (uint8_t)(row * AVOID_GRID_N + col);
+    return true;
+}
+
+// 边可用性：沿恒定走廊段等距采样判通行（几何判据仍只有 PointPassable 一处）。
+static bool av_edge_usable(uint8_t a, uint8_t b, const avoid_obst_t *obs, uint8_t n_obs) {
+    float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+    if (!Chassis_Avoid_NodeXY(a, &ax, &ay) || !Chassis_Avoid_NodeXY(b, &bx, &by)) return false;
+    const float dx = bx - ax, dy = by - ay;
+    const float len = sqrtf(dx * dx + dy * dy);
+    int n = (int)(len / AVOID_ROUTE_SAMPLE_MM + 0.5f);
+    if (n < 1) n = 1;
+    for (int i = 0; i <= n; ++i) {
+        const float t = (float)i / (float)n;
+        if (!Chassis_Avoid_PointPassable(ax + dx * t, ay + dy * t, obs, n_obs)) return false;
+    }
+    return true;
+}
+
+// 站点行驶序列：9 节点定长 Dijkstra（边权 = 相邻节点间距常量；无堆、无动态内存、确定性）。
+// 等距时取索引更小者 ⇒ 同一输入逐位一致（不做形态择优，选路只认"最短且可通行"）。
+
+// ══ 内部判定层：5×5 细网格（只影响"判定"，输出仍是 3×3 节点序列）══════════════
+// 为什么内部要 5×5：中心十字走廊内部是 5 个格子（4 条臂 + 中心格）。
+//   · 障碍落在**臂格**里 ⇒ 只有那条臂断，十字其余部分仍连通（南北/西向照走）；
+//   · 只有障碍压在**中心格**里，十字才整体不可用。
+// 3×3 的节点压在交叉点上、一条臂只是"某条 850mm 边的一半"，没有表达"臂格"的单元；
+// 425mm 的细网格才把 4 条臂和中心格分成可分别判定的格子。
+// 输出侧仍按 3×3 收缩（下游只需要知道"这次走不走十字"）：细网格上的路径去掉 12 个
+// 度数为 2 的过路点，就还原成 3×3 节点序列——格式与数值口径不变。
+#define AV5_N        5
+#define AV5_NODE_N   (AV5_N * AV5_N)
+static const float AV5_LINE[AV5_N] = { 350.0f, 775.0f, 1200.0f, 1625.0f, 2050.0f };
+
+// 细网格节点索引：row * 5 + col；落在四角块内的 4 个点不可用（与静态几何同源）
+static bool av5_node_free(uint8_t idx) {
+    const int row = idx / AV5_N;
+    const int col = idx % AV5_N;
+    const float x = AV5_LINE[col];
+    const float y = AV5_LINE[row];
+    for (int i = 0; i < 4; ++i) {
+        if (x > AV_BLK[i].x0 && x < AV_BLK[i].x1 && y > AV_BLK[i].y0 && y < AV_BLK[i].y1) return false;
+    }
+    return true;
+}
+
+static bool av5_node_xy(uint8_t idx, float *x_mm, float *y_mm) {
+    if (idx >= AV5_NODE_N) return false;
+    if (x_mm) *x_mm = AV5_LINE[idx % AV5_N];
+    if (y_mm) *y_mm = AV5_LINE[idx / AV5_N];
+    return true;
+}
+
+// 细网格边可用性：沿 425mm 段每 50mm 采样判通行（几何判据仍只有 PointPassable 一处）
+static bool av5_edge_usable(uint8_t a, uint8_t b, const avoid_obst_t *obs, uint8_t n_obs) {
+    float ax = 0, ay = 0, bx = 0, by = 0;
+    if (!av5_node_xy(a, &ax, &ay) || !av5_node_xy(b, &bx, &by)) return false;
+    if (!Chassis_Avoid_PointPassable(ax, ay, obs, n_obs) &&
+        !Chassis_Avoid_PointPassable(bx, by, obs, n_obs)) {
+        // 两端都不可通行：本段直接不可用（中途更不可能通过）
+        return false;
+    }
+    const float dx = bx - ax, dy = by - ay;
+    const float len = sqrtf(dx * dx + dy * dy);
+    int n = (int)(len / AVOID_ROUTE_SAMPLE_MM + 0.5f);
+    if (n < 1) n = 1;
+    for (int i = 0; i <= n; ++i) {
+        const float t = (float)i / (float)n;
+        if (!Chassis_Avoid_PointPassable(ax + dx * t, ay + dy * t, obs, n_obs)) return false;
+    }
+    return true;
+}
+
+// 5×5 上的最短路（21 个自由节点；定长 Dijkstra，无堆）
+static bool av5_route(uint8_t s, uint8_t g, const avoid_obst_t *obs, uint8_t n_obs,
+                      uint8_t *path, uint8_t *n_path) {
+    float   dist[AV5_NODE_N];
+    int8_t  prev[AV5_NODE_N];
+    bool    fixed[AV5_NODE_N];
+    for (uint8_t i = 0; i < AV5_NODE_N; ++i) { dist[i] = 1.0e30f; prev[i] = -1; fixed[i] = false; }
+    dist[s] = 0.0f;
+    for (uint8_t iter = 0; iter < AV5_NODE_N; ++iter) {
+        int best = -1;
+        float bd = 1.0e30f;
+        for (uint8_t i = 0; i < AV5_NODE_N; ++i) {
+            if (fixed[i] || dist[i] >= 1.0e30f) continue;
+            if (dist[i] < bd) { bd = dist[i]; best = (int)i; }
+        }
+        if (best < 0) break;
+        fixed[best] = true;
+        if (best == (int)g) break;
+        const int row = best / AV5_N, col = best % AV5_N;
+        static const int8_t DR[4] = { -1, 1, 0, 0 };
+        static const int8_t DC[4] = { 0, 0, -1, 1 };
+        for (uint8_t k = 0; k < 4; ++k) {
+            const int r = row + DR[k], c = col + DC[k];
+            if (r < 0 || r >= AV5_N || c < 0 || c >= AV5_N) continue;
+            const uint8_t nb = (uint8_t)(r * AV5_N + c);
+            if (fixed[nb] || !av5_node_free(nb)) continue;
+            if (!av5_edge_usable((uint8_t)best, nb, obs, n_obs)) continue;
+            const float w = fabsf(AV5_LINE[col] - AV5_LINE[c]) + fabsf(AV5_LINE[row] - AV5_LINE[r]);
+            const float nd = dist[best] + w;
+            if (nd < dist[nb]) { dist[nb] = nd; prev[nb] = (int8_t)best; }
+        }
+    }
+    if (dist[g] >= 1.0e30f) return false;
+    uint8_t rev[AV5_NODE_N];
+    uint8_t n = 0;
+    int cur = (int)g;
+    while (cur >= 0 && n < AV5_NODE_N) { rev[n++] = (uint8_t)cur; cur = prev[cur]; }
+    if (cur >= 0 || rev[n - 1] != s) return false;
+    for (uint8_t i = 0; i < n; ++i) path[i] = rev[n - 1 - i];
+    *n_path = n;
+    return true;
+}
+
+bool Chassis_Avoid_PlanRoute(uint8_t start_node, uint8_t goal_node,
+                             const avoid_obst_t *obs, uint8_t n_obs, avoid_route_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (start_node >= AVOID_GRID_NODE_N || goal_node >= AVOID_GRID_NODE_N) {
+        out->reason = AVOID_ERR_BAD_INPUT;
+        return false;
+    }
+    // 3×3 节点 → 5×5 节点（3×3 的第 k 条线 = 5×5 的第 2k 条线）
+    const uint8_t s5 = (uint8_t)(((start_node / AVOID_GRID_N) * 2) * AV5_N + (start_node % AVOID_GRID_N) * 2);
+    const uint8_t g5 = (uint8_t)(((goal_node / AVOID_GRID_N) * 2) * AV5_N + (goal_node % AVOID_GRID_N) * 2);
+    if (!av5_node_free(s5) || !av5_node_free(g5)) {
+        out->reason = AVOID_ERR_NO_PATH;   // 起终点落在静态块上（不应发生）
+        return false;
+    }
+    uint8_t path[AV5_NODE_N];
+    uint8_t n_path = 0;
+    if (!av5_route(s5, g5, obs, n_obs, path, &n_path)) {
+        out->reason = AVOID_ERR_NO_PATH;
+        return false;
+    }
+    // 收缩：细网格路径里只保留 3×3 节点（行列都是偶数）；度数为 2 的过路点不带入输出。
+    for (uint8_t i = 0; i < n_path; ++i) {
+        const int row = path[i] / AV5_N;
+        const int col = path[i] % AV5_N;
+        if ((row & 1) || (col & 1)) continue;
+        if (out->n >= AVOID_ROUTE_MAX_NODE) break;
+        out->node[out->n++] = (uint8_t)((row / 2) * AVOID_GRID_N + (col / 2));
+    }
+    if (out->n == 0 || out->node[0] != start_node || out->node[out->n - 1] != goal_node) {
+        out->n = 0;
+        out->reason = AVOID_ERR_NO_PATH;
+        return false;
+    }
+    // 收缩后必须仍是 3×3 相邻链（同行 ±1 / 同列 ±3）：细网格路径若在十字内部横向借道，
+    // 收缩会丢掉中间的奇数列节点、留下不相邻的两个 3×3 节点——那种序列执行端会走成斜线，
+    // 必须如实判不可行，不能偷偷接受。
+    for (uint8_t i = 1; i < out->n; ++i) {
+        const int a = (int)out->node[i - 1];
+        const int b = (int)out->node[i];
+        const bool same_row = (a / AVOID_GRID_N) == (b / AVOID_GRID_N) && (b == a + 1 || b == a - 1);
+        const bool same_col = (a % AVOID_GRID_N) == (b % AVOID_GRID_N) && (b == a + AVOID_GRID_N || b == a - AVOID_GRID_N);
+        if (!same_row && !same_col) {
+            out->n = 0;
+            out->reason = AVOID_ERR_NO_PATH;
+            return false;
+        }
+    }
+    out->reason = AVOID_OK;
+    return true;
+}
