@@ -1,0 +1,555 @@
+// ── 公共二维视觉伺服会话：已选目标 → 转臂/伸缩闭环 → 稳定结果 ─────────────
+// 职责：拥有 COARSE/FINE/SETTLE、新帧/TTL/断流、命令后机械响应窗、在线增益和 STOP 收尾。
+// 单位：px / 度 / mm / mm·s⁻¹ / ms；不出现升降位姿或编码器计数，运动只经 ctrl。
+// 依赖：vision_servo.h（纯控制律）、ctrl.h（唯一运动入口）、link/arm_cam.h（已选观测）。
+// 禁止：不选环/不选料、不做环半径验收、不驱动升降、不设累计时长/次数失败门。
+#include "manip/arm/vision_servo/vision_servo_session.h"
+#include "manip/arm/vision_servo/vision_servo.h"
+
+#include <Arduino.h>
+#include <math.h>
+#include <string.h>
+#include "chassis_config.h"
+#include "link/usb_tx.h"
+#include "manip/arm/arm.h"
+#include "manip/arm/ctrl/ctrl.h"
+
+#define VS_FINE_BUF_N ARM_VS_FINE_BUF_N
+#define VS_KD_PROBE_MM ARM_VS_KD_PROBE_MM
+#define VS_KD_PROBE_MIN_MM ARM_VS_KD_PROBE_MIN_MM
+#define VS_FINE_WINDOW_SIGMA_TOL ARM_VS_FINE_WINDOW_SIGMA_TOL
+#define VS_FINE_KD_MIN_MOVE_MM ARM_VS_FINE_KD_MIN_MOVE_MM
+#define VS_FINE_KD_EMA ARM_VS_FINE_KD_EMA
+#define VS_SETTLE_MIN_FRAMES ARM_VS_SETTLE_MIN_FRAMES
+#define VS_SETTLE_KICK_FRAMES ARM_VS_SETTLE_KICK_FRAMES
+#define VS_SETTLE_MIN_OBS_MS ARM_VS_SETTLE_MIN_OBS_MS
+#define VS_COARSE_U_BAND_MIN_PX ARM_VS_COARSE_U_BAND_MIN_PX
+#define VS_FINE_STALL_SAT ARM_VS_FINE_STALL_SAT
+#define VS_FINE_D_PULSE_TAIL_MS ARM_VS_FINE_D_PULSE_TAIL_MS
+#define VS_FINE_D_NOPROG_N ARM_VS_FINE_D_NOPROG_N
+#define VS_FINE_D_NOPROG_MM ARM_VS_FINE_D_NOPROG_MM
+
+struct VisionServo {
+    vision_servo_config_t cfg;       // 任务适配层给的门限/增益；不含环号或物料语义
+    vision_servo_observation_t obs;  // 本帧已选目标（px 与质量标志）
+    arm_vs_control_t visual;         // 公共粗段割线与增益学习状态
+    uint8_t phase, result;           // 会话阶段 / 结束原因（ALIGNED/STOPPED/…）
+    bool acquire_seen, scale_ready;  // 首帧已见 / 环已达到可测尺度
+    float err_u, err_v, kd_est;      // 统一残差 target-tool；kd 为低位在线估计
+    uint32_t t0, t_state, last_tick, frame_id, frame_age;
+    bool have_frame;                 // 至少消费过一帧，用于跳帧连续性判断
+    uint32_t stream_retry_ms, stream_edge_ms; // 断流重试与 STANDBY 边沿时刻
+    uint16_t stream_wd_n, iters;     // 断流重试次数 / 已下发修正数（只遥测）
+    uint8_t stream_wd_phase;         // 0=正常；1=已落 STANDBY 等 dwell
+    bool psi_pending;                // 已发转臂命令，必须等机械响应窗
+    uint32_t psi_ms;                 // 转臂命令时刻
+    // 粗段学习只在“单轴变化、伸缩未耦合”时采信；命令前后各留锚点。
+    float coarse_u0, coarse_psi0, coarse_d0, coarse_v0, coarse_ext_d0;
+    bool coarse_have, coarse_cf_have, coarse_ext_have;
+    float coarse_cf_u;
+    bool ext_absolute_pending;       // 已发伸缩绝对位置，等轴忙与静默
+    uint32_t ext_command_ms;
+    int8_t ext_dir;                  // 最近一次伸缩命令方向，用于一次空程补偿
+    uint8_t fine_d_n;                // 精修纵向脉冲计数（首条才补空程）
+    // 精修窗只按独立新帧累积；同一帧重复计入不增加信息。
+    float fine_cu[VS_FINE_BUF_N], fine_cv[VS_FINE_BUF_N];
+    uint8_t fine_n;
+    uint32_t fine_since, fine_last_frame, quiet_ms;
+    bool fine_margin_ok;             // 本窗均值+σ进带；不是最终验收
+    // kd 在线学习：只有两窗之间确实发生足够伸缩位移才采信 Δv/Δd。
+    float kd_prev_v, kd_prev_d;
+    bool kd_have_prev;
+    float fine_horiz_u0;             // 上一条水平步前的 |u|
+    bool fine_horiz_pending;
+    uint8_t fine_stall;              // 连续无改善计数，只用于判“该动谁”
+    // 纵向脉冲：有界速度、定时停车重测；连续速度不会自己停。
+    bool pulse_active;
+    uint32_t pulse_ms, pulse_dur_ms;
+    float pulse_start_mm;             // 脉冲起点，用于“有驱动无进展”真实故障判据
+    uint8_t pulse_noprog;             // 连续无位移脉冲数（脉冲走完才检查）
+    // 终态：单帧出带只记账，持续越带才踢回精修，避免 FINE↔SETTLE 互踢。
+    uint32_t settle_frame0, bad_center_ms, bad_rings_ms;
+    uint8_t settle_bad_count, hold;
+    // 顶到伸缩极限时的 radial 探针：只在 ring 模式采信一次，不用于原料反算交付。
+    bool kd_probe_active, kd_probe_done;
+    float kd_probe_d0, kd_probe_v0;
+};
+static VisionServo s;
+static arm_cam_item_t s_items[ARM_CAM_MAX_ITEMS];
+
+static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static float ext_min_mm(void) { return ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM; }
+static float ext_max_mm(void) { return ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM; }
+static float ext_margin_mm(void) { return ARM_SERVO_VEL_MARGIN_C2 / ARM_EXTEND_COUNTS_PER_MM; }
+// 环框宽随高度变化，kψ 必须按当前框宽缩放；原料框物理尺寸不同，配置 false 用固定初值。
+static float width_model(void) {
+    return s.cfg.width_gain_model
+        ? arm_vs_kpsi_by_width(s.cfg.initial_kpsi_px_per_deg, s.obs.w_px, ARM_VIS_CAL_W_PX)
+        : s.cfg.initial_kpsi_px_per_deg;
+}
+static float model_kpsi(void) {
+    return arm_vs_coarse_kpsi(&s.visual, width_model());
+}
+static bool centered_value(float u, float v) {
+    if (s.cfg.euclidean_final) {
+        const float r = s.cfg.final_euclidean_px;
+        return u * u + v * v <= r * r;
+    }
+    return fabsf(u) <= s.cfg.final_u_px && fabsf(v) <= s.cfg.final_v_px;
+}
+static bool centered(void) { return centered_value(s.err_u, s.err_v); }
+static float coarse_u_band(void) {
+    if (!s.cfg.ring_stages) return s.cfg.coarse_u_px;
+    const float half = fmaxf(s.obs.w_px, ARM_VIS_TARGET_W_PX) * 0.5f;
+    return fmaxf(VS_COARSE_U_BAND_MIN_PX, fminf(ARM_VIS_COARSE_PX,
+        fminf(s.cfg.tool_u_px - half - ARM_VIS_EDGE_MARGIN_PX,
+              ARM_VIS_IMAGE_W_PX - s.cfg.tool_u_px - half - ARM_VIS_EDGE_MARGIN_PX)));
+}
+// 三环专有：单环、无贴边、形状/尺度合格才算“可精修的大环”；原料单目标天然满足。
+static bool single_large(void) {
+    if (!s.cfg.ring_stages) return true;
+    const float min_side = ARM_VIS_TARGET_W_PX * ARM_VIS_BOX_MIN_FRAC;
+    return s.obs.target_count == 1 && s.obs.edge_sides == 0 && s.obs.shape_ok &&
+        (s.scale_ready || s.obs.w_px >= ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX) &&
+        s.obs.w_px >= min_side && s.obs.h_px >= min_side &&
+        s.obs.w_px <= ARM_VIS_BOX_MAX_PX && s.obs.h_px <= ARM_VIS_BOX_MAX_PX;
+}
+static void clear_windows(void) {
+    s.hold = 0; s.fine_n = 0; s.fine_since = 0; s.fine_margin_ok = false;
+    s.quiet_ms = 0; s.bad_center_ms = 0;
+    // 跳帧/丢目标后的样本不再与上一条命令对应，禁止拿它做增益学习。
+    s.coarse_have = false; s.coarse_ext_have = false;
+    s.kd_have_prev = false; s.visual.kd_have_prev = false;
+    if (s.phase == VISION_SERVO_SETTLE) s.t_state = millis();
+}
+static void release_extend(void) { ctrl_release_retract_velocity(); }
+static void enter(uint8_t phase) {
+    s.phase = phase; s.t_state = millis(); s.hold = 0; s.fine_n = 0; s.fine_since = 0;
+    s.quiet_ms = 0; s.bad_center_ms = 0;
+    if (phase != VISION_SERVO_SETTLE) s.fine_margin_ok = false;
+    if (phase == VISION_SERVO_SETTLE) { s.settle_bad_count = 0; s.settle_frame0 = s.frame_id; }
+}
+// 唯一收尾口：先摘连续速度（不会自动停），非正常结果再停轴；相机回 STANDBY。
+static void finish(uint8_t result) {
+    release_extend();
+    if (result != VISION_SERVO_ALIGNED) ctrl_stop();
+    s.result = result;
+    LOG.printf("[VS] 会话结束 result=%u u=%.2f v=%.2f kd=%.2f iters=%u elapsed=%lums\n",
+               (unsigned)result, (double)s.err_u, (double)s.err_v, (double)s.kd_est,
+               (unsigned)s.iters, (unsigned long)(millis() - s.t0));
+    s.phase = result == VISION_SERVO_ALIGNED ? VISION_SERVO_DONE : VISION_SERVO_FAILED;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+}
+// 外部收尾只用一次：ring 的 align_finish 把成功/故障/中止映射到同一结束语义。
+void vision_servo_complete(vision_servo_result_t result) {
+    if (result != VISION_SERVO_RUNNING && s.phase != VISION_SERVO_DONE && s.phase != VISION_SERVO_FAILED)
+        finish(result);
+}
+void vision_servo_abort(void) { vision_servo_complete(VISION_SERVO_STOPPED); }
+bool vision_servo_busy(void) {
+    return s.phase != VISION_SERVO_IDLE && s.phase != VISION_SERVO_DONE && s.phase != VISION_SERVO_FAILED;
+}
+vision_servo_result_t vision_servo_result(void) { return (vision_servo_result_t)s.result; }
+uint8_t vision_servo_phase(void) { return s.phase; }
+
+// 启动一次会话：只接收已校准且器件在线；start_acquire 区分三环（首帧进粗修）与原料（直接粗修）。
+// capture_already_running=true 表示预置阶段已开周期流，交接时不能再落 STANDBY 付重启延迟。
+bool vision_servo_start(const vision_servo_config_t *config) {
+    if (!config || !config->select || vision_servo_busy() || !ctrl_is_calibrated() || !ctrl_is_present() ||
+        !isfinite(config->initial_kpsi_px_per_deg) || config->initial_kpsi_px_per_deg <= 0.0f ||
+        !isfinite(config->initial_kd_px_per_mm) || config->initial_kd_px_per_mm <= 0.0f ||
+        !isfinite(config->min_kd_px_per_mm) || !isfinite(config->max_kd_px_per_mm) ||
+        config->min_kd_px_per_mm <= 0.0f ||
+        config->min_kd_px_per_mm >= config->max_kd_px_per_mm) return false;
+    ctrl_release_retract_velocity();
+    memset(&s, 0, sizeof(s));
+    s.cfg = *config;
+    arm_vs_control_reset(&s.visual, config->initial_kd_px_per_mm);
+    s.kd_est = config->initial_kd_px_per_mm;
+    s.phase = config->start_acquire ? VISION_SERVO_ACQUIRE : VISION_SERVO_COARSE;
+    s.result = VISION_SERVO_RUNNING;
+    s.t0 = s.t_state = s.stream_retry_ms = millis();
+    s.frame_id = arm_cam_stats()->vision;
+    if (!config->capture_already_running) arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+    arm_cam_clear_queue();
+    return true;
+}
+// 三环下降/排他或到点复核结束，交回公共二维闭环；reset 对应阶段的窗口再继续。
+void vision_servo_resume_coarse(void) {
+    if (s.phase != VISION_SERVO_EXTERNAL) return;
+    s.scale_ready = false; s.coarse_cf_have = false; enter(VISION_SERVO_COARSE);
+}
+void vision_servo_resume_fine(void) {
+    if (s.phase != VISION_SERVO_EXTERNAL) return;
+    s.scale_ready = true; s.fine_stall = 0; s.fine_d_n = 0;
+    s.bad_rings_ms = 0; enter(VISION_SERVO_FINE);
+}
+static bool at_limit(int dir) {
+    const float d = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    return dir > 0 ? d >= ext_max_mm() - ext_margin_mm() : d <= ext_min_mm() + ext_margin_mm();
+}
+static bool move_extend_velocity(float mm_s) {
+    s.ext_dir = mm_s > 0.0f ? 1 : (mm_s < 0.0f ? -1 : s.ext_dir);
+    if (ctrl_retract_velocity(mm_s)) return true;
+    if (at_limit(mm_s > 0.0f ? 1 : -1)) return false;
+    finish(VISION_SERVO_MOVE_FAIL); return false;
+}
+static bool command_psi(float delta_deg) {
+    const float goal = ctrl_rotate_command_deg() + delta_deg;
+    if (!ctrl_rotate_to_deg(goal)) {
+        finish(goal < ARM_ROT_MIN_DEG || goal > ARM_ROT_SOFT_MAX_DEG
+               ? VISION_SERVO_UNREACHABLE : VISION_SERVO_MOVE_FAIL);
+        return false;
+    }
+    s.psi_pending = true; s.psi_ms = millis();
+    LOG.printf("[VS] 转臂修正 u=%.2f step=%.3f goal=%.3f\n", (double)s.err_u, (double)delta_deg, (double)goal);
+    if (s.iters < UINT16_MAX) ++s.iters;
+    return true;
+}
+// 命令后机械响应门：转臂必须等 ARM_VIS_PSI_OBSERVE_MS（舵机机械响应实测，不是图像延迟），
+// 伸缩绝对位置必须等轴不忙且过静默窗；否则会在同一批旧帧上重复下发同向步长。
+static bool motion_ready(uint32_t now) {
+    if (s.psi_pending) {
+        if (ctrl_rotate_busy() || now - s.psi_ms < ARM_VIS_PSI_OBSERVE_MS) return false;
+        s.psi_pending = false;
+    }
+    if (s.ext_absolute_pending) {
+        if (ctrl_axis_busy(ARM_AXIS_EXTEND) || now - s.ext_command_ms < ARM_VIS_CMD_HOLD_MS) return false;
+        s.ext_absolute_pending = false;
+    }
+    return true;
+}
+static void coarse_learn(void) {
+    if (!s.coarse_have || s.psi_pending || s.ext_absolute_pending) return;
+    s.coarse_have = false;
+    arm_vs_learn_coarse(&s.visual, s.coarse_u0, s.coarse_psi0, s.coarse_d0,
+                        s.err_u, ctrl_rotate_command_deg(), ctrl_axis_mm(ARM_AXIS_EXTEND));
+}
+// 伸缩割线只在“真实位移足够”时更新 kd；小于信噪比门或增益在采信带外保持上次估计。
+static void coarse_learn_extension(void) {
+    if (!s.coarse_ext_have || s.ext_absolute_pending) return;
+    s.coarse_ext_have = false;
+    const float d_now = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    const float dd = d_now - s.coarse_ext_d0;
+    if (fabsf(dd) <= VS_FINE_KD_MIN_MOVE_MM) return;
+    const float kd = fabsf((s.err_v - s.coarse_v0) / dd);
+    if (kd > s.cfg.min_kd_px_per_mm && kd < s.cfg.max_kd_px_per_mm)
+        s.kd_est = clampf((1.0f - VS_FINE_KD_EMA) * s.kd_est + VS_FINE_KD_EMA * kd,
+                          s.cfg.min_kd_px_per_mm, s.cfg.max_kd_px_per_mm);
+}
+static bool coarse_confirm(void) {
+    if (s.cfg.absolute_coarse) return true;
+    if (!s.coarse_cf_have) { s.coarse_cf_u = s.err_u; s.coarse_cf_have = true; return true; }
+    if (fabsf(s.err_u - s.coarse_cf_u) > ARM_VIS_COARSE_JUMP_PX) {
+        s.coarse_cf_u = s.err_u; return false;
+    }
+    s.coarse_cf_u = s.err_u; return true;
+}
+static bool multi_persist(uint32_t now) {
+    if (single_large()) { s.bad_rings_ms = 0; return false; }
+    if (s.bad_rings_ms == 0) s.bad_rings_ms = now;
+    return now - s.bad_rings_ms > ARM_VIS_MULTI_HOLD_MS;
+}
+static void external_event(vision_servo_event_t event) {
+    release_extend(); enter(VISION_SERVO_EXTERNAL);
+    if (s.cfg.event) s.cfg.event(s.cfg.ctx, event);
+}
+// 到达行程端：三环在反算带内可继续精修并交付；原料必须真实进入抓取容差，否则不可达。
+static bool limit_policy(void) {
+    if (!s.cfg.ring_stages) { finish(VISION_SERVO_UNREACHABLE); return false; }
+    if (fabsf(s.err_v) <= s.cfg.final_v_px) { vision_servo_resume_fine(); return false; }
+    finish(VISION_SERVO_MOVE_FAIL); return false;
+}
+static void arm_coarse_sample(void) {
+    s.coarse_u0 = s.err_u; s.coarse_psi0 = ctrl_rotate_command_deg();
+    s.coarse_d0 = ctrl_axis_mm(ARM_AXIS_EXTEND); s.coarse_have = true;
+}
+// 三环触边恢复：贴边时先判断哪一轴能真正把目标拉回，单轴动作；原料无贴边语义。
+static void do_edge(void) {
+    const uint8_t e = s.obs.edge_sides;
+    const bool left = e & ARM_CAM_IF_EDGE_LEFT, right = e & ARM_CAM_IF_EDGE_RIGHT;
+    const bool top = e & ARM_CAM_IF_EDGE_TOP, bottom = e & ARM_CAM_IF_EDGE_BOTTOM;
+    if ((left && right) || (top && bottom) || e == 0) { release_extend(); return; }
+    const bool vert_ok = !(top || bottom) && fabsf(s.err_v) <= s.cfg.coarse_v_px;
+    const bool do_h = (left || right) && vert_ok && (!(top || bottom) || fabsf(s.err_u) >= fabsf(s.err_v));
+    if (do_h) {
+        release_extend();
+        float step = clampf(arm_vs_coarse_rotation_step(&s.visual, s.err_u, width_model()),
+                            -s.cfg.coarse_max_psi_deg, s.cfg.coarse_max_psi_deg);
+        const float minstep = right ? -ARM_VIS_PSI_EDGE_MIN_DEG : ARM_VIS_PSI_EDGE_MIN_DEG;
+        if (fabsf(step) < fabsf(minstep)) step = minstep;
+        arm_coarse_sample(); command_psi(step);
+    } else {
+        if (s.obs.shape_ok && fabsf(s.err_v) <= s.cfg.coarse_v_px) { release_extend(); return; }
+        const float speed = fmaxf(fabsf(s.err_v) * ARM_VIS_V_D_PER_PX, ARM_VIS_EDGE_D_MM_S);
+        move_extend_velocity(bottom ? speed : -speed);
+    }
+}
+// 粗段：每拍先等上一条命令的机械响应，再学习增益；一次只动一根轴，避免 kψ/kd 相互污染。
+// 三环触边优先回收完整视野；原料固定观测高度，不做下降/排他。
+static void do_coarse(uint32_t now) {
+    if (!motion_ready(now)) { release_extend(); return; }
+    coarse_learn();
+    coarse_learn_extension();
+    if (s.cfg.ring_stages && s.obs.edge_sides) { do_edge(); return; }
+    const bool needed = fabsf(s.err_u) > fmaxf(coarse_u_band(), ARM_VIS_COARSE_EXIT_PX) ||
+                        fabsf(s.err_v) > s.cfg.coarse_v_px || s.obs.edge_sides != 0;
+    if (!needed) {
+        release_extend();
+        if (s.cfg.ring_stages) external_event(VISION_SERVO_EVENT_COARSE_DONE);
+        else enter(VISION_SERVO_FINE);
+        return;
+    }
+    if (!coarse_confirm()) { release_extend(); return; }
+    if (fabsf(s.err_v) > s.cfg.coarse_v_px) {
+        const int dir = s.err_v > 0.0f ? 1 : -1;
+        if (at_limit(dir)) {
+            if (s.cfg.ring_stages && !s.kd_probe_done) {
+                if (!s.kd_probe_active) {
+                    s.kd_probe_active = true; s.kd_probe_v0 = s.err_v;
+                    s.kd_probe_d0 = ctrl_axis_mm(ARM_AXIS_EXTEND);
+                    if (!ctrl_retract_to_mm(s.kd_probe_d0 + VS_KD_PROBE_MM, ARM_SETTLE_TRANSIT)) {
+                        finish(VISION_SERVO_MOVE_FAIL); return;
+                    }
+                    s.ext_absolute_pending = true; s.ext_command_ms = now; return;
+                }
+                const float dd = ctrl_axis_mm(ARM_AXIS_EXTEND) - s.kd_probe_d0;
+                if (fabsf(dd) > VS_KD_PROBE_MIN_MM) {
+                    const float kd = fabsf((s.err_v - s.kd_probe_v0) / dd);
+                    if (kd > s.cfg.min_kd_px_per_mm && kd < s.cfg.max_kd_px_per_mm) s.kd_est = kd;
+                }
+                s.kd_probe_active = false; s.kd_probe_done = true; return;
+            }
+            limit_policy(); return;
+        }
+        if (s.cfg.absolute_coarse) {
+            // 原料一次只动伸缩；0.7 阻尼防高 kd 满量过冲，下一次观测用真实 Δv/Δd 更新 kd。
+            release_extend();
+            const float dd = clampf(ARM_VIS_COARSE_DAMP * s.err_v / s.kd_est,
+                                    -s.cfg.coarse_max_d_mm, s.cfg.coarse_max_d_mm);
+            s.coarse_v0 = s.err_v; s.coarse_ext_d0 = ctrl_axis_mm(ARM_AXIS_EXTEND);
+            s.coarse_ext_have = true;
+            if (!ctrl_retract_to_mm(ctrl_axis_mm(ARM_AXIS_EXTEND) + dd, ARM_SETTLE_TRANSIT)) {
+                finish(at_limit(dir) ? VISION_SERVO_UNREACHABLE : VISION_SERVO_MOVE_FAIL); return;
+            }
+            s.ext_absolute_pending = true; s.ext_command_ms = now;
+        } else {
+            move_extend_velocity(clampf(s.err_v * ARM_VIS_V_D_PER_PX, -ARM_VIS_V_D_MAX, ARM_VIS_V_D_MAX));
+        }
+        return;
+    }
+    if (fabsf(s.err_u) > fmaxf(coarse_u_band(), ARM_VIS_COARSE_EXIT_PX)) {
+        release_extend();
+        float step = clampf(arm_vs_coarse_rotation_step(&s.visual, s.err_u, width_model()),
+                            -s.cfg.coarse_max_psi_deg, s.cfg.coarse_max_psi_deg);
+        if (fabsf(step) < ARM_VIS_PSI_MIN_STEP_DEG)
+            step = s.err_u > 0.0f ? -ARM_VIS_PSI_MIN_STEP_DEG : ARM_VIS_PSI_MIN_STEP_DEG;
+        arm_coarse_sample(); s.coarse_cf_have = false; command_psi(step);
+    }
+}
+// 纵向脉冲：阻尼残差 + 首条空程补偿，定时停车重测；连续速度闭环会因 EMA 滞后冲过头。
+// 符号契约：mv>0 增大收回读数；反号会把 v 推到画面外并顶到行程端。
+static bool fine_extend_pulse(float mv) {
+    const float action = s.cfg.euclidean_final ? s.cfg.final_euclidean_px : s.cfg.fine_v_act_px;
+    const bool rev = s.fine_d_n == 0 && s.ext_dir != 0;
+    const arm_vs_pulse_t pulse = arm_vs_extension_pulse_cfg(
+        mv, s.kd_est, action, rev ? ARM_VIS_FINE_D_SLACK_MM : 0.0f);
+    if (pulse.speed_mm_s <= 0.0f || pulse.duration_ms == 0) return false;
+    s.pulse_start_mm = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    if (!move_extend_velocity(mv > 0.0f ? pulse.speed_mm_s : -pulse.speed_mm_s)) {
+        if (at_limit(mv > 0.0f ? 1 : -1)) limit_policy();
+        return false;
+    }
+    ++s.fine_d_n; s.pulse_active = true; s.pulse_ms = millis(); s.pulse_dur_ms = pulse.duration_ms;
+    LOG.printf("[VS] EXT脉冲 v=%.2f kd=%.3f %.1fmm/s %lums%s\n",
+               (double)mv, (double)s.kd_est, (double)pulse.speed_mm_s,
+               (unsigned long)pulse.duration_ms, rev ? " 含空程" : "");
+    return true;
+}
+// 精修 kd 在线估计：信号只取两窗真实 Δv/Δd；夹持带收窄，估小会把脉冲放大成过冲。
+static void learn_fine_kd(float mv, float d_now) {
+    if (s.kd_have_prev) {
+        const float dd = d_now - s.kd_prev_d;
+        if (fabsf(dd) > VS_FINE_KD_MIN_MOVE_MM) {
+            const float kd = fabsf((mv - s.kd_prev_v) / dd);
+            if (kd > s.cfg.min_kd_px_per_mm && kd < s.cfg.max_kd_px_per_mm)
+                s.kd_est = clampf((1.0f - VS_FINE_KD_EMA) * s.kd_est + VS_FINE_KD_EMA * kd,
+                                  s.cfg.min_kd_px_per_mm, s.cfg.max_kd_px_per_mm);
+        }
+    }
+    s.kd_prev_d = d_now; s.kd_prev_v = mv; s.kd_have_prev = true;
+}
+// 精修：先有界纵向脉冲，再水平阻尼步；窗口只取独立新帧，σ 过大整窗丢弃重采。
+// 最终放行仍由 SETTLE 逐帧验收，不用窗口均值代替真实到位。
+static void do_fine(uint32_t now) {
+    if (!single_large()) {
+        release_extend(); s.fine_n = 0;
+        if (multi_persist(now)) external_event(VISION_SERVO_EVENT_MULTI_RING);
+        return;
+    }
+    s.bad_rings_ms = 0;
+    if (!motion_ready(now)) { release_extend(); return; }
+    if (s.pulse_active) {
+        if (now - s.pulse_ms < s.pulse_dur_ms + VS_FINE_D_PULSE_TAIL_MS) return;
+        // 脉冲走完核对是否真的动了：连续无进展 = 软限位/堵转/失联等真实故障，
+        // 如实失败并保留现场，不把“永远发脉冲”伪装成还在收敛。
+        const float moved_mm = fabsf(ctrl_axis_mm(ARM_AXIS_EXTEND) - s.pulse_start_mm);
+        if (moved_mm <= VS_FINE_D_NOPROG_MM) {
+            if (++s.pulse_noprog >= VS_FINE_D_NOPROG_N) {
+                finish(VISION_SERVO_MOVE_FAIL); return;
+            }
+        } else {
+            s.pulse_noprog = 0;
+        }
+        release_extend(); s.pulse_active = false; s.quiet_ms = now; s.fine_n = 0; return;
+    }
+    release_extend();
+    if (s.quiet_ms == 0) s.quiet_ms = now;
+    if (now - s.quiet_ms < ARM_VIS_CMD_HOLD_MS || s.fine_last_frame == s.frame_id) return;
+    s.fine_last_frame = s.frame_id;
+    if (s.fine_n == 0) s.fine_since = now;
+    if (s.fine_n == ARM_VIS_FINE_SAMPLES) {
+        memmove(s.fine_cu, s.fine_cu + 1, (ARM_VIS_FINE_SAMPLES - 1) * sizeof(float));
+        memmove(s.fine_cv, s.fine_cv + 1, (ARM_VIS_FINE_SAMPLES - 1) * sizeof(float));
+        s.fine_n = ARM_VIS_FINE_SAMPLES - 1;
+    }
+    s.fine_cu[s.fine_n] = s.err_u; s.fine_cv[s.fine_n] = s.err_v;
+    if (++s.fine_n < ARM_VIS_FINE_SAMPLES || now - s.fine_since < ARM_VIS_FINE_WINDOW_MS) return;
+    arm_vs_window_t window;
+    if (!arm_vs_window_stats(s.fine_cu, s.fine_cv, ARM_VIS_FINE_SAMPLES, &window)) {
+        s.fine_n = 0; s.fine_since = 0; return;
+    }
+    const float mu = window.mean_u, mv = window.mean_v, su = window.sigma_u, sv = window.sigma_v;
+    s.fine_n = 0; s.fine_since = 0;
+    if (su > ARM_VIS_FINE_SIGMA_MAX_PX * VS_FINE_WINDOW_SIGMA_TOL ||
+        sv > ARM_VIS_FINE_SIGMA_MAX_PX * VS_FINE_WINDOW_SIGMA_TOL) return;
+    learn_fine_kd(mv, ctrl_axis_mm(ARM_AXIS_EXTEND));
+    if (s.fine_horiz_pending) {
+        s.fine_horiz_pending = false;
+        const bool crossed = mu >= ARM_VIS_FINE_IMPROVE_PX;
+        if (fabsf(mu) < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX || crossed) s.fine_stall = 0;
+        else if (s.fine_stall < VS_FINE_STALL_SAT) ++s.fine_stall;
+    }
+    s.fine_margin_ok = s.cfg.euclidean_final
+        ? centered_value(mu, mv)
+        : fabsf(mu) <= s.cfg.fine_u_px && fabsf(mv) <= s.cfg.fine_v_act_px;
+    s.fine_margin_ok = s.fine_margin_ok && su <= ARM_VIS_FINE_SIGMA_MAX_PX && sv <= ARM_VIS_FINE_SIGMA_MAX_PX;
+    if (s.fine_margin_ok && centered()) { release_extend(); enter(VISION_SERVO_SETTLE); return; }
+    const bool v_action = s.cfg.euclidean_final
+        ? !centered_value(mu, mv) && fabsf(mv) >= fabsf(mu) : fabsf(mv) > s.cfg.fine_v_act_px;
+    if (v_action) {
+        if (at_limit(mv > 0.0f ? 1 : -1)) {
+            if (s.cfg.ring_stages) s.kd_probe_done = true;
+            else { finish(VISION_SERVO_UNREACHABLE); return; }
+        } else { fine_extend_pulse(mv); return; }
+    }
+    const bool u_action = s.cfg.euclidean_final ? !centered_value(mu, mv) : fabsf(mu) > s.cfg.fine_u_px;
+    if (u_action) {
+        if (!s.cfg.euclidean_final && fabsf(mu) <= s.cfg.final_u_px && s.fine_stall >= 1) {
+            s.fine_margin_ok = true; release_extend(); enter(VISION_SERVO_SETTLE); return;
+        }
+        s.fine_horiz_u0 = fabsf(mu); s.fine_horiz_pending = true;
+        command_psi(arm_vs_fine_rotation_step(mu, model_kpsi())); return;
+    }
+    if (centered()) { s.fine_margin_ok = true; release_extend(); enter(VISION_SERVO_SETTLE); }
+}
+// 终态：单帧出带只记账，持续越带才回精修；观察窗按新帧数保证，ARM_VIS_SETTLE_MS 只是断流兜底。
+static void do_settle(uint32_t now) {
+    release_extend();
+    if (!single_large()) {
+        s.hold = 0;
+        if (multi_persist(now)) external_event(VISION_SERVO_EVENT_MULTI_RING);
+        return;
+    }
+    s.bad_rings_ms = 0;
+    if (!centered() || !s.fine_margin_ok) {
+        s.hold = 0;
+        if (s.settle_bad_count < UINT8_MAX) ++s.settle_bad_count;
+        if (s.bad_center_ms == 0) s.bad_center_ms = now;
+        if ((s.settle_bad_count < VS_SETTLE_KICK_FRAMES || now - s.t_state < VS_SETTLE_MIN_OBS_MS) &&
+            now - s.bad_center_ms < ARM_VIS_SETTLE_KICK_MS) return;
+        enter(VISION_SERVO_FINE); return;
+    }
+    if (ctrl_rotate_busy() || s.psi_pending) return;
+    if ((uint32_t)(s.frame_id - s.settle_frame0) < VS_SETTLE_MIN_FRAMES &&
+        now - s.t_state < ARM_VIS_SETTLE_MS) return;
+    if (++s.hold >= ARM_VIS_N_HOLD) {
+        if (s.cfg.ring_stages) external_event(VISION_SERVO_EVENT_SETTLED);
+        else finish(VISION_SERVO_ALIGNED);
+    }
+}
+// 10ms 节拍，但只在新帧上决策；跳帧/超时/丢目标都清观测窗，等待恢复不算失败。
+// 相机断流按 STANDBY→dwell→PERIODIC 造真实边沿，重复发同一模式在设备侧无效。
+void vision_servo_tick(void) {
+    if (!vision_servo_busy()) return;
+    // STOP 是安全通路：不参与 10ms 视觉节流，下一拍立即收尾。
+    if (arm_stop_requested()) { finish(VISION_SERVO_STOPPED); return; }
+    const uint32_t now = millis();
+    if (now - s.last_tick < ARM_VIS_TICK_MS) return;
+    s.last_tick = now;
+    static uint32_t diag_ms = 0;
+    if (now - diag_ms >= 2000U) {
+        diag_ms = now;
+        LOG.printf("[VS?] phase=%u u=%.2f v=%.2f kd=%.2f fine_n=%u pulse=%d psi=%d hold=%u\n",
+                   (unsigned)s.phase, (double)s.err_u, (double)s.err_v, (double)s.kd_est,
+                   (unsigned)s.fine_n, (int)s.pulse_active, (int)s.psi_pending, (unsigned)s.hold);
+    }
+    if (!ctrl_is_present()) { finish(VISION_SERVO_OFFLINE); return; }
+    // 三环在下降段驱动升降；原料保持观测高度，只核对本轮真正驱动的伸缩轴。
+    if ((s.cfg.ring_stages && ctrl_axis_failed(ARM_AXIS_LIFT)) ||
+        ctrl_axis_failed(ARM_AXIS_EXTEND)) {
+        finish(VISION_SERVO_MOVE_FAIL); return;
+    }
+    if (s.pulse_active && now - s.pulse_ms >= s.pulse_dur_ms) {
+        release_extend(); s.pulse_active = false; s.fine_n = 0; s.quiet_ms = now;
+    }
+    uint8_t n_items = 0;
+    uint32_t age = 0, frame = 0;
+    if (!arm_cam_pop(s_items, &n_items, &age, &frame)) {
+        if (!arm_cam_vision_ready(ARM_CAM_FRAME_TTL_MS)) { release_extend(); clear_windows(); }
+        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS)) {
+            if (s.stream_wd_phase == 0 && now - s.stream_retry_ms >= ARM_VIS_STREAM_WD_MS) {
+                if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
+                arm_cam_set_capture_mode(ARM_CAP_STANDBY);
+                s.stream_wd_phase = 1; s.stream_edge_ms = now;
+            } else if (s.stream_wd_phase == 1 && now - s.stream_edge_ms >= ARM_VIS_STREAM_DWELL_MS) {
+                arm_cam_set_capture_mode(ARM_CAP_PERIODIC); arm_cam_clear_queue();
+                s.stream_wd_phase = 0; s.stream_retry_ms = now;
+            }
+        } else if (s.stream_wd_phase) s.stream_wd_phase = 0;
+        return;
+    }
+    if (s.have_frame && (uint32_t)(frame - s.frame_id) != 1) clear_windows();
+    s.have_frame = true; s.frame_id = frame; s.frame_age = age; s.stream_retry_ms = now;
+    vision_servo_observation_t obs = {};
+    if (age > ARM_CAM_FRAME_TTL_MS || !s.cfg.select(s.cfg.ctx, s_items, n_items, age, &obs) || !obs.ready) {
+        release_extend(); clear_windows(); return;
+    }
+    s.obs = obs;
+    s.err_u = obs.u_px - s.cfg.tool_u_px;
+    s.err_v = obs.v_px - s.cfg.tool_v_px;
+    if (s.cfg.ring_stages && s.phase != VISION_SERVO_ACQUIRE &&
+        (!obs.shape_ok || obs.w_px > ARM_VIS_BOX_MAX_PX || obs.h_px > ARM_VIS_BOX_MAX_PX)) {
+        release_extend(); clear_windows(); return;
+    }
+    switch (s.phase) {
+    case VISION_SERVO_ACQUIRE:
+        if (s.acquire_seen) enter(VISION_SERVO_COARSE); else s.acquire_seen = true;
+        break;
+    case VISION_SERVO_COARSE: do_coarse(now); break;
+    case VISION_SERVO_FINE: do_fine(now); break;
+    case VISION_SERVO_SETTLE: do_settle(now); break;
+    case VISION_SERVO_EXTERNAL: if (s.cfg.external) s.cfg.external(s.cfg.ctx, now); break;
+    default: break;
+    }
+}
+void vision_servo_get_status(vision_servo_status_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->phase = s.phase; out->result = s.result;
+    out->err_u_px = s.err_u; out->err_v_px = s.err_v; out->kd_px_per_mm = s.kd_est;
+    out->u_px = s.obs.u_px; out->v_px = s.obs.v_px; out->w_px = s.obs.w_px; out->h_px = s.obs.h_px;
+    out->frame_id = s.frame_id; out->frame_age_ms = s.frame_age; out->elapsed_ms = millis() - s.t0;
+    out->iters = s.iters; out->hold = s.hold; out->target_valid = s.obs.u_px != 0.0f || s.obs.v_px != 0.0f;
+    out->psi_pending = s.psi_pending;
+}

@@ -464,9 +464,19 @@ static uint8_t s_frame_n = 0;
 static bool s_frame_queued = false;
 static arm_cam_stats_t s_cam_stats;
 static bool s_cam_trace = false;
+static bool s_raw_override = false;
+static bool s_raw_dynamic = false;
+static float s_raw_base_u = 0.0f;
+static float s_raw_base_v = 0.0f;
+// plant 真值独立于被测 ARM_RAW_K_* 初值；回归可单独扰动，不能由控制律反写。
+#define FAKE_RAW_PLANT_KPSI 4.66f
+#define FAKE_RAW_PLANT_KD   1.40f
+static float s_raw_plant_kpsi = FAKE_RAW_PLANT_KPSI;
+static float s_raw_plant_kd = FAKE_RAW_PLANT_KD;
+static arm_cam_item_t s_raw_item;
 void fake_cam_set_trace(bool on) { s_cam_trace = on; }
 
-void fake_cam_clear(void) { s_ring_n = 0; }
+void fake_cam_clear(void) { s_ring_n = 0; s_raw_override = false; s_raw_dynamic = false; }
 void fake_cam_add_ring(float radius_mm, float bearing_deg, uint8_t ring_no) {
     if (s_ring_n >= FAKE_CAM_MAX_RINGS) return;
     s_rings[s_ring_n].r_mm = radius_mm;
@@ -474,6 +484,33 @@ void fake_cam_add_ring(float radius_mm, float bearing_deg, uint8_t ring_no) {
     s_rings[s_ring_n].ring_no = ring_no;
     ++s_ring_n;
 }
+
+void fake_cam_material_set(float u, float v, float w, float h, int score) {
+    memset(&s_raw_item, 0, sizeof(s_raw_item));
+    s_raw_item.cu_px = u;
+    s_raw_item.cv_px = v;
+    s_raw_item.w_px = (uint8_t)w;
+    s_raw_item.h_px = (uint8_t)h;
+    s_raw_item.score_pct = (uint8_t)score;
+    s_raw_item.flags = ARM_CAM_IF_VALID | ARM_CAM_IF_IS_BALL;
+    s_raw_override = true;
+    s_raw_dynamic = false;
+}
+
+void fake_cam_material_dynamic_set(float u, float v, float w, float h, int score) {
+    fake_cam_material_set(u, v, w, h, score);
+    s_raw_base_u = u;
+    s_raw_base_v = v;
+    s_raw_plant_kpsi = FAKE_RAW_PLANT_KPSI;
+    s_raw_plant_kd = FAKE_RAW_PLANT_KD;
+    s_raw_dynamic = true;
+}
+
+void fake_cam_material_dynamic_gains_set(float kpsi_px_per_deg, float kd_px_per_mm) {
+    if (kpsi_px_per_deg > 0.0f) s_raw_plant_kpsi = kpsi_px_per_deg;
+    if (kd_px_per_mm > 0.0f) s_raw_plant_kd = kd_px_per_mm;
+}
+
 void fake_cam_set_enabled(bool on) { s_cam_enabled = on; }
 bool fake_cam_enabled(void) { return s_cam_enabled; }
 uint32_t fake_cam_frame_count(void) { return s_cam_frames; }
@@ -498,7 +535,17 @@ static bool cam_generate(void) {
     const float k_psi = ARM_VIS_K_PSI * w / ARM_VIS_CAL_W_PX;
     const float kd = w / ARM_RING_OD_MM;
     s_frame_n = 0;
-    for (uint8_t i = 0; i < s_ring_n && s_frame_n < ARM_CAM_MAX_ITEMS; ++i) {
+    if (s_raw_override) {
+        s_frame[0] = s_raw_item;
+        if (s_raw_dynamic) {
+            // 世界物料不动：观测构型下为 base；臂运动后按当前局地标定重新成像。
+            s_frame[0].cu_px = s_raw_base_u +
+                s_raw_plant_kpsi * (psi_cmd - ARM_RAW_OBSERVE_PSI_DEG);
+            s_frame[0].cv_px = s_raw_base_v +
+                s_raw_plant_kd * (ARM_RAW_OBSERVE_RETRACT_MM - d_now);
+        }
+        s_frame_n = 1;
+    } else for (uint8_t i = 0; i < s_ring_n && s_frame_n < ARM_CAM_MAX_ITEMS; ++i) {
         if (psi_cmd < 0.0f) break;   // 从未命令过转臂角：相机无有效位姿参照
         const float d_ring = (ARM_VIS_R0_MM - ARM_RING_D_OFFSET_MM - s_rings[i].r_mm) /
                              ARM_RING_D_SCALE;
@@ -624,6 +671,8 @@ void fake_devices_reset(void) {
     s_cam_frames = 0;
     s_cam_last_frame_us = 0;
     s_ring_n = 0;
+    s_raw_override = false;
+    s_raw_dynamic = false;
     s_frame_n = 0;
     s_frame_queued = false;
     memset(&s_cam_stats, 0, sizeof(s_cam_stats));

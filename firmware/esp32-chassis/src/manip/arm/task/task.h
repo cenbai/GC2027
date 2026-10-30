@@ -24,7 +24,7 @@ extern "C" {
 
 // 0x20 MANIP_ACTION 的 action 值（协议码，不得改号）。
 typedef enum {
-    TASK_ACTION_PICK_TURNTABLE = 1,  // 转盘取料（param = 槽位 1..3）
+    TASK_ACTION_PICK_TURNTABLE = 1,  // 车载物料盘取料（param = 槽位 1..3），不是场上原料转盘
     TASK_ACTION_PLACE_RING     = 2,  // 向圆环放置（param 忽略）
     TASK_ACTION_STACK          = 3,  // 码垛（param = 层 1..3）
     TASK_ACTION_STOW           = 4,  // 收拢
@@ -32,6 +32,7 @@ typedef enum {
     TASK_ACTION_PICK_ONBOARD   = 6,  // 车载物料取放：param=0 任一环，1..3 指定环
     TASK_ACTION_CHAIN_PICK     = 7,  // 三环链式取放：定位一环→取料→放料→下一环
     TASK_ACTION_LOCATE_RINGS   = 8,  // 三环批量定位：纯定位不取放
+    TASK_ACTION_PICK_RAW       = 9,  // 原料区电动转盘取一件并装车：param=车载槽位 1..3
 } task_action_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置；码值沿用协议）。

@@ -1,8 +1,8 @@
-// ── align 对外入口：状态机派发（预置 → 保视 → 下降放大 → 低位精修 → 到点复核）
-// 职责：启动/中止一轮对中；按 10ms 节拍派发到各阶段；交付"已到位且通过视觉确认"的位姿。
-// 单位：对外 mm / 度 / px / ms；编码器计数只在内部判据与 ctrl 边界出现。
-// 依赖：align_internal.h、ctrl.h、link/arm_cam.h。
-// 禁止：不设累计时间/次数失败门；只有真实器件故障与显式 STOP 才终止本轮对中。
+// ── align 三环适配：预置 → 公共二维闭环 → 下降排他 → 公共精修 → 到点复核
+// 职责：保留三环专有的选环/形状/半径验收和结果交付；二维 COARSE/FINE/SETTLE 委托 vision_servo。
+// 单位：对外 mm / 度 / px / ms；编码器计数只在 ring 专有下降判据与 ctrl 边界出现。
+// 依赖：align_internal.h、vision_servo_session.h、ctrl.h、link/arm_cam.h。
+// 禁止：不设累计时间/次数失败门；不保留第二套二维控制律；只有真实故障与显式 STOP 才终止。
 #include <Arduino.h>
 #include "link/usb_tx.h"
 #include <math.h>
@@ -14,6 +14,97 @@
 // 本轮结果元信息（由 align_start 写入，供 align_take_result 回带）
 uint16_t s_track_id = 0;
 bool s_result_taken = false;
+
+// 三环只提供“已经选好的环观测”；二维 COARSE/FINE/SETTLE 全部经公共会话。
+// 这里把公共会话收到的 items/age 镜像回 align 的观测缓存，再走原 align_read_target：
+// 首个完整框/交接锁定/错环恢复/贴边判定都是环语义，不能由公共层替它选目标。
+static bool ring_select(void *, const arm_cam_item_t *items, uint8_t n_items,
+                        uint32_t age_ms, vision_servo_observation_t *out) {
+    if (n_items > ARM_CAM_MAX_ITEMS) return false;
+    memcpy(s_frame_items, items, n_items * sizeof(arm_cam_item_t));
+    s_frame_n = n_items; s_frame_age = age_ms;
+    if (!align_read_target()) return false;
+    out->u_px = s.cu; out->v_px = s.cv;
+    out->w_px = s.w_px; out->h_px = s.h_px;
+    out->target_count = s.n_rings; out->edge_sides = s.edge_sides;
+    out->shape_ok = align_shape_ok(s.w_px, s.h_px);
+    out->ready = true;
+    return true;
+}
+
+// 公共会话不推进三环专有状态，只在明确事件点交回：粗修完→下降排他；稳定→到点复核；
+// 多环持续→回到 RANGE 继续下降。
+static void ring_event(void *, vision_servo_event_t event) {
+    if (event == VISION_SERVO_EVENT_COARSE_DONE) align_enter(ALIGN_RANGE);
+    else if (event == VISION_SERVO_EVENT_SETTLED) align_begin_verify();
+    else if (event == VISION_SERVO_EVENT_MULTI_RING) align_enter(ALIGN_RANGE);
+}
+
+// 公共会话处于 EXTERNAL 时，每帧仍负责断流/观测更新；这里只跑三环下降与复核的专属动作。
+static void ring_external(void *, uint32_t now) {
+    if (s.state == ALIGN_RANGE || s.state == ALIGN_EXCLUSIVE) align_do_descend(now);
+    else if (s.state == ALIGN_VERIFY) align_do_verify(now);
+}
+
+// 三环 profile：保留环宽 kψ 模型、低位 kd 初值和连续速度粗修；final 用环的分轴验收带。
+// 预置③已经开了周期流；若在交接时重启相机，会白付一次 STANDBY→PERIODIC 启动延迟。
+static bool ring_session_start(void) {
+    vision_servo_config_t cfg = {};
+    cfg.tool_u_px = ARM_VIS_CX_PX; cfg.tool_v_px = ARM_VIS_CY_PX;
+    cfg.initial_kpsi_px_per_deg = ARM_VIS_K_PSI;
+    cfg.initial_kd_px_per_mm = ARM_VIS_K_D_LOW_PX_PER_MM;
+    cfg.min_kd_px_per_mm = ALIGN_KD_MIN_PX_PER_MM;
+    cfg.max_kd_px_per_mm = ALIGN_KD_MAX_PX_PER_MM;
+    cfg.coarse_u_px = ARM_VIS_COARSE_PX; cfg.coarse_v_px = ARM_VIS_COARSE_V_PX;
+    cfg.fine_u_px = ARM_VIS_FINE_SETTLE_PX; cfg.fine_v_act_px = ARM_VIS_FINE_V_ACT_PX;
+    cfg.final_u_px = ARM_VIS_DZ_PX; cfg.final_v_px = ARM_VIS_DZ_V_PX;
+    cfg.final_euclidean_px = 0.0f;
+    cfg.coarse_max_psi_deg = ARM_VIS_PSI_COARSE_MAX_DEG;
+    cfg.coarse_max_d_mm = 0.0f;             // 三环粗修走连续速度，不用原料绝对步进
+    cfg.start_acquire = true;
+    cfg.capture_already_running = true;      // 预置③已开周期流，不能在交接时重启
+    cfg.width_gain_model = true;
+    cfg.absolute_coarse = false;
+    cfg.euclidean_final = false;
+    cfg.ring_stages = true;
+    cfg.select = ring_select; cfg.event = ring_event; cfg.external = ring_external;
+    return vision_servo_start(&cfg);
+}
+
+// 10ms tick：公共会话负责决策，这里只把状态镜像到 0x31 并保持三环状态枚举；
+// 公共会话的结束原因映射成三环原有 reason，协议/结果语义不变。
+static void ring_session_tick(uint32_t now) {
+    if (!vision_servo_busy() && !ring_session_start()) {
+        align_finish(ALIGN_R_MOVE_FAIL); return;
+    }
+    vision_servo_tick();
+    vision_servo_status_t vs;
+    vision_servo_get_status(&vs);
+    s.u = vs.err_u_px; s.v = vs.err_v_px;
+    s.w_px = (uint16_t)lroundf(vs.w_px); s.h_px = (uint16_t)lroundf(vs.h_px);
+    s.frame_id = vs.frame_id; s.visual.kd_est = vs.kd_px_per_mm;
+    s.iters = vs.iters > UINT8_MAX ? UINT8_MAX : (uint8_t)vs.iters;
+    if (vs.phase != VISION_SERVO_EXTERNAL) {
+        uint8_t mapped = s.state;
+        if (vs.phase == VISION_SERVO_ACQUIRE) mapped = ALIGN_ACQUIRE;
+        else if (vs.phase == VISION_SERVO_COARSE) mapped = ALIGN_COARSE;
+        else if (vs.phase == VISION_SERVO_FINE) mapped = ALIGN_FINE;
+        else if (vs.phase == VISION_SERVO_SETTLE) mapped = ALIGN_SETTLE;
+        if (mapped != s.state) align_enter(mapped);
+    }
+    if (!vision_servo_busy()) {
+        // 三环可能已在 EXTERNAL 回调里按 WRONG_TARGET/OFFLINE 收尾；那次 reason 更具体，
+        // 不能被公共会话的 MOVE_FAIL 再覆盖（否则半径错环恢复路径被吞掉）。
+        if (s.state == ALIGN_DONE || s.state == ALIGN_FAIL) { (void)now; return; }
+        const vision_servo_result_t result = vision_servo_result();
+        if (result == VISION_SERVO_ALIGNED) align_finish(ALIGN_R_OK);
+        else if (result == VISION_SERVO_OFFLINE) align_finish(ALIGN_R_OFFLINE);
+        else if (result == VISION_SERVO_STOPPED) align_finish(ALIGN_R_ABORTED);
+        else align_finish(ALIGN_R_MOVE_FAIL);
+    }
+    (void)now;
+}
+
 
 // 主入口：带上扫描给的观测条件（方位角、观测半径、轨迹号）。
 // 就地从观测构型起对中是"环不丢"的前提：扫描是在某个半径上看见它的，
@@ -54,10 +145,8 @@ bool align_start_at(float psi_target_deg, int32_t d_counts) {
     s.handoff = (psi_target_deg >= 0.0f);    // 运行期指定目标角 = 交接启动
     s.handoff_full_locked = false;
     s.state = ALIGN_PRESET; s.t0 = s.t_state = s.command_ms = millis();
-    s.stream_retry_ms=s.t0; // 启动重试时钟，避免以系统运行时长触发立即重发
     s.psi_deg = ctrl_rotate_command_deg(); // 命令角不是测量角，不假定每轮从校准0°开始
-    s.kd_est = ARM_VIS_K_D_LOW_PX_PER_MM; // 低位实测初值；每窗按真实位移再更新
-    s.kd_have_prev = false;
+    arm_vs_control_reset(&s.visual, ARM_VIS_K_D_LOW_PX_PER_MM); // 公共控制律：低位初值 + 每窗实测更新
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     arm_cam_clear_queue();
     align_publish(s.t0);
@@ -79,7 +168,7 @@ void align_corrected_pose(float *psi_out, float *d_mm_out) {
     if (w > 1.0f) {
         const float s_mm = ARM_RING_OD_MM / w;
         const float kpsi = (ARM_VIS_R0_MM - d_mm) * ARM_DEG2RAD / s_mm;
-        const float kd = (s.kd_est > 1.0f) ? s.kd_est : (1.0f / s_mm);
+        const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : (1.0f / s_mm);
         if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && isfinite(kpsi)) psi_v -= (float)s_pub.u_err / kpsi;
         if (kd > ALIGN_KD_MIN_PX_PER_MM_CALC && isfinite(kd)) d_v += (float)s_pub.v_err / kd;
     }
@@ -171,121 +260,9 @@ void align_tick(void) {
     const uint32_t now = millis();
     if (now - s.last_tick < ARM_VIS_TICK_MS) return;
     s.last_tick = now;
-    // 纵向脉冲到期必须按本机时间停车：连续速度不会自己停，等下一帧才 release 就超走一段。
-    if(s.fine_drive_ms && now-s.fine_drive_ms>=s.fine_drive_dur_ms){
-        ctrl_release_retract_velocity();s.fine_drive_ms=0;s.fine_drive_dur_ms=0;s.fine_n=0;s.quiet_ms=now;
-    }
     if (!ctrl_is_present()) { align_finish(ALIGN_R_OFFLINE); return; }
     if (s.state == ALIGN_PRESET) { align_do_preset(now); align_publish(now); return; }
-    if (ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
-        LOG.printf("[AV!] @axis_failed lift=%d ext=%d\n",(int)ctrl_axis_failed(ARM_AXIS_LIFT),(int)ctrl_axis_failed(ARM_AXIS_EXTEND));
-        align_finish(ALIGN_R_MOVE_FAIL); return;
-    }
-    uint32_t frame_id=0;
-    if (!arm_cam_pop(s_frame_items,&s_frame_n,&s_frame_age,&frame_id)) {
-        // 新帧间保持上一条速度，但绝不拿同一帧重复决策或累计稳态。
-        if (!arm_cam_vision_ready(ARM_CAM_FRAME_TTL_MS)) {
-            align_stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
-            if (s.state == ALIGN_SETTLE) s.t_state = now;
-        }
-        // 相机断流看门狗：臂端相机只在收到抓帧模式后才上行，若那条命令丢了/被吞，
-        // 无新帧时停住等待，按间隔重发模式，不按累计时长放弃。
-        // ⚠ 重复发同一个 PERIODIC 无效（相机侧边沿触发）⇒ 断流重试必须先落 STANDBY
-        //    再回 PERIODIC（一次真正的边沿），否则看门狗等于空转、表现为"原地等待"。
-        if (!arm_cam_vision_ready(ARM_VIS_STREAM_WD_MS)) {
-            if (s.stream_wd_phase == 0 && now - s.stream_retry_ms >= ARM_VIS_STREAM_WD_MS) {
-                if (s.stream_wd_n < UINT16_MAX) ++s.stream_wd_n;
-                arm_cam_set_capture_mode(ARM_CAP_STANDBY);          // 先落 0
-                s.stream_wd_phase = 1; s.stream_wd_edge_ms = now;
-                LOG.printf("[AV!] 相机断流 >%dms：落 STANDBY #%u\n",
-                              (int)ARM_VIS_STREAM_WD_MS, (unsigned)s.stream_wd_n);
-            } else if (s.stream_wd_phase == 1 &&
-                       now - s.stream_wd_edge_ms >= ARM_VIS_STREAM_DWELL_MS) {
-                arm_cam_set_capture_mode(ARM_CAP_PERIODIC);          // 停够 dwell 再回 1
-                arm_cam_clear_queue();
-                s.stream_wd_phase = 0; s.stream_retry_ms = now;
-                LOG.printf("[AV!] 相机断流：停 %dms 后回 PERIODIC #%u\n",
-                              (int)ARM_VIS_STREAM_DWELL_MS, (unsigned)s.stream_wd_n);
-            }
-        } else if (s.stream_wd_phase) {
-            s.stream_wd_phase = 0;   // 帧回来了，相位复位
-        }
-        // 等待新帧并节流重发，不按局部计时放弃。
-        align_publish(now); return;
-    }
-    if ((uint32_t)(frame_id - s.frame_id) != 1) {
-        // 最新缓存跨过了未检查的消息，不能把中间未知样本算作连续稳定。
-        s.hold = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.quiet_ms = 0; s.fine_n = 0;s.fine_since=0;s.fine_margin_ok=false;
-        if (s.state == ALIGN_SETTLE) s.t_state = now;
-    }
-    s.frame_id = frame_id;
-    s.stream_retry_ms=now;
-    // SETTLE 只按帧内 ±验收带累计；提前放行（按帧内抖动）实测不如死等：
-    // "帧间几乎不动"在机构还在缓慢回弹时同样成立，提前采信等于把回弹中的落点当终值。
-    if(s.state==ALIGN_ACQUIRE && s_acq_count<ALIGN_ACQ_LOG_N){
-        s_acq_n[s_acq_count]=s_frame_n;s_acq_age[s_acq_count]=s_frame_age;
-        memcpy(s_acq_log[s_acq_count],s_frame_items,s_frame_n*sizeof(arm_cam_item_t));++s_acq_count;
-    }
-    if (!align_read_target()) {
-        align_stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
-        if (s.state == ALIGN_SETTLE) s.t_state = now;
-        // 保留原目标关联，停住等待恢复，不按累计时长退出。
-        align_publish(now); return;
-    }
-    if(!align_single_large() || !align_centered()){s.psi_center_since=0;s.psi_center_frames=0;}
-    // 触边方向恢复优先于中心/形状/尺度出口。半环形状不合格仍允许先回收完整视野。
-    if (s.state != ALIGN_ACQUIRE && s.state != ALIGN_SELECT) {
-        if (s.target_edge) {
-            ctrl_release_lower_velocity(); s.hold = 0; s.quiet_ms = 0;
-            if (s.state != ALIGN_COARSE) {
-                s.approach_phase=0;
-                align_enter(ALIGN_COARSE);
-            }
-            align_do_coarse(now); align_publish(now); return;
-        }
-        if (!align_shape_ok(s.w_px, s.h_px)) {
-            align_stop_velocity(); s.hold = 0; s.quiet_ms = 0; s.psi_stable = 0;s.psi_window_n=0;s.psi_stable_since=0; s.fine_n = 0; s.fine_since=0;s.fine_margin_ok=false; s.psi_center_since=0;s.psi_center_frames=0;
-            if (s.state == ALIGN_SETTLE) s.t_state = now;
-            if (s.bad_shape_ms == 0) {
-                s.bad_shape_ms = now;
-                LOG.printf("[AV] 暂停异常形状 w=%u h=%u cu=%.3f cv=%.3f\n", s.w_px, s.h_px, (double)s.cu, (double)s.cv);
-            }
-            align_publish(now); return; // 异常帧不行动、不累计；不拿旧误差填零
-        }
-        s.bad_shape_ms = 0;
-        if (s.w_px > ARM_VIS_BOX_MAX_PX || s.h_px > ARM_VIS_BOX_MAX_PX) {
-            align_stop_velocity(); s.hold=0; s.fine_n=0; s.fine_margin_ok=false;
-            if(s.state==ALIGN_SETTLE)s.t_state=now;
-            align_publish(now); return; // 不可信尺寸暂停，不当作机械故障
-        }
-    }
-    // 期望半径带**不在行进段监测**。它只在最终验收判一次：
-    // 观测半径落在 accept_radius_mm±ARM_ALIGN_RADIUS_BAND_MM 才算通过。
-    // 行进段的判带会把"要靠移动才能收敛到目标环"这一正常过程判死。
-    switch (s.state) {
-    case ALIGN_ACQUIRE: align_enter(ALIGN_SELECT); break;
-    case ALIGN_SELECT: align_enter(ALIGN_COARSE); break;
-    case ALIGN_COARSE: align_do_coarse(now); break;
-    case ALIGN_RANGE:
-    case ALIGN_EXCLUSIVE: align_do_descend(now); break;
-    case ALIGN_FINE: align_do_fine(now); break;
-    case ALIGN_SETTLE: align_do_settle(now); break;
-    case ALIGN_VERIFY: align_do_verify(now); break;
-    default: break;
-    }
-    align_publish(now);
-    // 诊断遥测（只打印，不作为失败/放弃判据）：静默卡住时用它定位阻塞标志。
-    static uint32_t s_diag_ms = 0;
-    if (now - s_diag_ms >= ALIGN_DIAG_MS) {
-        s_diag_ms = now;
-        LOG.printf("[AV?] 诊断 state=%s u=%.1f v=%.1f w=%u n=%u psi_pend=%d rot_busy=%d "
-                      "frame=%lu fine_n=%u margin=%d settle_bad=%u d=%ld z=%ld edge=%02x\n",
-                      align_state_name(s.state), (double)s.u, (double)s.v, (unsigned)s.w_px,
-                      (unsigned)s.n_rings, (int)s.psi_pending, (int)ctrl_rotate_busy(),
-                      (unsigned long)s.frame_id, (unsigned)s.fine_n, (int)s.fine_margin_ok,
-                      (unsigned)s.settle_bad_count, (long)ctrl_axis_counts(ARM_AXIS_EXTEND),
-                      (long)ctrl_axis_counts(ARM_AXIS_LIFT), (unsigned)s.edge_sides);
-    }
+    ring_session_tick(now); align_publish(now); return;
 }
 // ── 结果交付 ────────────────────────────────────────────────────
 // 语义：ALIGN_DONE 表示"机械臂已到达 result.pose 且通过最终视觉确认"，

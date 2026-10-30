@@ -137,5 +137,37 @@ int main(void) {
         TEST_CHECK(!arm_stop_requested());
     }
 
+    // ── 4) 0x20 action=9 原料视觉伺服被 STOP：冻结本步，不上报 0x29 ──
+    // 在 public 二维会话进入 RAW_WAIT 后置停止标志，专门覆盖“公共会话 STOPPED”分支。
+    {
+        TEST_CHECK(arm_host_boot());
+        TEST_CHECK(arm_host_calibrate());
+        arm_host_tx_reset();
+        fake_cam_material_dynamic_set(210.0f, 95.0f, 40, 40, 90);
+        const uint8_t raw[] = { 0xFE, 0x20, 9, 1 };
+        g_stop_fired = false;
+        host_on_tick = [] {
+            ctrl_control_step();
+            if (!g_stop_fired && Serial.log.find("PICK_RAW 步7/20") != std::string::npos) {
+                g_stop_fired = true;
+                g_stop_ms = (uint32_t)(host_us / 1000u);
+                arm_request_stop();
+            }
+        };
+        const CmdRun r = run_blocking_cmd(raw, sizeof(raw), 90000);
+        host_on_tick = arm_host_control_step;
+        TEST_CHECK(r.handled);
+        TEST_CHECK(r.ack == 1);
+        TEST_CHECK(g_stop_fired);
+        TEST_CHECK((uint32_t)(host_us / 1000u) - g_stop_ms <= 3);
+        uint8_t f[HOST_REPORT_BYTES];
+        TEST_CHECK(!arm_host_find_frame(0x29, f));
+        const int32_t z = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
+        arm_host_pump_ms(10);
+        TEST_CHECK(fake_axis_counts(FAKE_ZDT_ADDR_LIFT) == z);
+        arm_stop();
+        TEST_CHECK(!arm_stop_requested());
+    }
+
     return arm_host_finish("test_arm_stop", g_fail);
 }

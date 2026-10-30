@@ -18,8 +18,10 @@
      同一程序还自检固件解析器的帧完整性（翻字节/删字节/坏 len 必须拒收）
   7. arm 域（tests/host/stubs/arm_fakes.cpp 假 ZDT/舵机/相机，不编真驱动）：
      test_arm_geometry（安全地图/环几何纯函数）、test_arm_units（mm↔counts/rpm/脉冲/角度量化）、
-     test_arm_servo（速度闭环/位置模式/准入拒绝）、test_arm_chain（13 步表结构 + 0x20 action=7 端到端）、
-     test_arm_stop（0x02 STOP 打断阻塞动作）、arm_frame_dump + test_arm_proto_cross.py
+     test_arm_servo（速度闭环/位置模式/准入拒绝）、test_arm_vision_servo（公共粗/精修控制律、在线增益与观测窗）、
+     test_arm_chain（13 步表结构 + 0x20 action=7 端到端）、
+     test_arm_raws（原料停稳/任意停位视觉伺服 + independent plant 增益失配 + 0x20 action=9 取料装车）、
+          test_arm_stop（0x02 STOP 打断阻塞动作，含 action=9 原料会话冻结）、arm_frame_dump + test_arm_proto_cross.py
      （0x28/0x29/0x30/0x31/0x39 真实帧（含 CRC8）↔ 桥 protocol.py 逐字段回读 + 命令布局交叉
      + 翻一个字节必须被桥拒绝）
 编译产物在 tests/host/.build/（临时，可删）。
@@ -113,7 +115,9 @@ _ARM_UNIT_TARGETS = [
     ("test_arm_geometry", ["test_arm_geometry.cpp"] + _ARM_COMMON),
     ("test_arm_units", ["test_arm_units.cpp"] + _ARM_COMMON),
     ("test_arm_servo", ["test_arm_servo.cpp"] + _ARM_COMMON),
+    ("test_arm_vision_servo", ["test_arm_vision_servo.cpp", os.path.join(_ARM_DIR, "vision_servo", "vision_servo.cpp")]),
     ("test_arm_chain", ["test_arm_chain.cpp"] + _ARM_COMMON_NO_CHAIN),
+    ("test_arm_raws", ["test_arm_raws.cpp"] + _ARM_COMMON),
     ("test_arm_stop", ["test_arm_stop.cpp"] + _ARM_COMMON),
     ("arm_frame_dump", ["arm_frame_dump.cpp"] + _ARM_COMMON),
 ]

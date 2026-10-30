@@ -1,11 +1,11 @@
 #ifndef MANIP_ARM_GETRING_ALIGN_H
 #define MANIP_ARM_GETRING_ALIGN_H
 
-// ── align：视觉观测 → 可执行位姿的【唯一】换算点 ─────────────────────────
-// 职责：对一条观测做"预置 → 保视粗定位 → 下降放大 → 低位精修 → 到点复核"的本地闭环，
+// ── align：三环视觉观测 → 可执行环位姿的【唯一】换算点 ───────────────────
+// 职责：保留三环的预置/下降排他/选环/半径验收；二维粗精修委托 vision_servo 会话，
 //       交付一个"机械臂已到位且通过最终视觉确认"的绝对位姿。
 // 单位：对外只出现 mm / 度 / px / ms；编码器计数不越过本模块的公开接口。
-// 依赖：ctrl.h（唯一运动入口）、link/arm_cam.h（观测）、config/manip.h（参数）。
+// 依赖：vision_servo（公共二维闭环）、ctrl.h（唯一运动入口）、link/arm_cam.h、config/manip.h。
 // 禁止：① 模块外不得把像素/方位角再换算成位姿（重复换算 = 第二套口径）；
 //       ② 本模块不得 include device.h / safe_geometry.h，不得直调 device_*/servo_*/zdt_*；
 //       ③ 不设累计时间/次数失败门；只有真实器件故障与显式 STOP 才终止。

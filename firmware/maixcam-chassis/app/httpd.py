@@ -772,9 +772,9 @@ def make_server(bridge, panel, flash=None):
                     payload = protocol.pack_manip_action(action, param)
                 except Exception as exc:
                     self._json({"ok": False,
-                                "error": 'bad body: {"action":1..6,"param":0..255}'
-                                         '（1 转盘取料 2 放环 3 码垛 4 收拢 5 回零'
-                                         ' 6 车载取料）：%s' % exc}, 400)
+                                "error": 'bad body: {"action":1..9,"param":0..255}'
+                                         '（1 车载盘取料 2 放环 3 码垛 4 收拢 5 回零'
+                                         ' 6 车载取放 7 链式取放 8 三环定位 9 原料取料装车）：%s' % exc}, 400)
                     return
                 written, acked, status = bridge.send(
                     "MANIP_ACTION(%d,%d)" % (action, param), payload)

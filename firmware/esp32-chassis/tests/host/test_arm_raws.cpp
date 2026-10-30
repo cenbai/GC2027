@@ -1,0 +1,122 @@
+#include "manip/arm/getRaws/getRaws.h"
+#include <cmath>
+#include <cstdio>
+#include "arm_test_host.h"
+#include "config/manip.h"
+#include "manip/arm/task/task.h"
+
+static int g_fail = 0;
+#define CHECK(cond) do { if (!(cond)) { \
+    std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++g_fail; \
+} } while (0)
+
+static void test_track_continuity(void) {
+    arm_raw_track_t track;
+    arm_raws_track_reset(&track);
+    CHECK(!track.active);
+    CHECK(!arm_raws_track_update(&track, 100.0f, 100.0f, 0u));
+    CHECK(!arm_raws_track_update(&track, 101.0f, 100.0f, 299u));
+    CHECK(arm_raws_track_update(&track, 102.0f, 100.0f, 300u));
+    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 400u));
+    CHECK(track.stable_since_ms == 400u);
+    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 699u));
+    CHECK(arm_raws_track_update(&track, 116.0f, 100.0f, 700u));
+    arm_raws_track_miss(&track);
+    CHECK(!track.active);
+    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 800u));
+    CHECK(!arm_raws_track_update(&track, 220.0f, 100.0f, 900u));
+    CHECK(track.stable_since_ms == 900u);
+    CHECK(!arm_raws_track_update(&track, 220.0f, 100.0f, 1199u));
+    CHECK(arm_raws_track_update(&track, 220.0f, 100.0f, 1200u));
+}
+
+static bool observe_pose(void) {
+    if (!ctrl_rotate_to_deg(ARM_RAW_OBSERVE_PSI_DEG) ||
+        !ctrl_retract_to_mm(ARM_RAW_OBSERVE_RETRACT_MM) ||
+        !ctrl_lower_to_mm(ARM_RAW_OBSERVE_LOWER_MM)) return false;
+    return arm_host_pump_until([] { return !ctrl_is_busy(); }, 15000);
+}
+
+static void test_action9_three_arbitrary_stops(void) {
+    CHECK(arm_host_boot());
+    CHECK(arm_host_calibrate());
+    const struct { float u, v; uint8_t slot; } cases[3] = {
+        { 210.0f,  95.0f, 1 }, { 75.0f, 210.0f, 2 }, { 265.0f, 110.0f, 3 }
+    };
+    for (const auto &tc : cases) {
+        arm_host_tx_reset(); fake_cmd_log_reset();
+        const size_t log_start = Serial.log.size();
+        const uint32_t grip_before = fake_servo_cmd_count(ARM_SERVO_GRIPPER);
+        fake_cam_material_dynamic_set(tc.u, tc.v, 40, 40, 90);
+        const uint8_t cmd[4] = { 0xFE, 0x20, 9, tc.slot };
+        host_vtask_limit = 90000;
+        try { CHECK(arm_host_cmd(cmd, sizeof(cmd))); }
+        catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
+        host_vtask_limit = -1;
+        CHECK(arm_host_last_ack() == 1);
+        uint8_t result[HOST_REPORT_BYTES];
+        CHECK(arm_host_find_frame(0x29, result));
+        CHECK(result[4] == 9 && result[5] == 0 && result[6] == 0);
+        CHECK(Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
+        bool saw_arbitrary_pose = false;
+        const fake_cmd_record_t *log = fake_cmd_log();
+        for (int i = 0; i < fake_cmd_log_count(); ++i) {
+            if (log[i].kind == 2 && log[i].id == ARM_SERVO_ROTATE &&
+                std::fabs(log[i].value - ARM_RAW_OBSERVE_PSI_DEG) > 0.5f)
+                saw_arbitrary_pose = true;
+        }
+        CHECK(saw_arbitrary_pose);
+        float tray_deg = 0.0f;
+        CHECK(task_pick_slot_tray_deg(tc.slot, &tray_deg));
+        CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_TRAY) - tray_deg) < 0.01f);
+        CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_GRIPPER) - SERVO_GRIPPER_OPEN_DEG) < 0.01f);
+        CHECK(fake_servo_cmd_count(ARM_SERVO_GRIPPER) >= grip_before + 2);
+        CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_ROTATE) - ARM_RAW_OBSERVE_PSI_DEG) < 0.01f);
+        CHECK(fake_cam_capture_mode() == 0);
+        const float depth_tol_mm = (ARM_SERVO_DEAD_COUNTS + 1.0f) / ARM_LIFT_COUNTS_PER_MM;
+        const float actual_depth = fake_axis_counts(ARM_ZDT_ADDR_LIFT) / ARM_LIFT_COUNTS_PER_MM;
+        CHECK(std::fabs(actual_depth - ARM_RAW_OBSERVE_LOWER_MM) <= depth_tol_mm);
+    }
+}
+
+static void test_gain_mismatch_converges(void) {
+    const struct { float u, v, kpsi, kd; } cases[] = {
+        { 220.0f, 105.0f, 8.20f, 3.40f },   // 两个 plant 增益都高于控制初值
+        {  92.0f, 175.0f, 2.15f, 0.62f },   // 两个 plant 增益都低于控制初值
+        { 215.0f, 180.0f, 7.30f, 0.70f },   // 交叉失配，防止靠同向巧合收敛
+        { 100.0f, 100.0f, 2.60f, 3.10f }
+    };
+    for (const auto &tc : cases) {
+        CHECK(arm_host_boot()); CHECK(arm_host_calibrate()); CHECK(observe_pose());
+        fake_cam_material_dynamic_set(tc.u, tc.v, 40, 40, 90);
+        fake_cam_material_dynamic_gains_set(tc.kpsi, tc.kd);
+        arm_pose_t pose = {};
+        vision_servo_result_t result = VISION_SERVO_RUNNING;
+        host_vtask_limit = 90000;       // 仅测试防挂死预算，不进入固件
+        try { result = arm_raws_align_target(&pose); }
+        catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
+        host_vtask_limit = -1;
+        std::printf("raw mismatch kpsi=%.2f kd=%.2f result=%u psi=%.3f d=%.3f\n",
+                    (double)tc.kpsi, (double)tc.kd, (unsigned)result,
+                    (double)pose.rotate_cmd_deg, (double)pose.retract_mm);
+        CHECK(result == VISION_SERVO_ALIGNED);
+        if (result != VISION_SERVO_ALIGNED) continue;
+        const arm_raw_target_t measured = {
+            tc.u + tc.kpsi * (pose.rotate_cmd_deg - ARM_RAW_OBSERVE_PSI_DEG),
+            tc.v + tc.kd * (ARM_RAW_OBSERVE_RETRACT_MM - pose.retract_mm)
+        };
+        const float error = std::hypot(measured.u_px - ARM_VIS_CX_PX,
+                                       measured.v_px - ARM_VIS_CY_PX);
+        CHECK(error <= ARM_RAW_ALIGN_TOL_PX + 0.02f);
+        CHECK(arm_raws_aligned(&measured));
+    }
+}
+
+int main(void) {
+    test_track_continuity();
+    test_gain_mismatch_converges();
+    test_action9_three_arbitrary_stops();
+    if (g_fail == 0) { std::printf("test_arm_raws: PASS\n"); return 0; }
+    std::printf("test_arm_raws: %d failure(s)\n", g_fail);
+    return 1;
+}

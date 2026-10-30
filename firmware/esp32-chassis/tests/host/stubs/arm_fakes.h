@@ -75,6 +75,12 @@ bool     fake_servo_channel_active(int id);
 // ── 假臂端相机 ──
 // 世界模型：环心在臂系极坐标 (radius_mm, bearing_deg)，bearing = 转臂命令角 0° 方向。
 void fake_cam_add_ring(float radius_mm, float bearing_deg, uint8_t ring_no);
+// 原料区物料帧：直接给像素观测，绕过圆环成像模型；fake_cam_clear 清除。
+void fake_cam_material_set(float u, float v, float w, float h, int score);
+// 任意世界停位：观测构型下为 (u,v)，之后像素随真实转臂/伸缩变化。
+void fake_cam_material_dynamic_set(float u, float v, float w, float h, int score);
+// 独立 plant 增益：在 dynamic_set 之后调用；不得由被测控制律反算。
+void fake_cam_material_dynamic_gains_set(float kpsi_px_per_deg, float kd_px_per_mm);
 void fake_cam_clear(void);
 void fake_cam_set_enabled(bool on);       // false = 无帧（相机断流注入）
 bool fake_cam_enabled(void);

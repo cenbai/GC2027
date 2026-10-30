@@ -1,6 +1,6 @@
 // ── 对中核心：上下文 / 发布 / 运动原语 / 目标锁定（感知）────────────────
-// 职责：持有本轮对中上下文；把控制律的中间量发布成 0x31 快照；提供连续速度与
-//       转臂绝对角原语；从最新观测里锁定/保持唯一目标框。
+// 职责：持有三环适配上下文；把观测/状态发布成 0x31 快照；提供下降段连续速度与
+//       转轮绝对角原语；从最新观测里锁定/保持唯一环目标。公共二维控制律不在此。
 // 单位：像素（u/v/w/h）、度（ψ）、mm/s（速度）；编码器计数只在边界换算。
 // 依赖：align_internal.h（上下文）、ctrl.h（唯一运动入口）、link/arm_cam.h（观测）。
 // 禁止：不直接碰器件层；不按"贴边/尺寸/半径"做行进否决（那是验收或恢复路径的权能）。
@@ -45,6 +45,10 @@ void align_stop_velocity(void) {
     ctrl_release_lower_velocity();
 }
 void align_finish(uint8_t reason) {
+    if (vision_servo_busy()) {
+        vision_servo_complete(reason == ALIGN_R_OK ? VISION_SERVO_ALIGNED :
+                              (reason == ALIGN_R_ABORTED ? VISION_SERVO_STOPPED : VISION_SERVO_MOVE_FAIL));
+    }
     align_stop_velocity();
     // 失败还要停止绝对目标运动；不能只摘连续速度模式。
     if (reason != ALIGN_R_OK) ctrl_stop();
@@ -69,11 +73,9 @@ void align_finish(uint8_t reason) {
                   s.psi_cmds, (long)s_pub.z_counts, (long)s_pub.d_counts,
                   (unsigned long)s_pub.elapsed_ms);
 }
+// 只切三环适配阶段；公共会话的窗口/终态状态不得在此重置（它有自己的 enter）。
 void align_enter(uint8_t state) {
-    s.state = state; s.t_state = millis(); s.hold = 0; s.quiet_ms = 0; s.fine_n = 0; s.fine_since=0;
-    s.fine_drive_ms = 0; s.fine_drive_dur_ms = 0;
-    if(state==ALIGN_SETTLE) { s.settle_bad_count=0; s.settle_frame0=s.frame_id; }   // 终态窗按新帧数计
-    if(state!=ALIGN_SETTLE)s.fine_margin_ok=false;
+    s.state = state; s.t_state = millis(); s.hold = 0;
     LOG.printf("[AV] -> %s u=%.1f v=%.1f w=%u 环=%u z=%ld\n",
                   align_state_name(state), (double)s.u, (double)s.v,
                   s.w_px, s.n_rings, (long)ctrl_axis_counts(ARM_AXIS_LIFT));
@@ -83,10 +85,6 @@ void align_enter(uint8_t state) {
 // 返回 false 只在**真实故障**时发生（离线/未校准/回读失联等）；撞软限位余量导致的
 // 方向性拒绝被钳为 0 并返回 true，由上层"够不着就接受/反算"的分支处理。
 bool align_velocity(uint8_t axis, float mm_s) {
-    if(mm_s!=0){
-        s.fine_margin_ok=false;s.fine_n=0;s.fine_since=0;
-        if(axis==ARM_AXIS_EXTEND) s.ext_dir = mm_s>0.0f?1:-1;   // 供精修脉冲判"是否换向"
-    }
     const bool ok = (axis==ARM_AXIS_EXTEND) ? ctrl_retract_velocity(mm_s)
                                             : ctrl_lower_velocity(mm_s);
     if (ok) return true;
@@ -110,78 +108,17 @@ bool align_lift_can_descend(void) {
 }
 // 转臂像素增益模型：k = k0 · w / w_cal（px/°）。增益随框尺度线性缩放。
 float align_k_psi_px_per_deg(void) {
-    return ARM_VIS_K_PSI * (float)s.w_px / ARM_VIS_CAL_W_PX;
+    return arm_vs_kpsi_by_width(ARM_VIS_K_PSI, (float)s.w_px, ARM_VIS_CAL_W_PX);
 }
-// 每次只给一个完整角度目标（不做软件斜坡、不固定重发次数）。
-bool align_command_psi_deg(float delta_deg, bool visual, bool quick) {
+// 三环预置专用：每次只给一个完整角度目标（不做软件斜坡、不固定重发次数）。
+// 视觉闭环的转臂命令由 vision_servo 自己下发，不经过这里。
+bool align_command_psi_deg(float delta_deg) {
     const float want = s.psi_deg + delta_deg;
     if (want < ARM_ROT_MIN_DEG || want > ARM_ROT_SOFT_MAX_DEG ||
         !ctrl_rotate_to_deg(want)) { LOG.printf("[AV!] @command_psi want=%.2f cur=%.2f cal=%d\n",(double)want,(double)s.psi_deg,(int)ctrl_is_calibrated()); align_finish(ALIGN_R_MOVE_FAIL); return false; }
     s.psi_direction = delta_deg > 0.0f ? 1 : (delta_deg < 0.0f ? -1 : s.psi_direction);
     s.psi_deg = want; s.psi_cmds++; s.command_ms = millis();
-    s.psi_pending = visual; s.psi_quick = quick; s.psi_ms = millis(); s.psi_stable = 0; s.psi_seen = false;
-    s.psi_center_since=0;s.psi_center_frames=0;s.fine_margin_ok=false;
-    s.psi_window_n=0;s.psi_stable_since=0;
-    s.stable_cu = s.cu; s.stable_cv = s.cv;
-    if (visual && s.iters < UINT8_MAX) ++s.iters; // 遥测计数饱和，不判失败
     return true;
-}
-// 转臂到位判定（busy 只是模型估计；真正的放行还要逐帧合格稳定窗，绝不以均值放行）。
-bool align_psi_ready(uint32_t now) {
-    if (!s.psi_pending) return !ctrl_rotate_busy();
-    // 高侧预置只是给最终减角一个同向起点：等伺服把绝对目标走完即可，
-    // 结构余振不影响落点，不必再套一整段稳定窗（每段省~1.5s）。
-    if (s.psi_quick) {
-        // 墙钟观察窗兜的是舵机小步的**机械响应**时间，不是图像管线延迟。
-        // 实测（本模块 2026-10-22）：压到「伺服空闲 + 3 个新帧」(≈51ms) 后，粗修循环
-        // 会在同一批新帧上重复下发同向步长（帧到即算一步），步长叠加 ⇒ 画面跳环、
-        // 粗修步数 8→32/82、整轮 40.1s→43.4/51.8s。故必须以时长兜住机械响应。
-        if (now - s.psi_ms < ARM_VIS_PSI_OBSERVE_MS) return false;
-        s.psi_pending = false; return true;
-    }
-    if ((s.cu-s.stable_cu)*s.psi_direction >= ALIGN_PSI_SEEN_PX) s.psi_seen=true;
-    if (!s.psi_seen && now-s.psi_ms>ARM_VIS_PSI_RESPONSE_TIMEOUT_MS) {
-        if(ctrl_rotate_busy())return false; // 估算仍在运动时不得覆盖目标
-        // 小步视觉位移不足不能证明故障，继续测量/修正。
-        s.psi_pending=false; return true;
-    }
-    if(ctrl_rotate_busy() || !s.psi_seen || now-s.psi_ms<ARM_VIS_PSI_OBSERVE_MS){
-        s.psi_window_n=0;s.psi_stable_since=0;return false;
-    }
-    const uint32_t sample_ms=now-s_frame_age; // 接收时间，不把 FIFO 补消费时刻当独立采样时间
-    while(s.psi_window_n && sample_ms-s.psi_window_ms[0]>ARM_VIS_PSI_WINDOW_MS+ALIGN_PSI_WINDOW_SLACK_MS){
-        --s.psi_window_n;
-        memmove(s.psi_window_u,s.psi_window_u+1,s.psi_window_n*sizeof(float));
-        memmove(s.psi_window_ms,s.psi_window_ms+1,s.psi_window_n*sizeof(uint32_t));
-    }
-    if(s.psi_window_n==ALIGN_PSI_WINDOW_CAP){
-        --s.psi_window_n;
-        memmove(s.psi_window_u,s.psi_window_u+1,s.psi_window_n*sizeof(float));
-        memmove(s.psi_window_ms,s.psi_window_ms+1,s.psi_window_n*sizeof(uint32_t));
-    }
-    s.psi_window_u[s.psi_window_n]=s.cu;s.psi_window_ms[s.psi_window_n++]=sample_ms;
-    if(s.psi_window_n<ARM_VIS_PSI_MIN_SAMPLES || sample_ms-s.psi_window_ms[0]<ARM_VIS_PSI_WINDOW_MS)return false;
-    const uint32_t mid=s.psi_window_ms[0]+(sample_ms-s.psi_window_ms[0])/2;
-    float left=0,right=0,sum=0,sq=0;uint8_t nl=0,nr=0;
-    for(uint8_t i=0;i<s.psi_window_n;++i){
-        const float u=s.psi_window_u[i];sum+=u;sq+=u*u;
-        if(s.psi_window_ms[i]<mid){left+=u;++nl;}else{right+=u;++nr;}
-    }
-    if(nl<ARM_VIS_PSI_MIN_SAMPLES/2 || nr<ARM_VIS_PSI_MIN_SAMPLES/2)return false;
-    const float mean=sum/s.psi_window_n;
-    const float sd=sqrtf(fmaxf(0,sq/s.psi_window_n-mean*mean));
-    // 窗口两半均值之差 / 半窗时长 = 漂移速率（px/s）：2000 = 2（半窗）×1000（ms→s），单位换算不是阈值。
-    const float drift=fabsf(left/nl-right/nr)*2000.0f/(sample_ms-s.psi_window_ms[0]);
-    if(drift>ARM_VIS_PSI_DRIFT_PX_S || sd>ARM_VIS_PSI_STABLE_SD_PX){
-        s.psi_stable_since=0;
-        // 硬上限：车身偏移时相机离转轴远，臂摆完画面要晃很久，漂移判据可能几秒不过。
-        // 超时即按当前窗放行——精度由 SETTLE 逐新帧的验收兜底，不靠这里无限等。
-        if(now-s.psi_ms<ARM_VIS_PSI_SETTLE_CAP_MS)return false;
-        s.psi_pending=false;return true;
-    }
-    if(s.psi_stable_since==0)s.psi_stable_since=now;
-    if(now-s.psi_stable_since<ARM_VIS_SETTLE_MS)return false;
-    s.psi_pending=false;return true;
 }
 bool align_shape_ok(uint16_t w_px, uint16_t h_px) {
     if (w_px == 0 || h_px == 0) return false;

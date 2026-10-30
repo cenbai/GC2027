@@ -1,18 +1,14 @@
 #ifndef MANIP_ARM_GETRING_RING_GEOM_H
 #define MANIP_ARM_GETRING_RING_GEOM_H
 
-// ── getring 域：半径↔读数换算 + （临时）参数唯一常量点 ──────────────────
-// 职责：① 环心平面半径 R 与伸缩收回读数 d 的唯一换算（getring/scan/align 三方共用：
-//          scan 选目标、align 判验收、getring 做几何递推与扫弧反算都取这一份）；
-//        ② 本域**新增参数**的唯一临时定义点；
-//        ③ 观测框可信性判据的唯一来源（scan 选框与 sweep 环2 候选共用，判据只此一份）。
-// 单位：R、d、间距为 mm；像素增益为 px/mm 或 px/°；角度一律"度"，弧度只在换算内部出现。
-// 依赖：<math.h> + config/manip.h（经 chassis_config.h）+ link/arm_cam.h（观测框类型）。
-// 禁止：本头不定义可变状态、不 include 器件层头或任何 .cpp。
-//
-// ⚠ XXX 参数收口：②段的常量属于臂域参数，最终必须迁入 config/manip.h（唯一来源）。
-//    迁入前此处是唯一数值定义点：迁移时整段替换为 manip.h 引用，**数值一字不改**；
-//    在此之前不允许在任何 .cpp/.h 里复制这些数值。
+// ── getring 域：环半径↔读数换算 + 环选框/跟踪常量 ─────────────────────
+// 职责：① 环心平面半径 R 与伸缩收回读数 d 的唯一换算（getring/scan/align 共用）；
+//        ② 环选框/关联/验收参数及其公共会话参数别名；
+//        ③ 观测框可信性判据唯一来源（scan 选框与 sweep 环2 候选共用）。
+// 单位：R、d、间距为 mm；像素增益 px/mm 或 px/°；角度一律"度"。
+// 依赖：config/manip.h + vision_servo.h（公共二维参数）+ link/arm_cam.h。
+// 禁止：不定义可变状态、不 include 器件层头或 .cpp；不复制公共控制律数值。
+// 公共二维伺服参数唯一定义在 vision_servo.h；物理示教/采样参数在 config/manip.h。
 //
 // 标定口径：R = ARM_VIS_R0_MM − (ARM_RING_D_SCALE · d + ARM_RING_D_OFFSET_MM)
 // d 是**收回读数**（数值越大 = 伸得越短 = 末端越靠近转轴）⇒ d 与 R 反向，反算别弄反方向。
@@ -20,6 +16,7 @@
 #include <math.h>
 #include "chassis_config.h"
 #include "link/arm_cam.h"
+#include "manip/arm/vision_servo/vision_servo.h"
 
 // ── ① 半径 ↔ 伸缩读数换算（本域唯一口径）────────────────────────────────
 // 收回读数（mm）→ 真实平面半径（mm）
@@ -79,12 +76,8 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 
 // 低位伸缩增益 kd（px/mm）的实测采信带：低于/高于此带视为标定失败（噪声/耦合），
 // 保留上一次估计。取带上限 6.0 是因为 kd 一旦被低估，脉冲会按倍数放大（冲过头）。
-#ifndef ALIGN_KD_MIN_PX_PER_MM
-#define ALIGN_KD_MIN_PX_PER_MM 1.2f
-#endif
-#ifndef ALIGN_KD_MAX_PX_PER_MM
-#define ALIGN_KD_MAX_PX_PER_MM 6.0f
-#endif
+#define ALIGN_KD_MIN_PX_PER_MM ARM_VS_KD_MIN_PX_PER_MM
+#define ALIGN_KD_MAX_PX_PER_MM ARM_VS_KD_MAX_PX_PER_MM
 
 // 到点复核（交付前的最后一道视觉确认）：最少等的新帧数、追加修正次数上限。
 // 上限是"收敛式重发"的次数，不是失败门：次数到了仍按残余反算交付。
@@ -110,38 +103,22 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 
 // ── align 粗段（保视/下降）判据常量 ─────────────────────────────────────
 // 实测割线采信门：转臂增量太小/伸缩同时动过（耦合）都不采信。
-#ifndef ALIGN_COARSE_LEARN_MIN_DEG
-#define ALIGN_COARSE_LEARN_MIN_DEG 0.2f
-#endif
-#ifndef ALIGN_COARSE_LEARN_MAX_COUPLE_MM
-#define ALIGN_COARSE_LEARN_MAX_COUPLE_MM 2.0f
-#endif
+#define ALIGN_COARSE_LEARN_MIN_DEG ARM_VS_COARSE_LEARN_MIN_DEG
+#define ALIGN_COARSE_LEARN_MAX_COUPLE_MM ARM_VS_COARSE_MAX_COUPLE_MM
 // 割线斜率（px/°）的物理合理带；带外视为被噪声/回差污染。
-#ifndef ALIGN_COARSE_SLOPE_MIN_PX_PER_DEG
-#define ALIGN_COARSE_SLOPE_MIN_PX_PER_DEG 1.0f
-#endif
-#ifndef ALIGN_COARSE_SLOPE_MAX_PX_PER_DEG
-#define ALIGN_COARSE_SLOPE_MAX_PX_PER_DEG 25.0f
-#endif
+#define ALIGN_COARSE_SLOPE_MIN_PX_PER_DEG ARM_VS_COARSE_SLOPE_MIN
+#define ALIGN_COARSE_SLOPE_MAX_PX_PER_DEG ARM_VS_COARSE_SLOPE_MAX
 // 实测割线的指数平滑权重（新样本占的比例）。
-#ifndef ALIGN_COARSE_LEARN_EMA
-#define ALIGN_COARSE_LEARN_EMA 0.5f
-#endif
+#define ALIGN_COARSE_LEARN_EMA ARM_VS_COARSE_LEARN_EMA
 // 有实测割线时的步长阻尼（比只有模型时更敢走）。
-#ifndef ALIGN_COARSE_DAMP_MEASURED
-#define ALIGN_COARSE_DAMP_MEASURED 0.9f
-#endif
+#define ALIGN_COARSE_DAMP_MEASURED ARM_VS_COARSE_DAMP_MEASURED
 // 割线确认门拒绝日志的节流周期（ms）。
 #ifndef ALIGN_CONFIRM_LOG_MS
 #define ALIGN_CONFIRM_LOG_MS 1000U
 #endif
 // 顶到伸缩极限时的径向探针：往回收这么多 mm 实测 Δv/Δd；位移小于下限不采信。
-#ifndef ALIGN_KD_PROBE_MM
-#define ALIGN_KD_PROBE_MM 4.0f
-#endif
-#ifndef ALIGN_KD_PROBE_MIN_MM
-#define ALIGN_KD_PROBE_MIN_MM 1.0f
-#endif
+#define ALIGN_KD_PROBE_MM ARM_VS_KD_PROBE_MM
+#define ALIGN_KD_PROBE_MIN_MM ARM_VS_KD_PROBE_MIN_MM
 
 // ── align 精修/到点复核判据常量 ─────────────────────────────────────────
 // 转臂量化步长（一个 PWM 步 = 0.17°）的"够不够发一条命令"的判据余量（度）。
@@ -162,53 +139,20 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #define ALIGN_PSI_SEEN_PX 2
 #endif
 // 精修窗样本缓存深度（窗长 = ARM_VIS_FINE_SAMPLES）。
-#ifndef ALIGN_FINE_BUF_N
-#define ALIGN_FINE_BUF_N 24
-#endif
+#define ALIGN_FINE_BUF_N ARM_VS_FINE_BUF_N
 // 精修窗抖动门：窗口 σ 超过上限的这个倍数视为"目标还在动"，该窗丢弃重采。
-#ifndef ALIGN_FINE_WINDOW_SIGMA_TOL
-#define ALIGN_FINE_WINDOW_SIGMA_TOL 1.5f
-#endif
-// 纵向脉冲"有驱动无进展"判据：脉冲走完后位移小于该 counts 视为没动；连续这么多条判故障。
-#ifndef ALIGN_FINE_D_NOPROG_COUNTS
-#define ALIGN_FINE_D_NOPROG_COUNTS 40
-#endif
-#ifndef ALIGN_FINE_D_NOPROG_N
-#define ALIGN_FINE_D_NOPROG_N 3
-#endif
-// 脉冲定时结束后再等这么久才判"走完"（电机内部斜坡收尾，ms）。
-#ifndef ALIGN_FINE_D_PULSE_TAIL_MS
-#define ALIGN_FINE_D_PULSE_TAIL_MS 80U
-#endif
+#define ALIGN_FINE_WINDOW_SIGMA_TOL ARM_VS_FINE_WINDOW_SIGMA_TOL
 // 精修最小步 = 这个 PWM 步数（1 步低于转臂分辨率，落点改不动）。
-#ifndef ALIGN_FINE_MIN_STEP_PWM
-#define ALIGN_FINE_MIN_STEP_PWM 2.0f
-#endif
+#define ALIGN_FINE_MIN_STEP_PWM ARM_VS_FINE_MIN_STEP_PWM
 // 精修段伸缩增益在线学习的位移信噪比门（mm）与 EMA 新样本权重。
-#ifndef ALIGN_FINE_KD_MIN_MOVE_MM
-#define ALIGN_FINE_KD_MIN_MOVE_MM 0.5f
-#endif
-#ifndef ALIGN_FINE_KD_EMA
-#define ALIGN_FINE_KD_EMA 0.3f
-#endif
+#define ALIGN_FINE_KD_MIN_MOVE_MM ARM_VS_FINE_KD_MIN_MOVE_MM
+#define ALIGN_FINE_KD_EMA ARM_VS_FINE_KD_EMA
 // 水平步"连续无改善"计数饱和值（只统计，不判失败）。
-#ifndef ALIGN_FINE_STALL_SAT
-#define ALIGN_FINE_STALL_SAT 200
-#endif
-// 终态观察窗的最少新帧数：4 帧 ≈ 68ms@58.9FPS。
-// 与 manip.h 对 ARM_VIS_SETTLE_MS 的声明口径一致（"按新帧数保证，不靠时长"）；
-// ARM_VIS_SETTLE_MS=250 保留为兜底上限。
-#ifndef ALIGN_SETTLE_MIN_FRAMES
-#define ALIGN_SETTLE_MIN_FRAMES 4
-#endif
-
-// 终态（SETTLE）被判"落点偏置、退回精修"所需的最少越带新帧数与最短观察时间（ms）。
-#ifndef ALIGN_SETTLE_KICK_FRAMES
-#define ALIGN_SETTLE_KICK_FRAMES 8
-#endif
-#ifndef ALIGN_SETTLE_MIN_OBS_MS
-#define ALIGN_SETTLE_MIN_OBS_MS 800U
-#endif
+#define ALIGN_FINE_STALL_SAT ARM_VS_FINE_STALL_SAT
+// 终态观察窗：最少新帧数、越带 kick 门与最短观察时间（公共会话统一控制）。
+#define ALIGN_SETTLE_MIN_FRAMES ARM_VS_SETTLE_MIN_FRAMES
+#define ALIGN_SETTLE_KICK_FRAMES ARM_VS_SETTLE_KICK_FRAMES
+#define ALIGN_SETTLE_MIN_OBS_MS ARM_VS_SETTLE_MIN_OBS_MS
 
 // ── align 感知/跟踪常量 ─────────────────────────────────────────────────
 // 目标关联的尺寸连续门：普通/贴边恢复两种状态下的上下限（倍率）。
@@ -229,9 +173,7 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #define ALIGN_DROP_LOG_MS 500U
 #endif
 // 粗段水平带下限（px）：参考点偏左，窗口不能窄于框半宽。
-#ifndef ALIGN_COARSE_U_BAND_MIN_PX
-#define ALIGN_COARSE_U_BAND_MIN_PX 2.0f
-#endif
+#define ALIGN_COARSE_U_BAND_MIN_PX ARM_VS_COARSE_U_BAND_MIN_PX
 // ACQUIRE 阶段采帧快照深度（诊断用，仅失败日志打印）。
 #ifndef ALIGN_ACQ_LOG_N
 #define ALIGN_ACQ_LOG_N 12
