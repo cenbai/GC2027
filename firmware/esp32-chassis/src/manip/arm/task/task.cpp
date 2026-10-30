@@ -216,6 +216,7 @@ static bool     s_issued = false;                    // 当前步命令是否已
 static bool     s_step_frozen = false;               // 公共视觉会话被 STOP 冻结
 static uint8_t  s_step_fail = TASK_RES_OK;           // 步下发即失败（离线/被拒）
 static uint32_t s_step_start_ms = 0;                 // 当前步下发时刻（WAIT 用）
+static uint8_t  s_lift_hold = 0;                     // LIFT 步到位后的连续稳定拍数
 static task_result_cb_t s_cb = NULL;
 
 void task_set_result_cb(task_result_cb_t cb) { s_cb = cb; }
@@ -227,6 +228,7 @@ bool task_init(void) {
     s_issued = false;
     s_step_frozen = false;
     s_step_fail = TASK_RES_OK;
+    s_lift_hold = 0;
     s_ring_pose_valid = false;
     return true;
 }
@@ -409,8 +411,21 @@ static void fail_sequence(uint8_t result) {
     finish(result);
 }
 
+// 升降“真正停在目标”的判据：不只信 busy=false，还要看实际位置在死区内。
+// 位置模式 busy 变 false 与实际停稳之间若有一拍错位，张爪会落在还在下降的臂上；
+// 放料步必须用这个判据，而不是只等忙标志。
+static float lift_target_tol_mm(void) {
+    return (float)(ARM_SERVO_DEAD_COUNTS + ARM_SERVO_STOP_MARGIN_C2) /
+           ARM_LIFT_COUNTS_PER_MM;
+}
+static bool lift_settled_at(float target_mm) {
+    return !ctrl_axis_busy(ARM_AXIS_LIFT) &&
+           fabsf(ctrl_axis_mm(ARM_AXIS_LIFT) - target_mm) <= lift_target_tol_mm();
+}
+
 // 下发当前步命令。下发即失败（臂离线/TX 失败/被器件边界拒绝）记到 s_step_fail。
 static void issue_step(const task_step_t *st) {
+    s_lift_hold = 0;
     if (s_action == TASK_ACTION_PICK_ONBOARD && s_idx > ONBOARD_STEP_ALIGN &&
         !s_ring_pose_valid) {
         s_step_fail = TASK_RES_INTERNAL;
@@ -421,6 +436,18 @@ static void issue_step(const task_step_t *st) {
                (unsigned)st->type, (double)st->angle_deg, (double)st->pos_mm);
     switch ((task_step_type_t)st->type) {
     case TASK_STEP_SERVO: {
+        // 原料张爪前必须已经真正停在上一升降目标上：下降到放料高度时若只等
+        // busy=false，臂可能还在下行，张爪会落在运动中的机构上。
+        if (s_action == TASK_ACTION_PICK_RAW && st->servo == ARM_SERVO_GRIPPER && s_idx > 0) {
+            const task_step_t &prev = s_steps[s_idx - 1];
+            if (prev.type == TASK_STEP_LIFT && !lift_settled_at(prev.pos_mm)) {
+                s_step_fail = TASK_RES_ARM_ERR;
+                LOG.printf("[P!] 原料张爪前升降未停稳：目标 %.2fmm 当前 %.2fmm busy=%d\n",
+                           (double)prev.pos_mm, (double)ctrl_axis_mm(ARM_AXIS_LIFT),
+                           (int)ctrl_axis_busy(ARM_AXIS_LIFT));
+                return;
+            }
+        }
         // 转臂走 ctrl 的校准闸门与软件上限；夹爪/物料盘走 effector 的任务动作入口。
         // 两者都不许绕过 ctrl 直写器件。
         bool ok = false;
@@ -602,7 +629,24 @@ void task_tick(void) {
         break;
     case TASK_STEP_LIFT:
         if (ctrl_axis_failed(ARM_AXIS_LIFT)) { fail_sequence(TASK_RES_ARM_ERR); return; }
-        done = !ctrl_axis_busy(ARM_AXIS_LIFT);
+        if (ctrl_axis_busy(ARM_AXIS_LIFT)) { s_lift_hold = 0; break; }
+        if (fabsf(ctrl_axis_mm(ARM_AXIS_LIFT) - st->pos_mm) <= lift_target_tol_mm()) {
+            // 到位后多等 3 个任务拍再推进：防止 busy=false 与实际停稳错位时
+            // 下一步（尤其张爪）落在仍在回弹/下行的臂上。
+            if (++s_lift_hold < 3) break;
+            done = true;
+        } else {
+            s_lift_hold = 0;
+            // 命令刚下发时允许控制拍启动；超过 300ms 仍不在目标带内，说明这一步
+            // 没有真正到位，停在原地报 ARM_ERR，不把故障带到张爪/抬升步。
+            if ((uint32_t)(millis() - s_step_start_ms) > 300U) {
+                LOG.printf("[P!] 升降未到位：目标 %.2fmm 当前 %.2fmm（步 %u/%u）\n",
+                           (double)st->pos_mm, (double)ctrl_axis_mm(ARM_AXIS_LIFT),
+                           (unsigned)s_idx + 1, (unsigned)s_count);
+                fail_sequence(TASK_RES_ARM_ERR);
+                return;
+            }
+        }
         break;
     case TASK_STEP_EXTEND:
         if (ctrl_axis_failed(ARM_AXIS_EXTEND)) { fail_sequence(TASK_RES_ARM_ERR); return; }
