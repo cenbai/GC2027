@@ -1,9 +1,9 @@
 #ifndef MANIP_ARM_TASK_CHAIN_H
 #define MANIP_ARM_TASK_CHAIN_H
 
-// ── chain：三环链式取放（定位一环 → 取料 → 放料 → 下一环）────────────────
-// 职责：按定位顺序（环3→环2→环1）逐环取放；每环步表在定位交付后按该环位姿与
-//       环→槽映射运行时构建，步序固定、按序下发。
+// ── chain：三环批量作业（收齐位姿 → 按任务环序 放置/回取）────────────────
+// 职责：先按几何链收齐环3→环2→环1 位姿，再按 0x3A 任务环序逐件构建步表；
+//       支持车载槽→环（放置/码垛）与环→车载槽（回取）两种 13 步序列。
 // 单位：步表只用 mm / 度 / ms（config/manip.h 的计数宏在展开步表时换算一次）。
 // 依赖：ctrl（唯一运动入口）、getring（逐环交付的已验证位姿）、effector（夹爪/物料盘）、
 //       task（逐槽取料参数唯一来源）。
@@ -20,8 +20,9 @@
 extern "C" {
 #endif
 
-// 启动链式取放（param 忽略）。false = 正忙 / 未校准 / 轴离线 / 定位流程未清干净。
-bool chain_start(void);
+// 启动三环批量作业：mode=0 车载槽→环放置，mode=1 环→车载槽回取；
+// level=码垛层数（0 底层 / 1 第二层…）。false=正忙/未校准/离线/定位未清干净。
+bool chain_start(uint8_t mode, uint8_t level);
 // 推进一拍（由 task_tick 调用；内部状态机只作逐环取放的迭代节拍，非对外接口）。
 void chain_tick(void);
 // 是否在跑（供 arm_is_busy 汇总）。
@@ -30,8 +31,10 @@ bool chain_busy(void);
 void chain_freeze(void);
 
 // 运行时环→槽映射：map[i] = 环 i+1 使用的物料槽，必须是 1..3 的排列。
-// 默认值在 config/manip.h（ARM_CHAIN_SLOT_OF_RING*）；下发入口 0x3A CHAIN_MAP。
+// order[i] = 第 i 个作业/回取的物理环号（任务码 B/D 或第二批同色反推序）。
+// 默认值在 config/manip.h；下发入口 0x3A CHAIN_MAP（6B 为映射+环序原子包）。
 // false = 映射非法（重复/越界），不改变现有值。
+bool chain_set_plan(const uint8_t map[3], const uint8_t order[3]);
 bool chain_set_map(const uint8_t map[3]);
 bool chain_get_map(uint8_t out[3]);
 

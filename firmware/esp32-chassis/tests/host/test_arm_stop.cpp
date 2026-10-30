@@ -144,7 +144,7 @@ int main(void) {
         TEST_CHECK(arm_host_calibrate());
         arm_host_tx_reset();
         fake_cam_material_dynamic_set(210.0f, 95.0f, 40, 40, 90);
-        const uint8_t raw[] = { 0xFE, 0x20, 9, 1 };
+        const uint8_t raw[] = { 0xFE, 0x20, 9, (1 << 4) | 1 };
         g_stop_fired = false;
         host_on_tick = [] {
             ctrl_control_step();

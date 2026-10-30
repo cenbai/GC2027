@@ -183,6 +183,22 @@ bool arm_cam_set_capture_mode(uint8_t mode) {
     return true;
 }
 
+bool arm_cam_set_expected_color(uint8_t color_id) {
+    if (color_id > 6) return false;
+    const uint8_t body[1] = { color_id };
+    arm_link_send_msg(ARM_MSG_SRC_CAMERA, ARM_MSG_CMD_EXPECTED_COLOR, 0, body, 1);
+    return true;
+}
+
+bool arm_cam_set_expected_palette(const uint8_t colors[3]) {
+    if (!colors) return false;
+    if (colors[0] < 1 || colors[0] > 6 || colors[1] < 1 || colors[1] > 6 ||
+        colors[2] < 1 || colors[2] > 6 || colors[0] == colors[1] ||
+        colors[0] == colors[2] || colors[1] == colors[2]) return false;
+    arm_link_send_msg(ARM_MSG_SRC_CAMERA, ARM_MSG_CMD_EXPECTED_PALETTE, 0, colors, 3);
+    return true;
+}
+
 bool arm_cam_vision_ready(uint32_t ttl_ms) {
     if (!arm_link_stats()->inited) return false;
     if (s_st.last_vision_ms == 0) return false;      // 从未收到 ⇒ fail-safe false

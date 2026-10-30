@@ -45,6 +45,8 @@ typedef enum {
     ARM_MSG_CMD_CAPTURE_MODE = 0x05,   // ESP32→相机 抓帧模式
     ARM_MSG_VSYNC            = 0x06,   // 相机→ESP32 1Hz 心跳
     ARM_MSG_CMD_DIAG         = 0x07,   // ESP32→相机 诊断
+    ARM_MSG_CMD_EXPECTED_COLOR = 0x08, // ESP32→相机 原料目标颜色 0=任意/1..6=任务码颜色
+    ARM_MSG_CMD_EXPECTED_PALETTE = 0x09, // ESP32→相机 本批三种任务码颜色
     ARM_MSG_EVENT            = 0x0A,   // 相机→ESP32 离散事件
     ARM_MSG_ERROR            = 0x0E,   // 相机→ESP32 相机侧错误
     ARM_MSG_LOG              = 0x0F,   // 相机→ESP32 诊断文本（仅 bring-up，默认关）

@@ -30,7 +30,7 @@ static void check_step_table(void) {
     ring.verified = true;
 
     chain_step_t st[CHAIN_MAX_STEPS] = {};
-    const uint8_t n = build_ring_steps(3, &ring, st);
+    const uint8_t n = build_ring_steps(3, &ring, 0, st);
     TEST_CHECK(n == 13);
 
     float pick_psi = 0.0f, pick_d = 0.0f;
@@ -81,15 +81,33 @@ static void check_step_table(void) {
     // 参数来源单一：三槽只差"取料角/取料读数"，其余步一致；槽号越界返回 0。
     for (uint8_t slot = 1; slot <= 3; ++slot) {
         chain_step_t ss[CHAIN_MAX_STEPS] = {};
-        TEST_CHECK(build_ring_steps(slot, &ring, ss) == 13);
+        TEST_CHECK(build_ring_steps(slot, &ring, 0, ss) == 13);
         float r = 0.0f, d = 0.0f;
         TEST_CHECK(task_pick_slot_params(slot, &r, &d));
         TEST_CHECK_NEAR(r, ss[2].angle_deg, 1e-4);
         TEST_CHECK_NEAR(d, ss[3].pos_mm, 1e-3);
     }
     chain_step_t bad[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_ring_steps(0, &ring, bad) == 0);
-    TEST_CHECK(build_ring_steps(4, &ring, bad) == 0);
+    TEST_CHECK(build_ring_steps(0, &ring, 0, bad) == 0);
+    TEST_CHECK(build_ring_steps(4, &ring, 0, bad) == 0);
+
+    // 第二层：释放点按命题物料标称总高 76mm 上移（lower_mm 减小）。
+    chain_step_t stack[CHAIN_MAX_STEPS] = {};
+    TEST_CHECK(build_ring_steps(3, &ring, 1, stack) == 13);
+    const float stack_lower = ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM -
+                              ARM_MATERIAL_HEIGHT_MM;
+    TEST_CHECK_NEAR(stack_lower, stack[10].pos_mm, 1e-3);
+    TEST_CHECK_NEAR(stack_lower - ARM_CHAIN_LIFT_AFTER_PLACE_MM, stack[12].pos_mm, 1e-3);
+
+    // 环→槽回取链：安全抬升→环位夹取→安全抬升→槽位放回。
+    chain_step_t back[CHAIN_MAX_STEPS] = {};
+    TEST_CHECK(build_pickback_steps(3, &ring, back) == 13);
+    TEST_CHECK(back[0].type == CHAIN_STEP_LIFT);
+    TEST_CHECK(back[4].type == CHAIN_STEP_LIFT);
+    TEST_CHECK_NEAR(ring.pose.lower_mm, back[4].pos_mm, 1e-3);
+    TEST_CHECK(back[12].type == CHAIN_STEP_LIFT);
+    TEST_CHECK_NEAR((float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
+                    back[12].pos_mm, 1e-3);
 }
 
 // ── ② 环→槽映射（0x3A）──────────────────────────────────────────────
@@ -113,6 +131,32 @@ static void check_chain_map(void) {
     arm_host_tx_reset();
     arm_host_cmd(p, arm_host_pack(p, 0x3A, def, 3));
     TEST_CHECK(chain_get_map(map) && map[0] == 1 && map[1] == 2 && map[2] == 3);
+    // 6B：映射+任务环序原子下发；非排列环序必须拒绝且不改映射。
+    const uint8_t plan6[6] = { 2, 1, 3, 3, 2, 1 };
+    uint8_t p8[8];
+    arm_host_tx_reset();
+    TEST_CHECK(arm_host_cmd(p8, arm_host_pack(p8, 0x3A, plan6, 6)));
+    TEST_CHECK(arm_host_last_ack() == 1);
+    TEST_CHECK(chain_get_map(map) && map[0] == 2 && map[1] == 1 && map[2] == 3);
+    const uint8_t bad6[6] = { 2, 1, 3, 3, 3, 1 };
+    arm_host_tx_reset();
+    arm_host_cmd(p8, arm_host_pack(p8, 0x3A, bad6, 6));
+    TEST_CHECK(arm_host_last_ack() == 0);
+    TEST_CHECK(chain_get_map(map) && map[0] == 2 && map[1] == 1 && map[2] == 3);
+    const uint8_t def6[6] = { 1, 2, 3, 3, 2, 1 };
+    arm_host_tx_reset();
+    arm_host_cmd(p8, arm_host_pack(p8, 0x3A, def6, 6));
+    TEST_CHECK(arm_host_last_ack() == 1);
+    // 0x3F 原料 palette：正常三色接受，重复/越界拒绝。
+    const uint8_t pal[3] = { 1, 5, 6 };
+    uint8_t p5[5];
+    arm_host_tx_reset();
+    arm_host_cmd(p5, arm_host_pack(p5, 0x3F, pal, 3));
+    TEST_CHECK(arm_host_last_ack() == 1);
+    const uint8_t badpal[3] = { 1, 1, 6 };
+    arm_host_tx_reset();
+    arm_host_cmd(p5, arm_host_pack(p5, 0x3F, badpal, 3));
+    TEST_CHECK(arm_host_last_ack() == 0);
 }
 
 // ── ③ 端到端：3 环链式取放 ────────────────────────────────────────────
@@ -216,6 +260,19 @@ static int run_chain_e2e(void) {
     TEST_CHECK(n_pos == 15);
     TEST_CHECK(n_tray == 3);
     TEST_CHECK(n_grip == 9);
+    // 任务环序/映射确实决定取料槽顺序：order 3,2,1 + map{2,1,3} ⇒ 槽3,1,2。
+    float tray_seq[3] = {0};
+    int ti = 0;
+    for (int i = 0; i < ln; ++i) {
+        if (log[i].kind == 2 && log[i].id == (uint8_t)ARM_SERVO_TRAY && ti < 3)
+            tray_seq[ti++] = log[i].value;
+    }
+    const uint8_t want_slots[3] = { 3, 1, 2 };
+    for (int i = 0; i < 3; ++i) {
+        float want_tray = 0.0f;
+        TEST_CHECK(task_pick_slot_tray_deg(want_slots[i], &want_tray));
+        TEST_CHECK_NEAR(want_tray, tray_seq[i], 1e-4);
+    }
     // 每环夹爪时序：50°（伸入前收窄）→ 10°（闭爪）→ 90°（张开放料）
     for (int ring = 0; ring < 3; ++ring) {
         const int b = ring * 3;
@@ -236,12 +293,46 @@ static int run_chain_e2e(void) {
     return 0;
 }
 
+static void run_pickback_e2e(void) {
+    fake_cam_set_trace(true);
+    fake_cmd_log_reset();
+    arm_host_tx_reset();
+    g_budget_us = host_us + 120000000ULL;
+    g_budget_hit = false;
+    host_on_tick = host_tick_with_budget;
+    host_vtask_limit = 300000;
+    bool caught = false;
+    const uint8_t cmd[4] = { 0xFE, 0x20, 11, 0 };
+    try { TEST_CHECK(arm_host_cmd(cmd, sizeof(cmd))); }
+    catch (HostStopTask &) { caught = true; }
+    host_vtask_limit = -1;
+    host_on_tick = arm_host_control_step;
+    fake_cam_set_trace(false);
+    TEST_CHECK(!caught);
+    TEST_CHECK(!g_budget_hit);
+    TEST_CHECK(arm_host_last_ack() == 1);
+    uint8_t f[HOST_REPORT_BYTES];
+    TEST_CHECK(arm_host_find_frame(0x29, f));
+    TEST_CHECK(f[4] == 11);         // action = CHAIN_PICKBACK
+    TEST_CHECK(f[5] == 0);
+    TEST_CHECK(!arm_is_busy());
+}
+
 int main(void) {
     TEST_CHECK(arm_host_boot());
     check_step_table();
     check_chain_map();
+    // 全流程任务环序：map{2,1,3} order{3,2,1}（端到端验证顺序真的进入步表）。
+    {
+        const uint8_t plan6[6] = { 2, 1, 3, 3, 2, 1 };
+        uint8_t p8[8];
+        arm_host_tx_reset();
+        TEST_CHECK(arm_host_cmd(p8, arm_host_pack(p8, 0x3A, plan6, 6)));
+        TEST_CHECK(arm_host_last_ack() == 1);
+    }
     TEST_CHECK(arm_host_calibrate());
     TEST_CHECK(ctrl_is_calibrated());
     run_chain_e2e();
+    run_pickback_e2e();
     return arm_host_finish("test_arm_chain", g_fail);
 }

@@ -92,10 +92,15 @@ static uint8_t  s_settle_idx = 0xFF; // 正在跑落稳计时的步（0xFF=无�
 static uint32_t s_settle_t0 = 0;     // 该步依赖首次满足的时刻
 static uint8_t  s_fail = 0;          // task_result_t
 static uint32_t s_t0 = 0;
-static uint8_t  s_round = 0;         // 已完成的环数 0..3
+static uint8_t  s_round = 0;         // 已完成的作业环数 0..3
+static uint8_t  s_located = 0;       // 已收集的三环位姿数 0..3
 static uint8_t  s_ring_no = 0;       // 当前环号
 static uint8_t  s_slot = 0;          // 当前环使用的物料槽
 static arm_ring_pose_result_t s_ring;
+static arm_ring_pose_result_t s_poses[3]; // 按物理环号1/2/3缓存，供任务环序消费
+static bool s_pose_valid[3];
+static uint8_t s_mode = 0;           // 0=车载槽→环；1=环→车载槽
+static uint8_t s_level = 0;          // 码垛层数
 static bool     s_frozen = false;         // 被 STOP 冻结：不回报 0x29（与 task 同语义）
 static bool     s_result_pending = false; // 刚结束、结果尚未被 task 层取走上报
 
@@ -103,6 +108,8 @@ static bool     s_result_pending = false; // 刚结束、结果尚未被 task �
 static uint8_t s_map[3] = {
     ARM_CHAIN_SLOT_OF_RING1, ARM_CHAIN_SLOT_OF_RING2, ARM_CHAIN_SLOT_OF_RING3
 };
+// 任务环序（物理环号）。默认旧调试序 3→2→1；全流程由 0x3A 6B 包按任务码下发。
+static uint8_t s_order[3] = {3, 2, 1};
 
 // 默认映射必须是 1..3 的排列：重复会把同一槽的料放到两个环上，越界会去取不存在的槽。
 static_assert(ARM_CHAIN_SLOT_OF_RING1 >= 1 && ARM_CHAIN_SLOT_OF_RING1 <= ARM_TRAY_SLOT_COUNT &&
@@ -117,24 +124,33 @@ static_assert(ARM_CHAIN_SLOT_OF_RING1 >= 1 && ARM_CHAIN_SLOT_OF_RING1 <= ARM_TRA
 static bool s_locate_first = true;
 
 // ── 映射接口 ───────────────────────────────────────────────────────
-bool chain_set_map(const uint8_t map[3]) {
-    if (!map) return false;
-    // 必须是 1..3 的排列：重复/越界是任务码语义错误，必须在入口挡住。
+bool chain_set_plan(const uint8_t map[3], const uint8_t order[3]) {
+    if (!map || !order) return false;
+    // 两项都必须是 1..3 的排列：重复/越界是任务码语义错误，必须在入口挡住。
     bool seen[ARM_TRAY_SLOT_COUNT + 1] = {false};
+    bool seen_ring[4] = {false};
     for (int i = 0; i < 3; ++i) {
         const uint8_t v = map[i];
-        if (v < 1 || v > ARM_TRAY_SLOT_COUNT || seen[v]) {
-            LOG.printf("[C!] 环→槽映射非法：%u%u%u（须为 1..%u 的排列）\n",
+        const uint8_t r = order[i];
+        if (v < 1 || v > ARM_TRAY_SLOT_COUNT || seen[v] ||
+            r < 1 || r > 3 || seen_ring[r]) {
+            LOG.printf("[C!] 链式任务计划非法：映射%u%u%u 环序%u%u%u\n",
                        (unsigned)map[0], (unsigned)map[1], (unsigned)map[2],
-                       (unsigned)ARM_TRAY_SLOT_COUNT);
+                       (unsigned)order[0], (unsigned)order[1], (unsigned)order[2]);
             return false;
         }
-        seen[v] = true;
+        seen[v] = true; seen_ring[r] = true;
     }
     memcpy(s_map, map, sizeof(s_map));
-    LOG.printf("[C] 环→槽映射：环1→槽%u 环2→槽%u 环3→槽%u\n",
-               (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2]);
+    memcpy(s_order, order, sizeof(s_order));
+    LOG.printf("[C] 任务计划：映射 环1→槽%u 环2→槽%u 环3→槽%u；环序 %u→%u→%u\n",
+               (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2],
+               (unsigned)s_order[0], (unsigned)s_order[1], (unsigned)s_order[2]);
     return true;
+}
+
+bool chain_set_map(const uint8_t map[3]) {
+    return chain_set_plan(map, s_order);
 }
 
 bool chain_get_map(uint8_t out[3]) {
@@ -150,7 +166,7 @@ bool chain_get_map(uint8_t out[3]) {
 // 语义与既有护栏（ψ-guard 只在"下降深 > 105mm 且转臂命令角 < 100°"时生效；扫掠包络
 // 只在深度 > 72mm 时适用），不是经验巧合。
 static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
-                                chain_step_t *out) {
+                                uint8_t stack_level, chain_step_t *out) {
     float pick_psi_deg = 0.0f;
     float pick_retract_mm = 0.0f;
     if (!task_pick_slot_params(slot, &pick_psi_deg, &pick_retract_mm)) return 0;
@@ -161,6 +177,15 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     const float lift_pick_mm = (float)ARM_LIFT_PICK_PULSES / ARM_LIFT_COUNTS_PER_MM;
     const float lift_carry_mm = (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM;
     const float place_psi_deg = ring->pose.rotate_cmd_deg;
+    const float place_lower_mm = ring->pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM +
+        (float)stack_level * ((float)ARM_LIFT_STACK_STEP_PULSES / ARM_LIFT_COUNTS_PER_MM);
+    const float lift_min_mm = (float)ARM_LIFT_MIN_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    const float lift_max_mm = (float)ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    if (place_lower_mm < lift_min_mm || place_lower_mm > lift_max_mm) {
+        LOG.printf("[C!] 码垛层%u 落点 %.2fmm 越升降行程\n",
+                   (unsigned)stack_level, (double)place_lower_mm);
+        return 0;
+    }
     uint8_t n = 0;
 
     // [0] 物料盘转槽角：只在物料盘自己的轴上，不必等谁。
@@ -225,8 +250,7 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     //     **命令角**（该路无位置反馈）：命令角没到 100° 以上会被 device 直接拒绝；
     //     "命令角已到但机械还在转"时下落则会让 guard 判成安全。
     //   · 伸缩：落点深度是按该环半径算的，半径没收好就下降，末端落在错的半径上。
-    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f,
-                 ring->pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM,
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, place_lower_mm,
                  CHAIN_DEV_EXT | CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT };
 
     // [11] 张爪 90° 放料：**等降到落点**（半空张爪=把料丢在错误的深度上）。
@@ -239,13 +263,61 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     //   依赖写 CHAIN_DEV_ROT 与 [1] 同理由：本步从放料深往浅走，整段穿过 >72mm 的
     //   包络适用带，绝不能与转臂同时动（本表里转臂早已收尾，写上只是把约束显式化）。
     {
-        float clear_mm = ring->pose.lower_mm - ARM_CHAIN_LIFT_AFTER_PLACE_MM;
+        float clear_mm = place_lower_mm - ARM_CHAIN_LIFT_AFTER_PLACE_MM;
         const float lift_min_mm = (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM;
         if (clear_mm < lift_min_mm) clear_mm = lift_min_mm;   // 不能越过上端零点
         out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, clear_mm,
                      CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS,
                      ARM_SETTLE_TRANSIT };
     }
+    return n;
+}
+
+// 环→车载槽回取：先到该环实测位姿夹起，再抬到安全高度，按该槽的
+// 物料盘角度/取放姿态送回槽内。反向链不重新定位，位姿来自同一轮三环点集。
+static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
+                                    chain_step_t *out) {
+    float slot_psi_deg = 0.0f;
+    float slot_retract_mm = 0.0f;
+    if (!task_pick_slot_params(slot, &slot_psi_deg, &slot_retract_mm)) return 0;
+    float tray_deg = 0.0f;
+    if (!task_pick_slot_tray_deg(slot, &tray_deg)) return 0;
+    const float lift_safe_mm = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    const float lift_pick_mm = (float)ARM_ONBOARD_LIFT_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    const float lift_carry_mm = (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    uint8_t n = 0;
+
+    // [0] 从上一环/上一槽抬到安全高度；上升永远安全，可与静止舵机并行。
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm, 0, 0, ARM_SETTLE_TRANSIT };
+    // [1] 转到该环角；[2] 伸到该环半径；[3] 夹爪先收到接近角；[4] 降到环位。
+    out[n++] = { CHAIN_STEP_ROTATE, 0, ring->pose.rotate_cmd_deg, 0.0f,
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f, ring->pose.retract_mm,
+                 CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, ARM_CHAIN_GRIPPER_APPROACH_DEG, 0.0f,
+                 CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, ring->pose.lower_mm,
+                 CHAIN_DEV_EXT | CHAIN_DEV_GRIP, 0, ARM_SETTLE_CONTACT };
+    // [5] 环上闭爪；[6] 带料抬到安全高度后才允许横扫。
+    out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG, 0.0f,
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm,
+                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
+    // [7] 物料盘转槽角；[8] 转到该槽取放角；[9] 伸到该槽半径。
+    out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_TRAY, tray_deg, 0.0f, 0, 0,
+                 ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_ROTATE, 0, slot_psi_deg, 0.0f,
+                 CHAIN_DEV_LIFT | CHAIN_DEV_TRAY, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f, slot_retract_mm,
+                 CHAIN_DEV_ROT | CHAIN_DEV_TRAY, 0, ARM_SETTLE_CONTACT };
+    // [10] 降到车载槽取放位；[11] 张爪把料放回槽内。
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_pick_mm,
+                 CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG, 0.0f,
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
+    // [12] 落稳；[13] 抬回收拢高度，下一环从安全姿态出发。
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_carry_mm,
+                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
     return n;
 }
 
@@ -418,7 +490,8 @@ static void finish_ok(void) {
     s_state = CHAIN_ST_DONE;
     s_fail = TASK_RES_OK;
     s_result_pending = true;
-    LOG.printf("[C] 链式取放完成：3 环全部取放到位（%.1fs）\n",
+    LOG.printf("[C] 三环批量作业完成：mode=%u level=%u，3 环全部完成（%.1fs）\n",
+               (unsigned)s_mode, (unsigned)s_level,
                (double)((millis() - s_t0) / 1000.0f));
 }
 
@@ -429,7 +502,7 @@ static void finish_ok(void) {
 //   不一致大声打印，供赛后判断是误读还是摆位异常。
 static uint8_t resolve_ring_no(const arm_ring_pose_result_t *res) {
     const uint8_t by_order[3] = {3, 2, 1};
-    const uint8_t rn = by_order[s_round < 3 ? s_round : 2];
+    const uint8_t rn = by_order[s_located < 3 ? s_located : 2];
     // ring_no==0 = 相机端未做环号分类（无第二级分类的配置），不是误读，不刷警告。
     if (res->ring_no != 0 && res->ring_no != rn) {
         LOG.printf("[C!] 视觉环号=%u 与定位顺序环%u 不一致（按顺序执行；"
@@ -454,7 +527,12 @@ void chain_freeze(void) {
     LOG.println("[C] 链式取放被 STOP 冻结（不回报 0x29）");
 }
 
-bool chain_start(void) {
+bool chain_start(uint8_t mode, uint8_t level) {
+    if (mode > 1 || level > 3) {
+        LOG.printf("[C!] 三环批量作业参数非法：mode=%u level=%u\n",
+                   (unsigned)mode, (unsigned)level);
+        return false;
+    }
     // 每条拒绝原因都要打出来：静默 false 会让上层只看到"启动失败"，
     // 排查时无法区分"未校准"与"上一轮没清干净"。
     if (chain_busy()) {
@@ -468,7 +546,10 @@ bool chain_start(void) {
     // 会被"已有结果/已在跑"拒绝，表现为"启动被拒"却查不出原因。
     getring_abort();
 
-    s_round = 0; s_ring_no = 0; s_slot = 0;
+    s_round = 0; s_located = 0; s_ring_no = 0; s_slot = 0;
+    s_mode = mode; s_level = level;
+    memset(s_poses, 0, sizeof(s_poses));
+    memset(s_pose_valid, 0, sizeof(s_pose_valid));
     s_idx = 0; s_count = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
     s_frozen = false;
     s_result_pending = false;
@@ -476,9 +557,11 @@ bool chain_start(void) {
     s_t0 = millis();
     s_state = CHAIN_ST_LOCATE;
 
-    LOG.printf("[C] 链式取放启动：按定位顺序（环3→环2→环1）逐环取放，"
-               "映射 %u/%u/%u\n",
-               (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2]);
+    LOG.printf("[C] 三环批量作业启动：mode=%u（%s）level=%u；映射 %u/%u/%u 环序 %u→%u→%u\n",
+               (unsigned)s_mode, s_mode ? "环→车载槽" : "车载槽→环",
+               (unsigned)s_level,
+               (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2],
+               (unsigned)s_order[0], (unsigned)s_order[1], (unsigned)s_order[2]);
     return true;
 }
 
@@ -510,9 +593,6 @@ void chain_tick(void) {
                 return;
             }
             s_ring_no = resolve_ring_no(&res);
-            s_slot = s_map[s_ring_no - 1];
-            s_ring = res;
-
             const char *why = NULL;
             if (!ring_pose_ok(&res, &why)) {
                 LOG.printf("[C!] 环%u 位姿不可执行：%s（ψ=%.2f d=%.2f z=%.2f）\n",
@@ -522,15 +602,14 @@ void chain_tick(void) {
                 fail(TASK_RES_ARM_ERR);
                 return;
             }
-            s_count = build_ring_steps(s_slot, &s_ring, s_steps);
-            if (s_count == 0) { fail(TASK_RES_INTERNAL); return; }
-            s_idx = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
-            s_state = CHAIN_ST_RUN;
-            LOG.printf("[C] 环%u 定位完成 ⇒ 用槽%u 取料后放回该环"
-                       "（ψ=%.2f° d=%.2fmm z=%.2fmm）\n",
-                       (unsigned)s_ring_no, (unsigned)s_slot,
+            s_poses[s_ring_no - 1] = res;
+            s_pose_valid[s_ring_no - 1] = true;
+            ++s_located;
+            LOG.printf("[C] 环%u 位姿已收集（%u/3）ψ=%.2f° d=%.2fmm z=%.2fmm\n",
+                       (unsigned)s_ring_no, (unsigned)s_located,
                        (double)res.pose.rotate_cmd_deg,
                        (double)res.pose.retract_mm, (double)res.pose.lower_mm);
+            s_state = CHAIN_ST_NEXT;
             return;
         }
         if (!getring_busy()) {
@@ -581,24 +660,43 @@ void chain_tick(void) {
     }
 
     case CHAIN_ST_NEXT: {
-        if (s_round >= 3) { finish_ok(); return; }
-        // 让定位链从**当前位姿**继续找下一环（放料结束正好停在上一环的位姿上，
-        // 扫弧/预测直接从这儿接，不需要回任何入口姿态）。
-        if (ctrl_is_busy() || ctrl_rotate_busy()) return;
-        if (!getring_next()) {
-            // false 的两种情形：轴在收尾（下拍再试，不是失败）或链已真的走不下去
-            // （此时 getring 已按真实故障置 FAILED）。
-            getring_status_t gs = {};
-            getring_get_status(&gs);
-            if (gs.state == GETRING_FAILED) {
-                LOG.println("[C!] 定位链无法继续下一环（扫弧/预测不可用）");
-                fail(TASK_RES_ARM_ERR);
+        // 阶段1：先把三环位姿全部收齐（几何链固定 3→2→1），再做任务码要求的环序。
+        if (s_located < 3) {
+            if (ctrl_is_busy() || ctrl_rotate_busy()) return;
+            if (!getring_next()) {
+                getring_status_t gs = {};
+                getring_get_status(&gs);
+                if (gs.state == GETRING_FAILED) {
+                    LOG.println("[C!] 定位链无法继续下一环（扫弧/预测不可用）");
+                    fail(TASK_RES_ARM_ERR);
+                }
+                return;
             }
+            s_state = CHAIN_ST_LOCATE;
+            LOG.printf("[C] 第 %u 环定位启动（继续收齐三环位姿）\n",
+                       (unsigned)(s_located + 1));
             return;
         }
-        s_state = CHAIN_ST_LOCATE;
-        LOG.printf("[C] 第 %u 环定位启动（接着上一环的位姿继续）\n",
-                   (unsigned)(s_round + 1));
+        // 阶段2：按任务环序消费已缓存位姿，不再让定位/摆位互相穿插。
+        if (s_round >= 3) { finish_ok(); return; }
+        s_ring_no = s_order[s_round];
+        s_slot = s_map[s_ring_no - 1];
+        if (!s_pose_valid[s_ring_no - 1]) {
+            LOG.printf("[C!] 任务环序要求的环%u 没有有效位姿\n", (unsigned)s_ring_no);
+            fail(TASK_RES_ARM_ERR);
+            return;
+        }
+        s_ring = s_poses[s_ring_no - 1];
+        s_count = (s_mode == 0)
+            ? build_ring_steps(s_slot, &s_ring, s_level, s_steps)
+            : build_pickback_steps(s_slot, &s_ring, s_steps);
+        if (s_count == 0) { fail(TASK_RES_INTERNAL); return; }
+        s_idx = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
+        s_state = CHAIN_ST_RUN;
+        LOG.printf("[C] 任务第%u件：环%u↔槽%u（%s，level=%u，%u步）\n",
+                   (unsigned)(s_round + 1), (unsigned)s_ring_no, (unsigned)s_slot,
+                   s_mode ? "回取到车载槽" : "从车载槽放置", (unsigned)s_level,
+                   (unsigned)s_count);
         return;
     }
 

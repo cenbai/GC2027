@@ -329,16 +329,25 @@
           <!-- ④ 三个按钮：模拟运行（调试）/ 真实运行（赛时一键）/ 急停（K1：急停必须保留） -->
           <div class="row">
             <button id="simBtn" type="button" title="模拟运行（调试）：用真实数据在桥内算一遍并本地播预演，不动实车">模拟运行</button>
-            <button id="runRealBtn" type="button" disabled title="全图运行（赛时一键）：POST /run {zone}，桥按站点序列逐站发 0x1A，会驱动实车">全图运行</button>
+            <button id="runRealBtn" type="button" disabled title="全图运行（赛时一键）：POST /run，桥按站点+物料任务执行，会驱动实车">全图运行</button>
             <button id="fallbackRunBtn" type="button" disabled title="保底运行：POST /run {zone,mode:'fallback'}，逐站 0x1B（固件固定走廊路网执行）；到站重锚/纠偏由固件按站点真值自己完成；会驱动实车">保底运行</button>
             <button id="stopBtn" type="button" title="POST /stop：全机急停（停轮+停臂+冻结序列）">急停</button>
           </div>
           <div class="row" id="runHint" style="font-size:12px;color:#aeb3b8">--</div>
+          <!-- 二维码识别接口（当前未接识别器；联调/未来扫码后注入同一任务码） -->
+          <div class="row" style="font-size:12px;color:#aeb3b8">
+            任务码（二维码接口，当前手动联调）：
+            <input id="taskCode" type="text" placeholder="例 156+123+516+231"
+                   style="width:170px;min-height:30px;padding:4px 6px;border:1px solid #565b62;border-radius:5px;background:#30343a;color:#f7f7f7;font:inherit">
+            <button id="taskCodeBtn" type="button">下发任务码</button>
+          </div>
+          <div class="row" id="taskCodeShow" style="font-size:13px;color:#e9b922">任务码：--</div>
+          <div class="row" id="missionStats" style="font-size:12px;color:#d7dade">物料统计：--</div>
           <div class="row" id="planMsg" style="color:#aeb3b8">--</div>
           <!-- ⑤ 赛时执行链说明（写清谁规划、谁执行，避免误以为桥在规划） -->
           <div class="row" style="font-size:12px;color:#aeb3b8">
             <strong>全图运行</strong> = <code>POST /run {"zone":1|2}</code>：桥按赛时站点序列逐站下发
-            <code>0x1A GOTO_STATION</code>；<strong>ESP 内部 Avoid 可通行通道 → Route 唯一腿 → Path 逐腿最终优化</strong>，
+            <code>0x1A GOTO_STATION</code>，站内按任务码执行 <code>0x20</code> 原料/三环动作；<strong>ESP 内部 Avoid 可通行通道 → Route 唯一腿 → Path 逐腿最终优化</strong>，
             桥不规划路径、不保存/下发运动坐标。运行期间本页不轮询 <code>/plan</code>（避免桥 CPU 与串口/ESP 抢核）。
             下方计划预览/模拟仅用于调试。<br>
             <strong>保底运行</strong> = <code>POST /run {"zone":1|2,"mode":"fallback"}</code>：逐站
@@ -1526,6 +1535,8 @@ async function pollRoutine() {
     return;
   }
   if (!rt) return;
+  taskCodeCurrent = rt.task_code || taskCodeCurrent;
+  renderTaskCode(taskCodeCurrent, rt.mission_stats);
   // 识别"是不是我们这趟"：POST /run 的响应带 started_at；非 JSON/异常路径退化为看 running
   const ours = (raceToken != null) ? (Number(rt.started_at) === Number(raceToken)) : !!rt.running;
   if (!ours && !rt.running) { raceFinished(null); return; }
@@ -1539,6 +1550,61 @@ async function pollRoutine() {
     return;
   }
   raceFinished(rt);
+}
+
+let taskCodeCurrent = null;
+
+function renderTaskCode(tc, stats) {
+  const show = document.getElementById("taskCodeShow");
+  if (show) {
+    show.textContent = tc
+      ? ("任务码：" + tc.text + "｜批1 " + tc.color_names.join("/") +
+         " 粗加工/暂存环序 " + tc.batches[0].rough.ring_order.join("→") +
+         "｜批2 粗加工环序 " + tc.batches[1].rough.ring_order.join("→") +
+         " 暂存按同色叠放环序 " + tc.batches[1].temp.ring_order.join("→"))
+      : "任务码：--（二维码识别接口未接入；联调请先下发）";
+  }
+  const st = document.getElementById("missionStats");
+  if (st) {
+    st.textContent = stats && stats.actions
+      ? ("已完成动作：原料 " + (stats.raw_pick || 0) + " / 粗加工放 " +
+         (stats.rough_place || 0) + " / 粗加工回取 " + (stats.rough_pick || 0) +
+         " / 暂存 " + (stats.temp_place || 0))
+      : "物料统计：--";
+  }
+}
+
+async function applyTaskCode() {
+  const input = document.getElementById("taskCode");
+  const text = (input && input.value || "").trim();
+  if (!text) { setPlanMsg("任务码为空：二维码识别未接入时先手动注入 A+B+C+D"); return; }
+  try {
+    const r = await fetch(API + "/task_code", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_code: text }),
+    });
+    const js = await r.json().catch(() => null);
+    if (!r.ok || !js || !js.ok) {
+      setPlanMsg("任务码拒绝：" + ((js && js.error) || ("HTTP " + r.status)));
+      return;
+    }
+    taskCodeCurrent = js.task_code;
+    renderTaskCode(taskCodeCurrent, null);
+    setPlanMsg("任务码已保存（未驱动车辆）：" + taskCodeCurrent.text);
+  } catch (e) {
+    setPlanMsg("任务码请求异常：" + e);
+  }
+}
+
+async function refreshTaskCode() {
+  try {
+    const r = await fetch(API + "/task_code");
+    const js = await r.json();
+    taskCodeCurrent = js && js.task_code;
+    renderTaskCode(taskCodeCurrent, null);
+  } catch (e) {
+    renderTaskCode(null, null);
+  }
 }
 
 // runRealBtn「真实运行」：**赛时一键启动**。只发 {"zone":N}——桥按站点序列逐站发
@@ -1558,6 +1624,11 @@ async function dispatchReal(mode) {
   if (!rs.executable) { setPlanMsg("闸门未过，不发请求：" + (rs.blockers[0] || "")); return; }
   if (rs.radar.nearEmergency) { setPlanMsg("近距障碍（≤" + EMERGENCY_MM + "mm），不发请求"); return; }
   if (performance.now() - lastOkMs > 2000) { setPlanMsg("状态快照冻结，不发请求"); return; }
+  const taskText = ((document.getElementById("taskCode") || {}).value || "").trim();
+  if (!taskCodeCurrent && !taskText) {
+    setPlanMsg("没有任务码：二维码识别未接入时先在上方注入 A+B+C+D");
+    return;
+  }
   const zone = rs.zone.id;
   const tip = lbl + "：POST /run {zone:" + zone + (isFb ? ",mode:'fallback'" : "") + "} 驱动实车\n" +
     (isFb
@@ -1573,9 +1644,11 @@ async function dispatchReal(mode) {
   raceToken = null;
   setPlanMsg(lbl + "启动中（POST /run {zone:" + zone + (isFb ? ",mode:'fallback'" : "") + "}）…");
   try {
+    const runBody = isFb ? { zone: zone, mode: "fallback" } : { zone: zone };
+    if (taskText) runBody.task_code = taskText;
     const r = await fetch(API + "/run", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(isFb ? { zone: zone, mode: "fallback" } : { zone: zone }),
+      body: JSON.stringify(runBody),
     });
     let result = null;
     try { result = await r.json(); } catch (e) { result = null; }
@@ -1628,6 +1701,8 @@ function planInit() {
   });
   document.getElementById("runRealBtn").addEventListener("click", () => dispatchReal("race"));
   document.getElementById("fallbackRunBtn").addEventListener("click", () => dispatchReal("fallback"));
+  document.getElementById("taskCodeBtn").addEventListener("click", applyTaskCode);
+  refreshTaskCode();
   document.getElementById("stopBtn").addEventListener("click", dispatchStop);
   document.getElementById("planToggle").addEventListener("change", (e) => { showPlan = e.target.checked; });
   replan("首次取计划");

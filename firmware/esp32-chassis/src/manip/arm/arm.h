@@ -107,6 +107,10 @@ const scan_status_t *arm_scan_status(void);
 // 环号↔物料槽不是固定对应（物料按任务码摆放、转盘停位随机），必须是运行时量。
 // map[i] = 环 i+1 使用的槽位，必须是 1..3 的排列；默认占位 1→1 / 2→2 / 3→3。
 bool arm_chain_set_map(const uint8_t map[3]);
+bool arm_chain_set_plan(const uint8_t map[3], const uint8_t order[3]);
+
+// 原料本批三色 palette（0x3F ARM_RAW_PALETTE）：相机用它做 LAB 排列配对。
+bool arm_set_raw_palette(const uint8_t colors[3]);
 bool arm_chain_get_map(uint8_t out[3]);
 const char *arm_action_name(uint8_t action);
 const char *arm_action_result_name(uint8_t result);

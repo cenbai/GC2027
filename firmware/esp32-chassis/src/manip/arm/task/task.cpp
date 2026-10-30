@@ -40,6 +40,7 @@ static float s_ring_psi_deg = 0.0f;
 static float s_ring_lower_mm = 0.0f;
 static float s_ring_retract_mm = 0.0f;
 static bool  s_ring_pose_valid = false;
+static uint8_t s_raw_color = 0;   // 原料任务目标颜色 1..6；0=调试不限
 
 typedef struct {
     uint8_t  type;       // task_step_type_t
@@ -283,6 +284,17 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only) {
     return n;
 }
 
+// 原料参数：高4位=颜色(1..6)，低4位=车载槽(1..3)。
+// action=9 必须两者齐全；action=10 调试纯定位要求槽=0、颜色可0（不限）。
+static bool decode_raw_param(uint8_t action, uint8_t param, uint8_t *slot, uint8_t *color) {
+    const uint8_t s = param & 0x0F;
+    const uint8_t c = param >> 4;
+    if (action == TASK_ACTION_PICK_RAW)
+        return s >= 1 && s <= ARM_TRAY_SLOT_COUNT && c >= 1 && c <= 6;
+    if (action == TASK_ACTION_LOCATE_RAW) return s == 0 && c <= 6;
+    return false;
+}
+
 // 展开动作模板到 s_steps。返回步数；0 = 动作/参数非法。
 // 只构建步骤表，不产生任何副作用（尤其不得置零：零点只由 device 软接触回零建立）。
 static uint8_t build_steps(uint8_t action, uint8_t param) {
@@ -332,7 +344,7 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
     }
 
     case TASK_ACTION_PICK_RAW:
-        return build_raw_steps(param, false);
+        return build_raw_steps(param & 0x0F, false);
     case TASK_ACTION_LOCATE_RAW:
         return build_raw_steps(0, true);
 
@@ -379,9 +391,24 @@ bool task_start(uint8_t action, uint8_t param) {
         return true;
     }
 
-    // 链式取放由自己的状态机推进（步表按每环位姿运行时构建），不走静态步表。
-    if (action == TASK_ACTION_CHAIN_PICK) {
-        if (!chain_start()) return false;
+    // 原料带颜色/槽位参数：入口先解码，构建步表时不再猜默认颜色。
+    if (action == TASK_ACTION_PICK_RAW || action == TASK_ACTION_LOCATE_RAW) {
+        uint8_t slot = 0, color = 0;
+        if (!decode_raw_param(action, param, &slot, &color)) {
+            LOG.printf("[P!] %s 参数非法：0x%02X（高4位颜色1..6/低4位槽）\n",
+                       task_action_name(action), (unsigned)param);
+            return false;
+        }
+        s_raw_color = color;
+    } else {
+        s_raw_color = 0;
+    }
+
+    // 三环批量作业由自己的状态机推进（步表按每环位姿运行时构建），不走静态步表。
+    if (action == TASK_ACTION_CHAIN_PICK || action == TASK_ACTION_CHAIN_PICKBACK) {
+        const uint8_t mode = (action == TASK_ACTION_CHAIN_PICKBACK) ? 1 : 0;
+        const uint8_t level = (mode == 0) ? param : 0;
+        if (!chain_start(mode, level)) return false;
         s_action = action;
         return true;
     }
@@ -476,7 +503,7 @@ static void issue_step(const task_step_t *st) {
     }
     case TASK_STEP_RAW_LOCATE: {
         arm_pose_t pose;
-        const vision_servo_result_t result = arm_raws_locate_target(&pose);
+        const vision_servo_result_t result = arm_raws_locate_target(&pose, s_raw_color);
         if (result == VISION_SERVO_STOPPED) {
             s_step_frozen = true;       // 冻结本步；task_abort_freeze 收尾，不产生 0x29
             break;
@@ -531,9 +558,10 @@ void task_tick(void) {
     {
         uint8_t chain_result = TASK_RES_OK;
         if (chain_take_result(&chain_result)) {
-            LOG.printf("[P] %s → %s\n", task_action_name(TASK_ACTION_CHAIN_PICK),
+            const uint8_t chain_action = s_action;
+            LOG.printf("[P] %s → %s\n", task_action_name(chain_action),
                        task_result_name(chain_result));
-            if (s_cb) s_cb(TASK_ACTION_CHAIN_PICK, chain_result);
+            if (s_cb) s_cb(chain_action, chain_result);
         }
     }
     // 三环批量定位：逐环取走结果 → getring_next() 推进下一环；取满 3 个已验证位姿算成功。
@@ -722,6 +750,7 @@ const char *task_action_name(uint8_t action) {
     case TASK_ACTION_LOCATE_RINGS:   return "LOCATE_RINGS";
     case TASK_ACTION_PICK_RAW:       return "PICK_RAW";
     case TASK_ACTION_LOCATE_RAW:     return "LOCATE_RAW";
+    case TASK_ACTION_CHAIN_PICKBACK: return "CHAIN_PICKBACK";
     default:                         return "?";
     }
 }

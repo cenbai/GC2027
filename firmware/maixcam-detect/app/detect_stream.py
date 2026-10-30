@@ -8,7 +8,7 @@ import os
 import time
 
 from fw import Component
-from . import arm_uart, params
+from . import arm_uart, material_color, params
 from .smoother import SimpleSmoother
 from .vision_trace import VisionTrace
 from .ring_detector_v5 import RingMaterialDetector
@@ -105,6 +105,9 @@ class DetectOnly(Component):
                                            max_move=params.DET_SMOOTH_MAX_MOVE)
         self._smooth_mat = SimpleSmoother(alpha=params.DET_SMOOTH_ALPHA,
                                           max_move=params.DET_SMOOTH_MAX_MOVE)
+        self._color_assigner = material_color.ColorAssigner()
+        self._expected_color = None     # 原料任务当前目标颜色名；None=任意
+        self._expected_palette = None   # 本批三种颜色名（桥按任务码 A/C 下发）
         self._touch_ts = None
         self._touch_was_pressed = False
         self._touch_debug = False
@@ -265,6 +268,29 @@ class DetectOnly(Component):
             # ACK 回**实际生效**的模式，让上位机看到真实状态。
             self._uart.send(arm_uart.MSG_ACK, bytes([arm_uart.MSG_CMD_CAPTURE_MODE,
                                                      self._cap_mode & 0xFF]))
+        elif msg_type == arm_uart.MSG_CMD_EXPECTED_COLOR and len(body) >= 1:
+            cid = int(body[0])
+            if cid == 0:
+                self._expected_color = None
+            elif 1 <= cid <= len(material_color.COLOR_NAMES):
+                self._expected_color = material_color.COLOR_NAMES[cid - 1]
+            else:
+                print("[uart!] EXPECTED_COLOR=%d 非法，忽略（保持 %r）"
+                      % (cid, self._expected_color), flush=True)
+                cid = 0
+            print("[uart] <- EXPECTED_COLOR=%d (%r)" % (cid, self._expected_color), flush=True)
+            self._uart.send(arm_uart.MSG_ACK,
+                            bytes([arm_uart.MSG_CMD_EXPECTED_COLOR, cid & 0xFF]))
+        elif msg_type == arm_uart.MSG_CMD_EXPECTED_PALETTE and len(body) >= 3:
+            ids = [int(x) for x in body[:3]]
+            if (len(set(ids)) == 3 and
+                    all(1 <= c <= len(material_color.COLOR_NAMES) for c in ids)):
+                self._expected_palette = [material_color.COLOR_NAMES[c - 1] for c in ids]
+                print("[uart] <- EXPECTED_PALETTE=%r" % (self._expected_palette,), flush=True)
+                self._uart.send(arm_uart.MSG_ACK,
+                                bytes([arm_uart.MSG_CMD_EXPECTED_PALETTE, *ids]))
+            else:
+                print("[uart!] EXPECTED_PALETTE=%r 非法，忽略" % (ids,), flush=True)
         elif msg_type == arm_uart.MSG_VERIFY_REQ:
             self._msg_verify += 1
             self._pending_verify = True
@@ -319,15 +345,15 @@ class DetectOnly(Component):
                 int(round(float(score) * 100.0)), 0, 0,
                 arm_uart.IF_VALID | arm_uart.IF_IS_BALL, center_q4=True))
         # 物料（V5 系列新增）：同样打 IF_IS_BALL，语义 = "这不是环，别拿它做几何"。
-        # ESP32 侧 5 处 continue 复用的就是这条剔除语义，不需要改固件。
-        # target_slot 目前填 0（未知）：物料颜色与槽位对应关系由任务码在别处解析。
-        for (x, y, bw, bh, score, _color) in sorted(
+        # target_slot 承载任务码颜色 ID 1..6（0=未定色）；ESP32 按它只抓指定颜色。
+        for (x, y, bw, bh, score, color) in sorted(
                 mats, key=lambda b: b[2] * b[3], reverse=True):
             if len(items) >= arm_uart.MAX_ITEMS:
                 break
+            cid = (material_color.COLOR_NAMES.index(color) + 1) if color else 0
             items.append(arm_uart.pack_item(
                 x + bw // 2, y + bh // 2, bw, bh,
-                int(round(float(score) * 100.0)), 0, 0,
+                int(round(float(score) * 100.0)), cid, 0,
                 arm_uart.IF_VALID | arm_uart.IF_IS_BALL, center_q4=True))
         # ⚠ dx/dy/x/y（臂系毫米）本阶段留 0：它需要"观测位姿"下的外参（§7.4），
         #   在 P4 接入臂位姿回显后由相机侧换算；本地闭环用 cu/cv（像素），不依赖它。
@@ -389,6 +415,17 @@ class DetectOnly(Component):
             try:
                 rings, balls, mats, ms = self._detector.detect(img)
                 raw_rings = list(rings)
+                # 颜色判据只在相机侧做：用 LAB 中心 60% ROI，目标颜色由 ESP32
+                # 按任务码下发。期望色非空时做排列配对，不用单框硬判色。
+                if mats:
+                    samples = [material_color.sample_lab(
+                        img, (m[0], m[1], m[2], m[3]), th=self._color_assigner.th)
+                        for m in mats]
+                    expected = self._expected_palette or (
+                        [self._expected_color] if self._expected_color else [])
+                    labels = self._color_assigner.assign(samples, expected)
+                    mats = [(m[0], m[1], m[2], m[3], m[4], labels[i])
+                            for i, m in enumerate(mats)]
                 if params.DET_SMOOTH_ENABLE:
                     rings = self._smooth.update(rings)
                     balls = self._smooth_ball.update(balls)

@@ -30,10 +30,11 @@ typedef enum {
     TASK_ACTION_STOW           = 4,  // 收拢
     TASK_ACTION_HOME           = 5,  // 回零 + 收拢（机械序列同 STOW；零点不在此建立）
     TASK_ACTION_PICK_ONBOARD   = 6,  // 车载物料取放：param=0 任一环，1..3 指定环
-    TASK_ACTION_CHAIN_PICK     = 7,  // 三环链式取放：定位一环→取料→放料→下一环
+    TASK_ACTION_CHAIN_PICK     = 7,  // 三环批量车载槽→环：param=码垛层0..3，环序由0x3A下发
     TASK_ACTION_LOCATE_RINGS   = 8,  // 三环批量定位：纯定位不取放
-    TASK_ACTION_PICK_RAW       = 9,  // 原料区电动转盘取一件并装车：param=车载槽位 1..3
-    TASK_ACTION_LOCATE_RAW     = 10, // 原料纯定位：到位姿接近即停止，不下降/闭爪/抓取
+    TASK_ACTION_PICK_RAW       = 9,  // 原料按颜色取一件装车：param 高4位颜色1..6/低4位槽1..3
+    TASK_ACTION_LOCATE_RAW     = 10, // 原料纯定位调试：param 高4位色0..6/低4位0；不抓取
+    TASK_ACTION_CHAIN_PICKBACK = 11, // 三环回取：环→车载槽，任务环序由 0x3A 下发
 } task_action_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置；码值沿用协议）。

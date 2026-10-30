@@ -36,6 +36,7 @@ void arm_raws_track_miss(arm_raw_track_t *track) { arm_raws_track_reset(track); 
 static bool s_locked;
 static float s_lock_u, s_lock_v;
 static arm_raw_track_t s_track;
+static uint8_t s_required_color;   // 1..6=任务码颜色；0=调试不限色
 
 // 原料选目标：首次按“离工具轴最近”锁定，之后每帧只相对上一观测找最近候选；
 // 跳变/丢帧由停稳门重新计时。公共会话只消费这里选好的单个目标。
@@ -48,6 +49,7 @@ static bool select_raw(void *, const arm_cam_item_t *items, uint8_t n_items, uin
         const arm_cam_item_t &it = items[i];
         const uint8_t need = ARM_CAM_IF_VALID | ARM_CAM_IF_IS_BALL;
         if ((it.flags & need) != need || it.w_px == 0 || it.h_px == 0) continue;
+        if (s_required_color && it.target_slot != s_required_color) continue;
         ++count;
         const float d2 = s_locked ? dist2(it.cu_px, it.cv_px, s_lock_u, s_lock_v)
                                   : dist2(it.cu_px, it.cv_px, ARM_VIS_CX_PX, ARM_VIS_CY_PX);
@@ -93,8 +95,11 @@ static bool estimate_pose(const vision_servo_status_t &vs, arm_pose_t *out) {
 
 // 阻塞驱动公共观测会话，在可测量的宽验收带内交付原料目标位姿。
 // 宽验收带只是局部模型的测量条件，不是“实际对齐容差”；本函数不做第二次精对齐。
-vision_servo_result_t arm_raws_locate_target(arm_pose_t *out) {
-    if (!out) return VISION_SERVO_MOVE_FAIL;
+vision_servo_result_t arm_raws_locate_target(arm_pose_t *out, uint8_t color_id) {
+    if (!out || color_id > 6) return VISION_SERVO_MOVE_FAIL;
+    s_required_color = color_id;
+    if (!arm_cam_set_expected_color(color_id)) return VISION_SERVO_OFFLINE;
+    LOG.printf("[RAW] 目标颜色：%u（0=不限）\n", (unsigned)color_id);
     s_locked = false; s_lock_u = s_lock_v = 0.0f;
     arm_raws_track_reset(&s_track);
     vision_servo_config_t cfg = {};

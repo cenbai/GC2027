@@ -158,6 +158,12 @@ bool arm_action_busy(void) { return task_busy(); }
 
 // 链式取放的环→槽映射（0x3A）：合法性（1..3 的排列）在 chain 内判，非法不改值。
 bool arm_chain_set_map(const uint8_t map[3]) { return chain_set_map(map); }
+bool arm_chain_set_plan(const uint8_t map[3], const uint8_t order[3]) {
+    return chain_set_plan(map, order);
+}
+bool arm_set_raw_palette(const uint8_t colors[3]) {
+    return arm_cam_set_expected_palette(colors);
+}
 bool arm_chain_get_map(uint8_t out[3])      { return chain_get_map(out); }
 const char *arm_action_name(uint8_t action) { return task_action_name(action); }
 const char *arm_action_result_name(uint8_t result) { return task_result_name(result); }

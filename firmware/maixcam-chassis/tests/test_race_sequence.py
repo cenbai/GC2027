@@ -26,11 +26,12 @@ sys.path.insert(0, os.path.dirname(HERE))
 
 from app import httpd, params, planner, protocol  # noqa: E402
 
+TASK_CODE = "156+123+516+231"
+
 FORBIDDEN_CMDS = {
     "0x0C PATH_LEG": protocol.CMD_PATH_LEG,
     "0x07 MOVE_TO": protocol.CMD_MOVE_TO,
     "0x08 TURN_TO": protocol.CMD_TURN_TO,
-    "0x06 CALIBRATE": protocol.CMD_CALIBRATE,
     "0x01 MOVE": protocol.CMD_MOVE,
     "0x04 TURN": protocol.CMD_TURN,
 }
@@ -48,8 +49,13 @@ class FakeBridge(object):
         self.reasons = list(reasons or [])
         self._i = 0
         self._arrived_at = 0.0
+        self._action_at = 0.0
         self.arrived = None
+        self.action_result = None
         self.calibrated = True
+        self.heading_deg = 0.0
+        self.x = 0
+        self.y = 0
         self.epoch = 0
         self.gate = threading.Event() if gate_at is not None else None
         self.gate_hit = threading.Event() if gate_at is not None else None
@@ -60,15 +66,22 @@ class FakeBridge(object):
         self.reasons = []
         self._i = 0
         self._arrived_at = 0.0
+        self._action_at = 0.0
         self.arrived = None
+        self.action_result = None
+        self.heading_deg = 0.0
+        self.x = 0
+        self.y = 0
 
     # ── 桥接口（routine 路径所需）──
     def sequence_epoch(self):
         return self.epoch
 
     def snapshot(self):
-        return {"calibrated": self.calibrated, "x": 0, "y": 0, "heading_deg": 0.0,
-                "serial": {"open": True}, "boot": None}
+        return {"calibrated": self.calibrated, "x": self.x, "y": self.y,
+                "heading_deg": self.heading_deg,
+                "serial": {"open": True}, "boot": None,
+                "action_result": dict(self.action_result) if self.action_result else None}
 
     def last_arrived(self):
         return dict(self.arrived) if self.arrived else None
@@ -89,12 +102,24 @@ class FakeBridge(object):
                 and len(self.sends) - 1 == self.gate_at:
             self.gate_hit.set()
             self.gate.wait(10.0)        # 等测试放行；超时则继续（避免挂死）
-        # 0x1A 的完成事件：立刻回一条 ARRIVED（reason 由脚本给定，缺省 0）
-        reason = self.reasons[self._i] if self._i < len(self.reasons) else 0
-        self._i += 1
-        self._arrived_at += 0.001
-        self.arrived = {"reason": reason, "x": 0, "y": 0, "yaw_deg": 0.0,
-                        "at": self._arrived_at}
+        cmd = payload[1]
+        if cmd == protocol.CMD_MANIP_ACTION:
+            # 原子动作：立即回一条成功 0x29（完整执行由固件主机回归覆盖）。
+            self._action_at += 0.001
+            self.action_result = {"action": int(payload[2]), "result": 0,
+                                  "at": self._action_at}
+        elif cmd == protocol.CMD_CALIBRATE and len(payload) >= 14:
+            import struct as _struct
+            self.x, self.y = _struct.unpack(">ii", payload[2:10])
+            self.heading_deg = _struct.unpack(">i", payload[10:14])[0] / 100.0
+            self.calibrated = True
+        elif cmd == protocol.CMD_GOTO_STATION:
+            # 0x1A 的完成事件：立刻回一条 ARRIVED（reason 由脚本给定，缺省 0）
+            reason = self.reasons[self._i] if self._i < len(self.reasons) else 0
+            self._i += 1
+            self._arrived_at += 0.001
+            self.arrived = {"reason": reason, "x": 0, "y": 0, "yaw_deg": 0.0,
+                            "at": self._arrived_at}
         return (True, True, 1)
 
 
@@ -127,8 +152,8 @@ def _wait_routine(port, timeout_s=8.0):
 
 
 def _stations(bridge):
-    """每帧的 0x1A 站点 ID（线格式 FE 1A [sid][speed_u16]）。"""
-    return [p[2] for _, p in bridge.sends]
+    """只取 0x1A 站点帧（线格式 FE 1A [sid][speed_u16]）。"""
+    return [p[2] for _, p in bridge.sends if p[1] == protocol.CMD_GOTO_STATION]
 
 
 def _cmds(bridge):
@@ -136,8 +161,21 @@ def _cmds(bridge):
 
 
 def _speeds(bridge):
-    """每帧 0x1A 的腿速（线格式 FE 1A [sid][speed_u16]）。"""
-    return [(p[3] << 8) | p[4] for _, p in bridge.sends]
+    """只取 0x1A 的腿速（线格式 FE 1A [sid][speed_u16]）。"""
+    return [(p[3] << 8) | p[4] for _, p in bridge.sends
+            if p[1] == protocol.CMD_GOTO_STATION]
+
+
+def _actions(bridge):
+    return [(p[2], p[3]) for _, p in bridge.sends if p[1] == protocol.CMD_MANIP_ACTION]
+
+
+def _check_stats(fails, tag, rt):
+    want = {"raw_pick": 6, "rough_place": 6, "rough_pick": 6,
+            "temp_place": 6, "actions": 24}
+    got = rt.get("mission_stats") or {}
+    if got != want:
+        fails.append("%s 物料统计 %r != %r" % (tag, got, want))
 
 
 def _check_race(fails, tag, bridge, zone):
@@ -147,9 +185,12 @@ def _check_race(fails, tag, bridge, zone):
         fails.append("%s 站点序列 %r != planner.mission_station_sequence(%d)=%r"
                      % (tag, got, zone, want))
     cmds = _cmds(bridge)
-    bad = [c for c in cmds if c != protocol.CMD_GOTO_STATION]
+    allowed = {protocol.CMD_GOTO_STATION, protocol.CMD_MANIP_ACTION,
+               protocol.CMD_CHAIN_MAP, protocol.CMD_RAW_PALETTE,
+               protocol.CMD_CALIBRATE}
+    bad = [c for c in cmds if c not in allowed]
     if bad:
-        fails.append("%s 出现非 0x1A 帧：%r" % (tag, bad))
+        fails.append("%s 出现非任务帧：%r" % (tag, bad))
     spd = _speeds(bridge)
     if any(s != int(planner.ROUTE_SPEED) for s in spd):
         fails.append("%s 赛时腿速 %r != planner.ROUTE_SPEED=%d"
@@ -157,6 +198,18 @@ def _check_race(fails, tag, bridge, zone):
     hit = [(name, c) for (name, _), c in zip(bridge.sends, cmds) if c in FORBIDDEN_CMDS.values()]
     if hit:
         fails.append("%s 赛时路径发了调试/坐标命令：%r" % (tag, hit))
+    # 两批六件：每批原料3 + 粗加工放/回 + 暂存放；链式回取走独立 action=11。
+    want_actions = [9, 9, 9, 4, 7, 11, 4, 7, 4,
+                    9, 9, 9, 4, 7, 11, 4, 7, 4]
+    got_actions = [a for a, _ in _actions(bridge)]
+    if got_actions != want_actions:
+        fails.append("%s 物料动作序列 %r != %r" % (tag, got_actions, want_actions))
+    params = [p for a, p in _actions(bridge) if a == 9]
+    if params != [0x11, 0x52, 0x63, 0x51, 0x12, 0x63]:
+        fails.append("%s 原料颜色/槽参数 %r 不符合任务码" % (tag, params))
+    palettes = [tuple(p[2:]) for _, p in bridge.sends if p[1] == protocol.CMD_RAW_PALETTE]
+    if palettes != [(1, 5, 6), (5, 1, 6)]:
+        fails.append("%s 原料 palette %r 不符合任务码" % (tag, palettes))
 
 
 def main():
@@ -178,10 +231,19 @@ def main():
 
     planner.current_plan = _forbidden_current_plan
     try:
-        # ── 1) 真实站点序列（zone 1/2 各跑一遍）──
+        # 没有任务码必须先于任何帧被拒绝。
+        bridge.reset()
+        stx, jsx = _post(port, "/run", {"zone": 1})
+        if stx != 400 or bridge.sends:
+            fails.append("缺任务码应 400 且不发帧：%s %r sends=%r"
+                         % (stx, jsx, bridge.sends))
+        st0, js0 = _post(port, "/task_code", {"task_code": TASK_CODE})
+        if st0 != 200 or not js0.get("ok"):
+            fails.append("POST /task_code 失败：%s %r" % (st0, js0))
+        # ── 1) 真实任务序列（zone 1/2 各跑一遍）──
         for zone in (1, 2):
             bridge.reset()
-            st, js = _post(port, "/run", {"zone": zone})
+            st, js = _post(port, "/run", {"zone": zone, "task_code": TASK_CODE})
             if st != 200 or not js.get("ok") or not js.get("started"):
                 fails.append("zone=%d POST /run -> %s %r" % (zone, st, js))
                 continue
@@ -190,12 +252,13 @@ def main():
                 fails.append("zone=%d routine 未正常完成：%r" % (zone, rt))
             if rt.get("step") != rt.get("total"):
                 fails.append("zone=%d 进度不完整：%r" % (zone, rt))
+            _check_stats(fails, "zone=%d" % zone, rt)
             _check_race(fails, "zone=%d" % zone, bridge, zone)
 
         # ── 2) 序列唯一来源：把 mission_station_sequence 换成自定义序列，帧必须跟着变 ──
         planner.mission_station_sequence = lambda z: [5, 3, 4, 0]
         bridge.reset()
-        st, js = _post(port, "/run", {"zone": 1})
+        st, js = _post(port, "/run", {"zone": 1, "task_code": TASK_CODE})
         if st != 200 or not js.get("started"):
             fails.append("自定义序列 POST /run -> %s %r" % (st, js))
         else:
@@ -221,7 +284,7 @@ def main():
         th2.start()
         port2 = srv2.server_address[1]
         try:
-            st, js = _post(port2, "/run", {"zone": 1})
+            st, js = _post(port2, "/run", {"zone": 1, "task_code": TASK_CODE})
             if st != 200 or not js.get("started"):
                 fails.append("并发用例启动失败：%s %r" % (st, js))
             if not gate_bridge.gate_hit.wait(5.0):
@@ -241,6 +304,7 @@ def main():
             rt = _wait_routine(port2)
             if rt.get("error") or not rt.get("done"):
                 fails.append("并发用例 routine 未正常完成：%r" % (rt,))
+            _check_stats(fails, "并发用例", rt)
             _check_race(fails, "并发用例", gate_bridge, 1)
         finally:
             gate_bridge.gate.set() if gate_bridge.gate else None
@@ -255,7 +319,7 @@ def main():
         th3.start()
         port3 = srv3.server_address[1]
         try:
-            st, js = _post(port3, "/run", {"zone": 1})
+            st, js = _post(port3, "/run", {"zone": 1, "task_code": TASK_CODE})
             if st != 200 or not js.get("started"):
                 fails.append("失败用例启动失败：%s %r" % (st, js))
             rt = _wait_routine(port3)
@@ -267,8 +331,8 @@ def main():
             if _stations(fail_bridge) != want:
                 fails.append("reason=2 后未及时中止：帧=%r 期望=%r"
                              % (_stations(fail_bridge), want))
-            if _cmds(fail_bridge) != [protocol.CMD_GOTO_STATION] * len(want):
-                fails.append("失败用例出现非 0x1A 帧：%r" % (_cmds(fail_bridge),))
+            if len(_stations(fail_bridge)) != len(want):
+                fails.append("失败用例仍有额外站点帧：%r" % (_stations(fail_bridge),))
         finally:
             srv3.shutdown()
             srv3.server_close()

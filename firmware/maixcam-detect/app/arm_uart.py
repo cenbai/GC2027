@@ -25,6 +25,8 @@ MSG_CMD_ARM_STATE    = 0x04
 MSG_CMD_CAPTURE_MODE = 0x05
 MSG_VSYNC            = 0x06
 MSG_CMD_DIAG         = 0x07
+MSG_CMD_EXPECTED_COLOR = 0x08  # ESP32→相机 当前原料目标颜色 0=任意，1..6=任务码颜色
+MSG_CMD_EXPECTED_PALETTE = 0x09 # ESP32→相机 本批三种颜色（任务码颜色ID）
 MSG_EVENT            = 0x0A
 MSG_ERROR            = 0x0E
 MSG_LOG              = 0x0F

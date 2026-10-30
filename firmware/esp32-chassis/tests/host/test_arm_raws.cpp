@@ -48,7 +48,7 @@ static void test_action9_three_arbitrary_stops(void) {
         const size_t log_start = Serial.log.size();
         const uint32_t grip_before = fake_servo_cmd_count(ARM_SERVO_GRIPPER);
         fake_cam_material_dynamic_set(tc.u, tc.v, 40, 40, 90);
-        const uint8_t cmd[4] = { 0xFE, 0x20, 9, tc.slot };
+        const uint8_t cmd[4] = { 0xFE, 0x20, 9, (uint8_t)((1 << 4) | tc.slot) };
         host_vtask_limit = 90000;
         try { CHECK(arm_host_cmd(cmd, sizeof(cmd))); }
         catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
@@ -126,7 +126,7 @@ static void test_gain_mismatch_estimates_pose(void) {
         arm_pose_t pose = {};
         vision_servo_result_t result = VISION_SERVO_RUNNING;
         host_vtask_limit = 90000;       // 仅测试防挂死预算，不进入固件
-        try { result = arm_raws_locate_target(&pose); }
+        try { result = arm_raws_locate_target(&pose, 1); }
         catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
         host_vtask_limit = -1;
         const float expect_psi = ARM_RAW_OBSERVE_PSI_DEG -

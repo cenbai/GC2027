@@ -191,10 +191,21 @@ bool arm_cmd_handle(const uint8_t *d, uint8_t len) {
         arm_wait_axes_idle();
         return true;
 
-    case 0x3A: // CHAIN_MAP [环1槽][环2槽][环3槽] —— 链式取放环→槽映射
+    case 0x3F: // ARM_RAW_PALETTE [c1][c2][c3] —— 本批原料三种任务码颜色
+        if (len == 5) {
+            const uint8_t colors[3] = { d[2], d[3], d[4] };
+            link_ack(arm_set_raw_palette(colors) ? 1 : 0);
+        } else link_ack(0);
+        return true;
+
+    case 0x3A: // CHAIN_MAP：3B 环→槽映射 / 6B 映射+任务环序（全流程用 6B 原子包）
         if (len == 5) {
             const uint8_t map[3] = { d[2], d[3], d[4] };
             link_ack(arm_chain_set_map(map) ? 1 : 0);
+        } else if (len == 8) {
+            const uint8_t map[3] = { d[2], d[3], d[4] };
+            const uint8_t order[3] = { d[5], d[6], d[7] };
+            link_ack(arm_chain_set_plan(map, order) ? 1 : 0);
         } else link_ack(0);
         return true;
 

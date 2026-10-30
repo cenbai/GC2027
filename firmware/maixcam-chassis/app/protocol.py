@@ -117,6 +117,7 @@ CMD_MANIP_ACTION = 0x20   # 取放原子动作 [action][param]（时序/安全�
 CMD_TRAY_SET = 0x23       # 物料盘到槽位：[slot] 1..3
 CMD_MAST_SET = 0x24       # 雷达收放：[up|down] 0=放 1=收
 CMD_CHAIN_MAP = 0x3A      # 链式取放的环→槽映射 [环1槽][环2槽][环3槽]
+CMD_RAW_PALETTE = 0x3F    # 原料本批三色 palette [c1][c2][c3]（任务码颜色ID）
 CMD_ARM_MOVE_MM_POS = 0x3C    # 位置模式到臂系绝对 mm；桥内链式 LIFT 步走此命令
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
@@ -629,19 +630,36 @@ def pack_mast_set(up):
     return struct.pack(">BBB", STREAM, CMD_MAST_SET, 1 if up else 0)
 
 
-def pack_chain_map(ring_for_slot):
-    """0x3A CHAIN_MAP [环1槽][环2槽][环3槽]：链式取放的环→物料槽映射。
+def pack_raw_palette(colors):
+    """0x3F ARM_RAW_PALETTE：本批三件原料的任务码颜色（1..6，互不相同）。"""
+    if not isinstance(colors, (list, tuple)) or len(colors) != 3:
+        raise ValueError("colors 必须是三个颜色 ID")
+    if any(type(c) is not int or c not in (1, 2, 3, 4, 5, 6) for c in colors) \
+            or len(set(colors)) != 3:
+        raise ValueError("本批三个颜色必须是 1..6 中互不相同的三个值")
+    return bytes((STREAM, CMD_RAW_PALETTE, *colors))
 
-    语义：ring_for_slot[i] = **环 i+1** 使用的物料槽（1..3），必须是 1..3 的排列。
-    为什么必须运行时下发：命题里物料按任务码的颜色/顺序摆放，环号与物料槽的
-    对应关系由任务码决定，不是常量（固件默认占位 1→1 / 2→2 / 3→3）。
+
+def pack_chain_map(ring_for_slot, ring_order=None):
+    """0x3A CHAIN_MAP：环→槽映射（3B，兼容）或映射+任务环序（6B）。
+
+    ring_for_slot[i] = **环 i+1** 使用的物料槽；ring_order = 本轮放料/回取的
+    环序（任务码 B/D 或第二批同色反推序）。两项必须同为 1..3 排列。
+    全流程必须发 6B 原子包；3B 只保留给旧调试脚本。
     """
     if not isinstance(ring_for_slot, (list, tuple)) or len(ring_for_slot) != 3:
         raise ValueError("ring_for_slot 必须是三个槽号的数组（按环1/环2/环3 排列）")
     if any(type(v) is not int or v not in (1, 2, 3) for v in ring_for_slot) \
             or set(ring_for_slot) != {1, 2, 3}:
         raise ValueError("环1/2/3 对应的槽号必须是 1/2/3 的排列")
-    return bytes((STREAM, CMD_CHAIN_MAP, *ring_for_slot))
+    if ring_order is None:
+        return bytes((STREAM, CMD_CHAIN_MAP, *ring_for_slot))
+    if not isinstance(ring_order, (list, tuple)) or len(ring_order) != 3:
+        raise ValueError("ring_order 必须是三个环号的数组")
+    if any(type(v) is not int or v not in (1, 2, 3) for v in ring_order) \
+            or set(ring_order) != {1, 2, 3}:
+        raise ValueError("任务环序必须是 1/2/3 的排列")
+    return bytes((STREAM, CMD_CHAIN_MAP, *(list(ring_for_slot) + list(ring_order))))
 
 
 def pack_arm_calibrate():

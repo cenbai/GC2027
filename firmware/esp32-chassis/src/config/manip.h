@@ -182,8 +182,10 @@
 // 提料后的收拢高度：9.05mm 会打到物块，2mm 是极限（既避开其他物料又不压上端定位块）。
 #define ARM_LIFT_CARRY_MM 2.0f
 #define ARM_LIFT_CARRY_PULSES ((int32_t)(ARM_LIFT_CARRY_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
-// 码垛每加一层的高度增量（counts，带符号）。
-#define ARM_LIFT_STACK_STEP_PULSES -25000
+// 初赛物料标称总高 76mm（命题 PDF 第6页图5：上段8 + 锥体60 + 下段8）；
+// lower_mm 数值越大越低，第二层释放高度 = 第一层 − 76mm。实机仍须用实物复测。
+#define ARM_MATERIAL_HEIGHT_MM 76.0f
+#define ARM_LIFT_STACK_STEP_PULSES (-(int32_t)(ARM_MATERIAL_HEIGHT_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 
 // ── 车载物料盘取料/放料姿态（同一姿态同时用于夹取与放下）─────────────
 // 车载物料位置固定 ⇒ 取料走开环示教，不做视觉闭环；闭环只服务位置不固定的场地环。

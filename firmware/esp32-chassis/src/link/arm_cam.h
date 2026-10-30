@@ -47,7 +47,7 @@ typedef struct {
     uint8_t w_px;       // 外接框宽（原样像素）
     uint8_t h_px;
     uint8_t score_pct;  // 0..100
-    uint8_t target_slot;// 1..3，未知=0
+    uint8_t target_slot;// 物料=任务码颜色ID 1..6；未知=0（环项恒0）
     uint8_t ring_no;    // 读出数字 1..3，读不出=0
     uint8_t flags;      // ARM_CAM_IF_*
 } arm_cam_item_t;
@@ -82,6 +82,13 @@ void arm_cam_tick(void);
 
 // 下发 0x05 CMD_CAPTURE_MODE（§7.8 按需接入：默认 STANDBY）。
 bool arm_cam_set_capture_mode(uint8_t mode);
+
+// 下发 0x08 CMD_EXPECTED_COLOR：原料任务目标颜色 0=任意/1..6=任务码颜色。
+// 相机用该期望色做 LAB 排列配对，VISION_RESULT.target_slot 回填实际颜色 ID。
+bool arm_cam_set_expected_color(uint8_t color_id);
+
+// 下发 0x09 CMD_EXPECTED_PALETTE：本批三种任务码颜色（各 1..6，互不相同）。
+bool arm_cam_set_expected_palette(const uint8_t colors[3]);
 
 // 是否"能用"：链路在 + 近期收到过 VISION_RESULT（§7.7 红线的 fail-safe 入口）。
 // ttl_ms=0 时取默认 ARM_CAM_FRAME_TTL_MS。

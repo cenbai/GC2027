@@ -14,13 +14,15 @@
   POST /locate_start {ring_no}      → 0x20 MANIP_ACTION(6,ring_no) 的同路径生产入口，
                                       只额外登记触发时刻（T_loc 归零点）；计时证据看
                                       GET /status 的 locate/locate_log（固件 [T] 行）
-  POST /run       {zone:1|2,mode?}  → 【一键启动】mode=race（默认）/fallback，逐站执行：
-                                      序列唯一来源 = planner.mission_station_sequence(zone)，
-                                      只发 0x1A GOTO_STATION（站点 ID）+ 等 ARRIVED；站间避障
-                                      选路/C2 轨迹/闭环全在 ESP32。不调用 planner.current_plan、
-                                      不读 /plan、不生成 plan_id、不发 0x07/0x08/0x0C。
+  GET  /task_code                   → 当前已解析任务码（A/B/C/D 与两批物料去向）
+  POST /task_code {task_code}       → 二维码识别接口：解析/校验/保存，不发运动帧
+  POST /run       {zone:1|2,mode?,"task_code"?} → 【一键启动】mode=race/fallback，执行：
+                                      planner.mission_steps(zone,task)=站点移动+原料/三环
+                                      取放/回取/码垛；逐站 0x1A/0x1B + 等 ARRIVED，站内
+                                      `0x20/0x3A/0x3F`。不调用 planner.current_plan、不读 /plan、
+                                      不生成 plan_id、不发 0x07/0x08/0x0C。
                                       立即返回 started=true，进度轮询 GET /routine；
-                                      参数错同步 400、已有序列在跑 409（均未发任何帧）。
+                                      缺任务码/参数错 400、已有序列在跑 409（均未发任何帧）。
   POST /goto      {zone, steps[]}   → 【调试执行】逐 step 标定序列：入口先重置【航向+odom】
                                       (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
                                       每条等到位；任一步中止即返回未完成步骤。
@@ -43,7 +45,7 @@
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
-赛时执行面 = POST /run {zone}（桥站点序列 → 0x1A GOTO_STATION，路线/轨迹/闭环在 ESP32）；
+赛时执行面 = POST /run（桥任务序列 → 0x1A/0x1B + 站内 0x20/0x3A/0x3F，路线/轨迹/闭环在 ESP32）；
 调试执行面 = POST /goto（逐 step 或连续路径 body.legs）+ /move /turn 单动作调试接口；
 连续运动只经 0x0C PATH_LEG（一条腿一帧），点位执行器只有这一条通路。
 """
@@ -172,7 +174,14 @@ def make_server(bridge, panel, flash=None):
         def do_GET(self):
             bridge.count_http()
             if self.path.startswith("/status"):
-                self._json(bridge.snapshot())
+                snap = bridge.snapshot()
+                task = routine.task_code()
+                snap["task_code"] = task.as_dict() if task else None
+                snap["mission"] = routine.snapshot()
+                self._json(snap)
+            elif self.path.startswith("/task_code"):
+                task = routine.task_code()
+                self._json({"ok": True, "task_code": task.as_dict() if task else None})
             elif self.path.startswith("/ping"):
                 self._json({"ok": True})
             elif self.path.startswith("/plan"):
@@ -228,10 +237,10 @@ def make_server(bridge, panel, flash=None):
                 self._json({"ok": True, "app": params.APP_NAME,
                             "version": params.APP_VERSION,
                             "endpoints": ["GET /status", "GET /ping", "GET /rawlog",
-                                          "GET /align_history", "GET /routine",
+                                          "GET /align_history", "GET /routine", "GET /task_code",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
-                                          "POST /run",
+                                          "POST /run", "POST /task_code",
                                           "POST /goto", "POST /routine",
                                           "POST /goto_station", "POST /calibrate",
                                           "POST /move", "POST /turn", "POST /stop",
@@ -321,6 +330,17 @@ def make_server(bridge, panel, flash=None):
                                      "等 ARRIVED/序列结束后再下发"}, 409)
                 return
 
+            if self.path.startswith("/task_code"):
+                # 二维码识别接口：当前识别未实现，未来扫码结果从这里注入；
+                # 只解析/保存，不发帧、不启动任务。
+                try:
+                    task = routine.set_task_code(str(body.get("task_code", "")))
+                except Exception as exc:
+                    self._json({"ok": False, "error": "任务码非法：%s" % exc}, 400)
+                    return
+                self._json({"ok": True, "task_code": task.as_dict()})
+                return
+
             if self.path.startswith("/plan/eval"):
                 # POST /plan/eval（模拟运行）：真数据、**零动作**（内部不发任何串口命令）
                 self._reply_plan(bridge, simulated=True)
@@ -363,10 +383,18 @@ def make_server(bridge, panel, flash=None):
                                 "error": "已有序列在跑：%s（并发 /run 被拒，未下发任何命令）"
                                          % routine.snapshot().get("name")}, 409)
                     return
+                if body.get("task_code") is None and routine.task_code() is None:
+                    self._json({"ok": False,
+                                "error": "缺少任务码：先 POST /task_code 或在 /run 带 "
+                                         "task_code=A+B+C+D（二维码识别器未接）"}, 400)
+                    return
                 try:
                     st = routine.start(bridge,
                                        "race" if mode == "race" else "fallback",
-                                       zone=zone)
+                                       zone=zone, task_code=body.get("task_code"))
+                except routine_mod.TaskCodeError as exc:
+                    self._json({"ok": False, "error": "任务码非法：%s" % exc}, 400)
+                    return
                 except routine_mod.RoutineError as exc:
                     self._json({"ok": False, "rejected_by": "concurrency",
                                 "error": str(exc)}, 409)
@@ -689,22 +717,23 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/chain_map"):
-                # POST /chain_map {"ring_for_slot":[环1槽,环2槽,环3槽]}：链式取放的环→槽映射。
-                # 语义：ring_for_slot[i] = 环 i+1 使用的物料槽（1..3，必须是排列）。
-                # 为什么是运行时：命题里物料按任务码的颜色/顺序摆放，环号与物料槽的
-                # 对应关系由任务码决定，不是常量（固件默认占位 1→1/2→2/3→3）。
+                # POST /chain_map {"ring_for_slot":[环1槽,环2槽,环3槽],"ring_order":[环1序,环2序,环3序]}
+                # 语义：ring_for_slot[i]=环 i+1 使用的物料槽；ring_order=任务作业环序。
+                # 两项均为 1..3 排列；全流程必须发 6B 原子包，3B 仅旧调试。
                 try:
                     mapping = body["ring_for_slot"]
-                    payload = protocol.pack_chain_map(mapping)
+                    order = body.get("ring_order")
+                    payload = protocol.pack_chain_map(mapping, order)
                 except (KeyError, TypeError, ValueError) as exc:
                     self._json({"ok": False,
-                                "error": "需要ring_for_slot:[环1槽,环2槽,环3槽]（1..3 的排列）：%s" % exc},
+                                "error": "需要 ring_for_slot:[环1槽,环2槽,环3槽] 与可选 "
+                                         "ring_order:[环1序,环2序,环3序]（各自1..3排列）：%s" % exc},
                                400)
                     return
-                written, acked, status = bridge.send("CHAIN_MAP(%s)" % mapping, payload)
+                written, acked, status = bridge.send("CHAIN_MAP(%s|%s)" % (mapping, order), payload)
                 self._reply_cmd("chain_map", written, acked, status,
-                                {"ring_for_slot": mapping,
-                                 "note": "0x3A：改了之后链式取放（action=7）按新映射执行"},
+                                {"ring_for_slot": mapping, "ring_order": order,
+                                 "note": "0x3A：链式作业按映射+环序执行"},
                                 "ESP32 拒绝环→槽映射（非法排列/旧固件）")
                 return
 

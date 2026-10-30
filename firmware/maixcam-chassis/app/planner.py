@@ -164,6 +164,12 @@ NODE_NAME = {"4,0": "启停区1", "4,4": "启停区2", "4,2": "二维码",
 # （两侧同值：固件枚举 ROUTE_ST_*、桥 protocol.GOTO_STATIONS；改一处必须同批改另两处）
 STATION_ID_OF_NODE = {"4,0": 0, "4,4": 1, "4,2": 2, "2,0": 3, "2,4": 4, "0,2": 5}
 
+# 赛时任务点的语义别名（编号唯一来源仍是 STATION_ID_OF_NODE）
+STATION_QR = STATION_ID_OF_NODE["4,2"]
+STATION_RAW = STATION_ID_OF_NODE["2,0"]
+STATION_ROUGH = STATION_ID_OF_NODE["2,4"]
+STATION_TEMP = STATION_ID_OF_NODE["0,2"]
+
 
 def mission_station_sequence(zone):
     """站点级任务链（唯一派生入口）：返回各段移动目标（不含起点；最后一项=回发车区）。
@@ -180,6 +186,35 @@ def mission_node_sequence(zone):
     """节点键版本（排障/回显用，与 mission_station_sequence 同源）。"""
     start = START_KEY[int(zone)]
     return list(TASK_SEQUENCE) + [start]
+
+
+def mission_steps(zone, task):
+    """完整任务步骤（站号 + 物料操作），仍从 TASK_SEQUENCE 派生。
+
+    二维码识别未实现：到 QR 站只消费桥已接收/校验的 task（当前由 /run 或
+    POST /task_code 下发）；未来识别器替换同一个入口，不改任务链。
+    物料操作只给批次号，具体颜色/环号/层数由 task_code.TaskCode 决定。
+    """
+    stations = mission_station_sequence(zone)
+    seen = {}
+    steps = []
+    for sid in stations:
+        # 跨区域前先收臂；TASK_CODE 后尚未取料，无需空动作。
+        if steps and steps[-1][0] not in ("GOTO", "TASK_CODE"):
+            steps.append(("MISSION_STOW",))
+        steps.append(("GOTO", sid))
+        occ = seen.get(sid, 0)
+        seen[sid] = occ + 1
+        if sid == STATION_QR:
+            steps.append(("TASK_CODE",))
+        elif sid == STATION_RAW and occ < 2:
+            steps.append(("RAW_BATCH", occ))
+        elif sid == STATION_ROUGH and occ < 2:
+            steps.append(("ROUGH_PLACE", occ))
+            steps.append(("ROUGH_PICKBACK", occ))
+        elif sid == STATION_TEMP and occ < 2:
+            steps.append(("TEMP_PLACE", occ))
+    return steps
 # 发车区（web/index.html:829-832）：1 = 启停区1（起点节点 4,0），2 = 启停区2（4,4）
 DOCK = {1: {"x": 2250, "y": 150, "heading": DOCK_HEADING},
         2: {"x": 2250, "y": 2250, "heading": DOCK_HEADING}}

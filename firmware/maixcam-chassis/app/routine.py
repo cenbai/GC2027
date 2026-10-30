@@ -39,6 +39,9 @@ import threading
 import time
 
 from . import params, protocol
+from . import task_code as task_code_mod
+
+TaskCodeError = task_code_mod.TaskCodeError
 
 class RoutineError(Exception):
     pass
@@ -227,6 +230,32 @@ def _route_speed():
     return int(planner.ROUTE_SPEED)
 
 
+def _new_mission_stats():
+    return {"raw_pick": 0, "rough_place": 0, "rough_pick": 0,
+            "temp_place": 0, "actions": 0}
+
+
+def mission_steps(zone, task):
+    """完整赛时步骤：站号 + 原料/三环取放操作，来源 planner.mission_steps。
+
+    二维码识别未实现：到 QR 站只消费 task（POST /task_code 或 /run 显式下发）。
+    """
+    z = _validate_zone(zone)
+    try:
+        from . import planner
+        steps = planner.mission_steps(z, task)
+    except Exception as exc:
+        raise RoutineError("赛时任务步骤生成失败（planner.mission_steps(%d)）：%s"
+                           % (z, exc))
+    if not steps:
+        raise RoutineError("赛时任务步骤为空（mission_steps(%d) 返回空）" % z)
+    for step in steps:
+        op = step[0]
+        if op == "GOTO" and (len(step) < 2 or step[1] not in protocol.GOTO_STATIONS):
+            raise RoutineError("任务步骤含未知站点：%r" % (step,))
+    return steps
+
+
 def station_steps(zone):
     """站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
 
@@ -292,6 +321,41 @@ def _wait_arrival(bridge, since, timeout_s=60.0, context=None):
             return a
         time.sleep(0.05)
     raise RoutineError("等 ARRIVED 超时 %.0fs（未确认到位）" % timeout_s)
+
+
+def _wait_action(bridge, action, since, context=None):
+    """等新的 0x29 ACTION_RESULT(action)；不设累计超时配额。
+
+    真实中止只有执行上下文失效（STOP/BOOT/维护）与固件明确失败。
+    """
+    while True:
+        if (context is not None and hasattr(bridge, "sequence_epoch")
+                and bridge.sequence_epoch() != context):
+            raise RoutineError("执行上下文失效（STOP/BOOT/维护），等待 0x29 中止")
+        ar = bridge.snapshot().get("action_result") or {}
+        if int(ar.get("action", -1)) == int(action) and float(ar.get("at", 0.0)) > since:
+            if int(ar.get("result", -1)) != 0:
+                raise RoutineError("MANIP_ACTION(%d) 失败 result=%s"
+                                   % (int(action), ar.get("result")))
+            return ar
+        time.sleep(0.05)
+
+
+def _manip_action(bridge, action, param=0, context=None, label=""):
+    """下发一个 0x20 原子动作，等它自己的 0x29 结果。不重试、不叠超时。"""
+    since = float((bridge.snapshot().get("action_result") or {}).get("at", 0.0))
+    _send(bridge, "MANIP_ACTION(%d,%d)" % (int(action), int(param)),
+          protocol.pack_manip_action(int(action), int(param)))
+    ar = _wait_action(bridge, action, since, context=context)
+    bridge.log("[TASK] action=%d param=%d 完成%s"
+               % (int(action), int(param), (" " + label) if label else ""))
+    return ar
+
+
+def _chain_plan(bridge, ring_for_slot, ring_order):
+    """0x3A：原子下发“环→槽映射 + 任务环序”，避免两步之间出现半套映射。"""
+    _send(bridge, "CHAIN_MAP(%s|%s)" % (ring_for_slot, ring_order),
+          protocol.pack_chain_map(list(ring_for_slot), list(ring_order)))
 
 
 def _goto_station(bridge, station_id, speed=None, context=None):
@@ -680,39 +744,61 @@ class Routine:
     def __init__(self):
         self._lock = threading.Lock()
         self._thread = None
+        self._task_code = None
         self._state = {"name": None, "zone": None, "running": False, "step": 0, "total": 0,
                        "done": False, "error": None, "observations": [],
                        "started_at": None, "finished_at": None,
-                       "step_op": None, "step_label": None}
+                       "step_op": None, "step_label": None,
+                       "task_code": None, "mission_stats": {}}
 
     def snapshot(self):
         with self._lock:
             return dict(self._state)
+
+    def task_code(self):
+        return self._task_code
+
+    def set_task_code(self, text):
+        """二维码识别接口：未来桥扫码器把结果从这里注入；当前由 /run 或
+        POST /task_code 显式下发。解析失败的码不改变现有任务码。"""
+        parsed = task_code_mod.TaskCode.parse(text)
+        with self._lock:
+            self._task_code = parsed
+            self._state["task_code"] = parsed.as_dict()
+        return parsed
 
     def is_running(self):
         """是否有序列正在执行（供忙保护判断；不猜、只看执行器真实状态）。"""
         with self._lock:
             return bool(self._state["running"])
 
-    @staticmethod
-    def steps_for(name, zone=None):
-        """序列名 → 步骤表。race 是动态序列（站点来源 planner），其余是静态表。
+    def steps_for(self, name, zone=None, task=None):
+        """序列名 → 步骤表。race/fallback 是动态任务（站点+物料来源 planner）。
 
         参数/来源错误在**发任何命令前**抛 RoutineError（HTTP 4xx）。
         """
         if name in ("race", "fallback"):
-            # 两种模式**同一条序列**：区别只在每个站点发 0x1A 还是 0x1B（执行方式），
-            # 不是两条序列（2026-10-29 用户裁决：保底不该自带坐标/锚定步骤）。
-            return station_steps(zone)
+            # 两种模式**同一条任务**：区别只在每个站点发 0x1A 还是 0x1B。
+            if task is None:
+                raise RoutineError("赛时任务缺少已校验任务码：先 POST /task_code "
+                                   "或 /run 带 task_code")
+            return mission_steps(zone, task)
         if name not in SEQUENCES:
             raise RoutineError("未知序列 %r（可选：%s）"
                                % (name, ",".join(sorted(list(SEQUENCES) + ["race", "fallback"]))))
         return list(SEQUENCES[name])
 
-    def start(self, bridge, name, zone=None):
+    def start(self, bridge, name, zone=None, task_code=None):
+        task = None
         if name in ("race", "fallback"):
             zone = _validate_zone(zone)     # 先校验再起线程：参数错不发任何帧
-        steps = self.steps_for(name, zone)  # 序列来源错误同样在起线程前抛
+            if task_code is not None:
+                self.set_task_code(task_code)
+            task = self._task_code
+            if task is None:
+                raise RoutineError("赛时任务缺少已校验任务码：先 POST /task_code "
+                                   "或 /run 带 task_code")
+        steps = self.steps_for(name, zone, task)  # 序列来源错误同样在起线程前抛
         with self._lock:
             if self._state["running"]:
                 raise RoutineError("已有序列在跑：%s" % self._state["name"])
@@ -720,8 +806,10 @@ class Routine:
                                 "total": len(steps), "done": False,
                                 "error": None, "observations": [],
                                 "started_at": time.time(), "finished_at": None,
-                                "step_op": None, "step_label": None})
-        self._thread = threading.Thread(target=self._run, args=(bridge, name, steps),
+                                "step_op": None, "step_label": None,
+                                "mission_stats": _new_mission_stats()})
+        self._thread = threading.Thread(target=self._run,
+                                        args=(bridge, name, steps, task),
                                         daemon=True)
         self._thread.start()
         return self.snapshot()
@@ -730,8 +818,13 @@ class Routine:
         with self._lock:
             self._state.update(kw)
 
-    def _run(self, bridge, name, steps):
+    def _run(self, bridge, name, steps, task=None):
         zone = self.snapshot().get("zone")   # race/fallback 的区号由 start() 存入状态
+        stats = _new_mission_stats()
+        def bump(key):
+            stats[key] = int(stats.get(key, 0)) + 1
+            stats["actions"] = int(stats.get("actions", 0)) + 1
+            self._set(mission_stats=dict(stats))
         try:
             # 前置：坐标系已建立（calibrated）**且航向与物理大致一致**。复位后的自动标定
             # 把车播种到启停区1/朝西，与实际站位/朝向完全不符 —— 那种状态下精定位的场地系
@@ -788,6 +881,63 @@ class Routine:
                         self._set(observations=list(obs))
                     else:
                         _goto_station(bridge, sid, speed=_route_speed(), context=context)
+                elif op == "TASK_CODE":
+                    if task is None:
+                        raise RoutineError("到达二维码站但没有已校验任务码")
+                    # 本轮不实现二维码识别；这里是未来识别器注入后的消费点。
+                    bridge.log("[TASK] 二维码接口：使用桥下发%s（识别实现未接入）"
+                               % task.display())
+                    obs.append({"task_code": task.as_dict()})
+                    self._set(observations=list(obs))
+                elif op == "MISSION_STOW":
+                    self._set(step_label="跨区域前收臂")
+                    _manip_action(bridge, 4, 0, context, label="收臂")
+                elif op == "RAW_BATCH":
+                    batch = int(step[1])
+                    picks = task.raw_picks(batch)
+                    palette = [p["color"] for p in picks]
+                    _send(bridge, "RAW_PALETTE(%s)" % palette,
+                          protocol.pack_raw_palette(palette))
+                    for pick in picks:
+                        slot, color = pick["slot"], pick["color"]
+                        self._set(step_label="第%d批原料：颜色%d→车载槽%d"
+                                  % (batch + 1, color, slot))
+                        _manip_action(bridge, 9, (color << 4) | slot, context,
+                                      label="原料第%d批/槽%d/色%d"
+                                      % (batch + 1, slot, color))
+                        bump("raw_pick")
+                elif op == "ROUGH_PLACE":
+                    batch = int(step[1])
+                    plan = task.rough_place(batch)
+                    self._set(step_label="第%d批粗加工放置：环序%s"
+                              % (batch + 1, list(plan["ring_order"])))
+                    _chain_plan(bridge, plan["ring_for_slot"], plan["ring_order"])
+                    _manip_action(bridge, 7, int(plan["level"]), context,
+                                  label="粗加工第%d批放料" % (batch + 1))
+                    for _ in range(3):
+                        bump("rough_place")
+                elif op == "ROUGH_PICKBACK":
+                    batch = int(step[1])
+                    plan = task.rough_place(batch)
+                    self._set(step_label="第%d批粗加工回取：环序%s"
+                              % (batch + 1, list(plan["ring_order"])))
+                    _chain_plan(bridge, plan["ring_for_slot"], plan["ring_order"])
+                    _manip_action(bridge, 11, 0, context,
+                                  label="粗加工第%d批回取" % (batch + 1))
+                    for _ in range(3):
+                        bump("rough_pick")
+                elif op == "TEMP_PLACE":
+                    batch = int(step[1])
+                    plan = task.temp_place(batch)
+                    self._set(step_label="第%d批暂存放置%s：环序%s"
+                              % (batch + 1, "码垛" if plan["level"] else "平面",
+                                 list(plan["ring_order"])))
+                    _chain_plan(bridge, plan["ring_for_slot"], plan["ring_order"])
+                    _manip_action(bridge, 7, int(plan["level"]), context,
+                                  label="暂存第%d批%s"
+                                  % (batch + 1, "码垛" if plan["level"] else "放料"))
+                    for _ in range(3):
+                        bump("temp_place")
                 elif op == "STOW":
                     _arm_stow(bridge)
                 elif op == "MOVE":

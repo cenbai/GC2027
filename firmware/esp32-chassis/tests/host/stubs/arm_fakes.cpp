@@ -537,6 +537,7 @@ static bool cam_generate(void) {
     s_frame_n = 0;
     if (s_raw_override) {
         s_frame[0] = s_raw_item;
+        if (s_frame[0].target_slot == 0) s_frame[0].target_slot = 1; // 测试原料默认颜色ID=1
         if (s_raw_dynamic) {
             // 世界物料不动：观测构型下为 base；臂运动后按当前局地标定重新成像。
             s_frame[0].cu_px = s_raw_base_u +
@@ -599,6 +600,13 @@ bool arm_cam_init(void) {
 }
 
 void arm_cam_tick(void) {}
+
+bool arm_cam_set_expected_color(uint8_t color_id) { return color_id <= 6; }
+bool arm_cam_set_expected_palette(const uint8_t colors[3]) {
+    return colors && colors[0] >= 1 && colors[0] <= 6 &&
+           colors[1] >= 1 && colors[1] <= 6 && colors[2] >= 1 && colors[2] <= 6 &&
+           colors[0] != colors[1] && colors[0] != colors[2] && colors[1] != colors[2];
+}
 
 bool arm_cam_set_capture_mode(uint8_t mode) {
     s_cam_mode = mode;
