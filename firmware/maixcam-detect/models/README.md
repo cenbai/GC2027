@@ -12,18 +12,18 @@
 | `v4-2.mud` | 223 B | 检测器元数据（`model_type = yolov8`） |
 | `v4-2-cls-ls_int8.cvimodel` | 1.54 MB | 环号分类器（yolov8n-cls, 64x64, 类 1/2/3）INT8 |
 | `v4-2-cls-ls.mud` | 207 B | 分类器元数据（`model_type = classifier`） |
-| `v5-5_int8.cvimodel` | 3.36 MB | 检测器（yolov8n, 320x320, **3 类 ring/ball/material**）INT8 |
-| `v5-5.mud` | 228 B | 检测器元数据（`model_type = yolov8`，`labels = ring, ball, material`） |
+| `v5-7_int8.cvimodel` | 3.36 MB | 检测器（yolov8n, 320x320, **3 类 ring/ball/material**）INT8 |
+| `v5-7.mud` | 228 B | 检测器元数据（`model_type = yolov8`，`labels = ring, ball, material`） |
 
 模型参数来源：
 
 - `temp/models/v4-2/weights/best.pt`（v4-2 检测器，mAP50 0.9860）
 - `temp/models/v4-2-cls/weights/best.pt`（v4-2 环号分类器，top1 1.0000）
-- `temp/models/v5-5/best.pt`（v5-5 检测器，mAP50 0.969 / mAP50-95 0.891；ring mAP50-95 **0.984**）
+- `temp/models/v5-7/best.pt`（v5-7 检测器，mAP50 0.970 / mAP50-95 0.893；ring mAP50-95 0.980；含抓取位姿近距离物料）
 
-### v4-2 与 v5-5 的语义差异（换模型前必读）
+### v4-2 与 v5-7 的语义差异（换模型前必读）
 
-| | `v4-2`（回退用） | `v5-5`（现役） |
+| | `v4-2`（回退用） | `v5-7`（现役） |
 |---|---|---|
 | 类 | ring / ball / num | ring / ball / material |
 | `ball` 是什么 | **环心白盘**（数字裁切源） | **环心白盘**（同义） |
@@ -31,7 +31,7 @@
 | 物料 | 无（原本就没做） | `material` 类，**颜色不进模型** |
 | 定色 | — | 运行时 LAB 判据（`temp/material_color.py`） |
 
-v5-5 的详细实测见 `docs/实测/2026-10-29-臂端物料数据集与V5-5微调.md`。
+v5-7 的详细实测见 `docs/实测/2026-10-30-臂端抓取位姿物料检出.md`。
 
 ## 重新生成（重训后）
 
@@ -51,9 +51,9 @@ cp v4-2_int8.cvimodel v4-2.mud v4-2-cls-ls_int8.cvimodel v4-2-cls-ls.mud \
    ../../firmware/maixcam-detect/models/
 ```
 
-### v5-5 的转换命令（与 v4-2 的差异）
+### v5-7 的转换命令（与 v4-2 的差异）
 
-完整脚本见 `temp/quant/v5-5/convert_wsl.sh`。
+完整脚本见 `temp/quant/v5-7/convert_wsl.sh`。
 
 1. `labels` 从 `ring, ball, num` 改为 `ring, ball, material`（`.mud` 手写即可）
 2. 检测器输出层名字**不变**（仍是 `/model.22/dfl/conv/Conv_output_0` 与

@@ -35,7 +35,7 @@ import time
 
 _MODEL_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models")
-DET_MUD = os.path.join(_MODEL_DIR, "v5-5.mud")
+DET_MUD = os.path.join(_MODEL_DIR, "v5-7.mud")
 CLS_MUD = os.path.join(_MODEL_DIR, "v4-2-cls-ls.mud")
 
 RING, BALL, MATERIAL = "ring", "ball", "material"
