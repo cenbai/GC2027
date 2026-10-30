@@ -12,8 +12,8 @@
 | `v4-2.mud` | 223 B | 检测器元数据（`model_type = yolov8`） |
 | `v4-2-cls-ls_int8.cvimodel` | 1.54 MB | 环号分类器（yolov8n-cls, 64x64, 类 1/2/3）INT8 |
 | `v4-2-cls-ls.mud` | 207 B | 分类器元数据（`model_type = classifier`） |
-| `v5-8_int8.cvimodel` | 3.36 MB | 检测器（yolov8n, 320x320, **3 类 ring/ball/material**）INT8 |
-| `v5-8.mud` | 228 B | 检测器元数据（`model_type = yolov8`，`labels = ring, ball, material`） |
+| `v5-9_int8.cvimodel` | 3.36 MB | 检测器（yolov8n, 320x320, **3 类 ring/ball/material**）INT8 |
+| `v5-9.mud` | 228 B | 检测器元数据（`model_type = yolov8`，`labels = ring, ball, material`） |
 
 模型参数来源：
 
