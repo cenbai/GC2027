@@ -63,8 +63,9 @@ PRODUCTION_FILES = (
     "app/protocol.py",
     "app/bridge.py",
     "app/sequence.py",
-    "app/routine.py",     # 场景序列执行器（KF 收敛用：桥本机跑预定义序列）
-    "app/planner.py",     # 避障规划（决策核在桥内；app/planner.py / app/sequence.py 头注（行为以源码为准））
+    "app/routine.py",     # 场景序列执行器 + 全流程任务执行
+    "app/task_code.py",   # 任务码 A/B/C/D 解析与物料去向
+    "app/planner.py",     # 避障规划/任务链派生（行为以源码为准）
     "app/flash.py",
     "app/httpd.py",
     "app/ui.py",
