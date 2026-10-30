@@ -53,7 +53,8 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
-| POST | `/run` | **赛时一键启动（唯一赛时执行入口）**：`{"zone":1\|2}` → 桥按 [routine.py](app/routine.py) 的赛时站点序列（唯一来源 = [planner.py](app/planner.py) 的 `mission_station_sequence(zone)`）逐站发 **0x1A GOTO_STATION** 并等 ARRIVED；站间规划/轨迹/闭环**全在 ESP32**（core0 三层流水线 **Avoid（可通行通道）→ Route（通道内具体路径）→ Path（逐腿最终优化）**，core1 执行）。桥**不规划路径、不读 `/plan`、不生成 `plan_id`、不发 0x06/0x07/0x08/0x0C**。立即返回 `{"ok":true,"started":true,"mode":"race","zone":N,"routine":{...}}`，进度轮询 `GET /routine`，中止用 `POST /stop`；zone 非法 400、已有序列在跑 409（均未发任何帧） |
+| POST | `/run` | **赛时一键启动（唯一赛时执行入口）**：`{"zone":1\|2}` → 先到二维码站用底盘相机扫码，合法任务码后动态派生原料/三环步骤；逐站发 **0x1A/0x1B GOTO_STATION** 并等 ARRIVED，站内执行 `0x20/0x3A/0x3F`；站间规划/轨迹/闭环**全在 ESP32**。桥**不规划路径、不读 `/plan`、不生成 `plan_id`、不发 0x06/0x07/0x08/0x0C**。立即返回 `{"ok":true,"started":true,"mode":"race","zone":N,"routine":{...}}`，进度轮询 `GET /routine`，中止用 `POST /stop`；zone 非法 400、已有序列在跑 409（均未发任何帧） |
+| GET/POST | `/task_code` | 只读/手动调试任务码；赛时由二维码站相机识别，不依赖此接口 |
 | POST | `/goto` | **调试执行（仅调试，不是赛时通路）**：`{"zone":1\|2,"steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}],"heading_deg"?:deg,"reset"?:true}` 或 `{"zone":1\|2,"legs":[...]}`（`planner.py` 输出的 legs 原样）。steps/legs 调试执行语义：入口先发一次**带航向 0x06 重置【航向 + odom】**；steps 逐条原样执行（`0x07`/`0x08`，每条等 ARRIVED）；legs 逐腿下发一帧 **0x0C PATH_LEG**（腿内不停车、C2 连续曲线、航向与平移解耦，每条腿只等一次 ARRIVED，腿末 trailing turn 由桥补 `TURN_TO`）；`reset:false` 从当前已标定位姿续跑；可选 `plan_id` 守卫（与 `GET /plan` 同源重算校验，不符 409 且不下发）。 |
 | GET | `/routine` | 桥本机序列状态（只读）：`name/zone/running/step/total/step_op/step_label/done/error/observations/started_at/finished_at`；观测只取协议帧（0x3B），不解析文本日志。`POST /run` 赛时运行期间网页按 500ms 轮询它（`step_label` 形如"去原料区"，来自 `protocol.GOTO_STATIONS`） |
 | POST | `/routine` | `{"name":"round"\|"return"\|"observe"\|...}` 启动一条桥本机调试/验收序列（一次触发、桥本地逐步推进）：`round`=粗加工区⇄暂存区站点事务全流程，`return`=只回程，`observe`=`LOCATE → ARM(180,80,100) → HEADING 0 → ALIGN`（**故意不 STOW**，复现"从环位直接摆观测位姿"的回归路径） |
@@ -96,8 +97,8 @@ HTTP 服务由 app 自己提供（没有独立的后台脚本，也没有单独�
   到站 TURN_TO"，不经过 Route/C2；**绕障碍由 Avoid 的节点序列体现**，桥只发站号。
   到粗加工/暂存后由固件执行「到站事务」（观测位姿→0x16→0x20→0x17→0x06），完成才回 ARRIVED(0)，
   失败如实回 ARRIVED(2)。运行期同样轮询 `GET /routine`，文案区分"步/站"。
-- **赛时执行链 = 桥只发站点序列**：`POST /run {"zone":N}` → [routine.py](app/routine.py) 赛时站点序列
-  （唯一来源 = `planner.mission_station_sequence(zone)`）→ 逐站 `0x1A GOTO_STATION`。
+- **赛时执行链 = 桥发站点序列 + 站内物料动作**：`POST /run {"zone":N}` → 二维码站扫码校验 → [routine.py](app/routine.py)
+  动态追加 `planner.mission_steps(zone,task)`（唯一来源）→ 逐站 `0x1A/0x1B`，站内 `0x20/0x3A/0x3F`。
   站间规划（core0 **Avoid→Route→Path**：可通行通道骨架+半宽 → 通道内具体折线腿（90° 站对模板/180° 站端 pivot）→ 逐腿 C2/窗口/tail/真实扫掠最终优化）与腿内闭环**全在 ESP32**，桥不规划路径、
   不保存/下发运动坐标、不读 `/plan`、不生成 `plan_id`。
 - **运行期轮询 `GET /routine`**（500ms）：显示"第 k/total 站（去XX）"与完成/失败；
@@ -182,10 +183,9 @@ python deploy.py --shot          # 拉一张当前屏幕截图到 temp/bridge_ui
 语义（只做这些，不做多余的事）：
 
 1. 校验 `zone`（1|2）与并发（已有桥本机序列在跑 → 409，均**未发任何帧**）；
-2. 取赛时站点序列 `routine.race_steps(zone)` → `planner.mission_station_sequence(zone)`（唯一来源，禁止硬编码）；
-3. 逐站发 `0x1A GOTO_STATION(station_id, speed)` 并等一次 `ARRIVED`（不设超时配额；只按执行上下文失效
-   = STOP/BOOT/维护中止）；`ARRIVED reason=2` = 固件如实上报"规划不可行/传感器无数据" → 如实中止，**不重试**；
-4. **立即返回**，进度轮询 `GET /routine`；中止用 `POST /stop`。
+2. 先取二维码前缀 `planner.mission_prefix_steps(zone)`：只到二维码站并扫描；合法 payload 通过 `TaskCode.parse` 后才追加 `mission_steps(zone,task)`（唯一来源，禁止硬编码）；
+3. 逐站发 `0x1A/0x1B GOTO_STATION(station_id, speed)` 并等一次 `ARRIVED`（不设超时配额；只按执行上下文失效 = STOP/BOOT/维护中止）；`ARRIVED reason=2` = 固件如实上报"规划不可行/传感器无数据" → 如实中止，**不重试**；
+4. **立即返回**，进度轮询 `GET /routine`；扫码失败原地继续识别，不进入下一站；中止用 `POST /stop`。
 
 ```json
 POST /run
@@ -196,7 +196,7 @@ POST /run
 
 ```json
 {"ok": true, "started": true, "mode": "race", "zone": 1,
- "routine": {"name":"race", "zone":1, "running":true, "step":0, "total":8,
+ "routine": {"name":"race", "zone":1, "running":true, "step":0, "total":2,
               "step_op":null, "step_label":null, "done":false, "error":null, ...},
  "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部 Avoid→Route→Path 规划+轨迹+闭环）..."}
 ```

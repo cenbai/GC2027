@@ -42,9 +42,9 @@ python .agents/skills/maixcam-esp-flash/scripts/maixcam_esp_flash.py flash --pro
 (cd firmware/maixcam-chassis && python deploy.py --shot)  # 拉屏幕截图
 curl --noproxy '*' http://maixcam-714d.local:8080/status   # 位置/航向/标定唯一可信来源（必须 --noproxy，见下）
 
-# 赛时全流程（二维码识别未接；任务码显式注入；保底跑图；进度看 GET /routine）
+# 赛时全流程（先到二维码站扫码；保底跑图；进度看 GET /routine）
 curl --noproxy '*' -X POST http://maixcam-714d.local:8080/run -H 'Content-Type: application/json' \
-  -d '{"zone":1,"mode":"fallback","task_code":"156+123+516+231"}'
+  -d '{"zone":1,"mode":"fallback"}'
 
 # 调试执行（steps/legs 调试通路：0x0C PATH_LEG / 0x07 MOVE_TO / 0x08 TURN_TO，仅调试）
 curl --noproxy '*' -X POST http://maixcam-714d.local:8080/goto -H 'Content-Type: application/json' \
@@ -62,14 +62,14 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
   -d '{"x":2250,"y":150,"heading_deg":180}' http://maixcam-714d.local:8080/calibrate
 ```
 
-- 赛时执行入口 = `POST /run {"zone":1|2,"mode":"fallback","task_code":"A+B+C+D"}`（桥执行“站点移动 + 原料/三环取放/回取/码垛”，进度 `GET /routine`；任务码也可先 `POST /task_code` 注入）；移动/转向试验/标定序列走 `POST /goto {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列。全流程口径见[全流程任务设计](docs/全流程任务设计.md)。
+- 赛时执行入口 = `POST /run {"zone":1|2,"mode":"fallback"}`：桥先到二维码站扫码，合法任务码才动态派生原料/三环步骤，进度 `GET /routine`；`POST /task_code` 仅手动调试；移动/转向试验/标定序列走 `POST /goto {"zone":1|2,"steps":[...]}`（入口自动带航向重置），不要用裸 `/move` `/turn` 拼序列。全流程口径见[全流程任务设计](docs/全流程任务设计.md)。
 - 构建/回归通过 ≠ 物理验收；实机动作（移动/转向/标定/烧录/重启）需明确授权。
 - 访问设备名（`.local`）的 HTTP **必须绕开系统代理**（`curl --noproxy '*'`；Python 用 `build_opener(ProxyHandler({}))`，仓库脚本已内置）：代理的绕过规则只对纯 IP 生效，`.local` 会被转给代理得到 502。实测依据见 [docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md](docs/实测/2026-10-23MaixCAM局域网发现mDNS实测.md)。
 - MaixCAM 设备：SSH `root/root`。**别写死 IP**——设备名固定、IP 随 DHCP 漂：底盘相机 `maixcam-714d.local`、臂端相机 `maixcam-a248.local`；要当前 IP 跑 [maixcam-ssh 技能](.agents/skills/maixcam-ssh/SKILL.md) 的 `discover`（mDNS，与 MaixVision 同机制）。`deploy.py`/烧录技能/[script/](script/) 下各脚本默认自动解析目标（`--host`/`MAIXCAM_IP`/`MAIXCAM_HOST` 可覆盖）。设备侧 app 依赖 `maix`/`cv2`，只能在设备上运行。
 
 ## 架构红线
 
-- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`maixcam-714d.local`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**赛时一键启动 `POST /run`（桥 [routine.py](firmware/maixcam-chassis/app/routine.py) 执行站点移动 + 原料三件装车、粗加工放置/回取、暂存平面放置/同色码垛；站点/操作序列唯一来源 = [app/planner.py](firmware/maixcam-chassis/app/planner.py) 的 `mission_steps(zone, task)`，任务码解析 = [task_code.py](firmware/maixcam-chassis/app/task_code.py)）与调试执行 `POST /goto`、`GET /plan` 只读预览；**未落地**二维码识别器；桥保留 `POST /task_code` 注入接口，识别实现后只替换该入口，不改任务链。**不持有/推算实时位姿、不做里程计→场地系换算、不规划/不下发路线坐标**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`maixcam-a248.local`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
+- **两块 MaixCAM Pro（符号统一，见[机械臂模块设计](docs/机械臂模块设计.md) §一 A0）**：底盘相机（`maixcam-714d.local`）＝决策方，设计职责为任务状态机、航点表、任务序列下发与扫码；**已落地**赛时一键启动 `POST /run`（桥 [routine.py](firmware/maixcam-chassis/app/routine.py) 执行站点移动 + 原料三件装车、粗加工放置/回取、暂存平面放置/同色码垛；站点/操作序列唯一来源 = [app/planner.py](firmware/maixcam-chassis/app/planner.py) 的 `mission_steps(zone, task)`，任务码解析 = [task_code.py](firmware/maixcam-chassis/app/task_code.py)）与调试执行 `POST /goto`、`GET /plan` 只读预览；**二维码识别已落地**：二维码站由底盘相机 `find_qrcodes()` 读取后动态追加任务，`POST /task_code` 仅手动调试；待真实二维码/FOV 验收。**不持有/推算实时位姿、不做里程计→场地系换算、不规划/不下发路线坐标**（A2），只读 `/status`、不进入 ESP32 控制环。臂端相机（`maixcam-a248.local`）＝末端/俯视视觉（色环、物料、圆环、码垛验证），输出**像素观测**（环心/框 + 质量标志），**由 ESP32 本地换算与闭环**，不回传底盘相机（A3；不要新增回传链路）。
 - **ESP32-S3 = 唯一运动执行者，执行模型 = 「命令任务 + 独立控制拍 + 同步刷新」**（[规范](docs/底盘固件架构与编码规范.md) §三）：命令侧统一走 [app/cmd](firmware/esp32-chassis/src/app/cmd.h)（唯一命令入口 + 16 深队列 + `[Q]` 流水账 + **一次性长动作必须作为排队项**入场，不许藏在 loop 空闲分支里）；`loop()` 是命令任务——一次一条、串行执行阻塞动作（MOVE_TO/TURN_TO/STATION_ALIGN/整条腿 PATH_LEG 等），串行本身就是互斥，**不设命令互斥锁/执行域互锁/状态机**；2ms 控制任务（航向 PID + 麦轮逆解）与 10ms 四轮帧刷新任务独立于命令任务，阻塞动作期间照常运行；**航向环只在动作驱动期间出力**（动作设置点置位、`Chassis_Stop` 清除，空闲四轮零速不跑 PID——等价参考队把 PID 写在动作 while 内，不是时间窗门限）。`0x02 STOP` 由 USB RX 任务置中断标志（≤2ms 停下阻塞动作），命令任务再停轮/停臂/冻结序列。**禁止**再引入：底盘运动总锁、未标定拒绝、执行域互锁、单槽命令队列、到位稳定窗/复核、停滞/进度/配额判据、心跳/停止重发/空闲自愈/看门狗、边界保护（**机械臂的「无进展终止」不在禁项内**：它是动作结果判据，只终止本条动作、不锁存、不设次数/时长配额，[规范](docs/底盘固件架构与编码规范.md) §一.2 已显式豁免，依据见[机械臂模块设计](docs/机械臂模块设计.md) §11.4②）。
 - **地图唯一维护者 = ESP32 [src/chassis/Map.cpp](firmware/esp32-chassis/src/chassis/Map.cpp)**：坐标系基准、车体系位移→场地系积分、标定重播种、`/status` 位姿。**位姿只用于规划输入与上报，不进入底盘控制环**（动作按"方向+距离+航向"执行）；相机侧只下发目标值、只读状态帧，**绝不持有/推算位置、绝不换算场地坐标**（A2）；像素观测→底盘位移的换算与闭环全部在 ESP32（A3）。
 - **链路与串口**：底盘相机↔ESP32 = **USB CDC 115200** 唯一上位机链路（PC 烧录与桥共用原生 USB，分时插拔）；臂端相机↔ESP32 = **UART0 GPIO43(TX)/44(RX) 115200**（成帧/CRC 在 [src/link/arm_link.*](firmware/esp32-chassis/src/link/arm_link.h)，消息层在 [src/link/arm_cam.*](firmware/esp32-chassis/src/link/arm_cam.h)）；常用分配：UART1 = IMU（15/16）、UART2 = 雷达（RX 6 / M_CTR 7）、CAN = 17/18。**引脚宏归各模块**：IMU [src/devices/imu_iwt603/imu_iwt603.h](firmware/esp32-chassis/src/devices/imu_iwt603/imu_iwt603.h)、雷达 [src/devices/x3_lidar/x3_lidar.h](firmware/esp32-chassis/src/devices/x3_lidar/x3_lidar.h)、舵机 [src/config/manip.h](firmware/esp32-chassis/src/config/manip.h)；[src/app/pins.h](firmware/esp32-chassis/src/app/pins.h) 的串口/CAN 与舵机段已同步；引脚归属仍以模块宏为准。MaixCAM 侧 UART0 须 `[comm] method=none`，否则整帧被吞。

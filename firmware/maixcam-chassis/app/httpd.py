@@ -15,14 +15,14 @@
                                       只额外登记触发时刻（T_loc 归零点）；计时证据看
                                       GET /status 的 locate/locate_log（固件 [T] 行）
   GET  /task_code                   → 当前已解析任务码（A/B/C/D 与两批物料去向）
-  POST /task_code {task_code}       → 二维码识别接口：解析/校验/保存，不发运动帧
-  POST /run       {zone:1|2,mode?,"task_code"?} → 【一键启动】mode=race/fallback，执行：
+  POST /task_code {task_code}       → 手动调试任务码：解析/校验/保存，不发运动帧（赛时扫码为准）
+  POST /run       {zone:1|2,mode?} → 【一键启动】mode=race/fallback；先到二维码站扫码，执行：
                                       planner.mission_steps(zone,task)=站点移动+原料/三环
                                       取放/回取/码垛；逐站 0x1A/0x1B + 等 ARRIVED，站内
                                       `0x20/0x3A/0x3F`。不调用 planner.current_plan、不读 /plan、
                                       不生成 plan_id、不发 0x07/0x08/0x0C。
                                       立即返回 started=true，进度轮询 GET /routine；
-                                      缺任务码/参数错 400、已有序列在跑 409（均未发任何帧）。
+                                      参数错 400、已有序列在跑 409（均未发任何帧）。
   POST /goto      {zone, steps[]}   → 【调试执行】逐 step 标定序列：入口先重置【航向+odom】
                                       (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
                                       每条等到位；任一步中止即返回未完成步骤。
@@ -331,7 +331,7 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/task_code"):
-                # 二维码识别接口：当前识别未实现，未来扫码结果从这里注入；
+                # 手动调试入口（赛时由二维码站扫码，不依赖此接口）；
                 # 只解析/保存，不发帧、不启动任务。
                 try:
                     task = routine.set_task_code(str(body.get("task_code", "")))
@@ -383,15 +383,10 @@ def make_server(bridge, panel, flash=None):
                                 "error": "已有序列在跑：%s（并发 /run 被拒，未下发任何命令）"
                                          % routine.snapshot().get("name")}, 409)
                     return
-                if body.get("task_code") is None and routine.task_code() is None:
-                    self._json({"ok": False,
-                                "error": "缺少任务码：先 POST /task_code 或在 /run 带 "
-                                         "task_code=A+B+C+D（二维码识别器未接）"}, 400)
-                    return
                 try:
                     st = routine.start(bridge,
                                        "race" if mode == "race" else "fallback",
-                                       zone=zone, task_code=body.get("task_code"))
+                                       zone=zone)
                 except routine_mod.TaskCodeError as exc:
                     self._json({"ok": False, "error": "任务码非法：%s" % exc}, 400)
                     return

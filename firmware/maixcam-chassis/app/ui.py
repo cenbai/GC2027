@@ -67,6 +67,7 @@ class Panel:
         self._btn_pressed = False
         self._exit = False
         self._paused_for_task = False      # 任务执行期间暂停刷新的状态位
+        self._shown_qr_code = None         # 本次任务已上屏的二维码任务码
         self._shot_lock = threading.Lock()
         self._shot_req = False
         self._shot_done = None
@@ -268,10 +269,12 @@ class Panel:
             if not self._paused_for_task:
                 self._paused_for_task = True
                 print("[ui] 任务执行中：暂停屏幕刷新（把 CPU 让给串口/NAV）", flush=True)
+            self._maybe_show_qr()
             time.sleep(0.05)
             return
         if self._paused_for_task:
             self._paused_for_task = False
+            self._shown_qr_code = None
             self._last_key = None          # 恢复后强制重画一帧（补上任务期间的变化）
             self._next_draw_at = 0.0
             print("[ui] 任务结束：恢复屏幕刷新", flush=True)
@@ -308,6 +311,34 @@ class Panel:
         # （保证"重绘占用的时间 + 间隔"里始终有足够的空隙留给串口）。
         gap = max(params.UI_MIN_PERIOD_MS / 1000.0, 0.0)
         self._next_draw_at = time.monotonic() + gap
+
+    def _maybe_show_qr(self):
+        """任务执行期间只上屏一次二维码任务码（命题要求显示）。
+
+        任务期面板整体暂停以让出 CPU；这里只做一次最小画面，不重绘整块面板。
+        """
+        if not self.enabled or self._disp is None:
+            return
+        try:
+            qr = (self._bridge.snapshot().get("qr_task_code") or {}).get("text")
+        except Exception:
+            return
+        if not qr or qr == self._shown_qr_code:
+            return
+        try:
+            img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
+            img.draw_rect(0, 0, self._W, self._H, image.Color(0, 0, 0), -1)
+            title = "二维码任务码"
+            tw = self._text_w(title, self._title_font)
+            img.draw_string((self._W - tw) // 2, 150, title,
+                            image.Color(0, 220, 80), font=self._title_font, wrap=False)
+            cw = self._text_w(qr, self._body_font)
+            img.draw_string((self._W - cw) // 2, 230, qr,
+                            image.COLOR_WHITE, font=self._body_font, wrap=False)
+            self._disp.show(img)
+            self._shown_qr_code = qr
+        except Exception as exc:
+            print("[ui] 任务码上屏失败：%r" % (exc,), flush=True)
 
     @staticmethod
     def _task_running():

@@ -65,6 +65,7 @@ PRODUCTION_FILES = (
     "app/sequence.py",
     "app/routine.py",     # 场景序列执行器 + 全流程任务执行
     "app/task_code.py",   # 任务码 A/B/C/D 解析与物料去向
+    "app/qr_scan.py",     # 底盘相机二维码识别（二维码站）
     "app/planner.py",     # 避障规划/任务链派生（行为以源码为准）
     "app/flash.py",
     "app/httpd.py",

@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
 from app import httpd, params, planner, protocol  # noqa: E402
+from app.task_code import TaskCode  # noqa: E402
 
 TASK_CODE = "156+123+516+231"
 
@@ -85,6 +86,12 @@ class FakeBridge(object):
 
     def last_arrived(self):
         return dict(self.arrived) if self.arrived else None
+
+    def scan_qr(self, on_status=None, stop=None):
+        """桥侧二维码相机替身：返回固定合法任务码。"""
+        if on_status:
+            on_status("已识别测试二维码")
+        return TaskCode.parse(TASK_CODE)
 
     def link_open(self):
         return True
@@ -230,19 +237,14 @@ def main():
 
     planner.current_plan = _forbidden_current_plan
     try:
-        # 没有任务码必须先于任何帧被拒绝。
-        bridge.reset()
-        stx, jsx = _post(port, "/run", {"zone": 1})
-        if stx != 400 or bridge.sends:
-            fails.append("缺任务码应 400 且不发帧：%s %r sends=%r"
-                         % (stx, jsx, bridge.sends))
+        # 二维码是赛时唯一任务码来源；测试桥的 scan_qr 返回固定合法码。
         st0, js0 = _post(port, "/task_code", {"task_code": TASK_CODE})
         if st0 != 200 or not js0.get("ok"):
             fails.append("POST /task_code 失败：%s %r" % (st0, js0))
         # ── 1) 真实任务序列（zone 1/2 各跑一遍）──
         for zone in (1, 2):
             bridge.reset()
-            st, js = _post(port, "/run", {"zone": zone, "task_code": TASK_CODE})
+            st, js = _post(port, "/run", {"zone": zone})
             if st != 200 or not js.get("ok") or not js.get("started"):
                 fails.append("zone=%d POST /run -> %s %r" % (zone, st, js))
                 continue
@@ -255,14 +257,14 @@ def main():
             _check_race(fails, "zone=%d" % zone, bridge, zone)
 
         # ── 2) 序列唯一来源：把 mission_station_sequence 换成自定义序列，帧必须跟着变 ──
-        planner.mission_station_sequence = lambda z: [5, 3, 4, 0]
+        planner.mission_station_sequence = lambda z: [2, 3, 4, 0]
         bridge.reset()
-        st, js = _post(port, "/run", {"zone": 1, "task_code": TASK_CODE})
+        st, js = _post(port, "/run", {"zone": 1})
         if st != 200 or not js.get("started"):
             fails.append("自定义序列 POST /run -> %s %r" % (st, js))
         else:
             _wait_routine(port)
-            if _stations(bridge) != [5, 3, 4, 0]:
+            if _stations(bridge) != [2, 3, 4, 0]:
                 fails.append("自定义站点序列未生效（说明有硬编码）：%r" % (_stations(bridge),))
         planner.mission_station_sequence = orig_mission
 

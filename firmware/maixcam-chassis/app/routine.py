@@ -235,10 +235,20 @@ def _new_mission_stats():
             "temp_place": 0, "actions": 0}
 
 
+def mission_prefix_steps(zone):
+    """任务码未知时的安全前缀：到二维码站、停住扫码。"""
+    z = _validate_zone(zone)
+    try:
+        from . import planner
+        return planner.mission_prefix_steps(z)
+    except Exception as exc:
+        raise RoutineError("二维码前缀步骤生成失败：%s" % exc)
+
+
 def mission_steps(zone, task):
     """完整赛时步骤：站号 + 原料/三环取放操作，来源 planner.mission_steps。
 
-    二维码识别未实现：到 QR 站只消费 task（POST /task_code 或 /run 显式下发）。
+    由二维码站扫描成功后动态追加；task 必须是通过 TaskCode.parse 的对象。
     """
     z = _validate_zone(zone)
     try:
@@ -759,8 +769,8 @@ class Routine:
         return self._task_code
 
     def set_task_code(self, text):
-        """二维码识别接口：未来桥扫码器把结果从这里注入；当前由 /run 或
-        POST /task_code 显式下发。解析失败的码不改变现有任务码。"""
+        """手动调试任务码注入；赛时由二维码站扫码，不走此入口。
+        解析失败的码不改变现有任务码。"""
         parsed = task_code_mod.TaskCode.parse(text)
         with self._lock:
             self._task_code = parsed
@@ -778,10 +788,9 @@ class Routine:
         参数/来源错误在**发任何命令前**抛 RoutineError（HTTP 4xx）。
         """
         if name in ("race", "fallback"):
-            # 两种模式**同一条任务**：区别只在每个站点发 0x1A 还是 0x1B。
+            # 两种模式**同一条任务**：任务码尚未知时只走二维码前缀。
             if task is None:
-                raise RoutineError("赛时任务缺少已校验任务码：先 POST /task_code "
-                                   "或 /run 带 task_code")
+                return mission_prefix_steps(zone)
             return mission_steps(zone, task)
         if name not in SEQUENCES:
             raise RoutineError("未知序列 %r（可选：%s）"
@@ -792,12 +801,13 @@ class Routine:
         task = None
         if name in ("race", "fallback"):
             zone = _validate_zone(zone)     # 先校验再起线程：参数错不发任何帧
-            if task_code is not None:
-                self.set_task_code(task_code)
-            task = self._task_code
-            if task is None:
-                raise RoutineError("赛时任务缺少已校验任务码：先 POST /task_code "
-                                   "或 /run 带 task_code")
+            # 赛时以二维码为唯一任务码来源；启动时只走二维码前缀。
+            # task_code 参数只保留兼容，不参与赛时任务生成。
+            with self._lock:
+                self._task_code = None
+                self._state["task_code"] = None
+            if hasattr(bridge, "clear_qr_task_code"):
+                bridge.clear_qr_task_code()
         steps = self.steps_for(name, zone, task)  # 序列来源错误同样在起线程前抛
         with self._lock:
             if self._state["running"]:
@@ -883,10 +893,36 @@ class Routine:
                         _goto_station(bridge, sid, speed=_route_speed(), context=context)
                 elif op == "TASK_CODE":
                     if task is None:
-                        raise RoutineError("到达二维码站但没有已校验任务码")
-                    # 本轮不实现二维码识别；这里是未来识别器注入后的消费点。
-                    bridge.log("[TASK] 二维码接口：使用桥下发%s（识别实现未接入）"
-                               % task.display())
+                        # 赛时唯一来源：底盘相机扫码；未识别就原地继续等。
+                        try:
+                            from .qr_scan import QRScanStopped, QRUnavailable
+                        except Exception as exc:
+                            raise RoutineError("二维码扫描模块不可用：%s" % exc)
+
+                        def qr_status(text):
+                            self._set(step_label="二维码：%s" % text)
+
+                        def qr_stopped():
+                            return (context is not None and hasattr(bridge, "sequence_epoch")
+                                    and bridge.sequence_epoch() != context)
+
+                        try:
+                            task = bridge.scan_qr(on_status=qr_status, stop=qr_stopped)
+                        except QRScanStopped as exc:
+                            raise RoutineError(str(exc))
+                        except QRUnavailable as exc:
+                            raise RoutineError("二维码识别不可用：%s" % exc)
+                        self._task_code = task
+                        self._set(task_code=task.as_dict())
+                        full = mission_steps(zone, task)
+                        if len(steps) < 2 or full[:2] != steps[:2]:
+                            raise RoutineError("二维码前后任务前缀不一致：%r vs %r"
+                                               % (steps[:2], full[:2]))
+                        steps[i + 1:] = full[2:]
+                        self._set(total=len(steps))
+                        bridge.log("[TASK] 二维码识别成功：%s" % task.display())
+                    else:
+                        bridge.log("[TASK] 使用已校验任务码：%s" % task.display())
                     obs.append({"task_code": task.as_dict()})
                     self._set(observations=list(obs))
                 elif op == "RAW_BATCH":

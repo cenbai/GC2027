@@ -48,6 +48,9 @@ def main():
                 "156+123+516+111"):
         expect_error(bad)
 
+    prefix = planner.mission_prefix_steps(1)
+    check(prefix == [("GOTO", planner.STATION_QR), ("TASK_CODE",)],
+          "二维码前缀错误：%r" % (prefix,))
     steps = planner.mission_steps(1, t)
     ops = [s[0] for s in steps]
     want = ["GOTO", "TASK_CODE", "GOTO", "RAW_BATCH", "GOTO",
@@ -64,6 +67,8 @@ def main():
           "6B CHAIN_MAP 包长度/命令错误")
     check(protocol.pack_manip_action(9, (6 << 4) | 3)[2:] == bytes([9, 0x63]),
           "原料颜色/槽位参数打包错误")
+    check(protocol.pack_manip_action(9, 0x80 | (6 << 4) | 3)[2:] == bytes([9, 0xE3]),
+          "批次末件收臂 bit7 打包错误")
 
     if FAILS:
         print("FAIL test_mission_plan")

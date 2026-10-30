@@ -188,12 +188,25 @@ def mission_node_sequence(zone):
     return list(TASK_SEQUENCE) + [start]
 
 
+def mission_prefix_steps(zone):
+    """任务码未知时的安全前缀：到二维码站并触发扫描。
+
+    任务链以 TASK_SEQUENCE 首站为二维码；扫码成功后再派生完整 mission_steps。
+    """
+    z = int(zone)
+    if z not in START_KEY:
+        raise ValueError("zone 必须是 1 或 2")
+    stations = mission_station_sequence(z)
+    if not stations or stations[0] != STATION_QR:
+        raise ValueError("任务链首站必须是二维码站")
+    return [("GOTO", STATION_QR), ("TASK_CODE",)]
+
+
 def mission_steps(zone, task):
     """完整任务步骤（站号 + 物料操作），仍从 TASK_SEQUENCE 派生。
 
-    二维码识别未实现：到 QR 站只消费桥已接收/校验的 task（当前由 /run 或
-    POST /task_code 下发）；未来识别器替换同一个入口，不改任务链。
-    物料操作只给批次号，具体颜色/环号/层数由 task_code.TaskCode 决定。
+    二维码扫描成功后由 routine 用本函数动态追加；物料操作只给批次号，具体
+    颜色/环号/层数由 task_code.TaskCode 决定。
     """
     stations = mission_station_sequence(zone)
     seen = {}

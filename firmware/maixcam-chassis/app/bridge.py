@@ -49,6 +49,7 @@ class Bridge:
         self._crc_log_ts = 0.0          # 完整性日志降频（params.CRC_LOG_S）
         self._thread = None
         self.started_at = time.time()
+        self.qr_task_code = None      # 二维码站最近一次合法任务码（屏幕显示用）
         self.status = {"x": 0, "y": 0, "heading_deg": 0.0,
                        "moving": False, "calibrated": False,
                        # 舵机是否已到确定位（0x05 flags bit2）：false ⇒ 雷达外参不成立
@@ -124,6 +125,22 @@ class Bridge:
         self._drop_serial()
 
     # ── 日志/事件 ─────────────────────────────────────────
+    def clear_qr_task_code(self):
+        """新一轮任务开始：清掉上一轮屏幕任务码，避免扫码前显示旧码。"""
+        with self._lock:
+            self.qr_task_code = None
+
+    def scan_qr(self, on_status=None, stop=None):
+        """二维码站调用：阻塞到底盘相机读到合法任务码或 STOP。
+
+        相机/二维码解码只在桥本机进行；不触碰串口命令，也不改变执行上下文。
+        """
+        from .qr_scan import scan_task_code
+        task = scan_task_code(on_status=on_status, stop=stop)
+        with self._lock:
+            self.qr_task_code = task.as_dict()
+        return task
+
     def log(self, text):
         """写入内存事件环 + stdout（stdout 由 launcher 收进 last_run.log）。"""
         with self._lock:
@@ -619,6 +636,7 @@ class Bridge:
             arm_calib = dict(self.arm_calib) if self.arm_calib else None
             arm_vis = dict(self.arm_vis) if self.arm_vis else None
             action_result = dict(self.action_result) if self.action_result else None
+            qr_task_code = dict(self.qr_task_code) if self.qr_task_code else None
             locate = dict(self.locate) if self.locate else None
             locate_log = [dict(v) for v in self.locate_log]
             if boot:
@@ -656,6 +674,7 @@ class Bridge:
         snap["arm_vis"] = arm_vis      # 视觉伺服对中状态（/arm_visual_center）
         snap["arm_scan"] = dict(self.arm_scan) if self.arm_scan else None  # 连续扫描（/arm_scan）
         snap["action_result"] = action_result  # 原子动作结果（/manip 的结果走这里）
+        snap["qr_task_code"] = qr_task_code    # 二维码站最近一次合法任务码
         snap["station_align"] = dict(self.station_align) if self.station_align else None
         snap["attitude"] = dict(self.attitude) if self.attitude else None
         snap["turnmeas"] = dict(self.turnmeas) if self.turnmeas else None
