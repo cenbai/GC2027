@@ -10,6 +10,7 @@
 #include "chassis_config.h"
 #include "link/arm_cam.h"
 #include "manip/arm/getring/align/align_internal.h"   // 内部共享面（本模块多文件）
+#include "manip/arm/vision_servo/vision_servo.h"          // 公共残余→目标位姿估计
 
 // 本轮结果元信息（由 align_start 写入，供 align_take_result 回带）
 uint16_t s_track_id = 0;
@@ -97,7 +98,7 @@ static void ring_session_tick(uint32_t now) {
         // 不能被公共会话的 MOVE_FAIL 再覆盖（否则半径错环恢复路径被吞掉）。
         if (s.state == ALIGN_DONE || s.state == ALIGN_FAIL) { (void)now; return; }
         const vision_servo_result_t result = vision_servo_result();
-        if (result == VISION_SERVO_ALIGNED) align_finish(ALIGN_R_OK);
+        if (result == VISION_SERVO_POSE_READY) align_finish(ALIGN_R_OK);
         else if (result == VISION_SERVO_OFFLINE) align_finish(ALIGN_R_OFFLINE);
         else if (result == VISION_SERVO_STOPPED) align_finish(ALIGN_R_ABORTED);
         else align_finish(ALIGN_R_MOVE_FAIL);
@@ -169,12 +170,13 @@ void align_corrected_pose(float *psi_out, float *d_mm_out) {
         const float s_mm = ARM_RING_OD_MM / w;
         const float kpsi = (ARM_VIS_R0_MM - d_mm) * ARM_DEG2RAD / s_mm;
         const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : (1.0f / s_mm);
-        if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && isfinite(kpsi)) psi_v -= (float)s_pub.u_err / kpsi;
-        if (kd > ALIGN_KD_MIN_PX_PER_MM_CALC && isfinite(kd)) d_v += (float)s_pub.v_err / kd;
+        if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && kd > ALIGN_KD_MIN_PX_PER_MM_CALC) {
+            (void)arm_vs_estimate_pose(psi_v, d_mm, (float)s_pub.u_err, (float)s_pub.v_err,
+                                       kpsi, kd, 0.0f,
+                                       (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM,
+                                       &psi_v, &d_v);
+        }
     }
-    const float d_hi = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
-    if (d_v < 0.0f) d_v = 0.0f;
-    if (d_v > d_hi) d_v = d_hi;
     if (psi_out) *psi_out = psi_v;
     if (d_mm_out) *d_mm_out = d_v;
 }

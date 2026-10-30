@@ -20,11 +20,10 @@ typedef struct {
 void arm_raws_track_reset(arm_raw_track_t *track);
 bool arm_raws_track_update(arm_raw_track_t *track, float u_px, float v_px, uint32_t now_ms);
 void arm_raws_track_miss(arm_raw_track_t *track);
-bool arm_raws_aligned(const arm_raw_target_t *target);
 
-// 阻塞执行公共二维会话；返回实际位姿，不做环半径反算。
-// STOPPED 与真实故障/不可达严格区分，调用方据结果决定是否发 0x29。
-vision_servo_result_t arm_raws_align_target(arm_pose_t *out);
+// 阻塞执行公共观测会话；交付“当前位姿 + 残余”估计出的原料目标位姿。
+// 不要求机械臂实际对齐；STOPPED 与真实故障/不可达严格区分。
+vision_servo_result_t arm_raws_locate_target(arm_pose_t *out);
 
 #ifdef __cplusplus
 }

@@ -60,6 +60,21 @@ float arm_vs_kd(const arm_vs_control_t *c, float model_kd) {
     return (isfinite(model_kd) && model_kd > 0.0f) ? model_kd : 0.0f;
 }
 
+bool arm_vs_estimate_pose(float psi_now_deg, float d_now_mm,
+                          float err_u_px, float err_v_px,
+                          float kpsi_px_per_deg, float kd_px_per_mm,
+                          float d_min_mm, float d_max_mm,
+                          float *psi_out_deg, float *d_out_mm) {
+    if (!psi_out_deg || !d_out_mm ||
+        !finite3(psi_now_deg, d_now_mm, err_u_px) ||
+        !finite3(err_v_px, kpsi_px_per_deg, kd_px_per_mm) ||
+        !isfinite(d_min_mm) || !isfinite(d_max_mm) || d_min_mm > d_max_mm ||
+        kpsi_px_per_deg <= 0.0f || kd_px_per_mm <= 0.0f) return false;
+    *psi_out_deg = psi_now_deg - err_u_px / kpsi_px_per_deg;
+    *d_out_mm = clampf(d_now_mm + err_v_px / kd_px_per_mm, d_min_mm, d_max_mm);
+    return isfinite(*psi_out_deg) && isfinite(*d_out_mm);
+}
+
 // 粗段割线：Δψ 太小没有信噪比，伸缩同时动过则 u 里混入耦合，都丢弃；
 // 斜率只在物理合理带内采信，带外用 EMA 保留旧估计，避免一次误检让步长翻倍。
 void arm_vs_learn_coarse(arm_vs_control_t *c,

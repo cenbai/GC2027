@@ -20,7 +20,7 @@
 #include "manip/arm/ctrl/ctrl.h"        // 唯一运动入口
 #include "manip/arm/task/effector.h"    // 夹爪与物料盘任务动作
 #include "manip/arm/getring/getring.h"  // 环定位结果（不服务原料转盘）
-#include "manip/arm/getRaws/getRaws.h"    // 原料任意停位观测 → 停稳 → 视觉伺服对齐
+#include "manip/arm/getRaws/getRaws.h"  // 原料任意停位观测 → 停稳 → 目标位姿
 #include "manip/arm/task/chain.h"       // 链式取放（三环：定位→取料→放料）
 
 // ── 步定义 ─────────────────────────────────────────────────────────
@@ -30,7 +30,7 @@ typedef enum {
     TASK_STEP_EXTEND = 2,  // 伸缩到绝对收回读数（mm）
     TASK_STEP_WAIT   = 3,  // 纯等待（ms）；只用于夹爪动作后的料落稳
     TASK_STEP_ALIGN  = 4,  // 启动定位/对中，并把交付的已验证位姿记成本轮环位姿
-    TASK_STEP_RAW_WAIT = 5,  // 任意停位视觉伺服完成后，再下降抓取
+    TASK_STEP_RAW_LOCATE = 5,  // 获取原料目标位姿，并写入后续接近步
 } task_step_type_t;
 
 // 对中步记录的本轮环位姿：回程步按它原路返回。
@@ -57,7 +57,7 @@ typedef struct {
 #define ST_EXTEND_MM(mm)     { TASK_STEP_EXTEND, 0, 0.0f, (mm), 0 }
 #define ST_WAIT(wait_ms)     { TASK_STEP_WAIT,   0, 0.0f, 0.0f, (wait_ms) }
 #define ST_ALIGN             { TASK_STEP_ALIGN,  0, 0.0f, 0.0f, 0 }
-#define ST_RAW_WAIT          { TASK_STEP_RAW_WAIT, 0, 0.0f, 0.0f, 0 }
+#define ST_RAW_LOCATE          { TASK_STEP_RAW_LOCATE, 0, 0.0f, 0.0f, 0 }
 
 // STOW / HOME：松爪 → 缩回 → 转回 → 升顶。HOME 与 STOW 的机械序列一致。
 // 零点重定不在这里做：建步表不得有副作用，零点只能由 device 的软接触回零单独建立。
@@ -246,24 +246,27 @@ bool task_locate_ring_get(uint8_t idx, arm_pose_t *pose, uint8_t *ring_no) {
     return true;
 }
 
-// 原料区电动转盘取一件并装到指定车载槽（action=9）。
-// 原料停位随机：getRaws 在 RAW_WAIT 步内完成任意停位视觉伺服，task 不接触像素。
-// 伺服结束后只需下降到原料抓取深度；车载槽放料与逐槽取料共用同一示教来源。
-static uint8_t build_raw_steps(uint8_t param) {
-    if (param < 1 || param > ARM_TRAY_SLOT_COUNT) return 0;
-    const float tray_deg = effector_tray_slot_deg(param);
+// 原料停位随机：getRaws 只交付目标位姿，task 不接触像素。
+// action=9 继续下降抓取；action=10 在位姿接近后停止，不含任何抓取/放料步。
+static uint8_t build_raw_steps(uint8_t param, bool locate_only) {
+    if (!locate_only && (param < 1 || param > ARM_TRAY_SLOT_COUNT)) return 0;
+    const float tray_deg = locate_only ? 0.0f : effector_tray_slot_deg(param);
     float tray_psi_deg = 0.0f;
     float tray_retract_mm = 0.0f;
-    if (tray_deg < 0.0f || !pick_slot_params(param, &tray_psi_deg, &tray_retract_mm)) return 0;
+    if (!locate_only &&
+        (tray_deg < 0.0f || !pick_slot_params(param, &tray_psi_deg, &tray_retract_mm))) return 0;
     const float tray_lower_mm = ARM_LIFT_PICK_PULSES / ARM_LIFT_COUNTS_PER_MM;
     uint8_t n = 0;
-    s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_TRAY, tray_deg);
+    if (!locate_only) s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_TRAY, tray_deg);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG);
     s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_OBSERVE_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
-    s_steps[n++] = (task_step_t)ST_RAW_WAIT;
+    s_steps[n++] = (task_step_t)ST_RAW_LOCATE;
+    s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG); // 定位结果运行时写入
+    s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);          // 定位结果运行时写入
+    if (locate_only) return n;  // 纯定位：无下降、闭爪、提料、放料
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_GRAB_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG);
     s_steps[n++] = (task_step_t)ST_WAIT(GRIP_SETTLE_MS);
@@ -329,7 +332,9 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
     }
 
     case TASK_ACTION_PICK_RAW:
-        return build_raw_steps(param);
+        return build_raw_steps(param, false);
+    case TASK_ACTION_LOCATE_RAW:
+        return build_raw_steps(0, true);
 
     default:
         return 0;
@@ -469,21 +474,39 @@ static void issue_step(const task_step_t *st) {
         }
         break;
     }
-    case TASK_STEP_RAW_WAIT: {
+    case TASK_STEP_RAW_LOCATE: {
         arm_pose_t pose;
-        const vision_servo_result_t result = arm_raws_align_target(&pose);
+        const vision_servo_result_t result = arm_raws_locate_target(&pose);
         if (result == VISION_SERVO_STOPPED) {
             s_step_frozen = true;       // 冻结本步；task_abort_freeze 收尾，不产生 0x29
             break;
         }
-        if (result != VISION_SERVO_ALIGNED) {
+        if (result != VISION_SERVO_POSE_READY) {
             s_step_fail = TASK_RES_ARM_ERR;
-            LOG.printf("[P!] 原料视觉伺服失败 result=%u：真实故障/不可达\n", (unsigned)result);
+            LOG.printf("[P!] 原料位姿获取失败 result=%u：真实故障/不可达\n", (unsigned)result);
             break;
         }
-        LOG.printf("[P] 原料任意停位已对齐：psi=%.2f d=%.2f，下降到 %.2f\n",
-                   (double)pose.rotate_cmd_deg, (double)pose.retract_mm,
-                   (double)ARM_RAW_GRAB_LOWER_MM);
+        const float d_lo = (float)ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+        const float d_hi = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
+        if (s_idx + 2 >= s_count || s_steps[s_idx + 1].type != TASK_STEP_SERVO ||
+            s_steps[s_idx + 2].type != TASK_STEP_EXTEND ||
+            pose.rotate_cmd_deg < ARM_ROT_MIN_DEG || pose.rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG ||
+            pose.retract_mm < d_lo || pose.retract_mm > d_hi) {
+            s_step_fail = TASK_RES_ARM_ERR;
+            LOG.println("[P!] 原料估计位姿不可执行，拒绝下降抓取");
+            break;
+        }
+        // 与链式取放消费环位姿相同：定位只交付目标，后续任务步负责实际接近。
+        s_steps[s_idx + 1].angle_deg = pose.rotate_cmd_deg;
+        s_steps[s_idx + 2].pos_mm = pose.retract_mm;
+        if (s_action == TASK_ACTION_LOCATE_RAW) {
+            LOG.printf("[P] 原料目标位姿已获取：psi=%.2f d=%.2f；只执行位姿接近，不下降/抓取\n",
+                       (double)pose.rotate_cmd_deg, (double)pose.retract_mm);
+        } else {
+            LOG.printf("[P] 原料目标位姿已获取：psi=%.2f d=%.2f；按位姿接近后下降到 %.2f\n",
+                       (double)pose.rotate_cmd_deg, (double)pose.retract_mm,
+                       (double)ARM_RAW_GRAB_LOWER_MM);
+        }
         break;
     }
     case TASK_STEP_ALIGN: {
@@ -652,8 +675,8 @@ void task_tick(void) {
         if (ctrl_axis_failed(ARM_AXIS_EXTEND)) { fail_sequence(TASK_RES_ARM_ERR); return; }
         done = !ctrl_axis_busy(ARM_AXIS_EXTEND);
         break;
-    case TASK_STEP_RAW_WAIT:
-        done = true;  // 目标已在 issue_step 内稳定并写入后续三步，无轴收尾依赖
+    case TASK_STEP_RAW_LOCATE:
+        done = true;  // 目标位姿已在 issue_step 内写入后续两个接近步
         break;
     case TASK_STEP_WAIT:
         done = (uint32_t)(millis() - s_step_start_ms) >= st->wait_ms;
@@ -698,6 +721,7 @@ const char *task_action_name(uint8_t action) {
     case TASK_ACTION_CHAIN_PICK:     return "CHAIN_PICK";
     case TASK_ACTION_LOCATE_RINGS:   return "LOCATE_RINGS";
     case TASK_ACTION_PICK_RAW:       return "PICK_RAW";
+    case TASK_ACTION_LOCATE_RAW:     return "LOCATE_RAW";
     default:                         return "?";
     }
 }

@@ -33,6 +33,7 @@ typedef enum {
     TASK_ACTION_CHAIN_PICK     = 7,  // 三环链式取放：定位一环→取料→放料→下一环
     TASK_ACTION_LOCATE_RINGS   = 8,  // 三环批量定位：纯定位不取放
     TASK_ACTION_PICK_RAW       = 9,  // 原料区电动转盘取一件并装车：param=车载槽位 1..3
+    TASK_ACTION_LOCATE_RAW     = 10, // 原料纯定位：到位姿接近即停止，不下降/闭爪/抓取
 } task_action_t;
 
 // 0x29 ACTION_RESULT 的 result 码（如实上报，上位机按码处置；码值沿用协议）。

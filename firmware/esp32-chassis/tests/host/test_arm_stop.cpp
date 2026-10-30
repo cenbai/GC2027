@@ -148,7 +148,7 @@ int main(void) {
         g_stop_fired = false;
         host_on_tick = [] {
             ctrl_control_step();
-            if (!g_stop_fired && Serial.log.find("PICK_RAW 步7/20") != std::string::npos) {
+            if (!g_stop_fired && Serial.log.find("PICK_RAW 步7/") != std::string::npos) {
                 g_stop_fired = true;
                 g_stop_ms = (uint32_t)(host_us / 1000u);
                 arm_request_stop();

@@ -26,6 +26,17 @@ int main() {
 
     arm_vs_control_t c;
     arm_vs_control_reset(&c, 2.70f);
+    // 三环与原料共用同一个“当前位姿 + 残余”估计器，不附带实际对齐含义。
+    float est_psi = 0.0f, est_d = 0.0f;
+    CHECK(arm_vs_estimate_pose(180.0f, 65.0f, 20.0f, -10.0f, 4.0f, 2.0f,
+                               0.0f, 120.0f, &est_psi, &est_d));
+    CHECK(near(est_psi, 175.0f) && near(est_d, 60.0f));
+    CHECK(arm_vs_estimate_pose(180.0f, 119.0f, 0.0f, 10.0f, 4.0f, 2.0f,
+                               0.0f, 120.0f, &est_psi, &est_d));
+    CHECK(near(est_d, 120.0f));
+    CHECK(!arm_vs_estimate_pose(180.0f, 65.0f, 20.0f, -10.0f, 0.0f, 2.0f,
+                                0.0f, 120.0f, &est_psi, &est_d));
+
     CHECK(near(arm_vs_kd(&c, 1.40f), 2.70f));
     CHECK(near(arm_vs_coarse_kpsi(&c, 4.0f), 4.0f));
     const float model_step = arm_vs_coarse_rotation_step(&c, 40.0f, 4.0f);
@@ -71,7 +82,7 @@ int main() {
     CHECK(arm_vs_extension_pulse(0.0f, 2.0f, false).duration_ms == 0);
     CHECK(arm_vs_extension_pulse(10.0f, 0.0f, false).duration_ms == 0);
 
-    // 原料 2px 动作门：同一公共脉冲实现必须走小残差阻尼，且大残差门=2×动作门。
+    // 小残差动作门：同一公共脉冲实现必须走小残差阻尼，且大残差门=2×动作门。
     const arm_vs_pulse_t raw_small = arm_vs_extension_pulse_cfg(3.0f, 2.0f, 2.0f, 0.0f);
     const arm_vs_pulse_t raw_large = arm_vs_extension_pulse_cfg(5.0f, 2.0f, 2.0f, 0.0f);
     CHECK(near(raw_small.signed_distance_mm, ARM_VIS_FINE_D_DAMP * 3.0f / 2.0f));

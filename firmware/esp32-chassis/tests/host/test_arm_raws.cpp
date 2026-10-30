@@ -79,7 +79,40 @@ static void test_action9_three_arbitrary_stops(void) {
     }
 }
 
-static void test_gain_mismatch_converges(void) {
+static void test_action10_locate_without_grasp(void) {
+    CHECK(arm_host_boot());
+    CHECK(arm_host_calibrate());
+    arm_host_tx_reset(); fake_cmd_log_reset();
+    const size_t log_start = Serial.log.size();
+    const uint32_t grip_before = fake_servo_cmd_count(ARM_SERVO_GRIPPER);
+    fake_cam_material_dynamic_set(210.0f, 95.0f, 40, 40, 90);
+    const uint8_t cmd[4] = { 0xFE, 0x20, 10, 0 };
+    host_vtask_limit = 90000;
+    try { CHECK(arm_host_cmd(cmd, sizeof(cmd))); }
+    catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
+    host_vtask_limit = -1;
+    CHECK(arm_host_last_ack() == 1);
+    uint8_t result[HOST_REPORT_BYTES];
+    CHECK(arm_host_find_frame(0x29, result));
+    CHECK(result[4] == 10 && result[5] == 0 && result[6] == 0);
+    CHECK(Serial.log.find("pos=48.50mm", log_start) == std::string::npos);
+    CHECK(fake_servo_cmd_count(ARM_SERVO_GRIPPER) == grip_before + 1); // 只开爪，无闭爪
+    CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_GRIPPER) - SERVO_GRIPPER_OPEN_DEG) < 0.01f);
+    const float expect_psi = ARM_RAW_OBSERVE_PSI_DEG -
+        (210.0f - ARM_VIS_CX_PX) / 4.66f;
+    const float expect_d = ARM_RAW_OBSERVE_RETRACT_MM +
+        (95.0f - ARM_VIS_CY_PX) / 1.40f;
+    CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_ROTATE) - expect_psi) < 0.20f);
+    const float actual_d = fake_axis_counts(ARM_ZDT_ADDR_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
+    const float d_tol_mm = (ARM_SERVO_DEAD_COUNTS + ARM_SERVO_STOP_MARGIN_C2 + 1.0f) /
+                           ARM_EXTEND_COUNTS_PER_MM;
+    CHECK(std::fabs(actual_d - expect_d) <= d_tol_mm);
+    const float depth_tol_mm = (ARM_SERVO_DEAD_COUNTS + 1.0f) / ARM_LIFT_COUNTS_PER_MM;
+    const float actual_depth = fake_axis_counts(ARM_ZDT_ADDR_LIFT) / ARM_LIFT_COUNTS_PER_MM;
+    CHECK(std::fabs(actual_depth - ARM_RAW_OBSERVE_LOWER_MM) <= depth_tol_mm);
+}
+
+static void test_gain_mismatch_estimates_pose(void) {
     const struct { float u, v, kpsi, kd; } cases[] = {
         { 220.0f, 105.0f, 8.20f, 3.40f },   // 两个 plant 增益都高于控制初值
         {  92.0f, 175.0f, 2.15f, 0.62f },   // 两个 plant 增益都低于控制初值
@@ -93,28 +126,39 @@ static void test_gain_mismatch_converges(void) {
         arm_pose_t pose = {};
         vision_servo_result_t result = VISION_SERVO_RUNNING;
         host_vtask_limit = 90000;       // 仅测试防挂死预算，不进入固件
-        try { result = arm_raws_align_target(&pose); }
+        try { result = arm_raws_locate_target(&pose); }
         catch (HostStopTask &) { CHECK(false); std::printf("%s\n", Serial.log.c_str()); }
         host_vtask_limit = -1;
-        std::printf("raw mismatch kpsi=%.2f kd=%.2f result=%u psi=%.3f d=%.3f\n",
+        const float expect_psi = ARM_RAW_OBSERVE_PSI_DEG -
+            (tc.u - ARM_VIS_CX_PX) / tc.kpsi;
+        const float expect_d = ARM_RAW_OBSERVE_RETRACT_MM +
+            (tc.v - ARM_VIS_CY_PX) / tc.kd;
+        std::printf("raw mismatch kpsi=%.2f kd=%.2f result=%u psi=%.3f/%.3f d=%.3f/%.3f\n",
                     (double)tc.kpsi, (double)tc.kd, (unsigned)result,
-                    (double)pose.rotate_cmd_deg, (double)pose.retract_mm);
-        CHECK(result == VISION_SERVO_ALIGNED);
-        if (result != VISION_SERVO_ALIGNED) continue;
+                    (double)pose.rotate_cmd_deg, (double)expect_psi,
+                    (double)pose.retract_mm, (double)expect_d);
+        const size_t estimate_log = Serial.log.rfind("[RAW] 目标位姿估计");
+        if (estimate_log != std::string::npos) {
+            const size_t end = Serial.log.find('\n', estimate_log);
+            std::printf("%.*s\n", (int)(end - estimate_log), Serial.log.c_str() + estimate_log);
+        }
+        CHECK(result == VISION_SERVO_POSE_READY);
+        if (result != VISION_SERVO_POSE_READY) continue;
         const arm_raw_target_t measured = {
             tc.u + tc.kpsi * (pose.rotate_cmd_deg - ARM_RAW_OBSERVE_PSI_DEG),
             tc.v + tc.kd * (ARM_RAW_OBSERVE_RETRACT_MM - pose.retract_mm)
         };
         const float error = std::hypot(measured.u_px - ARM_VIS_CX_PX,
                                        measured.v_px - ARM_VIS_CY_PX);
-        CHECK(error <= ARM_RAW_ALIGN_TOL_PX + 0.02f);
-        CHECK(arm_raws_aligned(&measured));
+        // 把估计位姿代回独立 plant：检验的是目标位姿精度，不是机械臂已实际对齐。
+        CHECK(error <= 2.02f);
     }
 }
 
 int main(void) {
     test_track_continuity();
-    test_gain_mismatch_converges();
+    test_gain_mismatch_estimates_pose();
+    test_action10_locate_without_grasp();
     test_action9_three_arbitrary_stops();
     if (g_fail == 0) { std::printf("test_arm_raws: PASS\n"); return 0; }
     std::printf("test_arm_raws: %d failure(s)\n", g_fail);

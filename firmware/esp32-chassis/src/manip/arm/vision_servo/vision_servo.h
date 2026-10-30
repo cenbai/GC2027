@@ -36,6 +36,7 @@ extern "C" {
 #define ARM_VS_SETTLE_KICK_FRAMES        8
 #define ARM_VS_SETTLE_MIN_OBS_MS         800U
 #define ARM_VS_COARSE_U_BAND_MIN_PX      2.0f
+#define ARM_VS_POSE_PROBE_PSI_DEG        2.0f   // 无自然转臂运动时的一次位姿测量探针
 #define ARM_VS_FINE_STALL_SAT            200
 #define ARM_VS_FINE_D_PULSE_TAIL_MS      80U   // 脉冲定时后等电机斜坡收尾
 #define ARM_VS_FINE_D_NOPROG_N           3      // 连续无位移脉冲数=真实故障，不是重试配额
@@ -59,6 +60,14 @@ typedef struct {
     float speed_mm_s;         // 正数
     uint32_t duration_ms;
 } arm_vs_pulse_t;
+
+// 三环与原料共有的目标位姿估计：当前命令位姿 + 本帧残余 / 实测局部增益。
+// 成功只表示“可以交付目标位姿”，不要求机械臂已把像素残余闭环到零。
+bool arm_vs_estimate_pose(float psi_now_deg, float d_now_mm,
+                          float err_u_px, float err_v_px,
+                          float kpsi_px_per_deg, float kd_px_per_mm,
+                          float d_min_mm, float d_max_mm,
+                          float *psi_out_deg, float *d_out_mm);
 
 void arm_vs_control_reset(arm_vs_control_t *c, float initial_kd);
 

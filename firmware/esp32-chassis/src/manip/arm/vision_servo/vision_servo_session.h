@@ -21,7 +21,7 @@ typedef enum {
 } vision_servo_phase_t;
 // 结束原因：STOPPED 必须由 task 冻结且不发 0x29；其余真实失败才允许上报。
 typedef enum {
-    VISION_SERVO_RUNNING = 0, VISION_SERVO_ALIGNED, VISION_SERVO_STOPPED,
+    VISION_SERVO_RUNNING = 0, VISION_SERVO_POSE_READY, VISION_SERVO_STOPPED,
     VISION_SERVO_OFFLINE, VISION_SERVO_MOVE_FAIL, VISION_SERVO_UNREACHABLE
 } vision_servo_result_t;
 typedef enum {

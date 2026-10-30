@@ -46,7 +46,7 @@ void align_stop_velocity(void) {
 }
 void align_finish(uint8_t reason) {
     if (vision_servo_busy()) {
-        vision_servo_complete(reason == ALIGN_R_OK ? VISION_SERVO_ALIGNED :
+        vision_servo_complete(reason == ALIGN_R_OK ? VISION_SERVO_POSE_READY :
                               (reason == ALIGN_R_ABORTED ? VISION_SERVO_STOPPED : VISION_SERVO_MOVE_FAIL));
     }
     align_stop_velocity();

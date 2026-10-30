@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import params, protocol, sequence
 from . import routine as routine_mod
 
-# 固件 manip_action_t（见 firmware/esp32-chassis/src/manip/arm/task/task.h）：
+# 固件 manip_action_t（见 firmware/esp32-chassis/src/manip/arm/task/task.h，含 10 纯原料定位）：
 #   6 = 车载取料 PICK_ONBOARD —— 一次扫描后**只消费第 1 个**已验证位姿，接着闭爪搬运放料。
 #   8 = 三环批量定位 LOCATE_RINGS —— **纯定位，不取放**：一次扫描内逐个对中，
 #       交付最多 3 个**互异候选**的已验证位姿（三环批量定位取证的唯一入口）。
@@ -772,9 +772,9 @@ def make_server(bridge, panel, flash=None):
                     payload = protocol.pack_manip_action(action, param)
                 except Exception as exc:
                     self._json({"ok": False,
-                                "error": 'bad body: {"action":1..9,"param":0..255}'
+                                "error": 'bad body: {"action":1..10,"param":0..255}'
                                          '（1 车载盘取料 2 放环 3 码垛 4 收拢 5 回零'
-                                         ' 6 车载取放 7 链式取放 8 三环定位 9 原料取料装车）：%s' % exc}, 400)
+                                         ' 6 车载取放 7 链式取放 8 三环定位 9 原料取料装车 10 原料纯定位）：%s' % exc}, 400)
                     return
                 written, acked, status = bridge.send(
                     "MANIP_ACTION(%d,%d)" % (action, param), payload)
