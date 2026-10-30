@@ -1,6 +1,6 @@
 [basic]
 type = cvimodel
-model = v5-7_int8.cvimodel
+model = v5-8_int8.cvimodel
 
 [extra]
 model_type = yolov8
