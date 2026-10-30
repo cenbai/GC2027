@@ -266,6 +266,9 @@ static void arm_coarse_sample(void) {
 }
 // 三环触边恢复：贴边时先判断哪一轴能真正把目标拉回，单轴动作；原料无贴边语义。
 static void do_edge(void) {
+    // 贴边恢复优先于一切纵向/横向保视：先把下降段可能残留的升降连续速度摘掉，
+    // 否则“进 COARSE 回收”和“升降还在走”会同时改变 v，回收方向被自己搅乱。
+    ctrl_release_lower_velocity();
     const uint8_t e = s.obs.edge_sides;
     const bool left = e & ARM_CAM_IF_EDGE_LEFT, right = e & ARM_CAM_IF_EDGE_RIGHT;
     const bool top = e & ARM_CAM_IF_EDGE_TOP, bottom = e & ARM_CAM_IF_EDGE_BOTTOM;
@@ -528,7 +531,22 @@ void vision_servo_tick(void) {
     s.obs = obs;
     s.err_u = obs.u_px - s.cfg.tool_u_px;
     s.err_v = obs.v_px - s.cfg.tool_v_px;
+    // 三环贴边优先于形状门：被画面裁切的框形状必然不合格，但它是“目标还在视野里”
+    // 的唯一证据。旧 align_tick 先判 target_edge、再判形状；顺序反过来会让贴边框在
+    // COARSE 每帧被丢弃，do_edge 永远执行不到（实机表现为长时间无任何运动命令）。
+    // EXTERNAL 阶段由三环下降/复核自己处理 target_edge，不在这里抢。
     if (s.cfg.ring_stages && s.phase != VISION_SERVO_ACQUIRE &&
+        s.phase != VISION_SERVO_EXTERNAL && s.obs.edge_sides != 0) {
+        s.scale_ready = false;
+        if (s.phase != VISION_SERVO_COARSE) enter(VISION_SERVO_COARSE);
+        // 旧 align_do_coarse 的贴边分支也在 coarse_confirm() 之后；无命令的跳变
+        // 先确认一帧再回收，避免把检测框的瞬时跳变当成新的贴边方向。
+        if (!coarse_confirm()) { release_extend(); return; }
+        do_coarse(now);
+        return;
+    }
+    if (s.cfg.ring_stages && s.phase != VISION_SERVO_ACQUIRE &&
+        s.phase != VISION_SERVO_EXTERNAL &&
         (!obs.shape_ok || obs.w_px > ARM_VIS_BOX_MAX_PX || obs.h_px > ARM_VIS_BOX_MAX_PX)) {
         release_extend(); clear_windows(); return;
     }
