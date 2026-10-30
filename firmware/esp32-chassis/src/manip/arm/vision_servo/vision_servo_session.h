@@ -68,7 +68,7 @@ typedef struct {
 // 只读遥测：err 为 target-tool；frame_age 是样本龄，elapsed 只观测耗时、不是失败门。
 typedef struct {
     uint8_t phase, result;
-    float err_u_px, err_v_px, kd_px_per_mm;
+    float err_u_px, err_v_px, kd_px_per_mm, kpsi_px_per_deg;
     float u_px, v_px, w_px, h_px;
     uint32_t frame_id, frame_age_ms, elapsed_ms;
     uint16_t iters;                 // 已下发修正数（饱和遥测）

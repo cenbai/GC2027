@@ -566,6 +566,7 @@ void vision_servo_get_status(vision_servo_status_t *out) {
     memset(out, 0, sizeof(*out));
     out->phase = s.phase; out->result = s.result;
     out->err_u_px = s.err_u; out->err_v_px = s.err_v; out->kd_px_per_mm = s.kd_est;
+    out->kpsi_px_per_deg = model_kpsi();
     out->u_px = s.obs.u_px; out->v_px = s.obs.v_px; out->w_px = s.obs.w_px; out->h_px = s.obs.h_px;
     out->frame_id = s.frame_id; out->frame_age_ms = s.frame_age; out->elapsed_ms = millis() - s.t0;
     out->iters = s.iters; out->hold = s.hold; out->target_valid = s.obs.u_px != 0.0f || s.obs.v_px != 0.0f;
