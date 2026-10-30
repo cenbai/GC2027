@@ -30,7 +30,7 @@ static void check_step_table(void) {
     ring.verified = true;
 
     chain_step_t st[CHAIN_MAX_STEPS] = {};
-    const uint8_t n = build_ring_steps(3, &ring, 0, st);
+    const uint8_t n = build_ring_steps(3, &ring, 0, false, st);
     TEST_CHECK(n == 13);
 
     float pick_psi = 0.0f, pick_d = 0.0f;
@@ -81,19 +81,19 @@ static void check_step_table(void) {
     // 参数来源单一：三槽只差"取料角/取料读数"，其余步一致；槽号越界返回 0。
     for (uint8_t slot = 1; slot <= 3; ++slot) {
         chain_step_t ss[CHAIN_MAX_STEPS] = {};
-        TEST_CHECK(build_ring_steps(slot, &ring, 0, ss) == 13);
+        TEST_CHECK(build_ring_steps(slot, &ring, 0, false, ss) == 13);
         float r = 0.0f, d = 0.0f;
         TEST_CHECK(task_pick_slot_params(slot, &r, &d));
         TEST_CHECK_NEAR(r, ss[2].angle_deg, 1e-4);
         TEST_CHECK_NEAR(d, ss[3].pos_mm, 1e-3);
     }
     chain_step_t bad[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_ring_steps(0, &ring, 0, bad) == 0);
-    TEST_CHECK(build_ring_steps(4, &ring, 0, bad) == 0);
+    TEST_CHECK(build_ring_steps(0, &ring, 0, false, bad) == 0);
+    TEST_CHECK(build_ring_steps(4, &ring, 0, false, bad) == 0);
 
     // 第二层：释放点按命题物料标称总高 76mm 上移（lower_mm 减小）。
     chain_step_t stack[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_ring_steps(3, &ring, 1, stack) == 13);
+    TEST_CHECK(build_ring_steps(3, &ring, 1, false, stack) == 13);
     const float stack_lower = ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM -
                               ARM_MATERIAL_HEIGHT_MM;
     TEST_CHECK_NEAR(stack_lower, stack[10].pos_mm, 1e-3);
@@ -101,13 +101,22 @@ static void check_step_table(void) {
 
     // 环→槽回取链：安全抬升→环位夹取→安全抬升→槽位放回。
     chain_step_t back[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_pickback_steps(3, &ring, back) == 13);
+    TEST_CHECK(build_pickback_steps(3, &ring, false, back) == 13);
     TEST_CHECK(back[0].type == CHAIN_STEP_LIFT);
     TEST_CHECK(back[4].type == CHAIN_STEP_LIFT);
     TEST_CHECK_NEAR(ring.pose.lower_mm, back[4].pos_mm, 1e-3);
     TEST_CHECK(back[12].type == CHAIN_STEP_LIFT);
     TEST_CHECK_NEAR((float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
                     back[12].pos_mm, 1e-3);
+    // 批次最后一件：13步后追加收臂尾步（伸回/转回/升顶）。
+    chain_step_t final_steps[CHAIN_MAX_STEPS] = {};
+    TEST_CHECK(build_ring_steps(3, &ring, 0, true, final_steps) == 17);
+    TEST_CHECK(final_steps[13].type == CHAIN_STEP_LIFT);
+    TEST_CHECK(final_steps[14].type == CHAIN_STEP_EXTEND);
+    TEST_CHECK(final_steps[15].type == CHAIN_STEP_ROTATE);
+    TEST_CHECK(final_steps[16].type == CHAIN_STEP_LIFT);
+    TEST_CHECK_NEAR((float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM,
+                    final_steps[16].pos_mm, 1e-3);
 }
 
 // ── ② 环→槽映射（0x3A）──────────────────────────────────────────────
@@ -257,7 +266,7 @@ static int run_chain_e2e(void) {
             if (log[i].id == (uint8_t)ARM_SERVO_ROTATE) ++n_rot;
         }
     }
-    TEST_CHECK(n_pos == 15);
+    TEST_CHECK(n_pos == 17);  // 3×13步 + 最后一件动作内先抬安全高再收臂
     TEST_CHECK(n_tray == 3);
     TEST_CHECK(n_grip == 9);
     // 任务环序/映射确实决定取料槽顺序：order 3,2,1 + map{2,1,3} ⇒ 槽3,1,2。
@@ -283,12 +292,11 @@ static int run_chain_e2e(void) {
         }
     }
     TEST_CHECK(n_rot >= 6);                       // 每环两次转臂（取料角 + 环角），另有对中命令
-    // 最终位姿：放料后抬离 = 环1 精确深度 − 50mm（不低于收拢位）。
-    const int32_t clear_counts = (int32_t)lroundf((144.81f - ARM_CHAIN_LIFT_AFTER_PLACE_MM) *
-                                                  ARM_LIFT_COUNTS_PER_MM);
-    TEST_CHECK_NEAR((double)clear_counts, (double)fake_axis_target_counts(FAKE_ZDT_ADDR_LIFT),
+    // 最终位姿：批次最后一件动作内收臂到升降收拢位。
+    const int32_t stow_counts = ARM_LIFT_STOW_PULSES;
+    TEST_CHECK_NEAR((double)stow_counts, (double)fake_axis_target_counts(FAKE_ZDT_ADDR_LIFT),
                     (double)ARM_SERVO_DEAD_COUNTS + 200.0);
-    TEST_CHECK_NEAR((double)clear_counts, (double)fake_axis_counts(FAKE_ZDT_ADDR_LIFT),
+    TEST_CHECK_NEAR((double)stow_counts, (double)fake_axis_counts(FAKE_ZDT_ADDR_LIFT),
                     (double)ARM_SERVO_DEAD_COUNTS + 200.0);
     return 0;
 }

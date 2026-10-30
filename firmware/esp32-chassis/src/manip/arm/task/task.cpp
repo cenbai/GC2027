@@ -41,6 +41,7 @@ static float s_ring_lower_mm = 0.0f;
 static float s_ring_retract_mm = 0.0f;
 static bool  s_ring_pose_valid = false;
 static uint8_t s_raw_color = 0;   // 原料任务目标颜色 1..6；0=调试不限
+static bool s_raw_stow_after = false; // 本动作末尾内置收臂（批次最后一件）
 
 typedef struct {
     uint8_t  type;       // task_step_type_t
@@ -249,7 +250,7 @@ bool task_locate_ring_get(uint8_t idx, arm_pose_t *pose, uint8_t *ring_no) {
 
 // 原料停位随机：getRaws 只交付目标位姿，task 不接触像素。
 // action=9 继续下降抓取；action=10 在位姿接近后停止，不含任何抓取/放料步。
-static uint8_t build_raw_steps(uint8_t param, bool locate_only) {
+static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after) {
     if (!locate_only && (param < 1 || param > ARM_TRAY_SLOT_COUNT)) return 0;
     const float tray_deg = locate_only ? 0.0f : effector_tray_slot_deg(param);
     float tray_psi_deg = 0.0f;
@@ -278,19 +279,29 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only) {
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
     s_steps[n++] = (task_step_t)ST_WAIT(GRIP_SETTLE_MS);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
-    s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG);
-    s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_OBSERVE_LOWER_MM);
+    if (stow_after) {
+        // 批次最后一件：不再回观测构型，直接在动作内收臂，随后桥可发下一站。
+        s_steps[n++] = (task_step_t)ST_EXTEND(ARM_EXTEND_HOME_PULSES);
+        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG);
+        s_steps[n++] = (task_step_t)ST_LIFT(ARM_LIFT_STOW_PULSES);
+    } else {
+        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG);
+        s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
+        s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_OBSERVE_LOWER_MM);
+    }
     return n;
 }
 
 // 原料参数：高4位=颜色(1..6)，低4位=车载槽(1..3)。
 // action=9 必须两者齐全；action=10 调试纯定位要求槽=0、颜色可0（不限）。
-static bool decode_raw_param(uint8_t action, uint8_t param, uint8_t *slot, uint8_t *color) {
+static bool decode_raw_param(uint8_t action, uint8_t param, uint8_t *slot, uint8_t *color,
+                             bool *stow_after) {
     const uint8_t s = param & 0x0F;
-    const uint8_t c = param >> 4;
-    if (action == TASK_ACTION_PICK_RAW)
+    const uint8_t c = (param >> 4) & 0x07; // bit7 是动作内收臂标志，不参与颜色
+    if (action == TASK_ACTION_PICK_RAW) {
+        *stow_after = (param & 0x80) != 0;
         return s >= 1 && s <= ARM_TRAY_SLOT_COUNT && c >= 1 && c <= 6;
+    }
     if (action == TASK_ACTION_LOCATE_RAW) return s == 0 && c <= 6;
     return false;
 }
@@ -344,9 +355,9 @@ static uint8_t build_steps(uint8_t action, uint8_t param) {
     }
 
     case TASK_ACTION_PICK_RAW:
-        return build_raw_steps(param & 0x0F, false);
+        return build_raw_steps(param & 0x0F, false, s_raw_stow_after);
     case TASK_ACTION_LOCATE_RAW:
-        return build_raw_steps(0, true);
+        return build_raw_steps(0, true, false);
 
     default:
         return 0;
@@ -394,14 +405,16 @@ bool task_start(uint8_t action, uint8_t param) {
     // 原料带颜色/槽位参数：入口先解码，构建步表时不再猜默认颜色。
     if (action == TASK_ACTION_PICK_RAW || action == TASK_ACTION_LOCATE_RAW) {
         uint8_t slot = 0, color = 0;
-        if (!decode_raw_param(action, param, &slot, &color)) {
+        bool stow_after = false;
+        if (!decode_raw_param(action, param, &slot, &color, &stow_after)) {
             LOG.printf("[P!] %s 参数非法：0x%02X（高4位颜色1..6/低4位槽）\n",
                        task_action_name(action), (unsigned)param);
             return false;
         }
         s_raw_color = color;
+        s_raw_stow_after = stow_after;
     } else {
-        s_raw_color = 0;
+        s_raw_color = 0; s_raw_stow_after = false;
     }
 
     // 三环批量作业由自己的状态机推进（步表按每环位姿运行时构建），不走静态步表。

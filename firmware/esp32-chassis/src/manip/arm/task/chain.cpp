@@ -159,6 +159,23 @@ bool chain_get_map(uint8_t out[3]) {
     return true;
 }
 
+// 批次最后一件的收臂尾步：不再让桥额外发 action=4，收臂在该动作内完成。
+static uint8_t append_stow_tail(chain_step_t *out, uint8_t n) {
+    // 先从环位抬到转臂安全高度，再伸缩/回中，避免在深处横扫。
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f,
+                 (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
+                 0, 0, ARM_SETTLE_TRANSIT };
+    out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f,
+                 (float)ARM_EXTEND_HOME_PULSES / ARM_EXTEND_COUNTS_PER_MM,
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_TRANSIT };
+    out[n++] = { CHAIN_STEP_ROTATE, 0, ARM_ROT_HOME_DEG, 0.0f,
+                 CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f,
+                 (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM,
+                 CHAIN_DEV_ROT, 0, ARM_SETTLE_TRANSIT };
+    return n;
+}
+
 // ── 步表构建 ───────────────────────────────────────────────────────
 // 每环 13 步（序号见文件头），目标全部来自 config/manip.h 宏、逐槽取料参数（task 唯一
 // 来源）或该环定位结果，表内不写字面量。
@@ -166,7 +183,7 @@ bool chain_get_map(uint8_t out[3]) {
 // 语义与既有护栏（ψ-guard 只在"下降深 > 105mm 且转臂命令角 < 100°"时生效；扫掠包络
 // 只在深度 > 72mm 时适用），不是经验巧合。
 static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
-                                uint8_t stack_level, chain_step_t *out) {
+                                uint8_t stack_level, bool stow_after, chain_step_t *out) {
     float pick_psi_deg = 0.0f;
     float pick_retract_mm = 0.0f;
     if (!task_pick_slot_params(slot, &pick_psi_deg, &pick_retract_mm)) return 0;
@@ -270,13 +287,14 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
                      CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS,
                      ARM_SETTLE_TRANSIT };
     }
+    if (stow_after) n = append_stow_tail(out, n);
     return n;
 }
 
 // 环→车载槽回取：先到该环实测位姿夹起，再抬到安全高度，按该槽的
 // 物料盘角度/取放姿态送回槽内。反向链不重新定位，位姿来自同一轮三环点集。
 static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
-                                    chain_step_t *out) {
+                                    bool stow_after, chain_step_t *out) {
     float slot_psi_deg = 0.0f;
     float slot_retract_mm = 0.0f;
     if (!task_pick_slot_params(slot, &slot_psi_deg, &slot_retract_mm)) return 0;
@@ -318,6 +336,7 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
     // [12] 落稳；[13] 抬回收拢高度，下一环从安全姿态出发。
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_carry_mm,
                  CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
+    if (stow_after) n = append_stow_tail(out, n);
     return n;
 }
 
@@ -687,9 +706,10 @@ void chain_tick(void) {
             return;
         }
         s_ring = s_poses[s_ring_no - 1];
+        const bool stow_after = (s_round == 2);  // 批次最后一件在动作内收臂
         s_count = (s_mode == 0)
-            ? build_ring_steps(s_slot, &s_ring, s_level, s_steps)
-            : build_pickback_steps(s_slot, &s_ring, s_steps);
+            ? build_ring_steps(s_slot, &s_ring, s_level, stow_after, s_steps)
+            : build_pickback_steps(s_slot, &s_ring, stow_after, s_steps);
         if (s_count == 0) { fail(TASK_RES_INTERNAL); return; }
         s_idx = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
         s_state = CHAIN_ST_RUN;

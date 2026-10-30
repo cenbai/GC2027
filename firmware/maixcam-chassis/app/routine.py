@@ -889,20 +889,21 @@ class Routine:
                                % task.display())
                     obs.append({"task_code": task.as_dict()})
                     self._set(observations=list(obs))
-                elif op == "MISSION_STOW":
-                    self._set(step_label="跨区域前收臂")
-                    _manip_action(bridge, 4, 0, context, label="收臂")
                 elif op == "RAW_BATCH":
                     batch = int(step[1])
                     picks = task.raw_picks(batch)
                     palette = [p["color"] for p in picks]
                     _send(bridge, "RAW_PALETTE(%s)" % palette,
                           protocol.pack_raw_palette(palette))
-                    for pick in picks:
+                    for i, pick in enumerate(picks):
                         slot, color = pick["slot"], pick["color"]
-                        self._set(step_label="第%d批原料：颜色%d→车载槽%d"
-                                  % (batch + 1, color, slot))
-                        _manip_action(bridge, 9, (color << 4) | slot, context,
+                        # 批次最后一个原料动作在步表尾部内置收臂，供跨区移动。
+                        stow_after = 0x80 if i == len(picks) - 1 else 0
+                        param = stow_after | (color << 4) | slot
+                        self._set(step_label="第%d批原料：颜色%d→车载槽%d%s"
+                                  % (batch + 1, color, slot,
+                                     "（动作内收臂）" if stow_after else ""))
+                        _manip_action(bridge, 9, param, context,
                                       label="原料第%d批/槽%d/色%d"
                                       % (batch + 1, slot, color))
                         bump("raw_pick")

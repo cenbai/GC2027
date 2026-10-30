@@ -50,11 +50,10 @@ def main():
 
     steps = planner.mission_steps(1, t)
     ops = [s[0] for s in steps]
-    want = ["GOTO", "TASK_CODE", "GOTO", "RAW_BATCH", "MISSION_STOW", "GOTO",
-            "ROUGH_PLACE", "ROUGH_PICKBACK", "MISSION_STOW", "GOTO", "TEMP_PLACE",
-            "MISSION_STOW", "GOTO", "RAW_BATCH", "MISSION_STOW", "GOTO",
-            "ROUGH_PLACE", "ROUGH_PICKBACK", "MISSION_STOW", "GOTO",
-            "TEMP_PLACE", "MISSION_STOW", "GOTO"]
+    want = ["GOTO", "TASK_CODE", "GOTO", "RAW_BATCH", "GOTO",
+            "ROUGH_PLACE", "ROUGH_PICKBACK", "GOTO", "TEMP_PLACE",
+            "GOTO", "RAW_BATCH", "GOTO", "ROUGH_PLACE", "ROUGH_PICKBACK",
+            "GOTO", "TEMP_PLACE", "GOTO"]
     check(ops == want, "完整任务步骤顺序错误：%r" % ops)
     check(steps[0] == ("GOTO", planner.STATION_QR), "首站不是二维码")
     check(steps[-1] == ("GOTO", planner.STATION_ID_OF_NODE["4,0"]),

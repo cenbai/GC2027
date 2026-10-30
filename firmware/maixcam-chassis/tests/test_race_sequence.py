@@ -199,13 +199,12 @@ def _check_race(fails, tag, bridge, zone):
     if hit:
         fails.append("%s 赛时路径发了调试/坐标命令：%r" % (tag, hit))
     # 两批六件：每批原料3 + 粗加工放/回 + 暂存放；链式回取走独立 action=11。
-    want_actions = [9, 9, 9, 4, 7, 11, 4, 7, 4,
-                    9, 9, 9, 4, 7, 11, 4, 7, 4]
+    want_actions = [9, 9, 9, 7, 11, 7, 9, 9, 9, 7, 11, 7]
     got_actions = [a for a, _ in _actions(bridge)]
     if got_actions != want_actions:
         fails.append("%s 物料动作序列 %r != %r" % (tag, got_actions, want_actions))
     params = [p for a, p in _actions(bridge) if a == 9]
-    if params != [0x11, 0x52, 0x63, 0x51, 0x12, 0x63]:
+    if params != [0x11, 0x52, 0xE3, 0x51, 0x12, 0xE3]:
         fails.append("%s 原料颜色/槽参数 %r 不符合任务码" % (tag, params))
     palettes = [tuple(p[2:]) for _, p in bridge.sends if p[1] == protocol.CMD_RAW_PALETTE]
     if palettes != [(1, 5, 6), (5, 1, 6)]:

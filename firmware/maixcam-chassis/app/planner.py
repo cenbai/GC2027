@@ -199,9 +199,6 @@ def mission_steps(zone, task):
     seen = {}
     steps = []
     for sid in stations:
-        # 跨区域前先收臂；TASK_CODE 后尚未取料，无需空动作。
-        if steps and steps[-1][0] not in ("GOTO", "TASK_CODE"):
-            steps.append(("MISSION_STOW",))
         steps.append(("GOTO", sid))
         occ = seen.get(sid, 0)
         seen[sid] = occ + 1
