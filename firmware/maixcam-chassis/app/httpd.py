@@ -179,6 +179,26 @@ def make_server(bridge, panel, flash=None):
                 snap["task_code"] = task.as_dict() if task else None
                 snap["mission"] = routine.snapshot()
                 self._json(snap)
+            elif self.path.startswith("/qr_scan"):
+                # 调试扫码：只启动底盘相机识别，不发运动帧；供二维码站/摆位联调。
+                if routine.is_running() or sequence.is_active():
+                    self._json({"ok": False, "rejected_by": "concurrency",
+                                "error": "序列执行中，拒绝调试扫码"}, 409)
+                    return
+                from .qr_scan import QRScanStopped
+                deadline = time.monotonic() + 20.0
+                try:
+                    task = bridge.scan_qr(
+                        on_status=lambda t: bridge.log("[QR] %s" % t),
+                        stop=lambda: time.monotonic() > deadline)
+                except QRScanStopped:
+                    self._json({"ok": False, "error": "20s 内没有读到合法二维码"}, 504)
+                    return
+                except Exception as exc:
+                    self._json({"ok": False, "error": "二维码扫描失败：%s" % exc}, 503)
+                    return
+                self._json({"ok": True, "task_code": task.as_dict(),
+                            "note": "仅调试扫码；赛时 /run 到二维码站自行扫码"})
             elif self.path.startswith("/task_code"):
                 task = routine.task_code()
                 self._json({"ok": True, "task_code": task.as_dict() if task else None})
@@ -240,7 +260,7 @@ def make_server(bridge, panel, flash=None):
                                           "GET /align_history", "GET /routine", "GET /task_code",
                                           "GET /screenshot",
                                           "GET /esp/state", "GET /esp/log",
-                                          "POST /run", "POST /task_code",
+                                          "GET /qr_scan", "POST /run", "POST /task_code",
                                           "POST /goto", "POST /routine",
                                           "POST /goto_station", "POST /calibrate",
                                           "POST /move", "POST /turn", "POST /stop",
