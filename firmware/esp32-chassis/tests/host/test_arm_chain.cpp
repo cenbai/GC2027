@@ -60,8 +60,9 @@ static void check_step_table(void) {
           CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
         { CHAIN_STEP_EXTEND, 0,                 0.0f,                        ring.pose.retract_mm,
           CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
+        // 转臂与伸缩并行（都在 2.00mm 安全带上）：只等升降收拢，不再等伸缩
         { CHAIN_STEP_ROTATE, 0,                 ring.pose.rotate_cmd_deg,    0.0f,
-          CHAIN_DEV_LIFT | CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT },
+          CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM,
           CHAIN_DEV_EXT | CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_SERVO,  ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG,      0.0f,

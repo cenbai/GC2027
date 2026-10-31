@@ -251,12 +251,14 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f, ring->pose.retract_mm, CHAIN_DEV_LIFT, 0,
                  ARM_SETTLE_CONTACT };
 
-    // [9] 转臂到该环精确命令角：**等 [7] 的 2mm 收拢，并且等 [8] 收完半径**。
-    //   几何上本步可与 [8] 并行（两者都在 2mm 绝对深度上，包络只在 >72mm 时判），
-    //   但两轴并发时 EXT 在 CAN 丢帧下出现过堵转/反向越冲；串行是当前唯一无堵转的
-    //   调度，并发收益（每环约 1.4s）与中断风险不对等。
+    // [9] 转臂到该环精确命令角：**只等 [7] 的 2mm 收拢，与 [8] 收半径并行**。
+    //   几何安全：两者都在 2.00mm 绝对深度上，扫掠包络只在 lower_mm > 72mm 时判，
+    //   本步全程不进入该带；转臂与伸缩互不相干（ctrl 单轴入口只动自己那根轴）。
+    //   当年否决并发的理由是"EXT 在 CAN 丢帧下堵转/反向越冲"——那条根因已由
+    //   device_axis 的位置帧补发（丢帧后按剩余量幂等重发）与两轴都走位置模式消掉，
+    //   所以这里是单变量放开：先只并行这一对，观察 EXT 到位残差与"停住未到目标"计数。
     out[n++] = { CHAIN_STEP_ROTATE, 0, place_psi_deg, 0.0f,
-                 CHAIN_DEV_LIFT | CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
 
     // [10] 降到该环落点：**等转臂到位 + 伸缩到位**。
     //   · 转臂：放料深实测 144.7mm 级 > 105mm，ψ-guard 恰在这条上生效，它读的是

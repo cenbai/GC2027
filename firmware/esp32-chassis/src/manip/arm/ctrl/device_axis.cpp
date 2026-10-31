@@ -172,6 +172,9 @@ static void axis_advance(int i) {
     const char *why = NULL;
     bool send_speed = false;
     int32_t send_rpm = 0;
+    bool send_pos = false;        // 位置帧补发（丢帧兜底）
+    int32_t send_pos_pulses = 0;
+    uint16_t send_pos_rpm = 0;
 
     DEVICE_LOCK();
     if (!sv->active) { DEVICE_UNLOCK(); return; }
@@ -272,6 +275,20 @@ static void axis_advance(int i) {
         } else if (labs(perr) <= ARM_SERVO_DEAD_COUNTS) {
             if (++sv->hold_ticks >= sv->hold_need) arrived = true;
         }
+        // 位置帧补发（P0）：0xFD 是**相对脉冲**，不能照抄原脉冲重发（会多走一段）。
+        // 只在"该动却没动"时补：连续 ARM_SERVO_RESEND_MS 位置没有进展、但残差仍在死区外
+        // ⇒ 上一次 0xFD 很可能丢帧（电机没启动）。此时轴是静止的，回读是准的，按剩余量补发
+        // 就是幂等的；正常运动中的轴不碰它（避免拿滞后一帧的位姿反复重设目标）。
+        if (!abnormal && !arrived && labs(perr) > ARM_SERVO_DEAD_COUNTS &&
+            (uint32_t)(now - sv->progress_ms) >= ARM_SERVO_RESEND_MS &&
+            (uint32_t)(now - sv->last_tx_ms) >= ARM_SERVO_RESEND_MS) {
+            const int32_t remain_pulses = device_counts_to_cmd_pulses(perr);
+            if (remain_pulses != 0) {
+                send_pos = true;
+                send_pos_pulses = remain_pulses;
+                send_pos_rpm = sv->rpm_max;
+            }
+        }
     } else if (!abnormal) {
         // ── 目标位置模式：梯形限速到目标，进死区后零速保持满拍收尾 ────────
         const int32_t err = sv->target - pos;
@@ -321,6 +338,13 @@ static void axis_advance(int i) {
 
     if (send_speed) {
         if (device_servo_send(st, send_rpm)) {
+            DEVICE_LOCK();
+            sv->last_tx_ms = now;
+            DEVICE_UNLOCK();
+        }
+    }
+    if (send_pos) {
+        if (device_servo_send_position(st, send_pos_pulses, send_pos_rpm)) {
             DEVICE_LOCK();
             sv->last_tx_ms = now;
             DEVICE_UNLOCK();
