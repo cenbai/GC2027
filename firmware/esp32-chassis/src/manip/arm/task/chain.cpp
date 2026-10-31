@@ -311,10 +311,12 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
     // [0] 从上一环/上一槽抬到安全高度；上升永远安全，可与静止舵机并行。
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm, 0, 0, ARM_SETTLE_TRANSIT };
     // [1] 转到该环角；[2] 伸到该环半径；[3] 夹爪先收到接近角；[4] 降到环位。
+    //     [1]∥[2] 并行：两者都在 [0] 抬到的 45mm 安全深度上、全程不进入扫掠包络适用带
+    //     (>72mm)，空爪横移；ctrl 单轴入口只动自己那根轴。与放料链 [9]∥[10] 同一类并行。
     out[n++] = { CHAIN_STEP_ROTATE, 0, ring->pose.rotate_cmd_deg, 0.0f,
                  CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f, ring->pose.retract_mm,
-                 CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT };
+                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, ARM_CHAIN_GRIPPER_APPROACH_DEG, 0.0f,
                  CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, ring->pose.lower_mm,
