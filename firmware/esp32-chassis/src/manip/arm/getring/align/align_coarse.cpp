@@ -116,9 +116,12 @@ void align_do_descend(uint32_t now) {
     // 下降只满足最小测量尺度+单环；排他降得更低后绝不反向升回固定框宽。
     // 下降途中不因**小幅偏心**折回粗修：下降本身会通过耦合把 u/v 推走，
     //    "折回粗修→修好→再下降→再被推走"就是 RANGE↔COARSE 自激。
+    // 折回判据 = 几何事实：**框正在出画**（与粗修退出带同源的 vision_servo_frame_*_limit_px）。
+    // 不用固定 22px：那个数只是"某一帧框宽下刚好还在画内"的快照；框宽随下降增长后，
+    // 固定值会同时高于/低于真实边界 —— "折回说别降、粗修说已到位"的缝隙就是这么来的。
     const bool v_stuck = ext_cannot_move((s.v > 0.0f) ? 1 : -1);
-    const bool far_out = fabsf(s.u) > ARM_VIS_DESCEND_U_MAX_PX ||
-                         (!v_stuck && fabsf(s.v) > ARM_VIS_DESCEND_V_MAX_PX);
+    const bool far_out = fabsf(s.u) > vision_servo_frame_u_limit_px((float)s.w_px) ||
+                         (!v_stuck && fabsf(s.v) > vision_servo_frame_v_limit_px((float)s.h_px));
     if (s.target_edge || far_out) { align_stop_velocity(); align_enter(ALIGN_COARSE); vision_servo_resume_coarse(); return; }
     if (align_single_large()) { s.scale_ready = true; s.bad_rings_ms=0; align_stop_velocity(); align_enter(ALIGN_FINE); vision_servo_resume_fine(); return; }
     // 还能继续下降时就直接降（排他本来就是靠下降缩小视场），不必先等闪烁确认；

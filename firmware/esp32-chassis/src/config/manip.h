@@ -507,13 +507,14 @@
 // 粗修单步的视野位移上限：有界才保证相邻帧检出框可比，不会把"自己摆出的新画面"
 // 当成新目标再折回去。
 #define ARM_VIS_COARSE_MAX_PX       35.0f
-#define ARM_VIS_DESCEND_U_MAX_PX    22.0f // 下降途中允许的偏心（超过才折回粗修）
+// 为什么这里**没有**“下降折回的偏心上限”：那是把“某一帧框宽下刚好还在画内”冻成了常量；
+// 框宽随下降增长，真实边界是 w 的函数。折回判据 = vision_servo_frame_u/v_limit_px（与粗修
+// 退出带同一个几何函数），因此“折回”必然让粗修判“需要动”，不存在两者互相推诿的缝隙。
 #define ARM_VIS_COARSE_JUMP_PX      8.0f  // 无对应命令时认为"测量跳变需先确认"的门限
 // 相机断流看门狗与恢复：超过它没有新帧就重发抓帧模式；恢复要先停 STANDBY
 // 一段时间（700ms 级快速来回实测几乎无效，相机要停一会儿才重新上行）。
 #define ARM_VIS_STREAM_WD_MS        700
 #define ARM_VIS_STREAM_DWELL_MS    1500
-#define ARM_VIS_DESCEND_V_MAX_PX    25.0f
 #define ARM_VIS_COARSE_GAIN_LO      0.6f  // 割线斜率采信区间下限
 #define ARM_VIS_COARSE_GAIN_HI      1.6f
 #define ARM_VIS_ASSOC_SIZE_W       0.0f   // 关联里尺寸差相对位置差的权重

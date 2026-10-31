@@ -19,7 +19,7 @@
   7. arm 域（tests/host/stubs/arm_fakes.cpp 假 ZDT/舵机/相机，不编真驱动）：
      test_arm_geometry（安全地图/环几何纯函数）、test_arm_units（mm↔counts/rpm/脉冲/角度量化）、
      test_arm_servo（速度闭环/位置模式/准入拒绝）、test_arm_vision_servo（公共粗/精修控制律、在线增益与观测窗）、
-     test_arm_chain（13 步表结构 + 0x20 action=7 端到端）、
+     test_arm_chain（13 步表结构 + 0x20 action=7 端到端 + 残余窗口回归：下降折回与粗修退出不可互相推诿）、
      test_arm_raws（原料停稳/任意停位视觉伺服 + independent plant 增益失配 + 0x20 action=9 取料装车）、
           test_arm_stop（0x02 STOP 打断阻塞动作，含 action=9 原料会话冻结）、arm_frame_dump + test_arm_proto_cross.py
      （0x28/0x29/0x30/0x31/0x39 真实帧（含 CRC8）↔ 桥 protocol.py 逐字段回读 + 命令布局交叉

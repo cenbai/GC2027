@@ -101,12 +101,25 @@ static bool centered_value(float u, float v) {
     return fabsf(u) <= s.cfg.final_u_px && fabsf(v) <= s.cfg.final_v_px;
 }
 static bool centered(void) { return centered_value(s.err_u, s.err_v); }
+// 画内余量：框中心相对工具轴的允许偏移。2px 下限只是退化保护（框比画幅还大时
+// 不返回负数），不是第二个判据。
+static float frame_limit(float tool_px, float size_px, float span_px) {
+    const float half = 0.5f * size_px;
+    const float margin = ARM_VIS_EDGE_MARGIN_PX;
+    const float lim = fminf(tool_px - half - margin, span_px - tool_px - half - margin);
+    return fmaxf(VS_COARSE_U_BAND_MIN_PX, lim);
+}
+float vision_servo_frame_u_limit_px(float w_px) {
+    return frame_limit(s.cfg.tool_u_px, fmaxf(w_px, ARM_VIS_TARGET_W_PX), (float)ARM_VIS_IMAGE_W_PX);
+}
+float vision_servo_frame_v_limit_px(float h_px) {
+    return frame_limit(s.cfg.tool_v_px, fmaxf(h_px, ARM_VIS_TARGET_W_PX), (float)ARM_VIS_IMAGE_H_PX);
+}
+// 粗修退出带 = min("够用"上限（策略）, 画内余量（几何）)。几何项在这里、折回判据在
+// align 的下降段，两处**同一个函数**：折回必然让粗修判"需要动"，死区在构造上不存在。
 static float coarse_u_band(void) {
     if (!s.cfg.ring_stages) return s.cfg.coarse_u_px;
-    const float half = fmaxf(s.obs.w_px, ARM_VIS_TARGET_W_PX) * 0.5f;
-    return fmaxf(VS_COARSE_U_BAND_MIN_PX, fminf(ARM_VIS_COARSE_PX,
-        fminf(s.cfg.tool_u_px - half - ARM_VIS_EDGE_MARGIN_PX,
-              ARM_VIS_IMAGE_W_PX - s.cfg.tool_u_px - half - ARM_VIS_EDGE_MARGIN_PX)));
+    return fminf(ARM_VIS_COARSE_PX, vision_servo_frame_u_limit_px(s.obs.w_px));
 }
 // 三环专有：单环、无贴边、形状/尺度合格才算“可精修的大环”；原料单目标天然满足。
 static bool single_large(void) {

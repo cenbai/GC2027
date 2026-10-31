@@ -65,6 +65,15 @@ typedef struct {
     void *ctx;                               // 回调上下文，可为空
 } vision_servo_config_t;
 
+// ── 画内余量（唯一几何口径）────────────────────────────────────────────
+// 框完整落在画内时，中心相对工具轴允许的最大偏移（px）：
+//   limit(size) = min(tool − size/2 − EDGE_MARGIN, 画幅 − tool − size/2 − EDGE_MARGIN)
+// size 取 max(当前框宽, 目标框宽)：下降过程中框只会更大，按最终尺度判才能提前打断。
+// 粗修退出带 = min(粗修"够用"上限, limit)；三环下降的折回判据 = |u| > limit。
+// 两者同源 ⇒ "折回"必然蕴含"粗修需要动"，不存在"折回说别降、粗修说已到位"的缝隙。
+float vision_servo_frame_u_limit_px(float w_px);
+float vision_servo_frame_v_limit_px(float h_px);
+
 // 只读遥测：err 为 target-tool；frame_age 是样本龄，elapsed 只观测耗时、不是失败门。
 typedef struct {
     uint8_t phase, result;

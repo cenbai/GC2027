@@ -171,7 +171,13 @@ static void check_chain_map(void) {
 // ── ③ 端到端：3 环链式取放 ────────────────────────────────────────────
 // 环列：三环共线等距 150mm，环3=R237.4/ψ131°；环2 由"距环3 150mm、R=186.2"定方位；
 // 环1 = 2·P2 − P3（与 getring 的几何递推同一口径）。
-static void place_ring_chain(void) {
+// 环线参考角（环3→环1 的臂系方位，与环2−环3 同向）：由本测试的环几何算出并交给
+// getring 当"环3 入口种子"的方向——真实系统给的是站点标定常量。
+static float g_chain_line_ref_deg = -91.325f;
+
+// bearing_offset_deg：整列环绕原点转一个角，用来把"环2 在观测构型下的偏心"摆进
+// 特定像素窗口（残余窗口回归用）。
+static void place_ring_chain(float bearing_offset_deg) {
     const float R3 = 237.4f, B3 = 131.0f;
     const float R2 = 186.2f;
     const float G = ARM_RING_PITCH_MM;
@@ -188,10 +194,12 @@ static void place_ring_chain(void) {
     float B1 = atan2f(p1y, p1x) / rad;
     while (B1 < 0.0f) B1 += 360.0f;
     while (B1 >= 360.0f) B1 -= 360.0f;
+    const float off = bearing_offset_deg;
+    g_chain_line_ref_deg = atan2f(p1y - p3y, p1x - p3x) / rad + off;
     fake_cam_clear();
-    fake_cam_add_ring(R3, B3, 3);
-    fake_cam_add_ring(R2, B2, 2);
-    fake_cam_add_ring(R1, B1, 1);
+    fake_cam_add_ring(R3, B3 + off, 3);
+    fake_cam_add_ring(R2, B2 + off, 2);
+    fake_cam_add_ring(R1, B1 + off, 1);
 }
 
 // 测试侧上界（规范禁止固件超时兜底，回归必须自己设预算）：
@@ -209,7 +217,7 @@ static void host_tick_with_budget(void) {
 }
 
 static int run_chain_e2e(void) {
-    place_ring_chain();
+    place_ring_chain(0.0f);
     fake_cam_set_trace(true);
     fake_cmd_log_reset();
     arm_host_tx_reset();
@@ -224,7 +232,7 @@ static int run_chain_e2e(void) {
     TEST_CHECK(arm_move_mm_pos(1, (float)ALIGN_OBS_RETRACT_MM, 0));
     TEST_CHECK(arm_servo_set_deg(0, (float)ALIGN_OBS_PSI_DEG));
     arm_wait_axes_idle();
-    TEST_CHECK(arm_station_rings_establish((float)STATION_HEADING_REF_PSI_DEG));
+    TEST_CHECK(arm_station_rings_establish(g_chain_line_ref_deg));
     TEST_CHECK(getring_ring_count() == 3);
     fake_cmd_log_reset();       // 只统计链式动作自身的命令
     bool caught = false;
@@ -335,6 +343,40 @@ static void run_pickback_e2e(void) {
     TEST_CHECK(!arm_is_busy());
 }
 
+// ── ④ 残余窗口回归：RANGE 不得与粗修互相推诿 ───────────────────────────
+// 环2 在 0x16 观测构型下的偏心 u = kψ·(180° − B2)（kψ≈6.04px/°@w=192）。整列环多转
+// 4.0°~5.6° ⇒ u≈35/30/25px，正好落在旧"下降折回门 22px"与"粗修退出带≈37.6px"之间：
+// 旧逻辑在这里 RANGE 说"偏太多回粗修"、粗修说"已在带内"，两边都不发命令（主机曾 2944
+// 次交替、117s 不收敛）。现在折回判据与粗修退出带是同一个几何函数（画内余量），
+// 折回必然让粗修判"需要动"，必须能在预算内走完。
+static int run_station_offset_regression(void) {
+    const float offs[3] = { 4.0f, 4.8f, 5.6f };
+    int fails = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        place_ring_chain(offs[i]);
+        // 到站事务在 0x16 之后调用：先摆到观测位姿（与真实到站流程同序）。
+        TEST_CHECK(arm_move_mm_pos(0, (float)ALIGN_OBS_LOWER_MM, 0));
+        TEST_CHECK(arm_move_mm_pos(1, (float)ALIGN_OBS_RETRACT_MM, 0));
+        TEST_CHECK(arm_servo_set_deg(0, (float)ALIGN_OBS_PSI_DEG));
+        arm_wait_axes_idle();
+        g_budget_us = host_us + 120000000ULL;
+        g_budget_hit = false;
+        host_on_tick = host_tick_with_budget;
+        host_vtask_limit = 300000;
+        const bool ok = arm_station_rings_establish(g_chain_line_ref_deg);
+        host_vtask_limit = -1;
+        host_on_tick = arm_host_control_step;
+        const uint8_t n = getring_ring_count();
+        if (!ok || g_budget_hit || n != 3) {
+            std::fprintf(stderr,
+                         "FAIL 残余窗口回归 off=%.1f°：establish=%d 环表=%u/3 budget_hit=%d\n",
+                         (double)offs[i], (int)ok, (unsigned)n, (int)g_budget_hit);
+            ++fails;
+        }
+    }
+    return fails;
+}
+
 int main(void) {
     TEST_CHECK(arm_host_boot());
     check_step_table();
@@ -351,5 +393,6 @@ int main(void) {
     TEST_CHECK(ctrl_is_calibrated());
     run_chain_e2e();
     run_pickback_e2e();
+    g_fail += run_station_offset_regression();
     return arm_host_finish("test_arm_chain", g_fail);
 }
