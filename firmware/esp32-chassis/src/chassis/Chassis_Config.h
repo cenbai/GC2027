@@ -2,6 +2,7 @@
 #define CHASSIS_CHASSIS_CONFIG_H
 
 #include "zdt_motor.h"   // ZDT_EMM_COUNTS_PER_REV（编码器计数/圈的唯一权威定义）
+#include "config/manip.h"    // ARM_VIS_CX_PX/CY_PX：臂端相机工具轴像素（0x16 参考点同源，见 ALIGN_REF_*）
 
 // ══ 底盘全部物理/控制常数：唯一来源 ═══════════════════════════════════
 // 单位写进名字：_MM / _MM_S / _DEG / _DPS / _MS / _RPM / _PX。
@@ -101,8 +102,12 @@
 #define ALIGN_J1            0.094f   // ∂u/∂r
 #define ALIGN_J2            0.079f   // ∂v/∂f
 #define ALIGN_J3            1.832f   // ∂v/∂r
-#define ALIGN_REF_U_PX      133.0f   // 环心参考像素 u
-#define ALIGN_REF_V_PX      174.0f   // 环心参考像素 v
+// 参考点 = **三环对齐用的工具轴像素**（与 align/scan 完全同源，不另立一份）：
+// 0x16 把车拉到"环心正落在夹爪工具轴上"的位置，之后环2 就地精定位的初始残差就是 0。
+// 旧的 2026-10-20 标定值 (133, 174) 已过时（与工具轴差 (−31.4, +17.5)px ≈ 车体 18.8mm），作废。
+// 换相机/改裁切窗口时本组与 ARM_VIS_CX_PX/CY_PX 同批更新。
+#define ALIGN_REF_U_PX      ARM_VIS_CX_PX   // 环心参考像素 u = 工具轴 u
+#define ALIGN_REF_V_PX      ARM_VIS_CY_PX   // 环心参考像素 v = 工具轴 v
 // 0x16 的标定观测位姿（臂）：J 与参考像素**只在该位姿成立**，进 0x16 前必须先摆到这里
 // （换臂/重标 J 时本组与上面的 ALIGN_J*/ALIGN_REF_* 同批标定；同一组标定参数不拆两处）。
 // 与桥 app/routine.py 的 OBS_PSI_DEG/OBS_RETRACT_MM/OBS_LOWER_MM 同值（桥侧仅调试端点用）。
