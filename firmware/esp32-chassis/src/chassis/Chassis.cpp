@@ -796,9 +796,14 @@ bool Chassis_AlignRing(chassis_align_result_t *out) {
         prev_du = du_px; prev_dv = dv_px;
         prev_df = df_mm * cmd_scale; prev_dr = dr_mm * cmd_scale;
         have_prev = true;
-        // 单位方向 × ALIGN_SPEED_MM_S，走 need_mm（按增益估计缩放后的量）再回到测量。
+        // 命令距离 = 需要量 − 停表提前量（见 ALIGN_STOP_LEAD_MM）：本层每次移动都会多滑
+        // 约 ALIGN_STOP_LEAD_MM，减掉它交付量才与残差对得上，否则每步过头、残差反号成极限环。
+        // 下限 1mm：仍有残差时给一个最小步，让滞后那一段也有位移（不设 0＝不发空步）。
+        float cmd_mm = need_mm - ALIGN_STOP_LEAD_MM;
+        if (cmd_mm < 1.0f) cmd_mm = 1.0f;
+        // 单位方向 × ALIGN_SPEED_MM_S，走 cmd_mm 再回到测量。
         if (!Chassis_MoveOnce(fx / mag_mm * s_align_speed_mm_s,
-                              fy / mag_mm * s_align_speed_mm_s, need_mm)) {
+                              fy / mag_mm * s_align_speed_mm_s, cmd_mm)) {
             code = 1;                        // 被 STOP 中止
             break;
         }

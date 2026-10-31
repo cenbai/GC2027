@@ -586,7 +586,8 @@ static void test_align_j_inverse(void) {
     CHECK(Chassis_AlignSetParam(3, j3));
     CHECK(Chassis_AlignSetParam(4, 1.0f));   // tol 1mm，保证第一步确实要动
     CHECK(Chassis_AlignSetParam(5, 80.0f));
-    const float du = 10.0f, dv = -4.0f;
+    // 残差要足够大：0x16 的步长会先扣掉 ALIGN_STOP_LEAD_MM，太小的话本步不发（也测不到方向）。
+    const float du = 30.0f, dv = -12.0f;
     align_setup_ring(ALIGN_REF_U_PX + du, ALIGN_REF_V_PX + dv);
     host_on_tick = align_frame_hook;
     chassis_align_result_t res;
