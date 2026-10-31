@@ -43,6 +43,8 @@ struct VisionServo {
     uint16_t stream_wd_n, iters;     // 断流重试次数 / 已下发修正数（只遥测）
     uint8_t stream_wd_phase;         // 0=正常；1=已落 STANDBY 等 dwell
     bool psi_pending;                // 已发转臂命令，必须等机械响应窗
+    float psi_step_cmd;              // 上一条转臂修正的步长（度；机械分辨率终止判据用）
+    bool  u_res_limited;             // 转臂已判到机械分辨率：u 轴按"已达极限"处理（只对三环）
     uint32_t psi_ms;                 // 转臂命令时刻
     // 粗段学习只在“单轴变化、伸缩未耦合”时采信；命令前后各留锚点。
     float coarse_u0, coarse_psi0, coarse_d0, coarse_v0, coarse_ext_d0;
@@ -100,7 +102,13 @@ static bool centered_value(float u, float v) {
     }
     return fabsf(u) <= s.cfg.final_u_px && fabsf(v) <= s.cfg.final_v_px;
 }
-static bool centered(void) { return centered_value(s.err_u, s.err_v); }
+// 机械分辨率已到（且残余仍在可信带内）时，u 轴按"已达极限"处理：否则 SETTLE 判 !centered()
+// 会把人踢回 FINE，形成 FINE↔SETTLE 死循环。残余超过 ARM_VIS_PSI_RES_MAX_PX 时不放过。
+static bool centered(void) {
+    const bool ignore_u = s.cfg.ring_stages && s.u_res_limited &&
+                          fabsf(s.err_u) <= ARM_VIS_PSI_RES_MAX_PX;
+    return centered_value(ignore_u ? 0.0f : s.err_u, s.err_v);
+}
 // 画内余量：框中心相对工具轴的允许偏移。2px 下限只是退化保护（框比画幅还大时
 // 不返回负数），不是第二个判据。
 static float frame_limit(float tool_px, float size_px, float span_px) {
@@ -131,6 +139,7 @@ static bool single_large(void) {
         s.obs.w_px <= ARM_VIS_BOX_MAX_PX && s.obs.h_px <= ARM_VIS_BOX_MAX_PX;
 }
 static void clear_windows(bool keep_coarse_anchors = false) {
+    s.u_res_limited = false;   // 观测窗重置 ⇒ "到极限"的判定作废，必须重新量一次
     s.hold = 0; s.fine_n = 0; s.fine_since = 0; s.fine_margin_ok = false;
     s.quiet_ms = 0; s.bad_center_ms = 0;
     // 跳帧/丢目标后的样本不再与上一条命令对应，禁止拿它做增益学习。
@@ -219,6 +228,7 @@ static bool command_psi(float delta_deg) {
         return false;
     }
     s.psi_pending = true; s.psi_ms = millis();
+    s.psi_step_cmd = delta_deg;   // 机械分辨率终止判据要用"上一条命令有多大"
     LOG.printf("[VS] 转臂修正 u=%.2f step=%.3f goal=%.3f\n", (double)s.err_u, (double)delta_deg, (double)goal);
     if (s.iters < UINT16_MAX) ++s.iters;
     return true;
@@ -511,7 +521,18 @@ static void do_fine(uint32_t now) {
     }
     const bool u_action = s.cfg.euclidean_final ? !centered_value(mu, mv) : fabsf(mu) > s.cfg.fine_u_px;
     if (u_action) {
-        if (!s.cfg.euclidean_final && fabsf(mu) <= s.cfg.final_u_px && s.fine_stall >= 1) {
+        // 机械分辨率终止：上一步已经小到机械分不出来（≤ ARM_VIS_PSI_RES_DEG）且这次观测没改善
+        // ⇒ 再发同向小步也不会有位移，按当前残余交付（否则原地重发，每次空转 ~650ms）。
+        const bool res_limited = s.cfg.ring_stages && s.fine_stall >= 1 &&
+                                 fabsf(s.psi_step_cmd) <= ARM_VIS_PSI_RES_DEG &&
+                                 fabsf(mu) <= ARM_VIS_PSI_RES_MAX_PX;
+        if (res_limited) {
+            s.u_res_limited = true;
+            LOG.printf("[VS] 转臂已到机械分辨率（上一步 %.2f° 观测无改善），按当前残余交付 u=%.2f\n",
+                       (double)s.psi_step_cmd, (double)mu);
+        }
+        if (!s.cfg.euclidean_final &&
+            ((fabsf(mu) <= s.cfg.final_u_px && s.fine_stall >= 1) || res_limited)) {
             s.fine_margin_ok = true; release_extend(); enter(VISION_SERVO_SETTLE); return;
         }
         s.fine_horiz_u0 = fabsf(mu); s.fine_horiz_pending = true;

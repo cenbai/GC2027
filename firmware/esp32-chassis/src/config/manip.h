@@ -518,6 +518,14 @@
 #define ARM_VIS_FINE_SIGMA_MAX_PX  2.0f  // 窗口样本 σ 上限（留转臂量化/停稳抖动余量）
 #define ARM_VIS_FINE_V_ACT_PX      50.0f // 纵向动作门（与 DZ_V 对齐；够不着的残余由反算补）
 #define ARM_VIS_FINE_IMPROVE_PX    0.4f  // 一次逼近把|u|改善不到这么多算"没改善"
+// 三环精定位的**机械分辨率终止**：上一条转臂修正步长 ≤ 该值、且本次观测无改善（< IMPROVE_PX）
+// ⇒ 判"转臂已到机械可分辨极限"，按当前残余交付（只对三环生效，原料不参与）。
+// 依据（2026-11-01 实机 7 次到站）：修正序列收敛到 0.34° 后连续 3~4 次 u 一模一样、每次 ~650ms
+// 空转；0.34° × 375°/s = 0.9ms 的舵机动作低于机械可分辨量，机构根本没有位移。
+#define ARM_VIS_PSI_RES_DEG        0.5f
+// 到机械分辨率时允许"按当前残余交付"的最大 |u|（px）。超过它说明不是到极限、而是真的还偏，
+// 不许借此放过（防止把一次真偏判成"机械极限"）。
+#define ARM_VIS_PSI_RES_MAX_PX    20.0f
 #define ARM_VIS_FINE_D_PULSE_MS    150   // 伸缩脉冲下限（太短电机不动）
 #define ARM_VIS_FINE_D_PULSE_MAX_MS 320
 #define ARM_VIS_FINE_D_SLACK_MM    0.6f  // 伸缩轴换向空程（实测 0.62mm）
