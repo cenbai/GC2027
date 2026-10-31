@@ -66,7 +66,9 @@ static void check_step_table(void) {
           CHAIN_DEV_EXT | CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_SERVO,  ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG,      0.0f,
           CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
-        { CHAIN_STEP_LIFT,   0,                 0.0f,                        ring.pose.lower_mm - ARM_CHAIN_LIFT_AFTER_PLACE_MM,
+        // 抬离高度 = min(放料深−50mm, 转臂安全高度 45.00mm)：level=0 取 45.00（下一件第一步
+        // 本来就是 45.00，不再停在 94.7 多耗一次停启）。
+        { CHAIN_STEP_LIFT,   0,                 0.0f,                        (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
           CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
     };
     for (uint8_t i = 0; i < 13; ++i) {
@@ -106,7 +108,8 @@ static void check_step_table(void) {
     TEST_CHECK(back[4].type == CHAIN_STEP_LIFT);
     TEST_CHECK_NEAR(ring.pose.lower_mm, back[4].pos_mm, 1e-3);
     TEST_CHECK(back[12].type == CHAIN_STEP_LIFT);
-    TEST_CHECK_NEAR((float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
+    // 末步停在转臂安全高度 45.00（放回后爪里没料，不再回顶端 2.00 兜避让）。
+    TEST_CHECK_NEAR((float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
                     back[12].pos_mm, 1e-3);
     // 批次最后一件：13步后追加收臂尾步（伸回/转回/升顶）。
     chain_step_t final_steps[CHAIN_MAX_STEPS] = {};
@@ -236,7 +239,8 @@ static int run_chain_e2e(void) {
     TEST_CHECK(getring_ring_count() == 3);
     fake_cmd_log_reset();       // 只统计链式动作自身的命令
     bool caught = false;
-    const uint8_t cmd[4] = { 0xFE, 0x20, 7, 0 };
+    // param 0x80 = 末件动作内收臂（本批之后要离开本站）；低 2 位码垛层 = 0。
+    const uint8_t cmd[4] = { 0xFE, 0x20, 7, 0x80 };
     try {
         TEST_CHECK(arm_host_cmd(cmd, sizeof(cmd)));
     } catch (HostStopTask &) {
@@ -283,7 +287,9 @@ static int run_chain_e2e(void) {
             if (log[i].id == (uint8_t)ARM_SERVO_ROTATE) ++n_rot;
         }
     }
-    TEST_CHECK(n_pos == 17);  // 3×13步 + 最后一件动作内先抬安全高再收臂
+    // 位置模式命令数：升降名义 17 + 伸缩 7 = 24，但"抬离已到 45.00"让件2/件3 的第一步与
+    // 收臂尾步的第一条（都是 45.00）落进死区，各少一条 ⇒ 21。
+    TEST_CHECK(n_pos == 21);
     TEST_CHECK(n_tray == 3);
     TEST_CHECK(n_grip == 9);
     // 任务环序/映射确实决定取料槽顺序：order 3,2,1 + map{2,1,3} ⇒ 槽3,1,2。
@@ -316,6 +322,61 @@ static int run_chain_e2e(void) {
     TEST_CHECK_NEAR((double)stow_counts, (double)fake_axis_counts(FAKE_ZDT_ADDR_LIFT),
                     (double)ARM_SERVO_DEAD_COUNTS + 200.0);
     return 0;
+}
+
+// 回取链末步的抬离高度：全部槽都停在转臂安全高度 45.00mm（放回后爪里没料、也没有横向
+// 横移，不需要再回顶端兜避让；下一件第一步本来就是 45.00）。
+static void check_pickback_end_height(void) {
+    arm_ring_pose_result_t ring = {};
+    ring.pose.lower_mm = 144.81f;
+    ring.pose.retract_mm = 44.09f;
+    ring.pose.rotate_cmd_deg = 131.0f;
+    ring.pose_valid = true;
+    ring.verified = true;
+    const float safe_mm = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    for (uint8_t slot = 1; slot <= ARM_TRAY_SLOT_COUNT; ++slot) {
+        chain_step_t st[CHAIN_MAX_STEPS] = {};
+        const uint8_t n = build_pickback_steps(slot, &ring, false, st);
+        TEST_CHECK(n == 13);
+        TEST_CHECK_NEAR((double)safe_mm, (double)st[n - 1].pos_mm, 1e-3);
+    }
+}
+
+// 同一个环表、同一序列，但 param bit7=0：本批之后紧跟同站回取 ⇒ 不收臂。
+// 断言末件不再走收臂尾步（升降命令 15 条），并停在放料后的抬离高度而非收拢位。
+static void run_chain_no_stow(void) {
+    fake_cmd_log_reset();
+    arm_host_tx_reset();
+    g_budget_us = host_us + 120000000ULL;
+    g_budget_hit = false;
+    host_on_tick = host_tick_with_budget;
+    host_vtask_limit = 300000;
+    bool caught = false;
+    const uint8_t cmd[4] = { 0xFE, 0x20, 7, 0 };
+    try { TEST_CHECK(arm_host_cmd(cmd, sizeof(cmd))); }
+    catch (HostStopTask &) { caught = true; }
+    host_vtask_limit = -1;
+    host_on_tick = arm_host_control_step;
+    TEST_CHECK(!caught);
+    TEST_CHECK(!g_budget_hit);
+    TEST_CHECK(arm_host_last_ack() == 1);
+    uint8_t f[HOST_REPORT_BYTES];
+    TEST_CHECK(arm_host_find_frame(0x29, f));
+    TEST_CHECK(f[4] == 7);
+    TEST_CHECK(f[5] == 0);
+    int n_pos = 0;
+    const int ln = fake_cmd_log_count();
+    const fake_cmd_record_t *log = fake_cmd_log();
+    for (int i = 0; i < ln; ++i) {
+        if (log[i].kind == 1) ++n_pos;
+    }
+    // 升降 15 步 + 伸缩 6 步 = 21 条位置命令，但"抬离已到 45.00"后下一件第一步的 45.00
+    // 落在死区、不再下发，所以少 2 条（件2/件3 各一条）。
+    TEST_CHECK(n_pos == 19);
+    // 收尾停在转臂安全高度 45.00（不是收拢位 9.05，也不是放料后的 94.7 中间停点）。
+    TEST_CHECK_NEAR((double)ARM_LIFT_TURNTABLE_SAFE_PULSES,
+                    (double)fake_axis_target_counts(FAKE_ZDT_ADDR_LIFT),
+                    (double)ARM_SERVO_DEAD_COUNTS + 400.0);
 }
 
 static void run_pickback_e2e(void) {
@@ -380,6 +441,7 @@ static int run_station_offset_regression(void) {
 int main(void) {
     TEST_CHECK(arm_host_boot());
     check_step_table();
+    check_pickback_end_height();
     check_chain_map();
     // 全流程任务环序：map{2,1,3} order{3,2,1}（端到端验证顺序真的进入步表）。
     {
@@ -389,9 +451,17 @@ int main(void) {
         TEST_CHECK(arm_host_cmd(p8, arm_host_pack(p8, 0x3A, plan6, 6)));
         TEST_CHECK(arm_host_last_ack() == 1);
     }
+    // 0x20 action=7 参数位：低 2 位=码垛层、bit7=收臂；其余位非法必须拒绝（ACK=0）。
+    {
+        const uint8_t bad[4] = { 0xFE, 0x20, 7, 0x04 };
+        arm_host_tx_reset();
+        arm_host_cmd(bad, sizeof(bad));
+        TEST_CHECK(arm_host_last_ack() == 0);
+    }
     TEST_CHECK(arm_host_calibrate());
     TEST_CHECK(ctrl_is_calibrated());
     run_chain_e2e();
+    run_chain_no_stow();
     run_pickback_e2e();
     g_fail += run_station_offset_regression();
     return arm_host_finish("test_arm_chain", g_fail);

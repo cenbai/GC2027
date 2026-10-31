@@ -949,8 +949,11 @@ class Routine:
                     self._set(step_label="第%d批粗加工放置：环序%s"
                               % (batch + 1, list(plan["ring_order"])))
                     _chain_plan(bridge, plan["ring_for_slot"], plan["ring_order"])
+                    # 粗加工放料后面紧跟同站回取（mission_steps 里 ROUGH_PLACE 与
+                    # ROUGH_PICKBACK 相邻，中间不移动）⇒ 不置 bit7：不收臂，省掉
+                    # "回 HOME 再立刻伸回环上"的 4 条指令往返。
                     _manip_action(bridge, 7, int(plan["level"]), context,
-                                  label="粗加工第%d批放料" % (batch + 1))
+                                  label="粗加工第%d批放料（不收臂）" % (batch + 1))
                     for _ in range(3):
                         bump("rough_place")
                 elif op == "ROUGH_PICKBACK":
@@ -970,8 +973,9 @@ class Routine:
                               % (batch + 1, "码垛" if plan["level"] else "平面",
                                  list(plan["ring_order"])))
                     _chain_plan(bridge, plan["ring_for_slot"], plan["ring_order"])
-                    _manip_action(bridge, 7, int(plan["level"]), context,
-                                  label="暂存第%d批%s"
+                    # 暂存批次之后要跨区移动 ⇒ bit7=1：末件在动作内收臂。
+                    _manip_action(bridge, 7, int(plan["level"]) | 0x80, context,
+                                  label="暂存第%d批%s（动作内收臂）"
                                   % (batch + 1, "码垛" if plan["level"] else "放料"))
                     for _ in range(3):
                         bump("temp_place")

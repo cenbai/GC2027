@@ -83,9 +83,26 @@ void device_flush_reports(void) {
         } else {
             const unsigned long tick_avg_ms =
                 r.tick_n != 0 ? (r.elapsed_ms / (unsigned long)r.tick_n) : 0UL;
-            LOG.printf("[A] %s 到位 %ld（残差 %ld counts，%lums，拍 %lu 均 %lums，实测转速 %s）\n",
-                       s_ax[i].name, (long)r.pos, (long)r.err, (unsigned long)r.elapsed_ms,
-                       (unsigned long)r.tick_n, tick_avg_ms, telem);
+            // 过程量：本条运动实测区间越过目标的最大量（过冲，counts）。残差只说明
+            // "最后停在哪"，过冲说明"过程里冲了多远"——位置模式的减速在驱动器内部，
+            // 只能靠这个量判它的跟踪稳不稳（PID 不归本层调，但必须看得见）。
+            //   口径：按**目标相对起点**的方向取"越过目标的最大量"。连续速度模式的目标
+            //   是占位值（等于起点），此时不适用，打印 "-"。
+            int32_t over = -1;
+            if (r.target > r.pos_start) {
+                over = r.pos_hi - r.target;
+            } else if (r.target < r.pos_start) {
+                over = r.target - r.pos_lo;
+            }
+            if (over < 0 && over != -1) over = 0;
+            char ovbuf[24];
+            if (over < 0) snprintf(ovbuf, sizeof(ovbuf), "过冲 -");
+            else snprintf(ovbuf, sizeof(ovbuf), "过冲 %ld counts", (long)over);
+            LOG.printf("[A] %s 到位 %ld（残差 %ld counts，%s，%lums，拍 %lu 均 %lums，"
+                       "实测转速 %s） t=%lums\n",
+                       s_ax[i].name, (long)r.pos, (long)r.err, ovbuf,
+                       (unsigned long)r.elapsed_ms,
+                       (unsigned long)r.tick_n, tick_avg_ms, telem, (unsigned long)millis());
         }
     }
 }

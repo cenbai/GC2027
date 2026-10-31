@@ -405,10 +405,24 @@ bool task_start(uint8_t action, uint8_t param) {
     }
 
     // 三环批量作业由自己的状态机推进（步表按每环位姿运行时构建），不走静态步表。
+    // action=7 的 param：低 2 位=码垛层 0..3，bit7=动作内收臂（与 action=9 同一口径），
+    // 其余位非法。收臂只在"本批之后要离开本站"时才需要——放料批次后面紧跟同站回取时
+    // 收臂是空走（臂先回 HOME 再立刻伸回环上），由桥按下一段是不是移动来给这一位。
+    // action=11 的 param 未使用：回取批次总是本站最后一个臂动作，一律收臂。
     if (action == TASK_ACTION_CHAIN_PICK || action == TASK_ACTION_CHAIN_PICKBACK) {
         const uint8_t mode = (action == TASK_ACTION_CHAIN_PICKBACK) ? 1 : 0;
-        const uint8_t level = (mode == 0) ? param : 0;
-        if (!chain_start(mode, level)) return false;
+        uint8_t level = 0;
+        bool stow_after = true;
+        if (mode == 0) {
+            if ((param & 0x7Cu) != 0) {
+                LOG.printf("[P!] CHAIN_PICK 参数非法：0x%02X（低2位=层0..3，bit7=收臂）\n",
+                           (unsigned)param);
+                return false;
+            }
+            level = (uint8_t)(param & 0x03u);
+            stow_after = (param & 0x80u) != 0;
+        }
+        if (!chain_start(mode, level, stow_after)) return false;
         s_action = action;
         return true;
     }
@@ -463,9 +477,10 @@ static void issue_step(const task_step_t *st) {
         s_step_fail = TASK_RES_INTERNAL;
         return;
     }
-    LOG.printf("[P] %s 步%u/%u type=%u psi=%.3f pos=%.2fmm\n",
+    LOG.printf("[P] %s 步%u/%u type=%u psi=%.3f pos=%.2fmm t=%lums\n",
                task_action_name(s_action), (unsigned)s_idx + 1, (unsigned)s_count,
-               (unsigned)st->type, (double)st->angle_deg, (double)st->pos_mm);
+               (unsigned)st->type, (double)st->angle_deg, (double)st->pos_mm,
+               (unsigned long)millis());
     switch ((task_step_type_t)st->type) {
     case TASK_STEP_SERVO: {
         // 原料张爪前必须已经真正停在上一升降目标上：下降到放料高度时若只等

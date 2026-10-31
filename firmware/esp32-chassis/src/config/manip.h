@@ -113,15 +113,21 @@
 #define ARM_OFFLINE_MS 3000
 
 // 单轴绝对运动转速（rpm）与位置模式加速度档（ZDT 协议参数）。
-// 速度模式的实际限速由 ARM_SERVO_VMAX_MM_S 决定，本值只用于位置模式与限速上限折算。
+// 速度模式与位置模式的实际限速由下面各轴 *_VMAX_MM_S 决定（两轴分开，见 §三）；本值只作位置模式的请求转速。
 #define ARM_MOVE_RPM 300
 #define ARM_MOVE_ACCEL 5
 
-// chain 的 LIFT 步是否走位置模式（0xFD）。位置模式是 LIFT 的生产路径（设 1）：
-// 目标脉冲交给电机内部规划器，耗时比本层每拍重算梯形速度短（20mm 单步实测中位
-// 479ms vs 716ms）。EXT 保持速度模式（实机整轮反而慢 2.7s）。
+// chain 的轴步是否走位置模式（0xFD）：目标脉冲交给电机内部规划器。两轴都是 1 ——
+// 位置模式在**耗时**与**过冲**两个账本上都更好（2026-10-31/11-01 实测，见
+// docs/实测/2026-10-31-臂指令冗余削减与限速上调实测.md）：
+//   · 单轴 50mm 往返 n=10：升降位置 273rpm=588ms / 212rpm=682ms vs 速度闭环 670ms；
+//     伸缩位置 68rpm=832ms vs 速度闭环 964ms。
+//   · 过冲：升降位置 0.36mm、伸缩位置 1.28mm vs 速度闭环 0.82mm / 2.33mm。
+//   · 整条链（同日同序列）：EXT 位置模式 18.1/19.0s vs 速度闭环 19.1~20.6s。
+// 旧注释「EXT 位置模式整轮反而慢 2.7s」是旧限速/加速度组合下只测耗时的结论，已被上表推翻。
+// 加速度档保持 0（直接启动）：改 1 后 50mm 位置模式实测 2062ms/104 拍（慢 3.5 倍）。
 #define ARM_CHAIN_LIFT_POS_MODE 1
-#define ARM_CHAIN_EXT_POS_MODE 0
+#define ARM_CHAIN_EXT_POS_MODE 1
 
 // 器件初始化后的总线应答等待（ms）：心跳写入后等电机回帧再回读位置/状态。
 #define ARM_INIT_SETTLE_MS 50
@@ -322,6 +328,13 @@
 #define ARM_CHAIN_GRIPPER_APPROACH_DEG SERVO_GRIPPER_APPROACH_DEG
 // 夹爪闭合/张开后让机械动作吃住的时间（ms，现场示教节奏）。
 #define ARM_CHAIN_GRIP_SETTLE_MS 140
+// 链式步"已经到位就跳过"的阈值：目标与当前命令位姿之差小于该值 ⇒ 该步不下发（只记账）。
+// 为什么需要：位置模式每发一条动作都有 ~450ms 固定开销（实测一条 0.15mm 的修正步 453ms），
+// 而两件之间目标常常只差 0.1~0.2mm（上一件抬离停在该位姿、下一件第一步还是同一个位姿）。
+// 为什么安全：链内最小的**真实**步是收臂尾步的 36mm、其次是抬到 2.00 的 63mm；
+// 转臂每步 ≥ 11°，所以 0.5mm / 0.5° 不会跨过任何真实动作。
+#define ARM_CHAIN_STEP_SKIP_MM  0.5f
+#define ARM_CHAIN_STEP_SKIP_DEG 0.5f
 // 环↔槽默认映射（占位：1→1、2→2、3→3）；运行时用 0x3A 覆盖。
 #define ARM_CHAIN_SLOT_OF_RING1 1
 #define ARM_CHAIN_SLOT_OF_RING2 2
@@ -351,7 +364,14 @@
 // 重发幂等、100ms 远快于 ARM_HEARTBEAT_MS(500)，不引入任何状态/恢复网。
 #define ARM_SERVO_RESEND_MS 100
 #define ARM_SERVO_ACCEL 0                 // ZDT 加速度档：0=直接启动（速度曲线由本层规划）
-#define ARM_SERVO_VMAX_MM_S 140.0f        // 单轴线速度上限
+// 单轴线速度上限（两轴能力不同，必须分开定，不共用一个宏）：
+//   · 升降走位置模式（0xFD，驱动器内部规划），上限 180mm/s（273rpm）实测正常；
+//   · 伸缩走速度闭环，上限**只能到 140mm/s（68rpm）**：180mm/s（87rpm）实测出现
+//     "走不动/来回蹭"（一次 52mm 到位 143 拍 / 2843ms，驱动器堵转位置位），退回
+//     140mm/s 后同一序列最长 82 拍 / 1639ms。
+// 一个宏管两根能力不同的轴 ⇒ 提一根必须同时提另一根，是这个设计缺陷的成因。
+#define ARM_LIFT_VMAX_MM_S 180.0f
+#define ARM_EXTEND_VMAX_MM_S 140.0f
 #define ARM_SERVO_DECEL_C2 1500000.0f     // 规划减速度（counts/s²）：满速停住 ≈8mm(LIFT)
 // 起步最小速度（counts/s），防死区外爬不动。生效值经 rpm 整数化：
 // 请求 4000 实兑 3rpm=3277 counts/s（6000→5rpm=5461、8000→7rpm=7646）。

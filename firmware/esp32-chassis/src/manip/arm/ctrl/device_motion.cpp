@@ -32,7 +32,7 @@ typedef enum {
 // 本条运动限速 = min(调用方 rpm, 安全上限)。安全上限按各轴 counts/mm 折算，
 // 保证两轴的实际线速度一致（两轴导程差 3 倍）。
 static uint16_t servo_rpm_cap(arm_axis_t axis, uint16_t rpm) {
-    const int32_t vmax_counts_s = (int32_t)(ARM_SERVO_VMAX_MM_S * device_counts_per_mm(axis));
+    const int32_t vmax_counts_s = (int32_t)(device_axis_vmax_mm_s(axis) * device_counts_per_mm(axis));
     uint16_t cap = (uint16_t)device_rpm_of_counts_per_s(vmax_counts_s);
     if (cap == 0) cap = 1;
     return (rpm != 0 && rpm < cap) ? rpm : cap;
@@ -136,8 +136,8 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
         sv->pos_mode = false;
         sv->zero_tx = true;
         DEVICE_UNLOCK();
-        LOG.printf("[A] %s 已在死区（目标 %ld，当前 %ld），不启动闭环\n",
-                   s_ax[axis].name, (long)target, (long)pos_now);
+        LOG.printf("[A] %s 已在死区（目标 %ld，当前 %ld），不启动闭环 t=%lums\n",
+                   s_ax[axis].name, (long)target, (long)pos_now, (unsigned long)millis());
         return true;
     }
     sv->active = true;
@@ -165,9 +165,9 @@ bool device_servo_begin(arm_axis_t axis, int32_t target, uint16_t rpm,
     s_motor_fault[axis].store(false);
     DEVICE_UNLOCK();
 
-    LOG.printf("[A] %s 速度闭环 -> %ld counts（当前 %ld，限速 %u rpm，零速保持 %u 拍）\n",
+    LOG.printf("[A] %s 速度闭环 -> %ld counts（当前 %ld，限速 %u rpm，零速保持 %u 拍） t=%lums\n",
                s_ax[axis].name, (long)target, (long)pos_now, (unsigned)rpm_cap,
-               (unsigned)need);
+               (unsigned)need, (unsigned long)millis());
     return true;
 }
 
@@ -240,9 +240,9 @@ bool device_servo_begin_pos(arm_axis_t axis, int32_t target, uint16_t rpm,
     s_motor_fault[axis].store(false);
     DEVICE_UNLOCK();
 
-    LOG.printf("[A] %s 位置模式 -> %ld counts（当前 %ld，%ld 脉冲，%u rpm，%u 拍）\n",
+    LOG.printf("[A] %s 位置模式 -> %ld counts（当前 %ld，%ld 脉冲，%u rpm，%u 拍） t=%lums\n",
                s_ax[axis].name, (long)target, (long)pos_now, (long)pulses,
-               (unsigned)rpm_cap, (unsigned)need);
+               (unsigned)rpm_cap, (unsigned)need, (unsigned long)millis());
     return true;
 }
 

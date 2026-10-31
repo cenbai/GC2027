@@ -156,7 +156,8 @@ bool servo_set_deg(servo_id_t id, float deg) {
     float d = deg - from;
     if (d < 0) d = -d;
     c->arrive_ms = millis() + (uint32_t)lroundf(d / SERVO_SPEED_DPS * 1000.0f);
-    LOG.printf("[S] %s -> %.1f°\n", c->name, deg);
+    LOG.printf("[S] %s %.1f->%.1f° t=%lums\n", c->name, (double)from, (double)deg,
+               (unsigned long)millis());
     return true;
 }
 

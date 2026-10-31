@@ -151,9 +151,9 @@ static void finish(uint8_t result) {
     release_extend();
     if (result != VISION_SERVO_POSE_READY) ctrl_stop();
     s.result = result;
-    LOG.printf("[VS] 会话结束 result=%u u=%.2f v=%.2f kd=%.2f iters=%u elapsed=%lums\n",
+    LOG.printf("[VS] 会话结束 result=%u u=%.2f v=%.2f kd=%.2f iters=%u elapsed=%lums t=%lums\n",
                (unsigned)result, (double)s.err_u, (double)s.err_v, (double)s.kd_est,
-               (unsigned)s.iters, (unsigned long)(millis() - s.t0));
+               (unsigned)s.iters, (unsigned long)(millis() - s.t0), (unsigned long)millis());
     s.phase = result == VISION_SERVO_POSE_READY ? VISION_SERVO_DONE : VISION_SERVO_FAILED;
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
 }

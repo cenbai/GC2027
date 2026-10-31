@@ -64,9 +64,10 @@ static bool entry_ring3_from_ring2(scan_config_t *cfg) {
     cfg->rotate_start_deg = getring_norm_psi_deg(atan2f(p3y, p3x) * GR_RAD2DEG);
     cfg->retract_mm = d3;
     cfg->lower_mm = (float)ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
-    LOG.printf("[GR] 环3 入口（环2 + 环心距 %.0f + 参考线角 %.2f°）：ψ=%.2f° d=%.2fmm\n",
+    LOG.printf("[GR] 环3 入口（环2 + 环心距 %.0f + 参考线角 %.2f°）：ψ=%.2f° d=%.2fmm t=%lums\n",
                (double)ARM_RING_PITCH_MM, (double)dir,
-               (double)cfg->rotate_start_deg, (double)cfg->retract_mm);
+               (double)cfg->rotate_start_deg, (double)cfg->retract_mm,
+               (unsigned long)millis());
     return true;
 }
 
@@ -101,8 +102,8 @@ void getring_flow_start_ring(uint8_t ring_no) {
         s_gr_st_ring = ring_no;
         s_gr_aligning = true;
         s_gr.state = GETRING_ALIGNING;
-        LOG.printf("[GR] 环2 就地精定位（0x16 观测构型 ψ=%.1f°）\n",
-                   (double)ar.rotate_cmd_deg);
+        LOG.printf("[GR] 环2 就地精定位（0x16 观测构型 ψ=%.1f°） t=%lums\n",
+                   (double)ar.rotate_cmd_deg, (unsigned long)millis());
         return;
     }
 
@@ -197,10 +198,10 @@ void getring_flow_align_step(void) {
         return;
     }
     getring_entry_note(s_gr_st_ring, res.pose.rotate_cmd_deg, res.pose.retract_mm);
-    LOG.printf("[GR] 环%u 精确位姿 ψ=%.2f° d=%.2fmm z=%.2fmm（%u/3）\n",
+    LOG.printf("[GR] 环%u 精确位姿 ψ=%.2f° d=%.2fmm z=%.2fmm（%u/3） t=%lums\n",
                (unsigned)s_gr_st_ring, (double)res.pose.rotate_cmd_deg,
                (double)res.pose.retract_mm, (double)res.pose.lower_mm,
-               (unsigned)s_gr_ring_n);
+               (unsigned)s_gr_ring_n, (unsigned long)millis());
 
     if (s_gr_st_ring == 2u) {
         s_gr_ring2_res = res;

@@ -72,8 +72,9 @@ bool getring_ring1_derive(void) {
     p1.retract_mm = s_gr_pred_d_mm;
     p1.lower_mm = s_gr_pred_z_mm;
     if (!getring_ring_table_add(1u, &p1, false)) return false;
-    LOG.printf("[GR] 环1 递推入表：ψ=%.2f° d=%.2fmm z=%.2fmm（不实测）\n",
-               (double)p1.rotate_cmd_deg, (double)p1.retract_mm, (double)p1.lower_mm);
+    LOG.printf("[GR] 环1 递推入表：ψ=%.2f° d=%.2fmm z=%.2fmm（不实测） t=%lums\n",
+               (double)p1.rotate_cmd_deg, (double)p1.retract_mm, (double)p1.lower_mm,
+               (unsigned long)millis());
     return true;
 }
 

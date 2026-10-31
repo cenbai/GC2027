@@ -223,8 +223,9 @@ static void axis_advance(int i) {
     if (!abnormal && sv->vel_mode) {
         // ── 连续速度模式：速度由调用方给，本层只做方向/几何限幅 ──────────
         float mm_s = sv->cmd_mm_s;
-        if (mm_s > ARM_SERVO_VMAX_MM_S) mm_s = ARM_SERVO_VMAX_MM_S;
-        if (mm_s < -ARM_SERVO_VMAX_MM_S) mm_s = -ARM_SERVO_VMAX_MM_S;
+        const float vmax_mm_s = device_axis_vmax_mm_s((arm_axis_t)i);
+        if (mm_s > vmax_mm_s) mm_s = vmax_mm_s;
+        if (mm_s < -vmax_mm_s) mm_s = -vmax_mm_s;
         // 软限位：方向感知——只拦"继续往限位外走"，往回收永远放行。
         // 不能写成"越界就全拦"：轴撞在硬端上时全拦会让它永远出不来。
         if (mm_s > 0.0f && pos >= st->max_counts - ARM_SERVO_VEL_MARGIN_C2) mm_s = 0.0f;

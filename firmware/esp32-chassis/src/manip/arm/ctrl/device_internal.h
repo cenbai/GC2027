@@ -22,6 +22,13 @@
 #include "config/manip.h"           // 参数唯一来源（换算函数的 counts/mm 常量）
 #include "manip/arm/ctrl/device.h"
 
+// 单轴线速度上限（唯一取用点；两轴能力不同，宏在 config/manip.h）：
+// 速度模式的 rpm 上限、位置模式的 rpm 上限、视觉闭环的速度钳位都必须经这里，
+// 否则"A/B 比的是限速还是逼近方式"就说不清。
+static inline float device_axis_vmax_mm_s(arm_axis_t axis) {
+    return (axis == ARM_AXIS_LIFT) ? ARM_LIFT_VMAX_MM_S : ARM_EXTEND_VMAX_MM_S;
+}
+
 // ── 并发模型（改动本文件族前必读）────────────────────────────────────
 // 三个执行上下文会碰到本层状态：
 //   ① 命令任务（Arduino loop）：发起/停止动作、校准、维护态；

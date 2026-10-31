@@ -624,6 +624,28 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝脉宽命令（越界/旧固件不支持 0x2A？）")
                 return
 
+            if self.path.startswith("/arm_move_mm_pos"):
+                # 0x3C ARM_MOVE_MM_POS：位置模式到臂系**绝对** mm（调试/标定用）。
+                # 与 /arm_move_mm 的准入判据完全相同，差别只在逼近方式（本层每拍重算梯形
+                # vs 电机内部规划器）；rpm=0 用固件默认。只受理绝对位置，避免两种模式
+                # 各读一次实测位置当基准、把基准抖动混进对比。
+                try:
+                    axis = int(body["axis"])
+                    mm = float(body["mm"])
+                    rpm = int(body.get("rpm", 0))
+                    payload = protocol.pack_arm_move_mm_pos(axis, mm, rpm)
+                except Exception as exc:
+                    self._json({"ok": False,
+                                "error": 'bad body: {"axis":0|1,"mm":0..6553.5,"rpm":0..65535}：%s' % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send(
+                    "ARM_MOVE_MM_POS(axis=%d,mm=%.2f,rpm=%d)" % (axis, mm, rpm), payload)
+                self._reply_cmd("arm_move_mm_pos", written, acked, status,
+                                {"axis": axis, "mm": mm, "rpm": rpm},
+                                "ESP32 拒绝位置模式 mm 动作（越软限位/轴离线/在动/未校准）")
+                return
+
             if self.path.startswith("/arm_move_mm"):
                 # 0x26 ARM_MOVE_MM：臂唯一运动入口（dir 0=上升 1=降低 2=伸长 3=收回，mm）。
                 # mm→计数、软限位、转速全在固件 arm 模块内；上位机不接触计数与方向符号。

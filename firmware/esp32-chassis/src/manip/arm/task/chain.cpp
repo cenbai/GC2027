@@ -99,6 +99,7 @@ static arm_ring_pose_result_t s_poses[3]; // 按物理环号1/2/3缓存，供任
 static bool s_pose_valid[3];
 static uint8_t s_mode = 0;           // 0=车载槽→环；1=环→车载槽
 static uint8_t s_level = 0;          // 码垛层数
+static bool    s_stow_after = true;  // 本批末件是否在动作内收臂（0x20 action=7 的 bit7）
 static bool     s_frozen = false;         // 被 STOP 冻结：不回报 0x29（与 task 同语义）
 static bool     s_result_pending = false; // 刚结束、结果尚未被 task 层取走上报
 
@@ -275,7 +276,12 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     //   依赖写 CHAIN_DEV_ROT 与 [1] 同理由：本步从放料深往浅走，整段穿过 >72mm 的
     //   包络适用带，绝不能与转臂同时动（本表里转臂早已收尾，写上只是把约束显式化）。
     {
+        // 抬离高度取"放料后抬离量"与"转臂安全高度"两者更浅的一个：叠层（level>0）时放料深
+        // 更浅，按 50mm 抬离就在 45mm 以上，不能再往深处走；level=0 时放料深 144.7mm，
+        // 抬到 45.00mm 即可 —— 下一件第一步本来就是 45.00，省掉"停在 94.7 再抬到 45"的
+        // 中间停点（实测 234ms/件，用户口径 2026-11-01 实机确认）。
         float clear_mm = place_lower_mm - ARM_CHAIN_LIFT_AFTER_PLACE_MM;
+        if (lift_safe_mm < clear_mm) clear_mm = lift_safe_mm;
         const float lift_min_mm = (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM;
         if (clear_mm < lift_min_mm) clear_mm = lift_min_mm;   // 不能越过上端零点
         out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, clear_mm,
@@ -328,8 +334,11 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
                  CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG, 0.0f,
                  CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
-    // [12] 落稳；[13] 抬回收拢高度，下一环从安全姿态出发。
-    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_carry_mm,
+    // [12] 落稳；[13] 抬离到**转臂安全高度**，下一件从安全姿态出发。
+    //   张爪放回之后爪里没有料、也没有横向横移，不需要再回顶端兜避让：直接停在 45.00mm，
+    //   下一件第一步本来就是 45.00 ⇒ 省掉"升到顶 2.00 再降回 45"的 96.9mm 往返
+    //   （实测 884ms/次，全槽适用；用户口径 2026-11-01 实机确认）。
+    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm,
                  CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
     if (stow_after) n = append_stow_tail(out, n);
     return n;
@@ -390,6 +399,24 @@ static bool dev_busy(uint8_t bit) {
     case CHAIN_DEV_GRIP: return ctrl_servo_busy(ARM_SERVO_GRIPPER);
     default:             return false;
     }
+}
+
+// 该步目标与当前命令位姿已经重合（差 < 阈值）⇒ 不下发，只推进账目。
+// 依据：位置模式每条动作有 ~450ms 固定开销（一条 0.15mm 的修正步实测 453ms），而两件之间
+// 目标常常只差 0.1~0.2mm；链内最小的真实步是 36mm，阈值不会跨过真实动作（见 config 注释）。
+// 舵机不参与判断：舵机命令本来就是"按斜坡推算到位"，零位移命令本身就是零成本。
+static bool step_in_place(const chain_step_t *st) {
+    switch ((chain_step_type_t)st->type) {
+    case CHAIN_STEP_LIFT:
+        return fabsf(st->pos_mm - ctrl_axis_mm(ARM_AXIS_LIFT)) < ARM_CHAIN_STEP_SKIP_MM;
+    case CHAIN_STEP_EXTEND:
+        return fabsf(st->pos_mm - ctrl_axis_mm(ARM_AXIS_EXTEND)) < ARM_CHAIN_STEP_SKIP_MM;
+    case CHAIN_STEP_ROTATE:
+        return fabsf(st->angle_deg - ctrl_rotate_command_deg()) < ARM_CHAIN_STEP_SKIP_DEG;
+    case CHAIN_STEP_SERVO:
+        return false;
+    }
+    return false;
 }
 
 // 该步现在能不能下发：本步自己的器件空闲 + extra_deps 列出的器件也空闲。
@@ -463,6 +490,10 @@ static bool issue_step(const chain_step_t *st) {
         break;
     }
     }
+    // [T] 性能采集埋点：步下发时刻（与 CE 配对给出该步耗时；不参与任何判据）
+    LOG.printf("[T] CS %u/%u t=%lu type=%u pos=%.2f ang=%.2f\n",
+               (unsigned)s_idx + 1, (unsigned)s_count, (unsigned long)millis(),
+               (unsigned)st->type, (double)st->pos_mm, (double)st->angle_deg);
     return true;
 }
 
@@ -524,7 +555,7 @@ void chain_freeze(void) {
     LOG.println("[C] 链式取放被 STOP 冻结（不回报 0x29）");
 }
 
-bool chain_start(uint8_t mode, uint8_t level) {
+bool chain_start(uint8_t mode, uint8_t level, bool stow_after) {
     if (mode > 1 || level > 3) {
         LOG.printf("[C!] 三环批量作业参数非法：mode=%u level=%u\n",
                    (unsigned)mode, (unsigned)level);
@@ -555,16 +586,16 @@ bool chain_start(uint8_t mode, uint8_t level) {
         s_pose_valid[ring - 1u] = true;
     }
     s_round = 0; s_ring_no = 0; s_slot = 0;
-    s_mode = mode; s_level = level;
+    s_mode = mode; s_level = level; s_stow_after = stow_after;
     s_idx = 0; s_count = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
     s_frozen = false;
     s_result_pending = false;
     s_t0 = millis();
     s_state = CHAIN_ST_NEXT;
 
-    LOG.printf("[C] 三环批量作业启动：mode=%u（%s）level=%u；映射 %u/%u/%u 环序 %u→%u→%u\n",
+    LOG.printf("[C] 三环批量作业启动：mode=%u（%s）level=%u 末件收臂=%u；映射 %u/%u/%u 环序 %u→%u→%u\n",
                (unsigned)s_mode, s_mode ? "环→车载槽" : "车载槽→环",
-               (unsigned)s_level,
+               (unsigned)s_level, s_stow_after ? 1u : 0u,
                (unsigned)s_map[0], (unsigned)s_map[1], (unsigned)s_map[2],
                (unsigned)s_order[0], (unsigned)s_order[1], (unsigned)s_order[2]);
     return true;
@@ -583,6 +614,9 @@ void chain_tick(void) {
             if (!step_done(&s_steps[s_done_idx])) break;
             if (s_fail != 0) { fail(s_fail); return; }
             ++s_done_idx;
+            // [T] 性能采集埋点：步收尾时刻（与 CS 配对给出该步耗时；不参与任何判据）
+            LOG.printf("[T] CE %u/%u t=%lu\n", (unsigned)s_done_idx, (unsigned)s_count,
+                       (unsigned long)millis());
         }
 
         // ② 下发窗口：从"最早还没收尾的步"（s_done_idx）向后按序推进，依赖满足的步
@@ -600,6 +634,14 @@ void chain_tick(void) {
                 if ((uint32_t)(millis() - s_settle_t0) < nx->settle_ms) break;
             }
 
+            if (step_in_place(nx)) {
+                // 不下发：只推进账目；下一拍的 step_done 按"轴空闲"直接判这一步完成。
+                LOG.printf("[T] SK %u/%u t=%lu（目标与当前位姿重合，不下发）\n",
+                           (unsigned)s_idx + 1, (unsigned)s_count, (unsigned long)millis());
+                s_settle_idx = 0xFF;
+                ++s_idx;
+                continue;
+            }
             if (!issue_step(nx)) { fail(s_fail); return; }
             s_settle_idx = 0xFF;
             ++s_idx;
@@ -607,9 +649,9 @@ void chain_tick(void) {
 
         if (s_done_idx >= s_count) {
             ++s_round;
-            LOG.printf("[C] 环%u 取放完成（%u/3，%.1fs）\n",
+            LOG.printf("[C] 环%u 取放完成（%u/3，%.1fs） t=%lums\n",
                        (unsigned)s_ring_no, (unsigned)s_round,
-                       (double)((millis() - s_t0) / 1000.0f));
+                       (double)((millis() - s_t0) / 1000.0f), (unsigned long)millis());
             s_state = CHAIN_ST_NEXT;
         }
         return;
@@ -626,17 +668,18 @@ void chain_tick(void) {
             return;
         }
         s_ring = s_poses[s_ring_no - 1];
-        const bool stow_after = (s_round == 2);  // 批次最后一件在动作内收臂
+        // 末件是否收臂由本批参数决定（见 chain_start）：放料后紧跟同站回取时不收臂。
+        const bool stow_after = s_stow_after && (s_round == 2);
         s_count = (s_mode == 0)
             ? build_ring_steps(s_slot, &s_ring, s_level, stow_after, s_steps)
             : build_pickback_steps(s_slot, &s_ring, stow_after, s_steps);
         if (s_count == 0) { fail(TASK_RES_INTERNAL); return; }
         s_idx = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
         s_state = CHAIN_ST_RUN;
-        LOG.printf("[C] 任务第%u件：环%u↔槽%u（%s，level=%u，%u步）\n",
+        LOG.printf("[C] 任务第%u件：环%u↔槽%u（%s，level=%u，%u步） t=%lums\n",
                    (unsigned)(s_round + 1), (unsigned)s_ring_no, (unsigned)s_slot,
                    s_mode ? "回取到车载槽" : "从车载槽放置", (unsigned)s_level,
-                   (unsigned)s_count);
+                   (unsigned)s_count, (unsigned long)millis());
         return;
     }
 

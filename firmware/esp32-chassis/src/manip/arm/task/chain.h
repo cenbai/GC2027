@@ -21,8 +21,9 @@ extern "C" {
 #endif
 
 // 启动三环批量作业：mode=0 车载槽→环放置，mode=1 环→车载槽回取；
-// level=码垛层数（0 底层 / 1 第二层…）。false=正忙/未校准/离线/定位未清干净。
-bool chain_start(uint8_t mode, uint8_t level);
+// level=码垛层数（0 底层 / 1 第二层…）；stow_after=本批末件是否在动作内收臂。
+// 收臂只在"本批之后要离开本站"时才需要：放料批次后面紧跟同站回取时收臂是空走。
+bool chain_start(uint8_t mode, uint8_t level, bool stow_after);
 // 推进一拍（由 task_tick 调用；内部状态机只作逐环取放的迭代节拍，非对外接口）。
 void chain_tick(void);
 // 是否在跑（供 arm_is_busy 汇总）。

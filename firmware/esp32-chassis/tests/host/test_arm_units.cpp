@@ -115,13 +115,18 @@ int main(void) {
         TEST_CHECK(fake_axis_cmd_dir(FAKE_ZDT_ADDR_EXT) == 1);
         ctrl_release_retract_velocity();
     }
-    // 速度上限：请求 300mm/s 被钳到 ARM_SERVO_VMAX_MM_S=120 ⇒ 182rpm
+    // 速度上限按轴分开：请求 300mm/s 被钳到各轴自己的上限（升降 180 / 伸缩 140）。
     {
         TEST_CHECK(ctrl_lower_velocity(300.0f));
         arm_host_pump_ms(25);
         TEST_CHECK(fake_axis_cmd_rpm(FAKE_ZDT_ADDR_LIFT) ==
-                   (uint16_t)((int32_t)(ARM_SERVO_VMAX_MM_S * ARM_LIFT_COUNTS_PER_MM) / 1092));
+                   (uint16_t)((int32_t)(ARM_LIFT_VMAX_MM_S * ARM_LIFT_COUNTS_PER_MM) / 1092));
         ctrl_release_lower_velocity();
+        TEST_CHECK(ctrl_retract_velocity(300.0f));
+        arm_host_pump_ms(25);
+        TEST_CHECK(fake_axis_cmd_rpm(FAKE_ZDT_ADDR_EXT) ==
+                   (uint16_t)((int32_t)(ARM_EXTEND_VMAX_MM_S * ARM_EXTEND_COUNTS_PER_MM) / 1092));
+        ctrl_release_retract_velocity();
     }
 
     // ── 6) 角度量化：命令角 → 脉宽 → 14 位占空比 → 角（0.1648°/步 @270°）──

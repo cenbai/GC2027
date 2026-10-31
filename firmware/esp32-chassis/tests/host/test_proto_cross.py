@@ -404,7 +404,9 @@ def main():
             pass
 
     # 撤除的命令/端点不得复活（0x0D-0x0F、0x15、/run_path、/path、/kf_param、
-    # 0x3D 兼容壳、0x33/0x32 三槽批任务、桥端 /arm_move_mm_pos 路由）：桥源码里不能有活引用
+    # 0x3D 兼容壳、0x33/0x32 三槽批任务）：桥源码里不能有活引用。
+    # 注：桥端 /arm_move_mm_pos（0x3C 调试路由）2026-11-01 重新加入 —— 位置模式/速度闭环的
+    # rpm 与过冲 A/B 需要从 PC 侧直接下发带 rpm 的绝对目标，属调试通路，不进赛时任务链。
     bridge_src = ""
     for fn in ("protocol.py", "httpd.py", "sequence.py", "routine.py", "bridge.py", "planner.py"):
         p = os.path.join(APP, fn)
@@ -416,10 +418,8 @@ def main():
         r'CMD_PATH\s*=', r'pack_path\s*\(', r'station_kf',
         r'startswith\("/kf_param', r'CMD_KF\s*=', r'pack_kf\s*\(',
         # 0x3D 兼容壳 / 0x33+0x32 三槽批任务：整链撤除，不得复活
-        # （0x3C 只删桥路由与 /arm_move_mm_pos 端点；协议常量与 packer 保留）
         r'CMD_ARM_FAULT_CLEAR', r'pack_arm_fault_clear', r'startswith\("/arm_fault_clear',
         r'CMD_ONBOARD_BATCH', r'pack_onboard_batch', r'RPT_BATCH_PROGRESS',
-        r'startswith\("/arm_move_mm_pos',
         r'def\s+split_reports\s*\(',
     )
     for pat in active_patterns:
