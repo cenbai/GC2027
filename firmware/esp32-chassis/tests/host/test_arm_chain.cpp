@@ -31,17 +31,17 @@ static void check_step_table(void) {
 
     chain_step_t st[CHAIN_MAX_STEPS] = {};
     const uint8_t n = build_ring_steps(3, &ring, 0, false, st);
-    TEST_CHECK(n == 13);
+    TEST_CHECK(n == 11);
 
     float pick_psi = 0.0f, pick_d = 0.0f;
     TEST_CHECK(task_pick_slot_params(3, &pick_psi, &pick_d));
     float tray_deg = 0.0f;
     TEST_CHECK(task_pick_slot_tray_deg(3, &tray_deg));
 
-    // 步序：0 物料盘角 → 1 安全深度 → 2 取料角 → 3 取料读数 → 4 夹爪 50°
-    //        → 5 抓取深 → 6 闭爪 → 7 收拢 2mm → 8 环读数 → 9 环角 → 10 环深
-    //        → 11 张爪 → 12 抬离。
-    const struct { uint8_t type; uint8_t servo; float angle; float mm; uint8_t deps; uint16_t settle_ms; uint8_t settle; } want[13] = {
+    // 步序（11 步；[7] 是三轴协调步）：0 盘角 → 1 安全深度 → 2 取料角 → 3 取料读数
+    //   → 4 夹爪50 → 5 抓取深 → 6 闭爪 → 7 【提2mm + 环半径 + 环角 同拍】
+    //   → 8 环深 → 9 张爪 → 10 抬离。
+    const struct { uint8_t type; uint8_t servo; float angle; float mm; uint8_t deps; uint16_t settle_ms; uint8_t settle; } want[11] = {
         { CHAIN_STEP_SERVO,  ARM_SERVO_TRAY,    tray_deg,                    0.0f,
           0, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
@@ -56,13 +56,9 @@ static void check_step_table(void) {
           CHAIN_DEV_EXT | CHAIN_DEV_GRIP, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_SERVO,  ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG,     0.0f,
           CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
-        { CHAIN_STEP_LIFT,   0,                 0.0f,                        (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
+        // 三轴协调步：提到收拢 2mm + 收到该环半径 + 转到该环命令角（同一拍下发）
+        { CHAIN_STEP_MOVE3,  0,                 ring.pose.rotate_cmd_deg,    (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
           CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
-        { CHAIN_STEP_EXTEND, 0,                 0.0f,                        ring.pose.retract_mm,
-          CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
-        // 转臂与伸缩并行（都在 2.00mm 安全带上）：只等升降收拢，不再等伸缩
-        { CHAIN_STEP_ROTATE, 0,                 ring.pose.rotate_cmd_deg,    0.0f,
-          CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM,
           CHAIN_DEV_EXT | CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_SERVO,  ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG,      0.0f,
@@ -72,7 +68,8 @@ static void check_step_table(void) {
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
           CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
     };
-    for (uint8_t i = 0; i < 13; ++i) {
+    TEST_CHECK_NEAR((double)ring.pose.retract_mm, (double)st[7].retract_mm, 1e-3);
+    for (uint8_t i = 0; i < 11; ++i) {
         TEST_CHECK(st[i].type == want[i].type);
         TEST_CHECK(st[i].servo == want[i].servo);
         TEST_CHECK_NEAR(want[i].angle, st[i].angle_deg, 1e-4);
@@ -84,7 +81,7 @@ static void check_step_table(void) {
     // 参数来源单一：三槽只差"取料角/取料读数"，其余步一致；槽号越界返回 0。
     for (uint8_t slot = 1; slot <= 3; ++slot) {
         chain_step_t ss[CHAIN_MAX_STEPS] = {};
-        TEST_CHECK(build_ring_steps(slot, &ring, 0, false, ss) == 13);
+        TEST_CHECK(build_ring_steps(slot, &ring, 0, false, ss) == 11);
         float r = 0.0f, d = 0.0f;
         TEST_CHECK(task_pick_slot_params(slot, &r, &d));
         TEST_CHECK_NEAR(r, ss[2].angle_deg, 1e-4);
@@ -96,11 +93,12 @@ static void check_step_table(void) {
 
     // 第二层：释放点按命题物料标称总高 76mm 上移（lower_mm 减小）。
     chain_step_t stack[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_ring_steps(3, &ring, 1, false, stack) == 13);
+    TEST_CHECK(build_ring_steps(3, &ring, 1, false, stack) == 11);
     const float stack_lower = ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM -
                               ARM_MATERIAL_HEIGHT_MM;
-    TEST_CHECK_NEAR(stack_lower, stack[10].pos_mm, 1e-3);
-    TEST_CHECK_NEAR(stack_lower - ARM_CHAIN_LIFT_AFTER_PLACE_MM, stack[12].pos_mm, 1e-3);
+    TEST_CHECK_NEAR(stack_lower, stack[8].pos_mm, 1e-3);
+    // 抬离 = min(放料深−50mm, 转臂安全高度 45)：第二层放料深更浅，取 18.8mm
+    TEST_CHECK_NEAR(stack_lower - ARM_CHAIN_LIFT_AFTER_PLACE_MM, stack[10].pos_mm, 1e-3);
 
     // 环→槽回取链：安全抬升→环位夹取→安全抬升→槽位放回。
     chain_step_t back[CHAIN_MAX_STEPS] = {};
@@ -112,15 +110,15 @@ static void check_step_table(void) {
     // 末步停在转臂安全高度 45.00（放回后爪里没料，不再回顶端 2.00 兜避让）。
     TEST_CHECK_NEAR((float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
                     back[12].pos_mm, 1e-3);
-    // 批次最后一件：13步后追加收臂尾步（伸回/转回/升顶）。
+    // 批次最后一件：11 步后追加收臂尾步（升到安全高/伸回/转回/升顶）。
     chain_step_t final_steps[CHAIN_MAX_STEPS] = {};
-    TEST_CHECK(build_ring_steps(3, &ring, 0, true, final_steps) == 17);
-    TEST_CHECK(final_steps[13].type == CHAIN_STEP_LIFT);
-    TEST_CHECK(final_steps[14].type == CHAIN_STEP_EXTEND);
-    TEST_CHECK(final_steps[15].type == CHAIN_STEP_ROTATE);
-    TEST_CHECK(final_steps[16].type == CHAIN_STEP_LIFT);
+    TEST_CHECK(build_ring_steps(3, &ring, 0, true, final_steps) == 15);
+    TEST_CHECK(final_steps[11].type == CHAIN_STEP_LIFT);      // 抬到 45mm
+    TEST_CHECK(final_steps[12].type == CHAIN_STEP_EXTEND);    // 缩回
+    TEST_CHECK(final_steps[13].type == CHAIN_STEP_ROTATE);    // 回中位
+    TEST_CHECK(final_steps[14].type == CHAIN_STEP_LIFT);      // 升顶
     TEST_CHECK_NEAR((float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM,
-                    final_steps[16].pos_mm, 1e-3);
+                    final_steps[14].pos_mm, 1e-3);
 }
 
 // ── ② 环→槽映射（0x3A）──────────────────────────────────────────────

@@ -114,7 +114,7 @@
 
 // 单轴绝对运动转速（rpm）与位置模式加速度档（ZDT 协议参数）。
 // 速度模式与位置模式的实际限速由下面各轴 *_VMAX_MM_S 决定（两轴分开，见 §三）；本值只作位置模式的请求转速。
-#define ARM_MOVE_RPM 364
+#define ARM_MOVE_RPM 300
 #define ARM_MOVE_ACCEL 5
 
 // chain 的轴步是否走位置模式（0xFD）：目标脉冲交给电机内部规划器。两轴都是 1 ——
@@ -370,7 +370,7 @@
 //     "走不动/来回蹭"（一次 52mm 到位 143 拍 / 2843ms，驱动器堵转位置位），退回
 //     140mm/s 后同一序列最长 82 拍 / 1639ms。
 // 一个宏管两根能力不同的轴 ⇒ 提一根必须同时提另一根，是这个设计缺陷的成因。
-#define ARM_LIFT_VMAX_MM_S 240.0f
+#define ARM_LIFT_VMAX_MM_S 180.0f
 #define ARM_EXTEND_VMAX_MM_S 140.0f
 #define ARM_SERVO_DECEL_C2 1500000.0f     // 规划减速度（counts/s²）：满速停住 ≈8mm(LIFT)
 // 起步最小速度（counts/s），防死区外爬不动。生效值经 rpm 整数化：

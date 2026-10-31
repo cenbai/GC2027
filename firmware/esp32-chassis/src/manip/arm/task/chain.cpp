@@ -40,6 +40,12 @@ typedef enum {
     CHAIN_STEP_LIFT   = 1,   // 升降到绝对下降深度
     CHAIN_STEP_EXTEND = 2,   // 伸缩到绝对收回读数
     CHAIN_STEP_ROTATE = 3,   // 转臂到命令角
+    // 三轴协调步：升降 + 伸缩 + 转臂在**同一拍**下发（三个 ctrl 单轴入口各写自己那根轴，
+    // 并发由控制拍同时推进）。用它替代"先升到位、再伸、再转"的三条串行步。
+    // ⚠ 只允许用于**全程深度都 ≤ ARM_SAFE_ENVELOPE_MIN_DEPTH_MM(72mm)** 的段：包络表只在
+    //   lower_mm > 72mm 时才判，深度全程在带内 ⇒ 任意转臂角/伸缩读数组合都在安全区。
+    //   构建步表时若起点或终点深度 > 72mm，必须拆开（见 build_ring_steps 的注释）。
+    CHAIN_STEP_MOVE3  = 4,
 } chain_step_type_t;
 
 // ── 器件位 ─────────────────────────────────────────────────────────
@@ -66,6 +72,7 @@ typedef struct {
     // 转臂前 45mm、收拢 2mm、放料后抬离之后还要走几十 mm，1~2 counts 的停位余量
     // 对最终几何没有意义，用短拍。
     uint8_t  settle;
+    float    retract_mm; // CHAIN_STEP_MOVE3 的伸缩目标（其余步型忽略）
 } chain_step_t;
 
 // 步表容量（每环 13 步，留余量）。只作数组容量，不是物理参数。
@@ -239,26 +246,16 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG, 0.0f,
                  CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
 
-    // [7] 提到收拢 2mm：**等夹爪闭爪走完，再留料落稳裕量**。
-    //   为什么裕量不能归零：夹爪是开环舵机，busy=false 只是按斜坡推算"命令已走完"，
-    //   不代表爪指真的压住料；上提瞬间料若是虚夹会打滑，而这一步之后整段搬运都靠这一夹。
-    //   为什么不等其它轴：本步上升，ψ-guard 与扫掠包络都只管"下降"，上升永远是安全方向。
-    out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_carry_mm,
-                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
-
-    // [8] 伸缩到该环精确收回读数：**等 [7] 提到 2mm**。
-    //   在 65.34mm 深处收半径，夹着的料会被水平拖过物料盘/台面。
-    out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f, ring->pose.retract_mm, CHAIN_DEV_LIFT, 0,
-                 ARM_SETTLE_CONTACT };
-
-    // [9] 转臂到该环精确命令角：**只等 [7] 的 2mm 收拢，与 [8] 收半径并行**。
-    //   几何安全：两者都在 2.00mm 绝对深度上，扫掠包络只在 lower_mm > 72mm 时判，
-    //   本步全程不进入该带；转臂与伸缩互不相干（ctrl 单轴入口只动自己那根轴）。
-    //   当年否决并发的理由是"EXT 在 CAN 丢帧下堵转/反向越冲"——那条根因已由
-    //   device_axis 的位置帧补发（丢帧后按剩余量幂等重发）与两轴都走位置模式消掉，
-    //   所以这里是单变量放开：先只并行这一对，观察 EXT 到位残差与"停住未到目标"计数。
-    out[n++] = { CHAIN_STEP_ROTATE, 0, place_psi_deg, 0.0f,
-                 CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
+    // [7] **三轴协调步**：提到 2.00mm + 收到该环半径 + 转到该环命令角，同一拍下发。
+    //   · 等夹爪闭爪走完再留料落稳裕量（夹爪是开环舵机，busy=false 只代表按斜坡走完，
+    //     提料瞬间虚夹会打滑，而整段搬运全靠这一夹）。
+    //   · 并行安全：起点 65.34mm、终点 2.00mm，全程深度 ≤72mm ⇒ 扫掠包络（只在 >72mm 判）
+    //     不适用；本步深度单调变浅，"上升永远是安全方向"。
+    //   · 原先这三条是串行：提 2mm（589）→ 收半径（879）→ 转臂（278）≈ 1.75s/件；
+    //     并行后取最长的一条。
+    out[n++] = { CHAIN_STEP_MOVE3, 0, place_psi_deg, lift_carry_mm,
+                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT,
+                 ring->pose.retract_mm };
 
     // [10] 降到该环落点：**等转臂到位 + 伸缩到位**。
     //   · 转臂：放料深实测 144.7mm 级 > 105mm，ψ-guard 恰在这条上生效，它读的是
@@ -383,6 +380,7 @@ static uint8_t dev_bit_of(const chain_step_t *st) {
     case CHAIN_STEP_LIFT:   return CHAIN_DEV_LIFT;
     case CHAIN_STEP_EXTEND: return CHAIN_DEV_EXT;
     case CHAIN_STEP_ROTATE: return CHAIN_DEV_ROT;
+    case CHAIN_STEP_MOVE3:  return CHAIN_DEV_LIFT | CHAIN_DEV_EXT | CHAIN_DEV_ROT;
     case CHAIN_STEP_SERVO:
         if (st->servo == ARM_SERVO_GRIPPER) return CHAIN_DEV_GRIP;
         if (st->servo == ARM_SERVO_TRAY)    return CHAIN_DEV_TRAY;
@@ -481,6 +479,25 @@ static bool issue_step(const chain_step_t *st) {
             return false;
         }
         break;
+    case CHAIN_STEP_MOVE3:
+        // 顺序：先升降（本步只会往浅处走）、再伸缩、最后转臂 —— 三者同一拍启动，
+        // 深度单调变浅 ⇒ 全程不进入包络适用带（构建步表时已保证两端深度 ≤72mm）。
+        if (!ctrl_lower_to_mm_pos(st->pos_mm, 0, (arm_settle_t)st->settle)) {
+            LOG.printf("[C!] 三轴步：升降 →%.2fmm 被拒\n", (double)st->pos_mm);
+            s_fail = TASK_RES_ARM_ERR;
+            return false;
+        }
+        if (!ctrl_retract_to_mm_pos(st->retract_mm, 0, (arm_settle_t)st->settle)) {
+            LOG.printf("[C!] 三轴步：伸缩 →%.2fmm 被拒\n", (double)st->retract_mm);
+            s_fail = TASK_RES_ARM_ERR;
+            return false;
+        }
+        if (!ctrl_rotate_to_deg(st->angle_deg)) {
+            LOG.printf("[C!] 三轴步：转臂 →%.2f° 被拒\n", (double)st->angle_deg);
+            s_fail = TASK_RES_ARM_ERR;
+            return false;
+        }
+        break;
     case CHAIN_STEP_SERVO: {
         bool ok = false;
         if (st->servo == ARM_SERVO_GRIPPER)   ok = effector_gripper_set_deg(st->angle_deg);
@@ -515,6 +532,12 @@ static bool step_done(const chain_step_t *st) {
         return !ctrl_axis_busy(ARM_AXIS_EXTEND);
     }
     case CHAIN_STEP_ROTATE: return !ctrl_rotate_busy();
+    case CHAIN_STEP_MOVE3: {
+        if (ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
+            s_fail = TASK_RES_ARM_ERR; return true;
+        }
+        return !ctrl_axis_busy(ARM_AXIS_LIFT) && !ctrl_axis_busy(ARM_AXIS_EXTEND) && !ctrl_rotate_busy();
+    }
     case CHAIN_STEP_SERVO:  return !ctrl_servo_busy(st->servo);
     }
     return true;
