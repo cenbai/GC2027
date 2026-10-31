@@ -156,9 +156,15 @@ static bool correct_arm_observe(void) {
         }
         arm_wait_axes_idle();
     }
-    // ③ 转臂（无位置反馈：与桥侧同一口径等机械响应）
+    // ③ 转臂（无位置反馈）：等舵机自己的 busy 估算走完，**不用固定 sleep**。
+    // 固定 500ms 是桥脚本时代的写法（桥侧 _arm_goto 的 time.sleep(0.5)）：在固件里既不准
+    // （小角度白等、大角度不够）又违反"不设固定时间门"的口径——判据只有一条：转臂命令
+    // 自己宣布收尾（与 chain 步表的 step_done 同一口径）。
     if (!arm_servo_set_deg(0, ALIGN_OBS_PSI_DEG)) return false;
-    vTaskDelay(pdMS_TO_TICKS(500));
+    while (arm_rotate_busy()) {
+        if (arm_stop_requested()) return false;   // 0x02 STOP：如实中止本段事务
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
     // ④ 最后降到观测深度（按抬升后的实际回读算）
     const float now_low = arm_axis_mm(0);
     if (ALIGN_OBS_LOWER_MM > now_low + 1.0f) {
