@@ -2,7 +2,7 @@
 #define MANIP_ARM_GETRING_ALIGN_H
 
 // ── align：三环视觉观测 → 可执行环位姿的【唯一】换算点 ───────────────────
-// 职责：保留三环的预置/下降排他/选环/半径验收；二维粗精修委托 vision_servo 会话，
+// 职责：保留三环的预置/下降排他/选环与位姿交付；二维粗精修委托 vision_servo 会话，
 //       交付一个"机械臂已到位且通过最终视觉确认"的绝对位姿。
 // 单位：对外只出现 mm / 度 / px / ms；编码器计数不越过本模块的公开接口。
 // 依赖：vision_servo（公共二维闭环）、ctrl.h（唯一运动入口）、link/arm_cam.h、config/manip.h。
@@ -28,11 +28,11 @@ typedef struct {
     // 目标伸缩收回读数（mm；<= 0 = 保持当前半径）。
     // 这是**预置运动命令**，不是判据：>0 时先主动把伸缩开到该读数（预置①）。
     float  retract_mm;
-    // 期望平面半径（mm；>0 启用，<=0 = 不约束）。**只用于最终验收**：
-    // 交付前问"我交付的这个环半径对不对"（环3 R≈237 / 环2 R≈186，间距约 50mm）。
-    // 与 retract_mm 故意分开：一个字段不能同时是"停到哪"（执行）和"接受哪个候选"（判据）。
-    float  accept_radius_mm;
     uint16_t track_id;      // 回带进结果的轨迹编号（0 = 不指定）
+    // 设计意图：**不设**"期望平面半径"验收字段。绝对半径带把标定当时的伸缩零点一并写死，
+    // 零点/装配漂移后变成假门（正确观测被拒、隔壁环反而通过），且"运动后判错再重试"
+    // 属于规范 §一.2 禁止的运行时门与迭代配额。选环交给当次观测的相对几何/环序
+    // （见 getring/scan 与 sweep），交付只以最终视觉确认为准。
 } align_request_t;
 
 // 状态值与 align_status_t.state 一起走 0x31 上报（定值，不得重排）。
@@ -46,7 +46,7 @@ typedef enum {
     ALIGN_EXCLUSIVE,    // 下降排他
     ALIGN_FINE,         // 低位精修
     ALIGN_SETTLE,       // 终态稳定观察
-    ALIGN_VERIFY,       // 到点复核 + 半径验收
+    ALIGN_VERIFY,       // 到点复核（最终视觉确认）
     ALIGN_DONE,
     ALIGN_FAIL,
 } align_state_t;
@@ -63,8 +63,8 @@ typedef enum {
     ALIGN_R_MOVE_FAIL,    // 轴/器件真的动不了
     ALIGN_R_TIMEOUT,      // 协议码位保留；对中不按累计时间发此原因
     ALIGN_R_ABORTED,
-    // 观测类失败：交付的这个环半径不在期望带内（看到的是隔壁环）。轴是好的，认错环：
-    // 上层按"丢弃观测、重新发现"处理，绝不可归入 OFFLINE/MOVE_FAIL/ABORTED 那条判死分支。
+    // 协议码位保留（定值，不得重排/删除）。**现行不产生**：绝对期望半径验收已移除，
+    // 选环按当次观测的相对几何/环序完成，不在运动后再用半径门判错。
     ALIGN_R_WRONG_TARGET
 } align_reason_t;
 

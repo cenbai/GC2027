@@ -114,6 +114,7 @@ static void handle_command(const cmd_item_t *cmd) {
         // ACK 先于阻塞动作：桥的 CMD_TIMEOUT_S=1.5s 等不到长动作结束。
         link_ack(1);
         Map_ClearStationTarget();   // 离开站点后"最近 0x1A 站号"不再成立（0x16 站点重锚触发用）
+        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废（环表只属那次停靠）
         if (Chassis_MoveBody(dx_mm, dy_mm, speed)) send_arrived(0);
         break;
     }
@@ -146,6 +147,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const int32_t delta_deg = link_read_i32(&d[2]);
         link_ack(1);
         Map_ClearStationTarget();   // 原地/相对动作后不再是 0x1A 到站态
+        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_TurnBy((float)delta_deg)) send_arrived(1);
         break;
     }
@@ -179,6 +181,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint16_t speed = link_read_u16(&d[10]);
         link_ack(1);
         Map_ClearStationTarget();   // 自由移动后不再是 0x1A 到站态
+        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_MoveTo(tx_mm, ty_mm, speed)) send_arrived(0);
         break;
     }
@@ -188,6 +191,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const int32_t target_c = link_read_i32(&d[2]);
         link_ack(1);
         Map_ClearStationTarget();   // 转向后不再是 0x1A 到站态
+        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_TurnTo((float)target_c / 100.0f)) send_arrived(1);
         break;
     }
@@ -214,6 +218,7 @@ static void handle_command(const cmd_item_t *cmd) {
         }
         link_ack(1);
         Map_ClearStationTarget();   // 0x0C 调试腿移动后不再是 0x1A 到站态
+        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         // 0=走完→ARRIVED(0)；1=STOP→不回（桥按 STOP epoch 收尾）；
         // 2=无法执行（几何退化/IMU 停更）→ARRIVED(2)，桥按本腿失败如实中止。
         const int path_ret = Chassis_RunPath(wps, n, speed);
@@ -229,6 +234,10 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
         link_ack(1);
+
+        // 离站纠正：上一站（有真值的站）的航向在本站动作结束后才纠（环位姿有效期边界）。
+        // 桥只发站号；纠正在站位上完成后再规划本段，不把本站航向偏差带进下一段。
+        if (!Chassis_Correct_StationDepart()) { send_arrived(2); break; }
 
         route_station_t st;
         if (!Chassis_Route_Station(sid, &st)) { send_arrived(2); break; }
@@ -297,6 +306,9 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
         link_ack(1);
+
+        // 离站纠正：上一站（有真值的站）的航向在本站动作结束后才纠（环位姿有效期边界）。
+        if (!Chassis_Correct_StationDepart()) { send_arrived(2); break; }
 
         // 站号只在正常到站后写、由 0x16 消费；本段若失败/中止，不能让旧站号残留。
         // 位姿重锚点唯一：0x16 成功时的站点绝对重锚（见 0x16 分支）；入口不再写 Map。
@@ -434,6 +446,8 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint8_t op = (len >= 3) ? d[2] : 0xFF;
         if (op == 0 && len == 3) {
             link_ack(1);   // ACK 先于阻塞精定位；结果看 0x3B
+            // 0x16 会动车（像素伺服）⇒ 本次停靠的环表不再对应当前车体，待离站纠正作废。
+            Chassis_Correct_CancelDepart();
             chassis_align_result_t res;
             // 体与到站事务共用同一份实现（Chassis_Correct_AlignStation）：像素伺服 + 成功后
             // 按站点标称重播种位置/odom；航向基准不在这里写（到站事务由量测真值写）。
@@ -469,22 +483,21 @@ static void handle_command(const cmd_item_t *cmd) {
             Serial.printf("[ST] 参考线角标定 = %.2f°（RAM）\n", (double)ref_psi);
         }
         link_ack(1);
-        float psi = 0.0f, p32 = 0.0f, p21 = 0.0f, coll = 0.0f;
+        float psi = 0.0f, pitch = 0.0f;
         float e_deg = 0.0f, h_true = 0.0f;
-        // 量测体与站点事务共用同一份实现（station_measure_heading）。
-        if (!Chassis_Correct_MeasureHeading(target_deg, &e_deg, &h_true,
-                                           &psi, &p32, &p21, &coll)) {
+        // 量测体与离站纠正共用同一份实现（环2/环3 两点定线 + 环心距校验）。
+        if (!Chassis_Correct_MeasureHeading(target_deg, &e_deg, &h_true, &psi, &pitch)) {
             send_arrived(2);
             break;
         }
         Map_NoteStationHeading(h_true);          // 0x17 的唯一职责：KF 航向量测
-        // 量测结果上报（复用 0x3E：dpsi:=e、dx/dy:=环心距、rmse:=共线残差；flags bit1 = 0x17 来源）。
+        // 量测结果上报（复用 0x3E：dpsi:=e、dx:=环心距、dy/rmse:=0；flags bit1 = 0x17 来源）。
         // **不写航向基准、不动车**：本命令只喂 KF 量测，物理纠偏由 0x08 TURN_TO 或固件
         // 站点事务完成 —— 见 docs/KF航向量测口径决策.md 方案 A。
         app_send_turnmeas_report((int16_t)lroundf(e_deg * 100.0f),
-                                 (int16_t)lroundf(p32 * 10.0f),
-                                 (int16_t)lroundf(p21 * 10.0f),
-                                 (int16_t)lroundf(coll * 10.0f),
+                                 (int16_t)lroundf(pitch * 10.0f),
+                                 0,
+                                 0,
                                  0x03);   // bit0=量测有效 bit1=来源 0x17
         // 量测核已打印 psi/ref/e/h_true/target；这里只补"纯量测"的语义。
         Serial.printf("[ST] 纯量测完成 e=%.2f（不写基准、不动车）\n", (double)e_deg);

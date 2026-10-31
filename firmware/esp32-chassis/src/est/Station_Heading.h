@@ -3,33 +3,31 @@
 
 #include <stdbool.h>
 
-// ── 站点三环线航向测量（纯逻辑；可在主机编译）────────────────────────
-// 输入：三环在臂系的平面坐标（mm；臂系原点=升降轴、固定于小车），由 arm 门面
-//       arm_locate_ring_get() 按定位顺序给出（0=环3 1=环2 2=环1）。
-// 输出：环线方向角（psi，deg，臂系）、相邻环心距、共线残差（量测质量），以及相对
-//       站点标称朝向的**绝对**航向误差。
-// 依据：arm 模块三环定位的实机口径（环心距 150mm；修正后共线残差 3.65mm、
-//       间距 146.7/145.0，见 config/manip.h 的 ARM_RING_D_* 注释）。
-//
+// ── 站点环线航向测量（纯逻辑；可在主机编译）────────────────────────────
+// 输入：环2、环3 在臂系的平面坐标（mm；臂系原点=升降轴、x=转臂命令角 0° 方向）。
+// 输出：环线方向角（psi，deg，臂系）与环心距（量测质量），以及相对站点标称朝向的
+//       **绝对**航向误差。
+// 为什么只要两点：三环共线，方向由相邻两环的连线给出；环1 是 P1=2·P2−P3 的递推点，
+//       拿它定线只是给同一方向补一个恒真判据（形式主义，用户 2026-10-31 裁决用两点）。
+// 方向口径与参考线角一致：psi = atan2(环2 − 环3)，即"环3→环1"的方位。
 // 参考角 = **固化常量** STATION_HEADING_REF_PSI_DEG（车头与环线平行时的臂系线角）：
-// 转臂命令角没有机械位置反馈（arm_types.h），臂系相对车体的旋转是个安装常数，只能标定一次；
+// 转臂命令角没有机械位置反馈，臂系相对车体的旋转是个安装常数，只能标定一次；
 // 标定后每次测量都给绝对航向误差，重锚因此能把物理航向纠回站点标称朝向。
-// 参考角不存在"测量自建立"路径：报 0 就等于把复位瞬间的朝向当成标称朝向，物理偏移被留存。
+
 typedef struct {
     float ref_psi_deg;   // 参考线角（初始化 = STATION_HEADING_REF_PSI_DEG，可由 0x17 len==6 改）
 } station_heading_t;
 
+// 初始化：装入参考线角常量。
 void Station_Heading_Init(station_heading_t *st);
 
 // 标定参考线角（车按站点摆正时测得的 psi）。写 RAM；复位回 STATION_HEADING_REF_PSI_DEG。
-// 只在"车确实摆正"时调用——它是所有后续重锚的绝对航向基准。
 void Station_Heading_SetRef(station_heading_t *st, float psi_deg);
 
-// 三点定线：两端点定方向，中点算共线残差；pitch 为相邻环心距（mm）。
-// 返回 false = 三点退化（重合/NaN），调用方如实上报不量测。
-bool Station_Heading_Line(const float x_mm[3], const float y_mm[3],
-                          float *psi_deg, float *pitch_32_mm, float *pitch_21_mm,
-                          float *collinear_mm);
+// 两点定线：x/y[0]=环2、[1]=环3（mm）。psi = 环2 − 环3 的方位角（度）。
+// 返回 false = 两点重合/NaN（点集退化）。
+bool Station_Heading_Line2(const float x_mm[2], const float y_mm[2],
+                           float *psi_deg, float *pitch_mm);
 
 // 线角 → 航向误差（deg，wrap 到 (-180,180]）：e = SIGN*(参考常量 − 实测 psi)。
 // 参考常量在任何情况下都不被本函数改写（不存在"自建立"路径）。

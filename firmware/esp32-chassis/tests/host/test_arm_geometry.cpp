@@ -90,9 +90,9 @@ int main(void) {
         const float d = ring_d_of_radius_mm(R);
         TEST_CHECK_NEAR(R, ring_radius_mm(d), 1e-4);
     }
-    // 标定口径反查：环3/环2 的标称读数。
-    TEST_CHECK_NEAR(44.09, ring_d_of_radius_mm(ARM_RING3_EXPECT_R_MM), 0.02);
-    TEST_CHECK_NEAR(100.66, ring_d_of_radius_mm(ARM_RING2_EXPECT_R_MM), 0.02);
+    // 标定口径反查：环3/环2 的标称读数（237.4 / 186.2 为实测半径，见文件上方）。
+    TEST_CHECK_NEAR(44.09, ring_d_of_radius_mm(237.4f), 0.02);
+    TEST_CHECK_NEAR(100.66, ring_d_of_radius_mm(186.2f), 0.02);
     // px/mm 纵向增益：kd = 1/(OD/w) = w/OD；非法 w 必须返回 0（调用方按无效处理）。
     TEST_CHECK_NEAR(1.0, ring_kd_px_per_mm(ARM_RING_OD_MM), 1e-4);
     TEST_CHECK_NEAR(2.0, ring_kd_px_per_mm(2.0f * ARM_RING_OD_MM), 1e-4);
@@ -106,11 +106,8 @@ int main(void) {
     TEST_CHECK(ring_radius_observed_mm(d_now, -10.0f, w) > ring_radius_mm(d_now));
     TEST_CHECK(ring_radius_observed_mm(d_now, 10.0f, 0.0f) == 0.0f);   // w 非法 ⇒ 无法估算
 
-    // ── 7) 环间距锚定（口径单一来源）──
-    // 环2 期望半径 = 环3 实测半径 − 环间距（零点漂移对差值无影响）；标定常量必须自洽。
-    TEST_CHECK_NEAR(ARM_RING_SPACING_MM,
-                    ARM_RING3_EXPECT_R_MM - ARM_RING2_EXPECT_R_MM, 1e-4);
-    // 环心距（三环等距 150mm）与环外径/间距是两个独立几何量，不许混用。
+    // ── 7) 环心距（三环等距 150mm）与环外径是两个独立几何量，不许混用 ──
+    // 绝对期望半径/环间距常量已删除（零点漂移后成假门，且是"判错重试"的判据来源）。
     TEST_CHECK_NEAR(150.0, ARM_RING_PITCH_MM, 1e-4);
     TEST_CHECK_NEAR(95.0, ARM_RING_OD_MM, 1e-4);
 

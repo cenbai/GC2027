@@ -68,12 +68,6 @@ static inline float ring_radius_observed_mm(float d_now_mm, float v_px, float w_
 #define ARM_RING2_ARC_EDGE_TOL_MM 1.0f
 #endif
 
-// 环3 实测半径作为"半径锚点"的有效下限（mm）：<= 此值视为尚未定位到环3，
-// 环2 的期望半径退回标定绝对值。只判"有没有值"，不是半径验收门。
-#ifndef GETRING_R_ANCHOR_MIN_MM
-#define GETRING_R_ANCHOR_MIN_MM 0.5f
-#endif
-
 // 低位伸缩增益 kd（px/mm）的实测采信带：低于/高于此带视为标定失败（噪声/耦合），
 // 保留上一次估计。取带上限 6.0 是因为 kd 一旦被低估，脉冲会按倍数放大（冲过头）。
 #define ALIGN_KD_MIN_PX_PER_MM ARM_VS_KD_MIN_PX_PER_MM

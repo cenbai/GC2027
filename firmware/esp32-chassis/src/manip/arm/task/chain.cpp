@@ -75,9 +75,8 @@ constexpr uint8_t CHAIN_DEV_BITS = 5;
 
 typedef enum {
     CHAIN_ST_IDLE = 0,
-    CHAIN_ST_LOCATE,     // 等定位交付一环
     CHAIN_ST_RUN,        // 执行该环的取+放步表
-    CHAIN_ST_NEXT,       // 让定位链继续找下一环
+    CHAIN_ST_NEXT,       // 选任务环序的下一件（位姿来自本站环表）
     CHAIN_ST_DONE,
     CHAIN_ST_FAILED,
 } chain_state_t;
@@ -93,7 +92,6 @@ static uint32_t s_settle_t0 = 0;     // 该步依赖首次满足的时刻
 static uint8_t  s_fail = 0;          // task_result_t
 static uint32_t s_t0 = 0;
 static uint8_t  s_round = 0;         // 已完成的作业环数 0..3
-static uint8_t  s_located = 0;       // 已收集的三环位姿数 0..3
 static uint8_t  s_ring_no = 0;       // 当前环号
 static uint8_t  s_slot = 0;          // 当前环使用的物料槽
 static arm_ring_pose_result_t s_ring;
@@ -119,9 +117,6 @@ static_assert(ARM_CHAIN_SLOT_OF_RING1 >= 1 && ARM_CHAIN_SLOT_OF_RING1 <= ARM_TRA
               ARM_CHAIN_SLOT_OF_RING1 != ARM_CHAIN_SLOT_OF_RING3 &&
               ARM_CHAIN_SLOT_OF_RING2 != ARM_CHAIN_SLOT_OF_RING3,
               "默认环→槽映射必须是 1..ARM_TRAY_SLOT_COUNT 的排列");
-
-// 链式定位里"本轮是不是第一环"：第一环走 getring_start，之后走 getring_next。
-static bool s_locate_first = true;
 
 // ── 映射接口 ───────────────────────────────────────────────────────
 bool chain_set_plan(const uint8_t map[3], const uint8_t order[3]) {
@@ -495,9 +490,9 @@ static bool step_done(const chain_step_t *st) {
 // 盲目回安全态会扫倒相邻物料或撞底盘。这里只停轴并保留夹爪目标。
 static void fail(uint8_t reason) {
     if (s_fail == 0) s_fail = reason;
-    // 先中止定位链：否则 align/scan 会在臂已判失败后继续驱动转臂/伸缩，
-    // 与"停轴保留现场"的失败语义直接冲突（两条链同时抢轴）。
-    getring_abort();
+    // 本模块不发起定位（位姿来自本站环表），失败时只停轴、保留现场：
+    // 不松爪、不横摆，由操作者按现场处置。
+    (void)0;
     ctrl_stop();
     s_state = CHAIN_ST_FAILED;
     s_result_pending = true;
@@ -512,23 +507,6 @@ static void finish_ok(void) {
     LOG.printf("[C] 三环批量作业完成：mode=%u level=%u，3 环全部完成（%.1fs）\n",
                (unsigned)s_mode, (unsigned)s_level,
                (double)((millis() - s_t0) / 1000.0f));
-}
-
-// ── 定位交付处理 ───────────────────────────────────────────────────
-// 环号语义（链式）：**以定位顺序为准**（第一环=环3、第二=环2、第三=环1）。
-//   几何链（环3→环2 扫弧、环2→环1 预测）就是按这个顺序建立的；视觉环号若被采信，
-//   一次误读就会让几何链与环号错位、放料落到错误的环上。视觉环号只做核对：
-//   不一致大声打印，供赛后判断是误读还是摆位异常。
-static uint8_t resolve_ring_no(const arm_ring_pose_result_t *res) {
-    const uint8_t by_order[3] = {3, 2, 1};
-    const uint8_t rn = by_order[s_located < 3 ? s_located : 2];
-    // ring_no==0 = 相机端未做环号分类（无第二级分类的配置），不是误读，不刷警告。
-    if (res->ring_no != 0 && res->ring_no != rn) {
-        LOG.printf("[C!] 视觉环号=%u 与定位顺序环%u 不一致（按顺序执行；"
-                   "若反复出现需核对视野/环号识别）\n",
-                   (unsigned)res->ring_no, (unsigned)rn);
-    }
-    return rn;
 }
 
 // ── 对外接口 ───────────────────────────────────────────────────────
@@ -561,20 +539,28 @@ bool chain_start(uint8_t mode, uint8_t level) {
     if (!ctrl_is_calibrated()) { LOG.println("[C!] 链式启动被拒：臂未校准"); return false; }
     if (!ctrl_is_present())    { LOG.println("[C!] 链式启动被拒：臂轴离线"); return false; }
 
-    // 上一轮若留下未取走的定位结果或没收尾的定位链，先收干净：否则 getring_start
-    // 会被"已有结果/已在跑"拒绝，表现为"启动被拒"却查不出原因。
-    getring_abort();
-
-    s_round = 0; s_located = 0; s_ring_no = 0; s_slot = 0;
-    s_mode = mode; s_level = level;
+    // 位姿来源：到站事务建立的本站三环环表（环2/环3 实测 + 环1 递推）。
+    // 缺任一环 ⇒ 如实拒绝启动（ACK=0）；本模块不发起定位，也不回退成"再定位一遍"。
     memset(s_poses, 0, sizeof(s_poses));
     memset(s_pose_valid, 0, sizeof(s_pose_valid));
+    for (uint8_t ring = 1; ring <= 3u; ++ring) {
+        getring_ring_t r;
+        if (!getring_ring_by_no(ring, &r)) {
+            LOG.printf("[C!] 链式启动被拒：本站环表缺环%u 位姿（到站事务未建立/已换站）\n",
+                       (unsigned)ring);
+            return false;
+        }
+        s_poses[ring - 1u].pose = r.pose;
+        s_poses[ring - 1u].pose_valid = true;
+        s_pose_valid[ring - 1u] = true;
+    }
+    s_round = 0; s_ring_no = 0; s_slot = 0;
+    s_mode = mode; s_level = level;
     s_idx = 0; s_count = 0; s_done_idx = 0; s_settle_idx = 0xFF; s_fail = 0;
     s_frozen = false;
     s_result_pending = false;
-    s_locate_first = true;
     s_t0 = millis();
-    s_state = CHAIN_ST_LOCATE;
+    s_state = CHAIN_ST_NEXT;
 
     LOG.printf("[C] 三环批量作业启动：mode=%u（%s）level=%u；映射 %u/%u/%u 环序 %u→%u→%u\n",
                (unsigned)s_mode, s_mode ? "环→车载槽" : "车载槽→环",
@@ -589,55 +575,6 @@ void chain_tick(void) {
         s_state == CHAIN_ST_FAILED) return;
 
     switch (s_state) {
-    case CHAIN_ST_LOCATE: {
-        if (s_locate_first) {
-            if (ctrl_is_busy() || ctrl_rotate_busy()) return;   // 轴还在收尾
-            getring_request_t req;
-            if (!getring_make_pick_request(0, &req)) { fail(TASK_RES_INTERNAL); return; }
-            req.chain_mode = 1;      // 逐环交付：每定位出一环就交一个结果
-            if (!getring_start(&req)) {
-                LOG.println("[C!] 定位启动被拒（未校准/离线/轴忙/构型非法）");
-                fail(TASK_RES_ARM_ERR);
-                return;
-            }
-            s_locate_first = false;
-            LOG.println("[C] 第 1 环（环3）定位启动");
-            return;
-        }
-        if (getring_result_available()) {
-            arm_ring_pose_result_t res;
-            if (!getring_take_result(&res) || !res.pose_valid || !res.verified) {
-                LOG.println("[C!] 定位结果不可用（未通过最终确认）");
-                fail(TASK_RES_ARM_ERR);
-                return;
-            }
-            s_ring_no = resolve_ring_no(&res);
-            const char *why = NULL;
-            if (!ring_pose_ok(&res, &why)) {
-                LOG.printf("[C!] 环%u 位姿不可执行：%s（ψ=%.2f d=%.2f z=%.2f）\n",
-                           (unsigned)s_ring_no, why ? why : "?",
-                           (double)res.pose.rotate_cmd_deg,
-                           (double)res.pose.retract_mm, (double)res.pose.lower_mm);
-                fail(TASK_RES_ARM_ERR);
-                return;
-            }
-            s_poses[s_ring_no - 1] = res;
-            s_pose_valid[s_ring_no - 1] = true;
-            ++s_located;
-            LOG.printf("[C] 环%u 位姿已收集（%u/3）ψ=%.2f° d=%.2fmm z=%.2fmm\n",
-                       (unsigned)s_ring_no, (unsigned)s_located,
-                       (double)res.pose.rotate_cmd_deg,
-                       (double)res.pose.retract_mm, (double)res.pose.lower_mm);
-            s_state = CHAIN_ST_NEXT;
-            return;
-        }
-        if (!getring_busy()) {
-            LOG.println("[C!] 定位链中止（真实故障），无可执行位姿");
-            fail(TASK_RES_ARM_ERR);
-        }
-        return;
-    }
-
     case CHAIN_ST_RUN: {
         // ① 收尾窗口：先按序确认已下发的步真的停稳，遇到第一个还没停的就停在这里。
         //    先收尾后下发，使"到位"与"下一步下发"落在同一拍，并把器件故障发现
@@ -679,24 +616,7 @@ void chain_tick(void) {
     }
 
     case CHAIN_ST_NEXT: {
-        // 阶段1：先把三环位姿全部收齐（几何链固定 3→2→1），再做任务码要求的环序。
-        if (s_located < 3) {
-            if (ctrl_is_busy() || ctrl_rotate_busy()) return;
-            if (!getring_next()) {
-                getring_status_t gs = {};
-                getring_get_status(&gs);
-                if (gs.state == GETRING_FAILED) {
-                    LOG.println("[C!] 定位链无法继续下一环（扫弧/预测不可用）");
-                    fail(TASK_RES_ARM_ERR);
-                }
-                return;
-            }
-            s_state = CHAIN_ST_LOCATE;
-            LOG.printf("[C] 第 %u 环定位启动（继续收齐三环位姿）\n",
-                       (unsigned)(s_located + 1));
-            return;
-        }
-        // 阶段2：按任务环序消费已缓存位姿，不再让定位/摆位互相穿插。
+        // 按任务环序消费本站环表里的位姿（定位已在到站事务完成，不在动作里穿插）。
         if (s_round >= 3) { finish_ok(); return; }
         s_ring_no = s_order[s_round];
         s_slot = s_map[s_ring_no - 1];

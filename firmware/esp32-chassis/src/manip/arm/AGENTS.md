@@ -37,18 +37,17 @@
 | [ctrl/device_effector.cpp](ctrl/device_effector.cpp) | 夹爪 / 物料盘槽位角 / 舵机直控（器件侧入口） |
 | [ctrl/device_internal.h](ctrl/device_internal.h) | device 实现文件的内部共享面（并发模型在此说明） |
 | [ctrl/safe_geometry.h](ctrl/safe_geometry.h) / [.cpp](ctrl/safe_geometry.cpp) | **底盘安全地图（ctrl 私有）**：实测扫掠包络 + 72/170mm 深度上限 |
-| [getring/getring.h](getring/getring.h) / [.cpp](getring/getring.cpp) | 定位协调：对外入口、状态、结果交付、环表 |
-| [getring/getring_flow.cpp](getring/getring_flow.cpp) | 定位状态机：发现 → 精对齐 → 交付 / 扫弧续接 |
-| [getring/getring_plan.cpp](getring/getring_plan.cpp) | 期望半径、环表、环1 预测、验收 |
-| [getring/getring_sweep.cpp](getring/getring_sweep.cpp) | 环2 扫弧几何与逐站 |
-| [getring/ring_geom.h](getring/ring_geom.h) | 半径 ↔ 收回读数换算的唯一落点（含环间距锚定） |
-| [getring/scan/](getring/scan/) | 扫描入口姿态 + 一次开环粗定位，不做观测/安全判定 |
+| [getring/getring.h](getring/getring.h) / [.cpp](getring/getring.cpp) | 本站三环位姿：对外入口、状态、环表、`arm_station_rings_establish` 的落点 |
+| [getring/getring_flow.cpp](getring/getring_flow.cpp) | 流程状态机：环2 就地精定位 → 环3（入口位姿 → 扫描 → 对中）→ 环1 递推 |
+| [getring/getring_plan.cpp](getring/getring_plan.cpp) | 环表、环1 递推（P1=2·P2−P3）、入口位姿累计平均 |
+| [getring/ring_geom.h](getring/ring_geom.h) | 半径 ↔ 收回读数换算的唯一落点（含环心距 150mm） |
+| [getring/scan/](getring/scan/) | 调用方给定入口姿态 + 一次开环粗定位（`select_outer` = 内外端倾向），不做观测/安全判定 |
 | [vision_servo/](vision_servo/) | 公共观测会话与位姿估计：已选目标的新帧观测 → 可测残余；统一在线增益、运动后观察与残余→目标位姿换算 |
-| [getring/align/](getring/align/) | 三环定位适配：预置、下降排他、选环、半径验收与环位姿交付；二维闭环经 vision_servo |
+| [getring/align/](getring/align/) | 三环定位适配：预置、下降排他、选环与环位姿交付（交付只认最终视觉确认）；二维闭环经 vision_servo |
 | [getRaws/getRaws.h](getRaws/getRaws.h) / [.cpp](getRaws/getRaws.cpp) | 原料适配：选料、连续关联、转盘停稳与目标位姿交付；观测修正和位姿估计经 vision_servo |
 | [task/task.h](task/task.h) / [task.cpp](task/task.cpp) | 原子动作编排（0x20 路径，action 1..11）+ 逐槽取料参数唯一来源 |
 | [task/effector.h](task/effector.h) / [effector.cpp](task/effector.cpp) | 夹爪/物料盘**任务动作**入口（不是轴位姿，故不属 ctrl） |
-| [task/chain.h](task/chain.h) / [chain.cpp](task/chain.cpp) | **三环批量作业**：先收齐三环位姿，再按任务环序执行车载槽→环或环→车载槽（13步/环），支持码垛层 |
+| [task/chain.h](task/chain.h) / [chain.cpp](task/chain.cpp) | **三环批量作业**：读本站环表（到站事务建立）按任务环序执行车载槽→环或环→车载槽（13步/环），支持码垛层 |
 
 ## 依赖方向（树状，不得越层）
 
@@ -64,8 +63,8 @@ arm.cpp
 - `device.h` 与 `safe_geometry.h` **只允许 `ctrl/` 目录内的实现文件包含**。
 - 外部要几何安全判定时走 `ctrl_geometry_ok()` / `ctrl_sweep_geometry_ok()`，**不得**直接 include 几何层。
 - 禁止反向依赖：`device → ctrl`、`safe_geometry → 上层`、`scan/align → task`、`task/chain → device`。
-- **chain 不碰像素也不碰几何**：定位全部归 getring，chain 只消费 `arm_ring_pose_result_t`；
-  运动只经 ctrl，夹爪/物料盘只经 effector，chain 不做安全判定。
+- **chain 不碰像素也不碰几何、也不发起定位**：三环位姿全部归 getring（到站事务建立的本站环表），
+  chain 只按环号读 `getring_ring_t`；运动只经 ctrl，夹爪/物料盘只经 effector，chain 不做安全判定。
 
 ### 权能归属（易错点）
 
@@ -76,10 +75,10 @@ arm.cpp
 | 器件边界（校准/维护态/离线/行程/ψ-guard） | `device` | 任何入口都绕不过的结构性落点 |
 | 夹爪/物料盘**任务动作** | `task/effector` | 语义层级高于"轴位姿"，不是 ctrl 的权能 |
 | 已选目标的观测修正与目标位姿估计 | `vision_servo` | 唯一拥有粗/精修、在线增益、运动后观察、终态稳定与残余→位姿换算；不认识环号或物料语义 |
-| 环视觉观测 → 可执行位姿 | `getring/align` | 选环、下降排他、环几何与最终半径验收；二维修正委托公共会话 |
+| 环视觉观测 → 可执行位姿 | `getring/align` | 选环、下降排他、环几何与最终视觉确认；二维修正委托公共会话 |
 | 原料物料框 → 停稳目标 / 任意停位目标位姿 | `getRaws` | 选料、锁料关联与转盘停稳；不查固定工位、不碰环几何，观测修正与位姿估计委托公共会话 |
-| 定位协调（含链式逐环交付） | `getring` | 扫描/扫弧/预测/对中的编排权 |
-| 取放动作编排（含链式 13 步） | `task` / `task/chain` | 只编排与核对，不重算位姿、不做安全判定 |
+| 本站三环位姿（环2 → 环3 → 环1） | `getring` | 入口位姿、扫描/对中与环1 递推的编排权；环表是 `0x20 action=7/11` 与航向量测的统一来源 |
+| 取放动作编排（含链式 13 步） | `task` / `task/chain` | 只编排与核对，不重算位姿、不发起定位、不做安全判定 |
 | 全机急停 / 0x02 STOP | `main`（USB RX 任务置中断标志） | 不属于臂域局部安全 |
 
 ## ⚠⚠ 机构坐标语义（改代码前必读，已因缺此声明被误读两次）
@@ -130,14 +129,14 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 
 ## 三环批量作业（task/chain，0x20 action=7/11）
 
-- 作业前先按几何链（环3→环2→环1）收齐三环已验证位姿并缓存；视觉环号只核对，任务顺序以桥下发的物理环序为准。
+- **位姿来源 = 本站环表**：到站事务（0x1A/0x1B 到站段）在 0x16 位置矫正之后一次建立（环2 就地精定位 → 环3 精定位 → 环1 = P1=2·P2−P3 递推），按物理环号写 getring 环表。chain 启动时按环号 1..3 读表，**缺任一环即如实拒绝启动**（ACK=0）；本模块不发起定位、不复测。
 - `action=7 CHAIN_PICK`：param=码垛层0..3；车载槽→环，`build_ring_steps` **13步**：物料盘转槽角 → 安全高度45mm → 取料角 → 取料读数 → 夹爪50° → 抓取高65.34mm → 闭爪10° → 提2mm → 该环读数 → 该环角 → 该环落点 → 张爪90° → 抬离50mm。第二层起落点按命题物料标称总高76mm上移。
 - `action=11 CHAIN_PICKBACK`：环→车载槽，`build_pickback_steps` **13步**：安全抬升→环位→夹爪接近→降到环位→闭爪→安全抬升→物料盘槽角→槽取放角→槽半径→槽取放深→张爪→落稳→收拢。
 - 步间不盲等：每步带 `extra_deps` 轴掩码 + 可选 `settle_ms`，只等真正相关的器件收尾；settle 档位由 `ARM_SETTLE_*` 决定。
 - 环↔槽映射与任务环序是**运行时量**：全流程用 `0x3A CHAIN_MAP` 6B 原子包 `[环1槽][环2槽][环3槽][环1序][环2序][环3序]`；3B 仅旧调试。非法映射/环序拒绝且不改变现有值。
-- 三环位姿收齐后按任务环序作业；每件仍从车载槽到指定环往返，放料结束停在环位，下一件按缓存的下一环位姿执行。
-- 环号语义：几何收集顺序固定环3→环2→环1，任务消费顺序以桥下发环序为准；视觉环号只核对，不一致大声打印。
-- 失败处理：停轴并保留现场，**不**松爪/不横摆；同时中止定位链；如实上报，不盲目自救。
+- 三件消费**同一套环位姿**（本次停靠内车身不动，环位姿不复测）；每件仍从车载槽到指定环往返，放料结束停在环位，下一件读环表的下一环位姿。
+- 环号语义：环表按**物理环号**存（环2/环3 实测、环1 递推 `verified=false`），任务消费顺序以桥下发环序为准；视觉环号只核对，不一致大声打印。
+- 失败处理：**只停轴**并保留现场，**不**松爪/不横摆；如实上报，不盲目自救。
 - `0x02 STOP`：冻结（不再推进、不回报 0x29），冻结后可正常重启；结果上报由 task 层统一走 `0x29`。
 
 ## 改哪里先读什么
@@ -151,7 +150,7 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 | 运动下发 / 预检 / 到位判据 | [ctrl/ctrl.h](ctrl/ctrl.h) + [ctrl/device.h](ctrl/device.h) + [arm_settle.h](arm_settle.h) |
 | 器件边界 / 校准 / 软限位 | [ctrl/device_motion.cpp](ctrl/device_motion.cpp) + [ctrl/device_axis.cpp](ctrl/device_axis.cpp) + [ctrl/device_home.cpp](ctrl/device_home.cpp) + 设计文档 §二/§9.3 |
 | 定位 / 扫描 / 对中 / 二维伺服 | 设计文档 §5.5–5.7 + [getring/](getring/) + [vision_servo/](vision_servo/) |
-| 链式取放 / 步表 | 设计文档 §5.9 + [task/chain.h](task/chain.h) + [task/chain.cpp](task/chain.cpp) |
+| 三环批量取放 / 步表 | 设计文档 §5.9 + [task/chain.h](task/chain.h) + [task/chain.cpp](task/chain.cpp) |
 | 原子动作 / 逐槽取料参数 | [task/task.h](task/task.h) + [task/task.cpp](task/task.cpp) |
 | 夹爪 / 物料盘任务动作 | [task/effector.h](task/effector.h) + [task/effector.cpp](task/effector.cpp) |
 | 协议 / 上报 | 设计文档 §七 + [arm_cmd.cpp](arm_cmd.cpp) + [src/main.cpp](../../main.cpp) |
@@ -172,13 +171,13 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 
 已实测（非 TODO）：链式 10+ 轮 result=0；`0x02 STOP` 中途冻结实测两轴停下且不报 0x29；LIFT 位置模式整轮 43.65s；**「动作间停顿」调优首轮 40.68s→38.75s（n=12，result 全 0）**，详见 [2026-10-22arm动作间停顿调优](../../../../../docs/实测/2026-10-22arm动作间停顿调优.md)。不等于长期重复可靠性验收。
 
-- **TODO** **实机待标定/验证**：四路舵机脉宽↔角度映射（0x2A 逐点标定）；转臂命令角→物理朝向（无反馈，需目视）；扫描/扫弧/预测在更多摆位与光照下的成功率；全流程六件、颜色识别、反向回取、同色码垛与完整跑图尚未实机验收（当前只有主机仿真）。
+- **TODO** **实机待标定/验证**：四路舵机脉宽↔角度映射（0x2A 逐点标定）；转臂命令角→物理朝向（无反馈，需目视）；环2 就地精定位 / 环3 入口（累计平均与环2 递推种子）在更多摆位与光照下的成功率；全流程六件、颜色识别、反向回取、同色码垛与完整跑图尚未实机验收（当前只有主机仿真）。
 - **TODO** **原料区电动转盘取料（getRaws / action=9）**：2026-10-30 实机首轮三件中，前两件实物确认入槽、第三件在转盘转至近端后成功；远端停位超出伸缩行程时按 `ARM_ERR` 停轴上报。`action=10` 纯定位已两轮实机通过且到位残差 1.951/1.475px，见[原料纯定位实机验收](../../../../../docs/实测/2026-10-30-原料纯定位实机验收.md)。全流程的颜色 palette、action=9 颜色参数、action=11 回取只在主机仿真验证；仍需多停位与真实抓取统计，不做无边界重试。
 - **TODO** **实机回归已做一轮（2026-10-22 晚，见 [docs/实测/2026-10-22arm模块规范化主机回归.md](../../../../../docs/实测/2026-10-22arm模块规范化主机回归.md) §八）**：控制拍独立任务、阻塞动作、STOP 冻结链式、STOP 打断校准、链式 2 轮 result=0 均已实机通过。**仍未做的**：10+ 轮重复可靠性（本次链式 4 轮 result=0）、失败路径现场处置流程。
 - **XXX** **安全地图是 2026-10-18 单车实测点**：换车/换场地后必须重新实测，不得沿用。
 - **TODO** **三环共线残差与环2 交付角需 paired 复核**：停顿调优后共线残差均值 9.6mm→11.7mm，但同一固件 12 轮内该值单调漂移（环2 ψ 178.4°→175.3°、环3 d 57.2→54.8mm，而 3-2+2-1 总跨距不变）⇒ 疑为重复空夹取放蹭移环/伸缩零点热漂。下次先交替跑两版固件各 4 轮判定归因；若确认物理漂移，赛前必须重摆环并复测[安全地图](#安全地图实测改前必读)。
 - **FIXME** **运动帧不周期重发**：目标位置与连续速度两条闭环都只在 `rpm != sv->cmd_rpm` 时发帧（见 [ctrl/device_axis.cpp](ctrl/device_axis.cpp)）；ZDT 速度模式"保持最后速度"，丢一帧或被驱动器自身保护停到 0 后再无帧把速度写回。当前由「无进展终止」在 900ms 兜底（本条动作失败、不锁轴），**周期重发未落地**。实测形态与后果见 [2026-10-22 臂测量锁死修复与多轮实机验收](../../../../../docs/实测/2026-10-22-臂测量锁死修复与验收.md)（批次 E：EXT 冲/顶到 2258 counts 后 2523ms 零进展 ⇒ LOCATE 2/3 失败）。
-- **FIXME** **扫弧末站与环1 预测的伸缩外端没有余量**：[getring/getring_sweep.cpp](getring/getring_sweep.cpp) 显式 clamp 到 `0.0f`、[getring/getring_plan.cpp](getring/getring_plan.cpp) 的环1 预测（`ring_d_of_radius_mm`，严格反函数）无任何外端下限；伸缩读数 0 ＝伸长端机械限位，站点点位会把 EXT 指向顶死（同实测批次 E：目标 6.2mm、顶在 4.25mm）。修复方向与外端余量实测（10mm）见同一实测记录。
+- **FIXME** **环1 递推的伸缩读数没有外端余量**：[getring/getring_plan.cpp](getring/getring_plan.cpp) 的环1 递推（`ring_d_of_radius_mm`，严格反函数）无任何外端下限；伸缩读数 0 ＝伸长端机械限位，递推点会把 EXT 指向顶死（同实测批次 E：目标 6.2mm、顶在 4.25mm）。入口种子里有 10mm 余量（`GR_EXT_OUT_MARGIN_MM`），递推结果没有。修复方向与外端余量实测（10mm）见同一实测记录。
 
 ## 禁止回退的机制
 
@@ -192,3 +191,4 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 8. **不得把控制拍搬回 `loop()`**：命令任务阻塞期间控制拍必须照常运行。
 9. 不得把臂动作改回 fire-and-forget（启动即返回、由命令任务的空闲拍后台推进）：臂动作必须是阻塞函数，收尾结果在函数返回前确定。
 10. **「无进展终止」不得按底盘域的"停滞判据"禁项删除**：它是**动作结果判据**——只终止本条动作并如实上报、不锁存、不设次数/时长配额、不影响后续命令受理，且只在本拍确实给了非零速度时成立；[规范](../../../../../docs/底盘固件架构与编码规范.md) §一.2 已显式豁免，物理依据见设计文档 §11.4②。
+11. **chain 不得重新发起定位**：不得恢复环2 扫弧、环1 实测，也不得用"再定位一遍"当失败回退；位姿只来自到站事务建立的本站环表（`getring_station_start` 只由 `arm_station_rings_establish` 与 `0x20 action=8` 调试链路调用），缺环即拒绝启动、如实上报。

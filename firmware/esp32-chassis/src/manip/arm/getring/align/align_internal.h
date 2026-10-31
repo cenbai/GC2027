@@ -26,9 +26,6 @@ struct AlignContext {
     float u, v, psi_deg;                    // 最近一帧的像素残差与转臂命令角（度）
     float psi_target_deg, psi_preset_deg;   // 本轮目标角 / 高侧预置角（度）
     int32_t d_preset;                       // 预置目标伸出读数；<=0 ⇒ 保持当前 d（"保半径"起对中）
-    // 本轮期望平面半径（mm；<=0 不约束）。**唯一用途 = 最终验收基准**，
-    // 不参与行进/入口准入（行进方向只由视觉残差决定）。
-    float accept_radius_mm;
     bool  handoff;                          // 本轮是交接启动（指定目标角）：首个可信框一次性锁定
     bool  handoff_full_locked;              // 交接轮是否已锁到完整框（只升不降，避免被残框替换）
     int8_t psi_direction;
@@ -102,32 +99,7 @@ bool align_single_large(void);
 bool align_centered(void);
 bool align_drive_extend(float band_px, float gain = ARM_VIS_V_D_PER_PX);
 
-// ── 期望半径带（**只做最终验收**，不做行进/入口否决）───────────────────
-// 基准是该环的绝对期望半径 accept_radius_mm（由 getring 逐环给）。
-// 半径带只能回答"最后交付的这个环对不对"，不能回答"能不能往那边走"：
-// 行进方向由视觉残差决定（drive_extend / 精修），在行进段夹带会把
-// "靠移动才能收敛到目标环"这一正常过程判死（成功轮次本来就在环3/环2 半径间穿越）。
-static inline bool radius_band_on(void) {
-    return s.accept_radius_mm > 0.0f && isfinite(s.accept_radius_mm);
-}
-// 观测推出的半径：当前伸缩读数 + 纵向残余 v 按 kd 折算。**判带必须用观测半径**：
-// 只看读数会让裁决与视觉残差脱钩，等于没判。
-static inline float align_radius_observed_mm(void) {
-    const float d_mm = align_ext_mm(ctrl_axis_counts(ARM_AXIS_EXTEND));
-    const float w = (float)s.w_px;
-    if (w <= 1.0f) return ring_radius_mm(d_mm);      // 无框宽没法折算，退回读数
-    const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : ring_kd_px_per_mm(w);
-    if (kd < 0.01f || !isfinite(kd)) return ring_radius_mm(d_mm);
-    return ring_radius_mm(d_mm + s.v / kd);
-}
-// 观测到的环是否落在期望半径带内（带外 = 看到的不是想要的那个环）。
-// **唯一调用点 = 到点复核的最终验收。**
-static inline bool radius_observed_in_band(void) {
-    if (!radius_band_on()) return true;
-    return fabsf(align_radius_observed_mm() - s.accept_radius_mm) <= ARM_ALIGN_RADIUS_BAND_MM;
-}
-
-// 阶段入口（align.cpp 的 tick 派发）
+// ── 阶段入口（align.cpp 的 tick 派发）
 void align_do_preset(uint32_t now);
 void align_do_descend(uint32_t now);
 

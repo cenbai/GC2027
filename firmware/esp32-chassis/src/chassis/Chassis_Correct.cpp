@@ -1,11 +1,13 @@
-// Chassis_Correct.cpp — 到站纠偏（锚定）：位置偏移 + 航向偏移都纠回正确值
+// Chassis_Correct.cpp — 站点事务：到站量测（位置 + 本站三环位姿）与离站纠正（航向）
 //
 // 职责与契约见 Chassis_Correct.h。实现要点：
-//   1) 只做顺序编排：观测位姿 → 0x16 → 0x20 → 0x17 → 0x06 → 0x08 → 收尾落基准；
-//   2) 每一步都调既有已验证入口（Chassis_AlignRing / Station_Heading_* / arm 公开门面），
-//      本文件不含几何、控制律或视觉换算；
-//   3) 没真值的站点（has_ring=0）直接返回 true：没有可纠的东西；
-//   4) 任何一步真实失败就如实返回 false（调用方发 ARRIVED(2)），不伪造到位、不重试。
+//   1) 到站：观测位姿 → 0x16 位置闭环 → 本站三环位姿一次建立（arm 门面）→ 记录"待离站纠正"；
+//   2) 离站：环2/环3 两点定线 → 航向真值 → 落航向基准 → TurnTo 站点航向 → 落站点标称；
+//   3) 为什么分两段：环位姿必须"同一车体姿态内测、同一车体姿态内用"（放料/回取都在转向
+//      之前完成）；航向纠正的物理转身排在这些动作之后 —— 转向会改变臂系里环的方位，
+//      转向前的环位姿在转向后不再成立。这不是"缓存"，是"本次停靠内有效"的边界。
+//   4) 没真值的站点（has_ring=0）两段都直接返回 true：没有可纠的东西；
+//   5) 任何一步真实失败就如实返回 false（调用方发 ARRIVED(2)），不伪造到位、不重试。
 // 单位：mm / 度 / ms。禁止：选路/速度决策、协议帧收发、重试/配额/稳定窗/失败分级。
 
 #include "Chassis_Correct.h"
@@ -23,17 +25,21 @@
 #include "est/Station_Heading.h"
 #include "manip/arm/arm.h"
 
-// 站点三环航向测量状态：参考线角 = 标定常量，开机装入；RAM，复位回常量。
+// 站点航向测量状态：参考线角 = 标定常量，开机装入；RAM，复位回常量。
 static station_heading_t s_station_heading;
 
-// 0x20 协议动作码（唯一来源 = 协议表：action 8 = LOCATE_RINGS 三环批量定位）。
-// 本模块只引**协议值**，不引 arm 内部枚举（arm 模块 AGENTS：不得触碰内部头）。
-#define ARM_ACT_LOCATE_RINGS 8u
+// 离站纠正待办：到站事务收尾置位（记站号），离站（下一段 0x1A/0x1B 入口）消费一次。
+// 为什么站号单独存：Map 的站号 latch 只服务 0x16 重锚，会被运动/标定清掉。
+static bool    s_depart_pending = false;
+static uint8_t s_depart_sid = 0;
 
 void Chassis_Correct_Init(void) {
     Station_Heading_Init(&s_station_heading);   // 装 STATION_HEADING_REF_PSI_DEG 常量
+    s_depart_pending = false;
+    s_depart_sid = 0;
 }
 
+// 三环点集（0x17/0x18 调试与标定链路）：idx 0..2 = 环3/环2/环1，环1 是递推点。
 uint8_t Chassis_Correct_RingPoints(float *px, float *py) {
     uint8_t n = 0;
     for (uint8_t i = 0; i < 3; ++i) {
@@ -51,39 +57,48 @@ void Chassis_Correct_SetHeadingRef(float ref_psi_deg) {
     Station_Heading_SetRef(&s_station_heading, ref_psi_deg);
 }
 
-// ── 0x17 的量测核 ────────────────────────────────────────────────────
-bool Chassis_Correct_MeasureHeading(float target_deg, float *e_deg, float *h_true_deg,
-                                    float *psi_deg, float *p32_mm, float *p21_mm,
-                                    float *coll_mm) {
+// ── 两点定线量测核（0x17 命令与离站纠正共用）──────────────────────────
+// 输入：环2、环3 的臂系平面坐标（mm）。输出：绝对航向误差 e 与真值 h_true。
+// 质量判据只有一条：环心距必须接近 150mm —— 那是"认对环"的物理判据（相邻环心距），
+// 不是事后结果门：判据不过就如实不做量测，不进入任何迭代/重试。
+static bool correct_measure_heading_xy(float x2, float y2, float x3, float y3,
+                                       float target_deg, float *e_deg, float *h_true_deg,
+                                       float *psi_deg, float *pitch_mm) {
     if (!e_deg || !h_true_deg) return false;
-    float px[3], py[3];
-    const uint8_t n = Chassis_Correct_RingPoints(px, py);
-    if (n < 3) {
-        Serial.printf("[ST!] 三环定位不足：%u/3（不量测）\n", (unsigned)n);
+    const float xs[2] = { x2, x3 };
+    const float ys[2] = { y2, y3 };
+    float psi = 0.0f, pitch = 0.0f;
+    if (!Station_Heading_Line2(xs, ys, &psi, &pitch)) {
+        Serial.println("[ST!] 环线退化（不量测）");
         return false;
     }
-    float psi = 0.0f, p32 = 0.0f, p21 = 0.0f, coll = 0.0f;
-    if (!Station_Heading_Line(px, py, &psi, &p32, &p21, &coll)) {
-        Serial.println("[ST!] 三环线退化（不量测）");
-        return false;
-    }
-    if (fabsf(p32 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
-        fabsf(p21 - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM ||
-        coll > STATION_HEADING_COLLINEAR_TOL_MM) {
-        Serial.printf("[ST!] 三环量测不合格 p32=%.1f p21=%.1f coll=%.1f（不量测）\n",
-                      (double)p32, (double)p21, (double)coll);
+    if (fabsf(pitch - ARM_RING_PITCH_MM) > STATION_HEADING_PITCH_TOL_MM) {
+        Serial.printf("[ST!] 环心距不合格 %.1fmm（期望 %.1f±%.0f，认错环/摆位异常；不量测）\n",
+                      (double)pitch, (double)ARM_RING_PITCH_MM,
+                      (double)STATION_HEADING_PITCH_TOL_MM);
         return false;
     }
     *e_deg = Station_Heading_Error(&s_station_heading, psi);
     *h_true_deg = Chassis_Wrap180(target_deg + *e_deg);
     if (psi_deg) *psi_deg = psi;
-    if (p32_mm) *p32_mm = p32;
-    if (p21_mm) *p21_mm = p21;
-    if (coll_mm) *coll_mm = coll;
-    Serial.printf("[ST] psi=%.2f ref=%.2f e=%.2f h_true=%.2f target=%.2f\n",
-                  (double)psi, (double)s_station_heading.ref_psi_deg,
+    if (pitch_mm) *pitch_mm = pitch;
+    Serial.printf("[ST] psi=%.2f ref=%.2f pitch=%.1f e=%.2f h_true=%.2f target=%.2f\n",
+                  (double)psi, (double)s_station_heading.ref_psi_deg, (double)pitch,
                   (double)*e_deg, (double)*h_true_deg, (double)target_deg);
     return true;
+}
+
+// ── 0x17（命令路径）的量测：读本站环表的环2/环3 ──────────────────────
+// 协议前置不变：本站三环位姿已建立（到站事务内完成，或 action=8 调试建立）。
+bool Chassis_Correct_MeasureHeading(float target_deg, float *e_deg, float *h_true_deg,
+                                    float *psi_deg, float *pitch_mm) {
+    float x2 = 0.0f, y2 = 0.0f, x3 = 0.0f, y3 = 0.0f;
+    if (!arm_station_ring_xy(2u, &x2, &y2) || !arm_station_ring_xy(3u, &x3, &y3)) {
+        Serial.println("[ST!] 本站环表缺环2/环3（不量测）");
+        return false;
+    }
+    return correct_measure_heading_xy(x2, y2, x3, y3, target_deg, e_deg, h_true_deg,
+                                      psi_deg, pitch_mm);
 }
 
 // ── 0x16 op0 的核：像素伺服 + 成功后位置重播种 ─────────────────────────
@@ -154,7 +169,7 @@ static bool correct_arm_observe(void) {
         arm_wait_axes_idle();
     }
     // 到位如实判：arm_axis_failed 是 arm 的公开"本步动作结果位"（每条动作开始时清零）。
-    // 这里若异常就如实返回 false —— 否则后面的 0x20 对中会把它当成 MOVE_FAIL、连真值都取不到。
+    // 这里若异常就如实返回 false —— 否则后面的对齐会把它当成 MOVE_FAIL、连真值都取不到。
     if (arm_axis_failed(0) || arm_axis_failed(1)) {
         Serial.printf("[A!] 观测位姿未到位：lift=%d ext=%d 现值 low=%.1f ret=%.1f\n",
                       (int)arm_axis_failed(0), (int)arm_axis_failed(1),
@@ -164,12 +179,16 @@ static bool correct_arm_observe(void) {
     return true;
 }
 
-// ── 到站统一入口 ─────────────────────────────────────────────────────
+// ── 到站（0x1A / 0x1B 共用）：位置重锚 + 本站三环位姿 ────────────────────
+// 顺序（**不得改序**）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立 → 记录待离站纠正。
+// 为什么三环位姿在 0x16 之后：0x16 把车拉到站点精确位置，环位姿必须来自同一次停靠的
+// 车体位姿；而且那一刻臂就在 0x16 观测构型上，环2 在参考像素附近 ⇒ 环2 精定位的粗修最小。
 bool Chassis_Correct_StationArrive(uint8_t station_id) {
     route_station_t st;
     if (!Chassis_Route_Station(station_id, &st)) return false;
     // 站号 latch：0x16 靠它查该站标称位姿（无真值的站也记，供调试命令使用）。
     Map_NoteStationTarget(station_id);
+    s_depart_pending = false;                   // 新到站：上一站未纠正的航向不再处理
     if (!st.has_ring) return true;              // 没有真值：没有可纠的东西，只管走
     if (!arm_is_calibrated()) {
         Serial.println("[A!] 站点事务：臂未校准，无法取真值");
@@ -195,37 +214,50 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         Serial.printf("[M!] 站点事务：精定位未进带 code=%u\n", (unsigned)res.code);
         return false;                          // AlignStation 内部已清站号
     }
-    // ③ 三环批量定位（航向真值来源）
+    // ③ 本站三环位姿：环2 精定位（入口 = 当前臂位姿）→ 环3 精定位（入口 = 累计平均/由环2 推）
+    //    → 环1 = P1=2·P2−P3 递推。结果写 getring 环表，本站 action=7/11 与离站航向量测共用。
     Bc_Note("TX  ", 2);   // 面包屑：事务步骤
-    Serial.printf("[C] tx sid=%u step=locate20 @%lums\n", (unsigned)station_id, (unsigned long)millis());
-    if (!arm_action_start(ARM_ACT_LOCATE_RINGS, 0)) {
-        Serial.println("[A!] 站点事务：三环定位启动被拒");
+    Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)station_id, (unsigned long)millis());
+    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg)) {
+        Serial.println("[A!] 站点事务：本站三环位姿建立失败（环2/环3 实测）");
         Map_ClearStationTarget();
         return false;
     }
-    arm_action_wait();
-    // ④ 量航向 → 声明基准（唯一写点之一）→ 物理转到站点航向
-    Bc_Note("TX  ", 3);   // 面包屑：事务步骤
-    Serial.printf("[C] tx sid=%u step=heading17 @%lums\n", (unsigned)station_id, (unsigned long)millis());
+    // ④ 记录"离站前要纠航向"：物理转身排在本站放料/回取之后（见头文件顺序说明）。
+    s_depart_pending = true;
+    s_depart_sid = station_id;
+    Serial.printf("[C] tx sid=%u done(total=%lums) 待离站纠航向\n",
+                  (unsigned)station_id, (unsigned long)(millis() - tx_t0));
+    return true;
+}
+
+// ── 离站纠正：环2/环3 两点定线 → 航向真值 → 落基准 → 转身 → 落站点标称 ────
+// 由 0x1A / 0x1B 入口调用（桥只发站号，不发坐标、不发锚定步骤）。没有待纠正的站点时
+// 直接返回 true（普通站位/调试移动后的第一段都走这条）。
+// 只纠一次：失败如实返回 false（调用方按失败中止本序列），不重试、不留待办。
+void Chassis_Correct_CancelDepart(void) { s_depart_pending = false; }
+
+bool Chassis_Correct_StationDepart(void) {
+    if (!s_depart_pending) return true;
+    const uint8_t sid = s_depart_sid;
+    s_depart_pending = false;
+    route_station_t st;
+    if (!Chassis_Route_Station(sid, &st)) return false;
     float e_deg = 0.0f, h_true = 0.0f;
-    if (!Chassis_Correct_MeasureHeading(st.heading_deg, &e_deg, &h_true,
-                                        NULL, NULL, NULL, NULL)) {
-        Map_ClearStationTarget();
+    if (!Chassis_Correct_MeasureHeading(st.heading_deg, &e_deg, &h_true, NULL, NULL)) {
+        Serial.printf("[ST!] 离站纠正 sid=%u：航向量测不可用\n", (unsigned)sid);
         return false;
     }
     float x = 0.0f, y = 0.0f, h = 0.0f;
     Map_Pose(&x, &y, &h);
-    Map_CalibrateHeading(x, y, h_true);
+    Map_CalibrateHeading(x, y, h_true);                    // 先落航向基准（量测真值）
     if (!Chassis_TurnTo(st.heading_deg)) {
-        Map_ClearStationTarget();
+        Serial.printf("[C!] 离站纠正 sid=%u：转身被中止\n", (unsigned)sid);
         return false;
     }
-    // ⑤ 收尾：把基准落到站点标称（位置+航向一起，等价原 0x06 三参数那一步）
-    Map_CalibrateHeading(st.x_mm, st.y_mm, st.heading_deg);
-    Serial.printf("[C] tx sid=%u done total=%lums\n",
-                  (unsigned)station_id, (unsigned long)(millis() - tx_t0));
-    Serial.printf("[M] 站点事务完成 sid=%u e=%.2f° z=(%.1f,%.1f,%.1f)\n",
-                  (unsigned)station_id, (double)e_deg,
+    Map_CalibrateHeading(st.x_mm, st.y_mm, st.heading_deg); // 收尾：位置+航向落到站点标称
+    Serial.printf("[C] 离站纠正 sid=%u e=%.2f° → (%.1f,%.1f,%.1f)\n",
+                  (unsigned)sid, (double)e_deg,
                   (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);
     return true;
 }

@@ -36,7 +36,7 @@ typedef struct {
     uint8_t  state;         // scan_state_t
     uint8_t  reason;        // scan_reason_t
     float    psi;           // 最近一次转臂命令角（度）
-    float    expected_r_mm; // 选框期望平面半径（mm；<=0 = 不约束，按面积取最大）
+    uint8_t  select_outer;  // 选框倾向：1=取观测半径最大（环列外端）0=取最小（内侧邻环）
     uint8_t  phase;         // 0=等入口姿态到位 1=静置等新帧 2=取一帧计算 3=等本次移动到位
     uint32_t t0, last_tick, t_settle;
 } ScanCtx;
@@ -94,7 +94,7 @@ bool scan_begin(const scan_config_t *cfg) {
 
     memset(&sc, 0, sizeof(sc));
     sc.psi = psi_deg;
-    sc.expected_r_mm = cfg->expected_r_mm;   // <=0 = 不约束
+    sc.select_outer = cfg->select_outer ? 1u : 0u;
     sc.t0 = sc.last_tick = millis();
     if (!ctrl_pose_start(&pose)) {
         ctrl_stop();
@@ -134,28 +134,29 @@ bool scan_pop_hint(arm_ring_hint_t *out) { (void)out; return false; }
 // getring_box_trustworthy()：scan 选框与 sweep 环2 候选共用同一份判据。
 
 // 选框：环类、可信完整；**带环号的候选优先（优先是倾向，不是闸门）**：
-// 先只在"已读出环号"的候选里按现有逻辑择优；整帧一个带环号的候选都没有时，
-// 才退回"无环号"候选按同一套逻辑（半径接近度/面积）择优。
+// 先只在"已读出环号"的候选里择优；整帧一个带环号的候选都没有时，才退回"无环号"
+// 候选按同一套逻辑择优。
 // 为什么允许无环号：相机端可关闭第二级环号分类以换帧率；此时所有框 ring_no 恒为 0，
 //   若仍把环号当闸门，选框永远为空，而 scan 的取帧段没有失败门会无限等。
 // 为什么安全：可信性判据（getring_box_trustworthy 的形状/裁切/最小尺寸）一个字没放宽，
 //   环号只是"有没有读数"的元信息；有带环号候选时，选择结果与只认环号时完全一致。
-// 为什么按半径：scan 入口姿态下画面里常同时有两个 ~150px 的环框，面积只差 0.3%
-// （按面积择优等于抛硬币）；环3 与环2 的半径差约 50mm，能可靠分开。
-// 红线：这是**择优倾向**，不是闸门——没有一个框接近期望半径时退回按面积取最大并继续；
+// 择优口径 = **当次观测的相对几何/环序**：链式定位的第一环是环3（环列外端）⇒ 取
+// 观测半径最大的可信框；同一帧里两个环框面积只差 0.3%（按面积择优等于抛硬币），
+// 而观测半径能把内外端分开。**不用固定期望半径**：绝对半径常量把标定时的伸缩零点
+// 写死，零点漂移后变成假门，也属于"运动后判错重试"的判据来源。
+// 红线：这是**择优倾向**，不是闸门——算不出半径就退回面积最大并继续，
 //       scan 里写"带外不选/不选就走/拒绝"会让搜索失去恢复路径。
-static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8_t n,
-                                              float expected_r_mm) {
-    const bool want_r = (expected_r_mm > 0.0f) && isfinite(expected_r_mm);
+static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8_t n) {
+    const bool outer = (sc.select_outer != 0u);   // 1=外端（环3）；0=内侧邻环（环2）
     // 当前伸缩读数：把"框的纵向残差"折算成半径要用它（与 align 侧同一口径）。
     const float d_now_mm = (float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
     uint8_t dropped = 0;   // 有环号但形状/裁切不可信的框（沿用原有逐框日志）
 
     // ── 第一优先：带环号的候选（这段与"只认环号"时逐字一致）──
-    const arm_cam_item_t *best = NULL;
+    const arm_cam_item_t *best = NULL;          // 面积最大（半径都算不出时的退路）
     uint32_t best_area = 0;
-    const arm_cam_item_t *best_r = NULL;
-    float best_r_err = 1e9f;
+    const arm_cam_item_t *best_r = NULL;        // 观测半径最大（相对几何：环列外端）
+    float best_r_mm = 0.0f;
     bool have_numbered = false;
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
@@ -179,15 +180,12 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
         have_numbered = true;
         const uint32_t area = (uint32_t)it.w_px * it.h_px;
         if (area > best_area) { best_area = area; best = &it; }
-        if (want_r) {
-            // 与画面中心同构的纵向残差（和 move_box_to_center 用同一个 dv 定义）。
-            const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
-            const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
-            const float r_est = ring_radius_observed_mm(d_now_mm, dv, w_sel);
-            if (r_est > 0.0f) {
-                const float err = fabsf(r_est - expected_r_mm);
-                if (err < best_r_err) { best_r_err = err; best_r = &it; }
-            }
+        // 与画面中心同构的纵向残差（和 move_box_to_center 用同一个 dv 定义）。
+        const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
+        const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
+        const float r_est = ring_radius_observed_mm(d_now_mm, dv, w_sel);
+        if (best_r == NULL || (outer ? (r_est > best_r_mm) : (r_est < best_r_mm))) {
+            best_r_mm = r_est; best_r = &it;
         }
     }
 
@@ -204,14 +202,11 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             ++unnum;
             const uint32_t area = (uint32_t)it.w_px * it.h_px;
             if (area > best_area) { best_area = area; best = &it; }
-            if (want_r) {
-                const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
-                const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
-                const float r_est = ring_radius_observed_mm(d_now_mm, dv, w_sel);
-                if (r_est > 0.0f) {
-                    const float err = fabsf(r_est - expected_r_mm);
-                    if (err < best_r_err) { best_r_err = err; best_r = &it; }
-                }
+            const float dv = it.cv_px - (float)ARM_VIS_IMAGE_H_PX * 0.5f;
+            const float w_sel = (float)(it.w_px > it.h_px ? it.w_px : it.h_px);
+            const float r_est = ring_radius_observed_mm(d_now_mm, dv, w_sel);
+            if (best_r == NULL || (outer ? (r_est > best_r_mm) : (r_est < best_r_mm))) {
+                best_r_mm = r_est; best_r = &it;
             }
         }
         // 退回无环号候选时限流打一行：现场据此判断是"相机没做环号分类"还是"真的没环"。
@@ -219,8 +214,8 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             const uint32_t now = millis();
             if (now - sc_unnum_ms > SCAN_LOG_THROTTLE_MS) {
                 sc_unnum_ms = now;
-                LOG.printf("[AS] 本帧无可读环号的环框（相机侧可能关掉了环号分类），按%s择优（候选 %u 个）\n",
-                              (want_r && best_r != NULL) ? "半径" : "面积", (unsigned)unnum);
+                LOG.printf("[AS] 本帧无可读环号的环框（相机侧可能关掉了环号分类），"
+                              "按观测半径取外端（候选 %u 个）\n", (unsigned)unnum);
             }
         }
     }
@@ -236,18 +231,16 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
             LOG.printf("[AS] 本帧无可信环框（丢弃 %u 个），等下一帧\n", (unsigned)dropped);
         }
     }
-    // 择优结果：能算出半径就用半径最接近期望的那个；算不出/没有候选 ⇒ 退回面积最大。
-    if (want_r && best_r != NULL) {
+    // 择优结果：能算出观测半径就按内外端倾向取；算不出就退回面积最大。
+    if (best_r != NULL) {
         if (best_r != best) {
-            LOG.printf("[AS] 半径择优 期望R=%.1f ⇒ 选 %ux%u cv=%.1f（面积最大是 %ux%u cv=%.1f）\n",
-                          (double)expected_r_mm,
-                          (unsigned)best_r->w_px, (unsigned)best_r->h_px, (double)best_r->cv_px,
-                          best ? (unsigned)best->w_px : 0u, best ? (unsigned)best->h_px : 0u,
-                          best ? (double)best->cv_px : 0.0);
+            LOG.printf("[AS] 相对几何择优（%s端）⇒ 观测R=%.1f ⇒ 选 %ux%u cv=%.1f\n",
+                          outer ? "外" : "内", (double)best_r_mm,
+                          (unsigned)best_r->w_px, (unsigned)best_r->h_px, (double)best_r->cv_px);
         }
         return best_r;
     }
-    return best;   // 含 want_r 但全部框算不出半径的情形：照旧按面积，不因此失败
+    return best;   // 全部框都算不出半径：按面积，不因此失败
 }
 
 // 一次开环移动：把给定框中心移到画面中心；只算一次、只动伸缩 + 转臂。
@@ -325,7 +318,7 @@ void scan_tick(void) {
         if (arm_cam_pop(items, &n, &age, &fid)) {
             // 等到一帧里有有效框才做这一次计算；算完/发完即进入下阶段，
             // 不因命令被拒而重算重发（只算一次）。
-            const arm_cam_item_t *box = pick_largest_box(items, n, sc.expected_r_mm);
+            const arm_cam_item_t *box = pick_largest_box(items, n);
             if (box) {
                 move_box_to_center(*box);
                 sc.phase = 3;

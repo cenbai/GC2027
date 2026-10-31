@@ -218,6 +218,15 @@ static int run_chain_e2e(void) {
     g_budget_hit = false;
     host_on_tick = host_tick_with_budget;
     host_vtask_limit = 300000;   // 兜底：预算内 STOP 未被响应时也不挂死
+    // 到站事务：0x16 之后臂已在观测位姿；这里先摆到该位姿，再建立本站三环位姿
+    // （环2 精定位 → 环3 精定位 → 环1 递推）。链式动作只消费环表，不再自己定位。
+    TEST_CHECK(arm_move_mm_pos(0, (float)ALIGN_OBS_LOWER_MM, 0));
+    TEST_CHECK(arm_move_mm_pos(1, (float)ALIGN_OBS_RETRACT_MM, 0));
+    TEST_CHECK(arm_servo_set_deg(0, (float)ALIGN_OBS_PSI_DEG));
+    arm_wait_axes_idle();
+    TEST_CHECK(arm_station_rings_establish((float)STATION_HEADING_REF_PSI_DEG));
+    TEST_CHECK(getring_ring_count() == 3);
+    fake_cmd_log_reset();       // 只统计链式动作自身的命令
     bool caught = false;
     const uint8_t cmd[4] = { 0xFE, 0x20, 7, 0 };
     try {

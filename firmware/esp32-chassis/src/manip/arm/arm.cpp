@@ -121,26 +121,74 @@ bool arm_stop(void) {
     return ok;
 }
 
-// ── 找环定位（getring）──────────────────────────────────────────────
+// ── 本站三环位姿（getring 子系统）──────────────────────────────────
 void arm_locate_abort(void) { getring_abort(); }
 bool arm_locate_busy(void) { return getring_busy(); }
-bool arm_locate_take_result(arm_ring_pose_result_t *out) {
-    return getring_take_result(out);
-}
 
-// 三环定位结果 → 臂系平面坐标（供底盘 0x17 航向订正读取）。
-// 位姿来自 action=8 实际交付的三条已验证结果（环3→环2→环1），不读 getring 环表：
-// 链式流程会给同一环重复入表，环表顺序不是交付顺序。
-bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no) {
-    arm_pose_t pose;
-    if (!task_locate_ring_get(idx, &pose, ring_no)) return false;
-    const float rad = getring_ring_radius_mm(pose.retract_mm);
-    const float psi = pose.rotate_cmd_deg * (float)M_PI / 180.0f;
+// 环位姿 → 臂系平面坐标：半径口径唯一在 getring（ring_geom.h），这里只做极坐标→直角。
+static void ring_pose_xy(const getring_ring_t &r, float *x_mm, float *y_mm) {
+    const float rad = getring_ring_radius_mm(r.pose.retract_mm);
+    const float psi = r.pose.rotate_cmd_deg * (float)M_PI / 180.0f;
     if (x_mm) *x_mm = rad * cosf(psi);
     if (y_mm) *y_mm = rad * sinf(psi);
+}
+
+bool arm_station_ring_xy(uint8_t ring_no, float *x_mm, float *y_mm) {
+    getring_ring_t r;
+    if (!getring_ring_by_no(ring_no, &r)) return false;
+    ring_pose_xy(r, x_mm, y_mm);
     return true;
 }
-uint8_t arm_locate_ring_count(void) { return task_locate_ring_count(); }
+
+// idx 顺序 = 环3、环2、环1（与三环点集口径一致；getring 内部按环号存，不依赖入表顺序）。
+bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no) {
+    getring_ring_t r;
+    if (!getring_ring_get(idx, &r)) return false;
+    if (ring_no) *ring_no = r.ring_no;
+    ring_pose_xy(r, x_mm, y_mm);
+    return true;
+}
+uint8_t arm_locate_ring_count(void) { return getring_ring_count(); }
+
+// 本站三环位姿建立：到站事务在 0x16 位置矫正之后调用一次。
+// 环2 入口 = 当前臂位姿（那一刻臂就在 0x16 观测构型上，环2 在参考像素附近 ⇒ 最小粗修）；
+// 环3 入口 = getring 内的累计平均（没有就用环2 + 环心距推）；环1 递推、不测。
+// 阻塞到收尾；任何真实失败如实返回 false（不回退成重复定位、不重试）。
+bool arm_station_rings_establish(float line_ref_psi_deg) {
+    if (!ctrl_is_calibrated() || !ctrl_is_present()) {
+        LOG.println("[A!] 三环位姿建立被拒：臂未校准/轴离线");
+        return false;
+    }
+    // 观测位姿摆位后转臂可能还在按斜坡走（舵机无位置反馈）：等两轴都停稳再起测量，
+    // 否则 align/scan 的构型准入会把"还在动"当成启动失败。
+    while (ctrl_is_busy() || ctrl_rotate_busy()) {
+        if (s_stop_req) { ctrl_stop(); return false; }
+        arm_yield_tick();
+    }
+    getring_station_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.have_ring2_entry = 1u;
+    req.ring2_entry.rotate_start_deg = ctrl_rotate_command_deg();
+    req.ring2_entry.lower_mm        = ctrl_axis_mm(ARM_AXIS_LIFT);
+    req.ring2_entry.retract_mm      = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    req.have_ring3_entry = 0u;                 // 用累计平均；没有则 getring 由环2 推
+    req.line_ref_psi_deg = line_ref_psi_deg;   // 环线参考方向（站点标定常量）
+    if (!getring_station_start(&req)) return false;
+    while (getring_busy()) {
+        if (s_stop_req) { getring_abort(); return false; }
+        arm_orchestration_step();
+        arm_yield_tick();
+    }
+    getring_status_t gs = {};
+    getring_get_status(&gs);
+    if (gs.state != GETRING_DONE || getring_ring_count() != GETRING_RING_SLOTS) {
+        LOG.printf("[A!] 三环位姿建立失败：state=%u reason=%u（环表 %u/3）\n",
+                   (unsigned)gs.state, (unsigned)gs.reason, (unsigned)getring_ring_count());
+        return false;
+    }
+    LOG.println("[A] 本站三环位姿就绪：环2/环3 实测 + 环1 递推");
+    return true;
+}
 
 // ── 抓取/放置任务（task）────────────────────────────────────────────
 bool arm_action_start(uint8_t action, uint8_t param) {
@@ -176,7 +224,6 @@ bool arm_align_start(float psi_target_deg, float retract_mm) {
     memset(&req, 0, sizeof(req));
     req.rotate_cmd_deg   = psi_target_deg;
     req.retract_mm       = retract_mm;
-    req.accept_radius_mm = 0.0f;   // 调试入口不约束半径带（定位链内部才逐环给期望半径）
     req.track_id         = 0;
     return align_start(&req);
 }
@@ -203,6 +250,7 @@ bool arm_scan_run(float rotate_lo_deg, float rotate_hi_deg, float step_deg) {
     // 扫描期间的固定构型 = 初始入口姿态（实机示教值，见 config/manip.h）。
     cfg.lower_mm   = ARM_SCAN_ENTRY_LIFT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
     cfg.retract_mm = ARM_SCAN_ENTRY_RETRACT_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
+    cfg.select_outer = 1u;   // 调试扫描沿用"环列外端"倾向（0x39 只做发现）
     return scan_begin(&cfg);
 }
 void arm_scan_wait(void) {

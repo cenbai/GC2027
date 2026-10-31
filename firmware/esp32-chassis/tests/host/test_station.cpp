@@ -5,6 +5,8 @@
 #include <stdio.h>
 
 #include "est/Station_Error.h"
+#include "est/Station_Heading.h"
+#include "chassis/Chassis_Config.h"   // STATION_HEADING_REF_PSI_DEG（参考线角标定常量）
 
 static int g_fail = 0;
 
@@ -86,6 +88,45 @@ int main(void) {
         expect(!Station_Error_Capture(&bad, x, y), "三点重合 ⇒ 建参考被拒");
         float dpsi = 0.0f;
         expect(!Station_Error_Delta(&ref, x, y, &dpsi, NULL, NULL, NULL), "三点重合 ⇒ 量测被拒");
+    }
+
+    // ⑤ 两点定线（环2/环3）：方向口径 = '环3→环1' 的方位 = 环2 − 环3；间距即环心距。
+    {
+        printf("== Station_Heading 两点定线 ==\n");
+        // 环3 在原点，环2 在 +x 方向 150mm ⇒ psi = 0、pitch = 150。
+        const float x[2] = { 150.0f, 0.0f };
+        const float y[2] = { 0.0f, 0.0f };
+        float psi = 99.0f, pitch = 0.0f;
+        expect(Station_Heading_Line2(x, y, &psi, &pitch), "两点定线：成功");
+        expect_near(psi, 0.0f, 1e-3f, "两点定线：psi = 0（环2 在 +x）");
+        expect_near(pitch, 150.0f, 1e-3f, "两点定线：pitch = 150mm");
+
+        // 整对点绕原点转 +30°（逆时针，场地视觉角）⇒ psi = +30。
+        const float th = 30.0f * (float)M_PI / 180.0f;
+        const float xr[2] = { 150.0f * cosf(th), 0.0f };
+        const float yr[2] = { 150.0f * sinf(th), 0.0f };
+        expect(Station_Heading_Line2(xr, yr, &psi, &pitch), "两点定线：旋转后成功");
+        expect_near(psi, 30.0f, 1e-3f, "两点定线：psi = +30°");
+        expect_near(pitch, 150.0f, 1e-3f, "两点定线：pitch 不随旋转变");
+
+        // 退化：两点重合 / NaN ⇒ 拒绝（不拿没信息量的线角当真值）。
+        const float x0[2] = { 10.0f, 10.0f }, y0[2] = { 5.0f, 5.0f };
+        expect(!Station_Heading_Line2(x0, y0, &psi, &pitch), "两点重合 ⇒ 拒绝");
+        const float xn[2] = { NAN, 0.0f }, yn[2] = { 0.0f, 0.0f };
+        expect(!Station_Heading_Line2(xn, yn, &psi, &pitch), "NaN ⇒ 拒绝");
+
+        // 线角→绝对航向误差：e = SIGN·(ref − psi)，SIGN=−1 ⇒ psi 增大(e.g. 车头顺时针转) 时 e>0。
+        station_heading_t sh;
+        Station_Heading_Init(&sh);
+        expect_near(sh.ref_psi_deg, STATION_HEADING_REF_PSI_DEG, 1e-4f, "参考线角 = 标定常量");
+        expect_near(Station_Heading_Error(&sh, sh.ref_psi_deg), 0.0f, 1e-4f, "psi = ref ⇒ e = 0");
+        expect_near(Station_Heading_Error(&sh, sh.ref_psi_deg + 1.0f), 1.0f, 1e-4f,
+                    "psi 比 ref 大 1° ⇒ e = +1°（车实际多转了 1°）");
+        expect_near(Station_Heading_Error(&sh, sh.ref_psi_deg - 2.0f), -2.0f, 1e-4f,
+                    "psi 比 ref 小 2° ⇒ e = −2°");
+        // wrap：e 归一到 (-180,180]
+        expect_near(Station_Heading_Error(&sh, sh.ref_psi_deg + 359.0f), -1.0f, 1e-3f,
+                    "跨 ±180° 时 e 正确 wrap");
     }
 
     printf(g_fail ? "\n[FAIL] %d 项\n" : "\n[ok] 全部通过\n", g_fail);

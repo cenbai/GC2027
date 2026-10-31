@@ -65,11 +65,6 @@ bool task_busy(void);
 const char *task_action_name(uint8_t action);
 const char *task_result_name(uint8_t result);
 
-// 三环批量定位（0x20 action=8）交付的已验证位姿：按定位顺序 idx 0=环3、1=环2、2=环1。
-// 只读；由 arm 门面 arm_locate_ring_get() 换算成臂系平面坐标。false = 越界/该条未验证。
-uint8_t task_locate_ring_count(void);
-bool task_locate_ring_get(uint8_t idx, arm_pose_t *pose, uint8_t *ring_no);
-
 // ── 逐槽取料参数（唯一定义在 task.cpp）─────────────────────────────────
 // 槽号 → 转臂命令角（度）/ 伸缩收回读数（mm）。chain 复用同一份现场示教值，
 // 避免出现两套取料位姿口径；返回物理量，调用方不接触编码器计数。false = 槽号越界。

@@ -59,16 +59,24 @@ bool arm_stop(void);
 bool arm_is_busy(void);        // 轴在动 / 定位流程在跑 / 取放序列在跑
 bool arm_is_calibrated(void);  // 本次上电零点是否可信
 
-// ── 找环定位（getring 子系统）─────────────────────────────────────
-bool arm_locate_busy(void);
-bool arm_locate_take_result(arm_ring_pose_result_t *out);
-void arm_locate_abort(void);
-// 三环批量定位（0x20 action=8）结束后，按定位顺序读已验证环的臂系平面坐标：
-//   idx 0..2（0=环3 1=环2 2=环1，按定位先后，不是视觉环号）；原点=升降轴、
-//   x=转臂命令角 0° 方向、y 随之；半径换算在 getring 内（唯一口径）。
-//   ring_no 只作核对（视觉环号会误读）。返回 false = 越界/该条未验证。
+// ── 本站三环位姿（getring 子系统）─────────────────────────────────
+// 到站事务在 0x16 位置矫正之后调用一次：环2 实测（入口=当前臂位姿，即 0x16 观测构型）
+//   → 环3 实测（入口=累计平均；没有就用环2 + 环心距推）→ 环1 = P1=2·P2−P3 递推（不测）。
+// 结果写入 getring 环表，供 0x20 action=7/11 与航向量测消费。阻塞；
+// false = 如实失败（未校准/离线/轴忙/扫描或对中真实故障/被 STOP），不回退成重复定位。
+// line_ref_psi_deg = 环线参考方向（臂系，车按站点摆正时"环3→环1"的方位，度）。
+bool arm_station_rings_establish(float line_ref_psi_deg);
+// 环号 1..3 → 臂系平面坐标（mm；原点=升降轴、x=转臂命令角 0° 方向）。
+// 半径换算在 getring 内（唯一口径）；false = 该环还没有位姿。
+bool arm_station_ring_xy(uint8_t ring_no, float *x_mm, float *y_mm);
+
+// 三环点集（0x17/0x18 调试与标定链路）：idx 0..2（0=环3 1=环2 2=环1），
+// 原点=升降轴、x=转臂命令角 0° 方向；ring_no 只作核对。环1 是递推点（verified=false）。
+// 返回 false = 越界 / 该条没有位姿。
 bool    arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no);
 uint8_t arm_locate_ring_count(void);
+bool    arm_locate_busy(void);
+void    arm_locate_abort(void);
 
 // ── 抓取/放置任务（task 子系统，0x20 协议路径）─────────────────────
 // 启动（非阻塞）。false = 动作/参数非法 / 正忙。启动成功后必须调 arm_action_wait()，

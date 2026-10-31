@@ -1,17 +1,20 @@
 #ifndef MANIP_ARM_GETRING_H
 #define MANIP_ARM_GETRING_H
 
-// ── getring：定位协调（发现 → 精对齐 → 逐环交付）───────────────────────
-// 职责：编排定位策略——入口扫描发现目标环、沿环2 可能出现弧扫掠、环1 几何预测，
-//       把 align 交付的"已验证可执行位姿"按定位顺序交给 task/chain。
+// ── getring：本站三环位姿获取（到站事务内一次建立）────────────────────────
+// 职责：编排"环2 实测 → 环3 实测 → 环1 递推"，把可执行位姿写进环表；环表是
+//       0x20 action=7/11（三环放置/回取）与航向量测（0x17/到站离站）的唯一来源。
+// 为什么顺序是 2→3→1：
+//   · 环2 紧跟 0x16 位置矫正：那一刻臂就在 0x16 的观测构型上（J/参考像素只在该
+//     构型成立），环2 就在参考像素附近 ⇒ 就地起对中，最小粗修位移；
+//   · 环3 是本站唯一"额外"的一环：入口位姿用累计平均（没有就用环2 + 环心距推），
+//     把大部分粗修位移省掉，直接进精修；
+//   · 环1 由 P1 = 2·P2 − P3 递推，**不测**（三环共线等距；精度按用户裁决接受）。
+// 位姿复用（唯一允许的形式）= **下一次定位的入口**，不替代结果：见 getring_entry_pose。
 // 单位：请求/状态只用 mm / 度 / px / ms；像素与方位角→位姿只在 align 换算一次。
 // 依赖：ctrl.h（唯一运动入口）、scan.h、align.h、link/arm_cam.h、ring_geom.h。
-// 禁止：模块外不得据此重算位姿；本模块不做安全判定，也不设累计时间/次数放弃判据。
-//
-// 两种交付模式：
-//   · 普通（chain_mode=0）：一次流程定位完所需环后交付一个结果（取走即结束）；
-//   · 链式（chain_mode=1）：每定位出一环交一个结果并暂停（GETRING_PAUSED），
-//     上层取走做完该环取放后调 getring_next() 从当前臂位姿继续下一环。
+// 禁止：模块外不得据此重算位姿；不做安全判定；不设累计时间/次数放弃判据；
+//       不设"重试配额"——观测类失败按"丢弃观测重新发现"继续，器件故障/STOP 才终止。
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -24,81 +27,69 @@
 extern "C" {
 #endif
 
+// ── 本站三环位姿请求 ─────────────────────────────────────────────────────
+// 入口位姿 = "上一次定位的入口复用"的落点：调用方给就用调用方的，没给就用累计平均，
+// 都没有才退回默认/几何推算。入口只影响粗修起点，精度始终由 align 的最终视觉确认给。
 typedef struct {
-    // 请求环号（0=不限，1..3=指定）；链式模式下由定位顺序决定目标环，本字段不参与。
-    uint8_t  requested_ring_no;
-    // 链式交付模式：1 = 逐环交付（定位顺序 环3→环2→环1），交完暂停等 getring_next()；
-    // 0 = 一次流程走完所需环，只在最后交一个结果。
-    // 上层（task/chain）每取走一环就要真正去取放，所以链式必须逐环交付。
-    uint8_t  chain_mode;
-    scan_config_t scan;            // 本轮"发现"窗口配置（入口位姿/步长/期望半径）
-} getring_request_t;
+    // 环2 入口位姿：到站事务给 0x16 观测构型（位置矫正刚完成时臂就在那里）。
+    uint8_t       have_ring2_entry;
+    scan_config_t ring2_entry;
+    // 环3 入口位姿：不给 ⇒ 累计平均；再没有 ⇒ 由环2 实测位姿 + 环心距推。
+    uint8_t       have_ring3_entry;
+    scan_config_t ring3_entry;
+    // 环线方向（臂系，车按站点摆正时"环3→环1"的方位，度）。
+    // 只用于由环2 推环3 的入口；非有限值 ⇒ 退化为"沿环2 自身方位推"。
+    float         line_ref_psi_deg;
+} getring_station_request_t;
 
 // 本模块内部状态（只经 getring_status_t 读出，不进协议帧；值不得重排）。
 typedef enum {
     GETRING_IDLE = 0,
-    GETRING_SCANNING,        // 入口扫描发现中
-    GETRING_ALIGNING,        // 把一条观测交给 align 精对齐
-    GETRING_SWEEPING,        // 环3 定位完成后：沿环2 可能出现弧扫掠寻找环2
-    GETRING_PRED_MOVE,       // 环1 预测后移动到预测位（到位后起对中）
-    GETRING_RESULT_READY,    // 有已验证结果可取
-    GETRING_PAUSED,          // 链式：一环已交付，暂停等 getring_next()
-    GETRING_DONE,            // 本轮结束
+    GETRING_SCANNING,        // 正在去入口位姿/取帧/一次开环粗定位
+    GETRING_ALIGNING,        // 已把观测交给 align 精对齐
+    GETRING_DONE,            // 环表 3/3（环2/环3 实测 + 环1 递推）
     GETRING_FAILED,          // 真实故障/被中止
 } getring_state_t;
 
 typedef struct {
     getring_state_t state;
     uint8_t  reason;         // 0=OK 2=被中止 3=轴/运动故障或命令拒绝
-    uint8_t  hints_found;    // 本轮取到的观测数
-    uint8_t  poses_verified; // 已交付的精确位姿数
+    uint8_t  poses_verified; // 已入表环数（0..3）
     uint32_t elapsed_ms;     // 真实耗时（只作统计，不作失败判据）
 } getring_status_t;
 
-// ── 已定位环表（本轮状态，不跨轮持久化）────────────────────────────────
-// 用途：几何递推（P₁ = 2P₂ − P₃）、等距/共线自检、多环交付时按表取用。
-// 表项只来自"已通过最终视觉确认"的结果；每轮 start 清空。
+// ── 环表（本站；到站事务写、chain/航向量测读）────────────────────────────
 #define GETRING_RING_SLOTS 3
 typedef struct {
-    uint8_t    ring_no;   // 环号 1..3；未知=0
-    arm_pose_t pose;      // 已验证可执行位姿（定位完成瞬间的绝对位姿快照）
-    bool       verified;  // 已到位并通过最终视觉确认
+    uint8_t    ring_no;   // 物理环号 1..3
+    arm_pose_t pose;      // 可执行位姿（定位完成瞬间的绝对位姿快照）
+    bool       verified;  // true = 视觉实测；false = 递推值（环1）
 } getring_ring_t;
 
-uint8_t getring_ring_count(void);                        // 本轮已定位环数（0..GETRING_RING_SLOTS）
-bool getring_ring_get(uint8_t idx, getring_ring_t *out); // 只读访问，idx 从 0 起；false=越界/空
-// 伸缩收回读数 → 真实平面半径（mm，相对升降轴）。三环定位/几何递推的唯一换算，
-// 模块外要环心平面坐标时经 arm 门面来取，不得自己复制这条公式（口径单一来源）。
-float getring_ring_radius_mm(float retract_mm);
-
 bool getring_init(void);
-void getring_tick(void);   // 非阻塞推进一拍（由 arm 的门面按主循环节拍调用）
+void getring_tick(void);   // 非阻塞推进一拍（由 arm 门面按主循环节拍调用）
 
-// 构造默认发现窗口请求（入口姿态 + 环3 半径择优）；0=任一环，1..3=指定环。
-bool getring_make_pick_request(uint8_t requested_ring_no, getring_request_t *out);
-// 非阻塞启动：false = 参数非法 / 已在运行 / 扫描或对中在跑 / 启动即被拒。
-bool getring_start(const getring_request_t *request);
-// 链式模式专用：一环已交付并取走后，接着找下一环（从**当前臂位姿**继续，不回入口姿态）。
-//   环3 交付后 → 沿环2 可能出现弧扫掠找环2；
-//   环2 交付后 → 由 P1 = 2P2 − P3 预测环1 并移动到预测位后对中；
-//   环1 交付后 → false（链已走完）。
-// 返回 false = 链已结束或无法继续（上层据此如实上报，不空转）。
-bool getring_next(void);
-void getring_abort(void);
+// 启动本站三环位姿获取（非阻塞）。false = 参数非法 / 已在跑 / 轴忙 / 未校准离线。
+bool getring_station_start(const getring_station_request_t *req);
 bool getring_busy(void);
+void getring_abort(void);
 bool getring_get_status(getring_status_t *out);
 
-// 结果查询与取走（取走后同一结果不再重复交付）。
-bool getring_result_available(void);
-bool getring_take_result(arm_ring_pose_result_t *out);
+uint8_t getring_ring_count(void);                          // 已入表环数 0..3
+bool    getring_ring_get(uint8_t idx, getring_ring_t *out); // 按入表顺序只读（idx 从 0 起）
+// 按物理环号读环表：链式动作与航向量测都按环号取，不依赖入表顺序。
+bool    getring_ring_by_no(uint8_t ring_no, getring_ring_t *out);
 
-// 对单个已给观测直接精对齐（"几何预测 → 直接精对齐"接入点）：
-// 不重新扫描，直接把该观测交给 align，完成后交付一个已验证位姿。
-bool getring_locate_hint(const arm_ring_hint_t *hint);
-bool getring_locate_busy(void);
+// 伸缩收回读数 → 真实平面半径（mm，相对升降轴）。换算本体在 ring_geom.h；
+// 这里只是给模块外的口径出口（不得在别处另抄一份公式）。
+float getring_ring_radius_mm(float retract_mm);
+
+// 入口位姿累计平均（**只作下一次定位的入口，不参与结果**）。
+// 每次实测成功即更新；仅本次上电内累计（RAM），复位清零。false = 还没有样本。
+bool getring_entry_pose(uint8_t ring_no, float *psi_deg, float *d_mm);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif // MANIP_ARM_GETRING_H

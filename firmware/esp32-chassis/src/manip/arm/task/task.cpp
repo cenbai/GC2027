@@ -210,9 +210,7 @@ static task_step_t s_steps[MANIP_MAX_STEPS];
 static uint8_t  s_count = 0;
 static uint8_t  s_idx = 0;
 static uint8_t  s_action = 0;
-static uint8_t  s_locate_count = 0;                  // action=8：已交付环数
-static arm_ring_pose_result_t s_locate_results[3];   // 按交付顺序（环3/环2/环1）
-static uint8_t  s_requested_ring_no = 0;
+static uint8_t  s_requested_ring_no = 0;   // PICK_ONBOARD：要取哪个环（0 = 默认环3）
 static bool     s_running = false;
 static bool     s_issued = false;                    // 当前步命令是否已下发
 static bool     s_step_frozen = false;               // 公共视觉会话被 STOP 冻结
@@ -236,17 +234,6 @@ bool task_init(void) {
 }
 
 bool task_busy(void) { return s_running || chain_busy(); }
-
-uint8_t task_locate_ring_count(void) { return s_locate_count; }
-
-bool task_locate_ring_get(uint8_t idx, arm_pose_t *pose, uint8_t *ring_no) {
-    if (idx >= s_locate_count) return false;
-    const arm_ring_pose_result_t &r = s_locate_results[idx];
-    if (!r.pose_valid || !r.verified) return false;
-    if (pose) *pose = r.pose;
-    if (ring_no) *ring_no = r.ring_no;
-    return true;
-}
 
 // 原料停位随机：getRaws 只交付目标位姿，task 不接触像素。
 // action=9 继续下降抓取；action=10 在位姿接近后停止，不含任何抓取/放料步。
@@ -375,22 +362,22 @@ bool task_start(uint8_t action, uint8_t param) {
                    task_action_name(action));
         return false;
     }
-    // 三环批量定位（action=8）：纯定位、不取放；结果供底盘 0x17 航向订正读取。
+    // 三环批量定位（action=8）：纯定位、不取放；结果留在 getring 环表，供底盘 0x17 航向
+    // 量测与标定链路读取。定位顺序与到站事务一致（环2 → 环3 → 环1 递推）。
     if (action == TASK_ACTION_LOCATE_RINGS) {
         if (!ctrl_is_calibrated() || !ctrl_is_present()) {
             LOG.println("[P!] LOCATE_RINGS 启动被拒：臂未校准/离线");
             return false;
         }
-        getring_request_t req;
-        if (!getring_make_pick_request(0, &req)) return false;
-        // 链式模式：逐环交付、几何递推（环3→环2→环1）；本动作只取走三环位姿。
-        req.chain_mode = 1;
-        if (!getring_start(&req)) {
+        getring_station_request_t req;
+        memset(&req, 0, sizeof(req));
+        req.have_ring2_entry = 0u;     // 用累计平均；没有样本则默认扫描入口
+        req.have_ring3_entry = 0u;
+        req.line_ref_psi_deg = NAN;    // 无站点参考线角 ⇒ 由环2 实测方位推环3 入口
+        if (!getring_station_start(&req)) {
             LOG.println("[P!] LOCATE_RINGS 定位启动被拒（定位链忙/构型非法）");
             return false;
         }
-        s_locate_count = 0;
-        memset(s_locate_results, 0, sizeof(s_locate_results));
         s_action = action;
         s_running = true;
         s_count = 0;
@@ -398,7 +385,7 @@ bool task_start(uint8_t action, uint8_t param) {
         s_issued = false;
         s_step_frozen = false;
         s_step_fail = TASK_RES_OK;
-        LOG.println("[P] LOCATE_RINGS 启动（三环批量定位，纯定位不取放）");
+        LOG.println("[P] LOCATE_RINGS 启动（本站三环位姿：环2/环3 实测 + 环1 递推）");
         return true;
     }
 
@@ -550,13 +537,44 @@ static void issue_step(const task_step_t *st) {
         break;
     }
     case TASK_STEP_ALIGN: {
-        // 生产链由 ESP32 自己扫描、选环、对齐；task 只消费最终可执行位姿。
-        getring_request_t request = {};
-        if (!getring_make_pick_request(s_requested_ring_no, &request) ||
-            !getring_start(&request)) {
+        // 环位姿来自到站事务建立的本站环表（本动作不发起定位），写进后续回程步。
+        getring_ring_t ring;
+        const uint8_t want = s_requested_ring_no ? s_requested_ring_no : 3u;
+        if (!getring_ring_by_no(want, &ring)) {
             s_step_fail = TASK_RES_ARM_ERR;
-            LOG.println("[P!] PICK_ONBOARD 扫描定位启动被拒（未校准/离线/构型非法）");
+            LOG.printf("[P!] PICK_ONBOARD 环%u 没有本站位姿（到站事务未建立/已换站）\n",
+                       (unsigned)want);
+            break;
         }
+        s_ring_psi_deg    = ring.pose.rotate_cmd_deg;
+        s_ring_lower_mm   = ring.pose.lower_mm;
+        s_ring_retract_mm = ring.pose.retract_mm;
+        const float clear_mm = s_ring_lower_mm - ARM_ONBOARD_CLEARANCE_MM;
+        const float preload_psi = s_ring_psi_deg +
+            (ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG);
+        // 落点合法性（公共口径 mm）：越界/未到位/轴故障一律拒绝继续夹取。
+        if (s_ring_psi_deg < ARM_LIFT_PSI_GUARD_DEG ||
+            s_ring_psi_deg > ARM_ROT_SOFT_MAX_DEG ||
+            preload_psi > ARM_ROT_SOFT_MAX_DEG ||
+            s_ring_lower_mm < ARM_ONBOARD_TRANSFER_PULSES / ARM_LIFT_COUNTS_PER_MM ||
+            s_ring_lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM ||
+            s_ring_retract_mm < ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM ||
+            s_ring_retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM ||
+            clear_mm < ARM_ONBOARD_TRANSFER_PULSES / ARM_LIFT_COUNTS_PER_MM ||
+            ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) ||
+            ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
+            s_step_fail = TASK_RES_ARM_ERR;
+            LOG.println("[P!] PICK_ONBOARD 环位姿不可执行，拒绝继续夹取");
+            break;
+        }
+        s_ring_pose_valid = true;
+        s_steps[ONBOARD_STEP_CLEAR_LIFT].pos_mm = clear_mm;
+        s_steps[ONBOARD_STEP_PRELOAD_PSI].angle_deg = preload_psi;
+        s_steps[ONBOARD_STEP_REST_PSI].angle_deg = s_ring_psi_deg;
+        s_steps[ONBOARD_STEP_REST_EXT].pos_mm = s_ring_retract_mm;
+        s_steps[ONBOARD_STEP_REST_LIFT].pos_mm = s_ring_lower_mm;
+        LOG.printf("[P] 记录环位姿 psi=%.2f lower=%.2fmm retract=%.2fmm\n",
+                   (double)s_ring_psi_deg, (double)s_ring_lower_mm, (double)s_ring_retract_mm);
         break;
     }
     case TASK_STEP_WAIT:
@@ -577,39 +595,20 @@ void task_tick(void) {
             if (s_cb) s_cb(chain_action, chain_result);
         }
     }
-    // 三环批量定位：逐环取走结果 → getring_next() 推进下一环；取满 3 个已验证位姿算成功。
+    // 三环批量定位：定位链自己推进，本动作只等它收尾并核对环表 3/3。
     if (s_running && s_action == TASK_ACTION_LOCATE_RINGS) {
-        if (getring_result_available()) {
-            arm_ring_pose_result_t res;
-            if (!getring_take_result(&res) || !res.pose_valid || !res.verified) {
-                LOG.println("[P!] LOCATE_RINGS 定位结果不可用（未通过最终确认）");
-                getring_abort();
-                finish(TASK_RES_ARM_ERR);
-                return;
-            }
-            s_locate_results[s_locate_count] = res;
-            ++s_locate_count;
-            LOG.printf("[P] LOCATE_RINGS 收到 %u/3（ψ=%.2f d=%.2f z=%.2f）\n",
-                       (unsigned)s_locate_count, (double)res.pose.rotate_cmd_deg,
-                       (double)res.pose.retract_mm, (double)res.pose.lower_mm);
-            if (s_locate_count >= 3) { finish(TASK_RES_OK); return; }
-            (void)getring_next();       // 轴还在收尾时返回 false，下一拍再试
-            return;
-        }
-        getring_status_t gs;
+        getring_status_t gs = {};
         getring_get_status(&gs);
-        if (gs.state == GETRING_FAILED) {
-            LOG.printf("[P!] LOCATE_RINGS 失败 reason=%u（已收到 %u/3）\n",
-                       (unsigned)gs.reason, (unsigned)s_locate_count);
-            finish(TASK_RES_ARM_ERR);
-            return;
-        }
         if (gs.state == GETRING_DONE) {
-            finish(s_locate_count >= 3 ? TASK_RES_OK : TASK_RES_ARM_ERR);
+            const uint8_t n = getring_ring_count();
+            LOG.printf("[P] LOCATE_RINGS 完成：环表 %u/3\n", (unsigned)n);
+            finish(n >= 3u ? TASK_RES_OK : TASK_RES_ARM_ERR);
             return;
         }
-        if (gs.state == GETRING_PAUSED && s_locate_count < 3) {
-            (void)getring_next();
+        if (gs.state == GETRING_FAILED) {
+            LOG.printf("[P!] LOCATE_RINGS 失败 reason=%u（环表 %u/3）\n",
+                       (unsigned)gs.reason, (unsigned)getring_ring_count());
+            finish(TASK_RES_ARM_ERR);
             return;
         }
         return;   // 定位链推进中
@@ -634,59 +633,10 @@ void task_tick(void) {
 
     bool done = false;
     switch ((task_step_type_t)st->type) {
-    case TASK_STEP_ALIGN: {
-        // 定位结果由 getring 交付（本模块不认识 align 内部状态）：
-        //   · 有已验证结果 ⇒ 锁成本轮环位姿，并按它把回程步参数写进步表；
-        //   · 定位链因真实故障停下且没有结果 ⇒ 如实上报（不带着错落点去夹）。
-        if (!s_ring_pose_valid) {
-            if (getring_result_available()) {
-                arm_ring_pose_result_t res;
-                if (getring_take_result(&res) && res.pose_valid && res.verified &&
-                    (!s_requested_ring_no || res.ring_no == s_requested_ring_no)) {
-                    s_ring_psi_deg    = res.pose.rotate_cmd_deg;
-                    s_ring_lower_mm   = res.pose.lower_mm;
-                    s_ring_retract_mm = res.pose.retract_mm;
-                    const float clear_mm = s_ring_lower_mm - ARM_ONBOARD_CLEARANCE_MM;
-                    const float preload_psi = s_ring_psi_deg +
-                        (ARM_VIS_PSI_PRESET_DEG - ARM_VIS_PSI_TARGET_DEG);
-                    // 落点合法性（公共口径 mm）：越界/未到位/轴故障一律拒绝继续夹取。
-                    if (s_ring_psi_deg < ARM_LIFT_PSI_GUARD_DEG ||
-                        s_ring_psi_deg > ARM_ROT_SOFT_MAX_DEG ||
-                        preload_psi > ARM_ROT_SOFT_MAX_DEG ||
-                        s_ring_lower_mm < ARM_ONBOARD_TRANSFER_PULSES / ARM_LIFT_COUNTS_PER_MM ||
-                        s_ring_lower_mm > ARM_LIFT_MAX_PULSES / ARM_LIFT_COUNTS_PER_MM ||
-                        s_ring_retract_mm < ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM ||
-                        s_ring_retract_mm > ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM ||
-                        clear_mm < ARM_ONBOARD_TRANSFER_PULSES / ARM_LIFT_COUNTS_PER_MM ||
-                        ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) ||
-                        ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
-                        LOG.println("[P!] PICK_ONBOARD 落点无效，拒绝继续夹取");
-                        fail_sequence(TASK_RES_ARM_ERR);
-                        return;
-                    }
-                    s_ring_pose_valid = true;
-                    s_steps[ONBOARD_STEP_CLEAR_LIFT].pos_mm = clear_mm;
-                    s_steps[ONBOARD_STEP_PRELOAD_PSI].angle_deg = preload_psi;
-                    s_steps[ONBOARD_STEP_REST_PSI].angle_deg = s_ring_psi_deg;
-                    s_steps[ONBOARD_STEP_REST_EXT].pos_mm = s_ring_retract_mm;
-                    s_steps[ONBOARD_STEP_REST_LIFT].pos_mm = s_ring_lower_mm;
-                    LOG.printf("[P] 记录环位姿 psi=%.2f lower=%.2fmm retract=%.2fmm\n",
-                               (double)s_ring_psi_deg, (double)s_ring_lower_mm,
-                               (double)s_ring_retract_mm);
-                } else {
-                    LOG.println("[P!] PICK_ONBOARD 定位结果不可用（未通过最终确认）");
-                    fail_sequence(TASK_RES_ARM_ERR);
-                    return;
-                }
-            } else if (!getring_busy()) {
-                LOG.println("[P!] PICK_ONBOARD 定位中止或运动故障，无可执行位姿");
-                fail_sequence(TASK_RES_ARM_ERR);
-                return;
-            }
-        }
+    case TASK_STEP_ALIGN:
+        // 环位姿在 issue_step 里已从本站环表取到并写进回程步；取不到时 s_step_fail 已置位。
         done = s_ring_pose_valid;
         break;
-    }
     case TASK_STEP_SERVO:
         // 舵机无位置反馈：到位是"命令已下发 + 斜坡走完预估"，由 ctrl 统一给出。
         done = !ctrl_servo_busy(st->servo);
@@ -738,7 +688,6 @@ void task_abort_freeze(void) {
     if (s_running && s_action == TASK_ACTION_LOCATE_RINGS) {
         getring_abort();
         s_running = false;   // 冻结：不回报 0x29
-        s_locate_count = 0;
         LOG.println("[P] LOCATE_RINGS 被 STOP 冻结（无 0x29 回报）");
         return;
     }
