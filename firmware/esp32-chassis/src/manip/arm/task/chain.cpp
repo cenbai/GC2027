@@ -238,7 +238,7 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
                  CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
 
     // [5] 降到抓取深：**等伸缩到位 + 夹爪到 50°**，少任何一个都会压到/打倒料。
-    //   不等转臂：转臂已由 [3] 的依赖保证停稳；且目标 65.34mm < 105mm，ψ-guard 不拦。
+    //   不等转臂：转臂已由 [3] 的依赖保证停稳；且目标 62.00mm < 105mm，ψ-guard 不拦。
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_pick_mm,
                  CHAIN_DEV_EXT | CHAIN_DEV_GRIP, 0, ARM_SETTLE_CONTACT };
 
@@ -249,7 +249,7 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     // [7] **三轴协调步**：提到 2.00mm + 收到该环半径 + 转到该环命令角，同一拍下发。
     //   · 等夹爪闭爪走完再留料落稳裕量（夹爪是开环舵机，busy=false 只代表按斜坡走完，
     //     提料瞬间虚夹会打滑，而整段搬运全靠这一夹）。
-    //   · 并行安全：起点 65.34mm、终点 2.00mm，全程深度 ≤72mm ⇒ 扫掠包络（只在 >72mm 判）
+    //   · 并行安全：起点 62.00mm、终点 2.00mm，全程深度 ≤72mm ⇒ 扫掠包络（只在 >72mm 判）
     //     不适用；本步深度单调变浅，"上升永远是安全方向"。
     //   · 原先这三条是串行：提 2mm（589）→ 收半径（879）→ 转臂（278）≈ 1.75s/件；
     //     并行后取最长的一条。
@@ -301,7 +301,8 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
     float tray_deg = 0.0f;
     if (!task_pick_slot_tray_deg(slot, &tray_deg)) return 0;
     const float lift_safe_mm = (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM;
-    const float lift_pick_mm = (float)ARM_ONBOARD_LIFT_PULSES / ARM_LIFT_COUNTS_PER_MM;
+    // 放回车载槽的深度 = 抓取深（同一个槽、同一物料位；取与放共用 ARM_LIFT_PICK_MM）。
+    const float lift_pick_mm = (float)ARM_LIFT_PICK_PULSES / ARM_LIFT_COUNTS_PER_MM;
     const float lift_carry_mm = (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM;
     uint8_t n = 0;
 

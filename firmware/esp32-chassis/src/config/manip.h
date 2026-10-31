@@ -71,11 +71,11 @@
 #define GRIPPER_MIN_DEG 0.0f
 #define GRIPPER_MAX_DEG 180.0f    // 180° 量程
 
-// 夹爪开度：90° = 张开/安全位（60° 时爪片会入镜干扰圆环识别）；
-// 50° = 伸入物料盘时的过渡开度（90° 张太开，会打倒盘内其他物料）；
-// 10° = 夹取位。软件角度不等于夹持力，装配/物料变化后必须逐档试夹。
-#define SERVO_GRIPPER_APPROACH_DEG 50.0f
-#define SERVO_GRIPPER_OPEN_DEG 90.0f
+// 夹爪开度：50° = 张开/松开位，同时就是伸入物料盘前的开度（90° 张太开会打倒盘内其他物料；
+// 60° 时爪片会入镜干扰圆环识别）；10° = 夹取位。
+// 软件角度不等于夹持力，装配/物料变化后必须逐档试夹。
+#define SERVO_GRIPPER_OPEN_DEG 50.0f
+#define SERVO_GRIPPER_APPROACH_DEG SERVO_GRIPPER_OPEN_DEG
 #define SERVO_GRIPPER_CLOSE_DEG 10.0f
 
 // 物料盘：270° 量程。槽位角是业务语义（槽号 → 命令角）。
@@ -157,32 +157,44 @@
 // "0=伸长端"，两者不一致时伸出方向会被本限位整个堵死 ⇒ 上电后要动伸缩必须先校准。
 #define ARM_EXTEND_MIN_PULSES 0
 // 缩回端安全余量：缩回侧没有机械挡块，全靠软限位兜住。取 400 counts（≈0.75mm）：
-// 物料盘 270° 行程不足以把物料2 转到物料1 取料位，槽2 需伸缩多伸 38.6mm 补偿
-// （实测需要 76094 counts，全行程 77046 ⇒ 只剩 952）；20mm 余量会把槽2 挡在门外。
+// 物料盘 270° 行程不足以把物料2 转到物料1 取料位，槽2 靠转臂 60° + 多伸 35.4mm 补偿
+// （140.00mm = 74389 counts，全行程 77046 ⇒ 余量 2257 counts = 4.25mm）；
+// 20mm 余量会把槽2 挡在门外。
 #define ARM_EXTEND_SAFE_MARGIN_COUNTS 400
 #define ARM_EXTEND_MAX_PULSES (ARM_EXTEND_TRAVEL_COUNTS - ARM_EXTEND_SAFE_MARGIN_COUNTS)
 
-// ── 取放示教位（编码器计数，示教真值；mm 只是显示口径）───────────────
-// 收拢待机位：零点下方留 15000 counts（≈9.05mm）余量（该处实测电流 85mA，
-// 压到 0 就持续堵转）。
-#define ARM_LIFT_STOW_PULSES 15000
+// ── 取放示教位（**mm 是唯一来源**；counts/PULSES 只是 device 下发口径）──────
+// 为什么 mm 在前：位置模式（0xFD，3200 脉冲/圈，电机内部位置环）与速度模式（本层
+// 20ms 闭环 + 死区收尾）不是同一套落点标定，counts 是编码器口径、mm 才是机械口径。
+// 所有示教值按 mm 记录；counts 只在 device 边界由 mm × COUNTS_PER_MM 派生一次。
+// 收拢待机位：零点下方 9.0536mm（该处实测电流 85mA，压到 0 就持续堵转）。
+#define ARM_LIFT_STOW_MM 9.0536f
+#define ARM_LIFT_STOW_PULSES ((int32_t)(ARM_LIFT_STOW_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 // 车载物料抓取：转臂前的安全高度（夹爪正好在物料上方、转臂扫过时打不到物料）。
 #define ARM_LIFT_TURNTABLE_SAFE_MM 45.0f
 #define ARM_LIFT_TURNTABLE_SAFE_PULSES ((int32_t)(ARM_LIFT_TURNTABLE_SAFE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
-#define ARM_LIFT_PICK_PULSES 108254        // 抓取高度（示教真值 65.34mm）
-#define ARM_EXTEND_PICK_PULSES 55592       // 抓取位伸缩读数（示教真值，从伸长端缩回 104.62mm）
-#define ARM_EXTEND_HOME_PULSES 15000       // 占位收拢余量（沿用升降已验证量级，非 #6 标定值）
-#define ARM_EXTEND_PLACE_PULSES 120000     // 占位值：新口径下=缩回 120000
+// 抓取高度（下降深度）：62.00mm。
+#define ARM_LIFT_PICK_MM 62.0f
+#define ARM_LIFT_PICK_PULSES ((int32_t)(ARM_LIFT_PICK_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+// 抓取位伸缩读数（从伸长端缩回）。
+#define ARM_EXTEND_PICK_MM 104.6241f
+#define ARM_EXTEND_PICK_PULSES ((int32_t)(ARM_EXTEND_PICK_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
+#define ARM_EXTEND_HOME_MM 28.23f
+#define ARM_EXTEND_HOME_PULSES ((int32_t)(ARM_EXTEND_HOME_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
+#define ARM_EXTEND_PLACE_MM 225.8398f
+#define ARM_EXTEND_PLACE_PULSES ((int32_t)(ARM_EXTEND_PLACE_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 
 // ψ-guard：转臂角不足时禁止深下降（夹爪在底盘正上方，先转臂再下降）。
 // 转臂 ψ < 100° 时升降最深只允许到 105mm（≈173964 counts，按 1656.8 counts/mm）。
 // 原值 30000（≈18mm）把车载料位（ψ=40°、降 55.73mm）挡死；实测该取料姿态在某
 // 下方还有约 49mm 下降余量。要更深/更浅只改本值，不要动角度阈值。
 #define ARM_LIFT_PSI_GUARD_DEG 100.0f
-#define ARM_LIFT_PSI_GUARD_COUNTS 173964
+#define ARM_LIFT_PSI_GUARD_MM 105.0f
+#define ARM_LIFT_PSI_GUARD_COUNTS ((int32_t)(ARM_LIFT_PSI_GUARD_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 
-// 场地物料操作高度（未码垛释放/抓取通用）：示教真值 239924 counts（144.81mm）。
-#define ARM_LIFT_GROUND_CONTACT_COUNTS 239924
+// 场地物料操作高度（未码垛释放/抓取通用）：150.00mm。
+#define ARM_LIFT_GROUND_CONTACT_MM 150.0f
+#define ARM_LIFT_GROUND_CONTACT_COUNTS ((int32_t)(ARM_LIFT_GROUND_CONTACT_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 #define ARM_LIFT_RING_BASE_PULSES ARM_LIFT_GROUND_CONTACT_COUNTS  // 未码垛释放高度，与抓取同源
 
 // 提料后的收拢高度：9.05mm 会打到物块，2mm 是极限（既避开其他物料又不压上端定位块）。
@@ -198,8 +210,10 @@
 // 实测示教：ψ=40.0°、升降 pos=92340（55.73mm）、伸缩 pos=55360（104.19mm）。
 // 升降原点=收拢端限位，取料观察位 z=0 与夹取位 92340 是两回事。
 #define ARM_ONBOARD_PSI_DEG 40.0f
-#define ARM_ONBOARD_LIFT_PULSES 92340
-#define ARM_ONBOARD_EXTEND_PULSES 55360
+#define ARM_ONBOARD_LIFT_MM 55.7339f
+#define ARM_ONBOARD_LIFT_PULSES ((int32_t)(ARM_ONBOARD_LIFT_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+#define ARM_ONBOARD_EXTEND_MM 104.1874f
+#define ARM_ONBOARD_EXTEND_PULSES ((int32_t)(ARM_ONBOARD_EXTEND_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 // 横向转移高度：夹取位上方 50mm（安全位计数 = 夹取位 − 本值）。
 #define ARM_ONBOARD_CLEARANCE_MM 50.0f
 #define ARM_ONBOARD_CLEARANCE_COUNTS ((int32_t)(ARM_ONBOARD_CLEARANCE_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
@@ -216,14 +230,16 @@
 #define ARM_SAFE_DEPTH_CHASSIS_MM 72.0f
 #define ARM_SAFE_DEPTH_OUTSIDE_MM 170.0f
 // 伸缩包络表的适用下限：lower_mm > 本值 ⇒ 末端已降到可能撞底盘的高度，包络才参与判定。
-// 臂在底盘上方作业（车载盘取料 lower=65.34mm）时伸缩再远也撞不到底盘。
+// 臂在底盘上方作业（车载盘取料 lower=62.00mm）时伸缩再远也撞不到底盘。
 #define ARM_SAFE_ENVELOPE_MIN_DEPTH_MM 72.0f
 
 // ── 扫描初始入口姿态（实机示教，编码器计数）────────────────────────
 // 扫描直接从该位姿开始（转臂入口角 + 升降下降深度 + 伸缩收回读数），不先下探。
 #define ARM_SCAN_ENTRY_PSI_DEG 135.0f
-#define ARM_SCAN_ENTRY_LIFT_COUNTS 103584    // 62.52mm 下降深度（实测）
-#define ARM_SCAN_ENTRY_RETRACT_COUNTS 34878  // 65.64mm 收回读数（实测）
+#define ARM_SCAN_ENTRY_LIFT_MM 62.5205f      // 下降深度（实测）
+#define ARM_SCAN_ENTRY_LIFT_COUNTS ((int32_t)(ARM_SCAN_ENTRY_LIFT_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+#define ARM_SCAN_ENTRY_RETRACT_MM 65.6404f   // 收回读数（实测）
+#define ARM_SCAN_ENTRY_RETRACT_COUNTS ((int32_t)(ARM_SCAN_ENTRY_RETRACT_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 
 // ── 原料区电动转盘取料（getRaws；0x20 action=9）────────────────────
 // 目标不是地面圆环：物料中心位于命题 φ200 圆上，盘面总高 80~100mm，且间歇旋转。
@@ -309,14 +325,18 @@
 #define TRAY_SLOT3_DEG 170.0f
 
 // 逐槽取料位姿（现场示教，桥回读真值）：三槽共用同一运动序列，只差转臂角与伸缩读数。
-//   槽1：ψ=41°、伸缩 55592（104.62mm）；槽2：ψ=63°、伸缩 76094（143.21mm）；
-//   槽3：未实测，沿用槽1 值（ψ=41°、55592）。
-#define ARM_ROT_TURNTABLE_SLOT1_DEG 41.0f
-#define ARM_ROT_TURNTABLE_SLOT2_DEG 63.0f
+//   槽1：ψ=40°、伸缩 105.00mm；槽2：ψ=60°、伸缩 140.00mm；槽3：ψ=41°、伸缩 104.62mm。
+//   三槽物料盘角都是 0°（槽3 需转到 170°），区分只靠转臂角与伸缩读数。
+#define ARM_ROT_TURNTABLE_SLOT1_DEG 40.0f
+#define ARM_ROT_TURNTABLE_SLOT2_DEG 60.0f
 #define ARM_ROT_TURNTABLE_SLOT3_DEG 41.0f
-#define ARM_EXTEND_PICK_SLOT1_PULSES 55592
-#define ARM_EXTEND_PICK_SLOT2_PULSES 76094
-#define ARM_EXTEND_PICK_SLOT3_PULSES 55592
+// 槽3 沿用通用抓取位（只引用不复制）；槽1/槽2 各自示教（转盘 270° 行程不够把 2 号料转到 1 号位）。
+#define ARM_EXTEND_PICK_SLOT1_MM 105.0f
+#define ARM_EXTEND_PICK_SLOT2_MM 140.0f
+#define ARM_EXTEND_PICK_SLOT3_MM ARM_EXTEND_PICK_MM
+#define ARM_EXTEND_PICK_SLOT1_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT1_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
+#define ARM_EXTEND_PICK_SLOT2_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT2_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
+#define ARM_EXTEND_PICK_SLOT3_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT3_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 
 // ── 链式取放（一环：定位 → 取料 → 放料 → 下一环；轨迹连续）────────
 // 放料高度偏移（mm，加在该环搜索到的精确深度上）。
