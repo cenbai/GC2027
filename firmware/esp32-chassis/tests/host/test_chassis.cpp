@@ -657,6 +657,49 @@ static void test_align_no_vision(void) {
 }
 
 
+// ══ 7b) AlignRing 步长自适应：真值增益 2.2× 时的收敛轮数 ═════════════════
+// 实机 2026-11-01（逐轮遥测）：像素响应是 ALIGN_J 模型的 2.1~2.3 倍，而旧实现每步走满
+// "模型反解量" ⇒ 每步过冲约 1.2 倍残差、在容差边缘来回摆（一次 50mm 初偏要 9 轮/12.4s；
+// 异常样本 19~46s）。这里把两条步长律搬到同一个合成 plant 上复算，比较收敛轮数。
+static void test_align_gain_adaptive(void) {
+    const float g_true = 2.2f;   // 真值/模型
+    const float tol    = 8.0f;
+    const float e0     = 50.0f;  // 初偏（模型反解口径 mm）
+
+    // ① 旧行为：每步走满模型量。线性模型下 |e| 每轮 ×|1-g_true| = ×1.2 ⇒ 不收敛。
+    int it_fixed = 0; float e = e0;
+    while (it_fixed < 60) {
+        if (e <= tol) break;
+        const float need = e;                 // 走满模型反解量
+        e = e - need * g_true;
+        if (e < 0) e = -e;
+        ++it_fixed;
+    }
+
+    // ② 自适应：首步半步（增益未知），之后按估计的 g 缩放。
+    float g = 1.0f; bool known = false; int it_ad = 0; e = e0;
+    while (it_ad < 60) {
+        const float need = align_step_mm(e, g, known);
+        if (need <= tol) break;
+        // model_px = 本条命令的模型预测像素变化 = need（J 已经把它折算成 mm 口径）；
+        // actual_px = 实测像素变化 = need · g_true
+        g = align_gain_update(g, need, need * g_true);
+        known = true;
+        e = e - need * g_true;
+        if (e < 0) e = -e;
+        ++it_ad;
+    }
+    std::printf("  align gain: fixed %d iters / adaptive %d iters (g_true=%.1f, e0=%.0fmm)\n",
+                it_fixed, it_ad, (double)g_true, (double)e0);
+    CHECK(it_fixed >= 20);                 // 旧律在这个增益下就是不收敛（实测表现为来回摆）
+    CHECK(it_ad <= 4);                     // 自适应律 4 轮内进带
+    CHECK(g > 1.5f && g < 2.8f);           // 估计朝真值收敛（EMA 0.5 ⇒ 首轮只走一半）
+    // 纯函数边界：比例落带外（跳帧/误检）不采信，保留上次估计
+    CHECK_NEAR(align_gain_update(1.0f, 10.0f, 0.1f), 1.0f, 1e-6);
+    CHECK_NEAR(align_gain_update(1.0f, 10.0f, 100.0f), 1.0f, 1e-6);
+    CHECK_NEAR(align_gain_update(1.0f, 0.0f, 10.0f), 1.0f, 1e-6);
+}
+
 // ══ 8) Chassis_SetPathSetpoint：ω = −(PID + 航向速率前馈) 符号/量纲 ═══════
 static void test_path_setpoint_feedforward(void) {
     reset_all();
@@ -1198,6 +1241,7 @@ int main(void) {
     test_move_endpoint_accuracy();
     test_align_j_inverse();
     test_align_converged();
+    test_align_gain_adaptive();
     test_align_no_vision();
     test_path_setpoint_feedforward();
     test_run_path_straight();

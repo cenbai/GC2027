@@ -689,6 +689,32 @@ static bool align_measure_px(float *u_mean_px, float *v_mean_px) {
     return true;
 }
 
+// ── 0x16 步长自适应：用"上一步命令 vs 随之变化的像素"在线估增益比（真值/模型）──
+// 为什么必须有：ALIGN_J 是标定量，机构/相机一变它就不准；实测偏到 2.2 倍时闭环每步都过冲
+// 1.2 倍残差、在容差边缘来回摆（9 轮/12.4s，异常样本 19~46s）。步长按 1/g 缩放后，第一步
+// 就把过冲压掉，之后按估计走满。
+static float s_align_gain = 1.0f;       // 估计的 真实/模型 增益比（RAM，开机复位）
+static bool  s_align_gain_known = false;
+
+// 纯函数（供主机回归直接验证）：model_px = 模型预测的像素变化量，actual_px = 实测变化量。
+// 比例落在 [MIN,MAX] 之外视为跳帧/误检，不采信（保留上次估计）。
+static float align_gain_update(float prev, float model_px, float actual_px) {
+    if (!(model_px > 1e-3f) || !(actual_px > 1e-3f) || !isfinite(actual_px)) return prev;
+    const float ratio = actual_px / model_px;
+    if (ratio < ALIGN_GAIN_MIN || ratio > ALIGN_GAIN_MAX) return prev;
+    float g = prev + (ratio - prev) * ALIGN_GAIN_EMA;
+    if (g < ALIGN_GAIN_MIN) g = ALIGN_GAIN_MIN;
+    if (g > ALIGN_GAIN_MAX) g = ALIGN_GAIN_MAX;
+    return g;
+}
+
+// 纯函数：本步该走多远（mm）。model_mag 是 J 反解出的模型修正量；未估出增益时先走半步。
+static float align_step_mm(float model_mag_mm, float gain, bool known) {
+    const float g = (gain > ALIGN_GAIN_MIN) ? gain : ALIGN_GAIN_MIN;
+    const float need = model_mag_mm / g;
+    return known ? need : need * ALIGN_GAIN_FIRST_DAMP;
+}
+
 // 阻塞：站点视觉精定位。参考队 Chassis_SeHuanOrientate 形态：测一段 → 解一步 → 走一步 → 再测，
 // 进带即收手。唯一中止 = 视觉无新测量（ALIGN_FRAME_TIMEOUT_MS）或被 0x02 STOP；
 // 没有整段累计时长门/迭代上限/无进展判据：code 只有 0=进带、1=未完成（无测量/被 STOP）。
@@ -697,6 +723,9 @@ bool Chassis_AlignRing(chassis_align_result_t *out) {
     float du_px = 0.0f, dv_px = 0.0f;      // 收尾残余像素误差
     float df0_mm = 0.0f, dr0_mm = 0.0f;    // 首次修正量 = 这一程走偏量（车体系）
     bool  first = true;
+    // 上一轮的"命令 + 测量"：用来估真实/模型增益比（见 align_gain_update）
+    float prev_du = 0.0f, prev_dv = 0.0f, prev_df = 0.0f, prev_dr = 0.0f;
+    bool  have_prev = false;
     uint8_t iters = 0;                     // 已执行的修正移动次数
     uint8_t code = 1;                      // 1 = 未完成（默认）
 
@@ -727,7 +756,32 @@ bool Chassis_AlignRing(chassis_align_result_t *out) {
             first = false;
         }
         if (!isfinite(mag_mm)) { code = 1; break; }
-        if (mag_mm <= s_align_tol_mm) { code = 0; break; }   // 进精度带
+        // 用上一轮"命令 → 像素变化"更新增益估计（真值/模型）。模型预测的像素变化量按 J 算，
+        // 实测变化量按残差差值的模算；两者比例就是增益比。
+        if (have_prev) {
+            const float model_u = s_j[0] * prev_df + s_j[1] * prev_dr;
+            const float model_v = s_j[2] * prev_df + s_j[3] * prev_dr;
+            const float model_px = sqrtf(model_u * model_u + model_v * model_v);
+            const float act_u = du_px - prev_du;
+            const float act_v = dv_px - prev_dv;
+            const float act_px = sqrtf(act_u * act_u + act_v * act_v);
+            s_align_gain = align_gain_update(s_align_gain, model_px, act_px);
+            if (model_px > 1e-3f && act_px > 1e-3f &&
+                act_px / model_px >= ALIGN_GAIN_MIN && act_px / model_px <= ALIGN_GAIN_MAX) {
+                s_align_gain_known = true;
+            }
+        }
+        // 本步该走多远：模型反解量 / 增益估计；未估出增益时先走半步。
+        const float need_mm = align_step_mm(mag_mm, s_align_gain, s_align_gain_known);
+        // 逐轮埋点（只读遥测）：每轮一行，给出残差像素、反解修正量与本轮用时。
+        // 用途：0x16 的时长变异（1.0s ~ 46s）无法从"步边界"反推到底是走偏大还是来回蹭，
+        // 这一行能直接看出"每轮走多少、走几轮"。
+        Serial.printf("[C] align it=%u u=%.1f v=%.1f df=%.1f dr=%.1f mag=%.1f need=%.1f g=%.2f%s tol=%.1f t=%lums\n",
+                      (unsigned)iters, (double)du_px, (double)dv_px,
+                      (double)df_mm, (double)dr_mm, (double)mag_mm, (double)need_mm,
+                      (double)s_align_gain, s_align_gain_known ? "" : "(初值)",
+                      (double)s_align_tol_mm, (unsigned long)millis());
+        if (need_mm <= s_align_tol_mm) { code = 0; break; }   // 进精度带（按真值口径判）
 
         // 车体系 (f 前, r 右) → 场地系方向：车头=(cos h,sin h)、车体右=(−sin h,cos h)。
         const float h = Map_HeadingDeg() * CH_DEG2RAD;
@@ -735,9 +789,16 @@ bool Chassis_AlignRing(chassis_align_result_t *out) {
         const float fx = df_mm * c - dr_mm * s;
         const float fy = df_mm * s + dr_mm * c;
 
-        // 单位方向 × ALIGN_SPEED_MM_S，走这一步 mag_mm 再回到测量。
+        // 记下本轮"实际下发的命令 + 测量"，下一轮据此更新增益估计。
+        // 必须按 need/mag 缩放后再记：增益比是"实测像素变化 / 本条命令的模型预测变化"，
+        // 拿未缩放的 (df,dr) 去算会把阻尼系数也算进增益里，估计值偏小。
+        const float cmd_scale = need_mm / mag_mm;
+        prev_du = du_px; prev_dv = dv_px;
+        prev_df = df_mm * cmd_scale; prev_dr = dr_mm * cmd_scale;
+        have_prev = true;
+        // 单位方向 × ALIGN_SPEED_MM_S，走 need_mm（按增益估计缩放后的量）再回到测量。
         if (!Chassis_MoveOnce(fx / mag_mm * s_align_speed_mm_s,
-                              fy / mag_mm * s_align_speed_mm_s, mag_mm)) {
+                              fy / mag_mm * s_align_speed_mm_s, need_mm)) {
             code = 1;                        // 被 STOP 中止
             break;
         }
