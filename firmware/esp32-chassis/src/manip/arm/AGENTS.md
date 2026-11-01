@@ -28,6 +28,7 @@
 | [arm.h](arm.h) / [arm.cpp](arm.cpp) | 唯一对外门面：生命周期、上电启动动作、阻塞动作驱动、CAN 事件路由、状态汇总、停止分发 |
 | [arm_types.h](arm_types.h) | 公共数据面（唯一定义处）：`arm_pose_t`/`arm_state_t`/校准结果/扫描提示/定位结果/拒绝原因 |
 | [arm_settle.h](arm_settle.h) | 轴到位判据的语义档位（`ARM_SETTLE_CONTACT` / `ARM_SETTLE_TRANSIT`） |
+| [arm_reach.h](arm_reach.h) / [.cpp](arm_reach.cpp) | **臂可达带唯一口径**：伸缩可执行带（行程端点扣伺服速度余量）+ 转臂量程；入口可达性、位姿核对与伺服夹紧共用 |
 | [arm_cmd.h](arm_cmd.h) / [arm_cmd.cpp](arm_cmd.cpp) | 臂域协议命令分发与 0x28/0x29/0x30/0x31/0x39 上报 |
 | [ctrl/ctrl.h](ctrl/ctrl.h) / [ctrl.cpp](ctrl/ctrl.cpp) | **唯一运动入口** + 准入判定 + 几何安全查询 + 控制拍任务 |
 | [ctrl/device.h](ctrl/device.h) / [device.cpp](ctrl/device.cpp) | 器件边界：状态、巡检、CAN 事件路由、单位换算、下发预检 |
@@ -45,7 +46,7 @@
 | [vision_servo/](vision_servo/) | 公共观测会话与位姿估计：已选目标的新帧观测 → 可测残余；统一在线增益、运动后观察与残余→目标位姿换算 |
 | [getring/align/](getring/align/) | 三环定位适配：预置、下降排他、选环与环位姿交付（交付只认最终视觉确认）；二维闭环经 vision_servo |
 | [getRaws/getRaws.h](getRaws/getRaws.h) / [.cpp](getRaws/getRaws.cpp) | 原料适配：选料、连续关联、转盘停稳与目标位姿交付；观测修正和位姿估计经 vision_servo |
-| [task/task.h](task/task.h) / [task.cpp](task/task.cpp) | 原子动作编排（0x20 路径，action 1..11）+ 逐槽取料参数唯一来源 |
+| [task/task.h](task/task.h) / [task.cpp](task/task.cpp) | 原子动作编排（0x20 路径，action 1..12）+ 逐槽取料参数唯一来源 |
 | [task/effector.h](task/effector.h) / [effector.cpp](task/effector.cpp) | 夹爪/物料盘**任务动作**入口（不是轴位姿，故不属 ctrl） |
 | [task/chain.h](task/chain.h) / [chain.cpp](task/chain.cpp) | **三环批量作业**：读本站环表（到站事务建立）按任务环序执行车载槽→环或环→车载槽（13步/环），支持码垛层 |
 
@@ -116,18 +117,26 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 - 连续速度模式（视觉闭环）不判"禁方向"，只做**每拍纯谓词的速率门**（越包络且仍在加深 ⇒ 限速 15mm/s）；实测正常对中本身就会短时越出包络。
 - **"以前跑通过"不构成安全依据**：只有实测表、72/170 两档与 ψ-guard 是判据；换车/换场地需重测。
 
-## 原料区电动转盘定位与取料（getRaws，0x20 action=9/10）
+## 原料区电动转盘定位与取料（getRaws，0x20 action=9/10/12）
 
 - 原料与三环的位姿获取本质相同：由有效观测、当前命令位姿和局部增益估计目标位姿，**不把机械实际对齐或像素归零当作定位目标**。领域差异只在选目标、转盘停稳、观测尺度和结果验收。
-- 原料物料中心在命题 **φ200** 圆上，转盘总高 **80–100mm**、间歇旋转，停位有误差；不复用三环的下降排他、环宽度模型或半径验收。
-- 原料观测构型为 2026-10-30 实机用户调整值：转臂 **180.0°**、升降 **0.81mm**、伸缩 **65.50mm**；该构型下转盘原料可见。
-- `action=9` 的 `param` 高4位=任务码颜色1..6、低4位=车载槽1..3，bit7=动作末尾收臂；只抓指定颜色，未出现继续等，**不得拿最近物料代替**。批次最后一件以收臂位姿结束，桥直接发下一站；普通件回观测构型。
-- `action=10` 是纯定位调试入口：`param` 高4位颜色0..6、低4位必须0；只到观测构型、开爪、获取位姿并执行转臂/伸缩接近；步表不含 48.5mm 下降、闭爪、提料或放料。
-- 原料颜色链：桥按本批 A/C 下发 0x3F palette → ESP 转发相机 `EXPECTED_PALETTE` → 相机 LAB 三色配对，`target_slot` 回填颜色 ID → `getRaws` 按该 ID 过滤并连续关联。停稳门只决定观测能否用于测量，不再清除同一关联目标的运动增益锚点。
-- 三环与原料统一经 [vision_servo](vision_servo/) 完成观测修正、在线增益和 `arm_vs_estimate_pose` 残余位姿估计。宽验收带是局部模型的测量条件；原料不运行第二段 2px 对齐会话，自然运动未观测到增益时只做小位移测量探针。抓取接近与车载放料归 task/effector。
-- 工具轴像素直接复用 `ARM_VIS_CX_PX / ARM_VIS_CY_PX`（2026-10-30 实测），相机随夹爪升降，不另设高度副本；原料抓取下降深度为实测 **48.5mm**。
-- **定位形态 = 一次耦合移动 + 一次抓取位姿**（2026-11-01 原料站台架实测）：粗修每一步用一条 `ctrl_pose_start` 同时提交转臂角与伸缩读数（耗时由 sum 变 max），步长按实测 kψ/kd 走满残差（视野位移上限 160px，阻尼 0.9），残余进 `ARM_RAW_QUICK_*` 带即按"当前位姿+残余"交付，不进 FINE、不打测量探针；抓取接近把"转臂→伸缩→下降 48.5"三条串行并成一条三轴协同步。实测 `action=10` **iters=1、会话 1.2~2.3s**（改前 2~5 次修正、4~20s），`action=9` 16 步 result=0。依据见 [实测](../../../../../docs/实测/2026-11-01-原料定位一次耦合移动.md)。
-- **增益口径**：`ARM_RAW_K_PSI`=7.0 px/°、`ARM_RAW_K_D_PX_PER_MM`=2.4 px/mm 来自原料区实测（kψ 中位 7.49、kd 中位 2.19~2.40）。学到的割线只按物理带采信（kψ 在 0.6~1.6×模型、kd 在 0.6~1.6×模型内），带外丢弃——转盘在转时相邻两帧之间料自己会走，Δu/Δψ 会学成 2.67 这类错值。
+- 命题给定量：物料中心在 **φ200** 圆上，盘面总高 **80–100mm**（`ARM_RAW_TABLE_HEIGHT_MIN_MM/MAX_MM`），转盘间歇旋转、停位带误差 ⇒ **够不着是常态，不是故障**；不复用三环的下降排他、环宽度模型或半径验收。
+- 三种量禁止混用：① **示教位 ×3** = (ψ, d) **(180°,125mm) / (200°,5mm) / (160°,5mm)**（[task.cpp](task/task.cpp) `k_raw_slot_psi_deg`／`k_raw_slot_retract_mm`）——只回答"去哪儿等"，**不参与抓取位姿**，示教读数先夹进可达带；② **等待观测深度** `ARM_RAW_OBSERVE_LOWER_MM`=**20.00mm**；③ **抓取深度** `ARM_RAW_GRAB_LOWER_MM`=**65.00mm**，**标定量**（前提 = 当前盘面高 + 臂座安装高度），换场地/换盘高按 [config/manip.h](../../config/manip.h) 注释重标。
+- 主流程（每件）：示教位上 **peek 只看不动**读颜色 → 颜色≠目标 ⇒ **原地继续看**（不挪位、不定位）→ 颜色==目标 ⇒ **一次轻量定位** → 三轴同步降 65.00mm 抓 → 提到持料高度 → 物料盘槽位放料 → 回入口或收臂。步数：`action=10` **6 步**、`action=9` **16 步**、末件（动作内收臂）**18 步**（`build_raw_steps`）。
+- `action=9 PICK_RAW`：`param` 高4位=任务码颜色 1..6、低4位=车载槽 1..3、bit7=末尾收臂；颜色由 `decode_raw_param` **真写**进 `s_raw_color`，只抓该色，未出现继续等，**不得拿最近物料代替**。
+- `action=10 LOCATE_RAW`：纯定位调试，`param` 高4位=颜色 0..6（0=不限色）、低4位=示教位槽号 1..3（0 视为 1）；只到示教位 + 观测深度、开爪、交付位姿并执行转臂/伸缩接近，步表不含降到 65.00mm、闭爪、提料、放料。
+- `action=12 PICK_RAW_BATCH`：**一条指令抓完整批**。批次规格 = 0x3F palette：件数 = `arm_raws_palette_count()`（palette 条数），第 i 件 → 车载槽 i+1，末件动作内收臂；件间不回上位机（上一件收尾直接重建下一件步表）。
+- palette 链（0x3F）：固件留副本并转发相机 `EXPECTED_PALETTE`（LAB 三色配对回填 `target_slot`）；`arm_raws_set_palette()` 要求颜色 1..6 互异且**条数 ==** `ARM_RAW_PALETTE_MAX`(=3，相机配对容量），否则拒绝；回执由 `arm_cam_expected_palette_acked()` 校验、`arm_raws_palette_ensure()` 缺失即重发并打印（1s 限流），**不静默退化成单帧判色**。
+- 选料与停稳：`getRaws` 按颜色 ID 过滤 + 像素邻域连续关联；**可用观测 = `VALID|IS_BALL` 且 `target_slot` 1..6**（`raws_item_is_material`），`target_slot=0` 的候选**不算料**。停稳放行 = 窗口锚点起 `ARM_RAW_STABLE_MS`(**150ms**) 内累计位移 ≤ `ARM_RAW_STABLE_PX`(**6px**) 且 ≥ `ARM_RAW_STABLE_MIN_SAMPLES`(**4**) 个独立样本；它只决定"能否拿来测"。相机按需上行（A5）：收尾回 STANDBY（`arm_raws_cam_idle`），peek 自己拉 PERIODIC。
+- **定位形态 = 一次耦合移动 + 一次抓取位姿**：粗修每步用 `ctrl_pose_start_pos` 同拍提交转臂角与伸缩读数，步长按 kψ/kd 走满残余（上限 `ARM_RAW_COARSE_MAX_PX`=160px、阻尼 `ARM_RAW_COARSE_DAMP`=0.9）；残余进 `ARM_RAW_QUICK_U_PX/V_PX`(30/50px) 带即按"当前位姿+残余"交付（`deliver_after_iters=1`、`res_limited_exit`、绝对粗修、耦合步），不进 FINE、不打测量探针；观测修正与 `arm_vs_estimate_pose` 经 [vision_servo](vision_servo/)，原料不运行第二段 2px 对齐会话。增益初值 `ARM_RAW_K_PSI`=7.0 px/°、`ARM_RAW_K_D_PX_PER_MM`=2.4 px/mm，割线只按 0.6~1.6× 物理带采信；前馈 `ARM_RAW_LEAD_MS`(350ms)／`ARM_RAW_LEAD_MAX_PX`(12px)。抓取接近与车载放料归 task/effector。
+- **示教位可用性（唯一判据 `arm_raws_slot_usable()`）**：本批内看得见料 = 有在位事实且未夹紧需求超带量 `over ≤ 0`；**无事实 ⇒ 允许试一次**；`over > 0` 或判盲（到位后 `ARM_RAW_PEEK_LINK_LOSS_MS`=3000ms 内零可用观测且有帧）⇒ **本批内永久不可用**。去处只由它决定（`raw_any_usable_slot()` 是任务侧唯一选择器）：看色循环顶部先判当前位可用否，不可用**立刻回退**到可用示教位（不进看色、不等定位失败）。
+- **S0（0x02 STOP）**：停止标志**唯一来源 = `ctrl_request_stop / ctrl_stop_requested / ctrl_clear_stop_request`**（[ctrl.h](ctrl/ctrl.h)；[arm.h](arm.h) 门面只转发）。**任何等待/重试循环必须查 `ctrl_stop_requested()`**（`raw_wait_ms`、挪位等待、看色循环）；收到即冻结：不推进、不上报 0x29。
+- **S1（回入口）**：任何一次定位会话结束（成功/失败/颜色守卫/STOP 恢复）后，只要命令位姿已偏离该示教位入口（`ARM_RAW_ENTRY_TOL_PSI_DEG`=2.0°、`ARM_RAW_ENTRY_TOL_D_MM`=5.0mm），**必须先 go_entry 回入口再进 peek**。
+- **A0（原料域没有失败出口）**：看不见目标色只有三种情形——位姿盲 ⇒ 回退可用示教位；判色失效（有可用观测且物理停窗推进满 `ARM_RAW_STOPS_PER_REV`=3）⇒ 重发 palette（幂等、1s 限流）；转盘没推进 ⇒ 继续等。中途异常（定位未交付、位姿不可执行、看色无稳定观测）一律 `continue`；只有停止、臂离线/轴故障、`result=5` 收尾。等色诊断只打印、**永不终止**。
+- **事实表失效（唯一失效口 `arm_raws_slot_clear()`，经 `arm_raws_facts_invalidate(why)` 打一行）**：0x02 STOP／0x06 重播种（两参数、带航向各一处）／0x1B 到站事务／0x16 站点纠偏／0x20 action=12 整批启动。作废臂系事实（在位位姿、示教位可用性）；停-转-停周期不清。
+- 转盘节拍：停-转-停周期**运行时实测**（首个落 `ARM_RAW_STOP_PERIOD_MIN_MS`(2000ms)~ `ARM_RAW_STOP_PERIOD_MAX_MS`(3500ms) 的合格样本即用；无样本取区间中点 `ARM_RAW_STOP_PERIOD_DEF_MS`），只用于"等转盘"的退让间隔与等色诊断交叉校验。
+- **M1 批统计（纯埋点，不改行为）**：收尾打印 `[P] 原料批统计（日志锚定）：批耗时｜挪位 N 次（命中/白走）｜纯等｜定位合计`；"白走" = 挪位后第一次可采信观测的颜色≠目标色。
+- `result=5`（`TASK_RES_RAW_UNREACH`）= **环境前提被打破**，不是取料失败：三槽全不可用（`arm_raws_usable_slot_count()==0`，几何属性）⇒ 日志明写"这不是取料失败…**当前无底盘纠位路径**，需人工摆位后重发"；桥只如实上报、**不发位移命令**（[routine.py](../../../../maixcam-chassis/app/routine.py) `_raw_unreach_handle`）。
 
 ## 三环批量作业（task/chain，0x20 action=7/11）
 

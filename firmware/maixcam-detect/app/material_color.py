@@ -211,23 +211,32 @@ class ColorAssigner:
         import itertools
         best_cost = None
         best_perm = None
+        best_cols = None
+        # k = 同帧可见料数与 palette 的较小者。注意**颜色也要一起枚举**：
+        # 旧实现只把 valid 的排列去配 expected[:k]，于是"只看到 1 颗"时它必然被命名成
+        # palette[0]（逻辑后果：只看到 1 颗时它必然是 palette[0]，另外两种颜色永远等不到
+        # 另外两种）。观测构型下视野只装得下 1~2 颗，这条偏置等于把按色抓取废掉。
+        # 现在同时对"用哪 k 个 palette 颜色"做枚举，等价于"每颗各自配最像的调色板颜色"，
+        # 且 k>1 时仍保证颜色互不相同。
         k = min(len(valid), m)
-        for perm in itertools.permutations(valid, k):
-            c = 0.0
-            for j, idx in enumerate(perm):
-                col = expected[j]
-                f = forced.get(idx)
-                if f is not None and f != col:
-                    c += 4.0
-                c += color_cost(samples[idx], col, self.th)
-            if best_cost is None or c < best_cost:
-                best_cost = c
-                best_perm = perm
+        for cols in itertools.permutations(expected, k):
+            for perm in itertools.permutations(valid, k):
+                c = 0.0
+                for j, idx in enumerate(perm):
+                    col = cols[j]
+                    f = forced.get(idx)
+                    if f is not None and f != col:
+                        c += 4.0
+                    c += color_cost(samples[idx], col, self.th)
+                if best_cost is None or c < best_cost:
+                    best_cost = c
+                    best_perm = perm
+                    best_cols = cols
         if best_perm is None:
             return [None] * n
         out = [None] * n
         for j, idx in enumerate(best_perm):
-            out[idx] = expected[j]
+            out[idx] = best_cols[j]
         return out
 
 

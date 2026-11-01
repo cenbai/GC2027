@@ -60,6 +60,11 @@ bool ctrl_sweep_geometry_ok(float lower_mm, float retract_mm,
 // ── 绝对目标位姿：一次提交三轴（全有或全无）─────────────────────
 // 三轴各自闭环；本层不做阶段编排。任一维预检不通过则三轴都不下发。
 bool ctrl_pose_start(const arm_pose_t *pose);
+// 同上，但升降/伸缩走**位置模式**（0xFD）；rpm=0 表示用 ARM_MOVE_RPM。
+// 只给"生产步表"用（装车/取放编排）：速度闭环每步要多付 190~280ms 的位置无关收尾。
+// 视觉闭环（vision_servo）仍用 ctrl_pose_start 的速度模式，二者不得混用。
+bool ctrl_pose_start_pos(const arm_pose_t *pose, uint16_t rpm,
+                         arm_settle_t settle = ARM_SETTLE_CONTACT);
 
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
 // 供分阶段控制器使用：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉
@@ -151,6 +156,16 @@ bool ctrl_stop(void);
 // 置位后软接触回零在 1 个采样周期（ARM_CAL_POLL_MS）内退出循环 → 校准如实回
 // reason=ABORTED 并返回；不发运动帧、不改变任何闭环状态（收尾交给调用方）。
 void ctrl_request_abort(void);
+
+// ── 0x02 STOP 请求位（**唯一来源**，只由 arm 门面在 RX 任务上下文置/清）────────
+// 为什么要放在 ctrl 而不是门面里：0x20 阻塞动作执行期间，命令任务被占着 ——
+// 0x02 的 ACK 发不出去，唯一能打断它的就是"USB RX 任务置的这个标志"。
+// 而阻塞动作的等待/重试循环分布在 task（原料看色/回退等）里，task 不能反向依赖门面
+// （见 arm AGENTS 的依赖树）⇒ 标志必须落在**两侧都能引用的最底层**（ctrl）。
+// 语义：置位 = 用户按下 0x02；**任何等待/重试循环都必须查它**，收到即冻结、不报 0x29。
+void ctrl_request_stop(void);
+bool ctrl_stop_requested(void);
+void ctrl_clear_stop_request(void);
 
 #ifdef __cplusplus
 }

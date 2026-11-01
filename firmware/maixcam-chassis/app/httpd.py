@@ -671,6 +671,25 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝环→槽映射（非法排列/旧固件）")
                 return
 
+            if self.path.startswith("/raw_palette"):
+                # POST /raw_palette {"colors":[c1,c2,c3]}：0x3F 本批三种任务码颜色（各 1..6，互不相同）。
+                # 只做调试/台架标定用：赛时由 /run 的 RAW_BATCH 在每批开头发同一条。
+                # 相机拿到 palette 后按三色配对定色（单料时不再"第 j 颗=palette[j]"），
+                # target_slot 回填的颜色 ID 才稳；不发光靠单帧 LAB 会来回抖。
+                try:
+                    colors = [int(c) for c in body["colors"]]
+                    payload = protocol.pack_raw_palette(colors)
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._json({"ok": False,
+                                "error": "需要 colors:[c1,c2,c3]（各 1..6 且互不相同）：%s" % exc},
+                               400)
+                    return
+                written, acked, status = bridge.send("RAW_PALETTE(%s)" % colors, payload)
+                self._reply_cmd("raw_palette", written, acked, status,
+                                {"colors": colors},
+                                "ESP32 拒绝 palette（非法颜色/旧固件）")
+                return
+
             if self.path.startswith("/locate_start"):
                 # POST /locate_start {"ring_no":0..3[,"action":6|8]}：**生产三环定位的计时入口**。
                 # 默认 action=8（LOCATE_RINGS：一次扫描交付最多 3 个互异位姿）——

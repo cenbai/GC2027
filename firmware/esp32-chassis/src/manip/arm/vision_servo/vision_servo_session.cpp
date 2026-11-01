@@ -12,6 +12,7 @@
 #include "chassis_config.h"
 #include "link/usb_tx.h"
 #include "manip/arm/arm.h"
+#include "manip/arm/arm_reach.h"   // 可达带唯一口径（本层的伸缩夹紧与它同源）
 #include "manip/arm/ctrl/ctrl.h"
 
 #define VS_FINE_BUF_N ARM_VS_FINE_BUF_N
@@ -84,9 +85,16 @@ static VisionServo s;
 static arm_cam_item_t s_items[ARM_CAM_MAX_ITEMS];
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
-static float ext_min_mm(void) { return ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM; }
-static float ext_max_mm(void) { return ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM; }
-static float ext_margin_mm(void) { return ARM_SERVO_VEL_MARGIN_C2 / ARM_EXTEND_COUNTS_PER_MM; }
+// 伸缩可执行带 = 唯一口径 arm_raws_reach_band()（含伺服速度余量，见 arm_reach.h）。
+// 本层不再自己维护 min/max/margin 三个数：以前那三行是第二套口径，与任务侧
+// [0,144.25] 的判定对不上，会出现"任务说能到、伺服夹到端点停住"。
+static arm_reach_band_t s_band_cache;
+static const arm_reach_band_t &reach_band(void) {
+    arm_raws_reach_band(&s_band_cache);
+    return s_band_cache;
+}
+static float ext_min_mm(void) { return reach_band().d_lo_mm; }
+static float ext_max_mm(void) { return reach_band().d_hi_mm; }
 // 环框宽随高度变化，kψ 必须按当前框宽缩放；原料框物理尺寸不同，配置 false 用固定初值。
 static float width_model(void) {
     return s.cfg.width_gain_model
@@ -228,7 +236,8 @@ void vision_servo_resume_fine(void) {
 }
 static bool at_limit(int dir) {
     const float d = ctrl_axis_mm(ARM_AXIS_EXTEND);
-    return dir > 0 ? d >= ext_max_mm() - ext_margin_mm() : d <= ext_min_mm() + ext_margin_mm();
+    // 端点判据 = 唯一口径的可执行带端点（带内就是追得动的范围，出带 = 到极限）。
+    return dir > 0 ? d >= ext_max_mm() : d <= ext_min_mm();
 }
 static bool move_extend_velocity(float mm_s) {
     s.ext_dir = mm_s > 0.0f ? 1 : (mm_s < 0.0f ? -1 : s.ext_dir);
@@ -414,12 +423,12 @@ static bool do_coupled_coarse(uint32_t now) {
     // 伸缩行程有限（内/外端都要留余量），不跟着"走满残差"放大。
     const float dd = clampf(coarse_damp() * s.err_v / s.kd_est,
                             -s.cfg.coarse_max_d_mm, s.cfg.coarse_max_d_mm);
-    // 安全边界（不放宽，只是按 device 的合法域先夹）：转臂目标落在
-    // [ARM_ROT_MIN_DEG, ARM_ROT_SOFT_MAX_DEG]；伸缩目标夹在行程内且留 C2 速度余量；
-    // lower 保持当前实测值不动。夹到 0 步长的轴 ⇒ 本拍退回单轴路径。
-    const float psi_goal = clampf(psi_now + step, ARM_ROT_MIN_DEG, ARM_ROT_SOFT_MAX_DEG);
-    const float d_goal = clampf(d_now + dd, ext_min_mm() + ext_margin_mm(),
-                                ext_max_mm() - ext_margin_mm());
+    // 安全边界（不放宽，只是先夹进唯一口径的可执行带 arm_raws_reach_band()）：
+    // 转臂落在带内 ψ 量程、伸缩落在带内（已含伺服速度余量）；lower 保持当前实测值不动。
+    // 夹到 0 步长的轴 ⇒ 本拍退回单轴路径。
+    const float psi_goal = clampf(psi_now + step, reach_band().psi_lo_deg,
+                                  reach_band().psi_hi_deg);
+    const float d_goal = clampf(d_now + dd, ext_min_mm(), ext_max_mm());
     if (fabsf(psi_goal - psi_now) < ARM_VIS_PSI_MIN_STEP_DEG ||
         fabsf(d_goal - d_now) < ARM_VS_COUPLED_MIN_D_MM) return false;
     arm_pose_t pose = {};
@@ -496,7 +505,21 @@ static void do_coarse(uint32_t now) {
                                     -s.cfg.coarse_max_d_mm, s.cfg.coarse_max_d_mm);
             s.coarse_v0 = s.err_v; s.coarse_ext_d0 = ctrl_axis_mm(ARM_AXIS_EXTEND);
             s.coarse_ext_have = true;
-            if (!ctrl_retract_to_mm(ctrl_axis_mm(ARM_AXIS_EXTEND) + dd, ARM_SETTLE_TRANSIT)) {
+            // 目标先按轴行程夹紧再下发：不夹的话 149.3mm 这类目标会被 device 直接拒绝
+            // （实测 "[A!] EXT 目标 79332 counts 越软限位，拒绝" ⇒ 整场定位报 MOVE_FAIL）。
+            // 夹紧就意味着"这一侧够不着" —— 按可达性语义收尾（原料 UNREACHABLE、三环按原 limit_policy），
+            // 由上层退到最近可达位等待，而不是把可达性问题伪装成运动故障。
+            const float d_req = ctrl_axis_mm(ARM_AXIS_EXTEND) + dd;
+            const float d_lo = ext_min_mm();
+            const float d_hi = ext_max_mm();
+            const float d_goal = clampf(d_req, d_lo, d_hi);
+            if (fabsf(d_goal - d_req) > 0.01f) {
+                LOG.printf("[VS] 伸缩目标 %.2f 超可达带[%.2f,%.2f] ⇒ 判不可达（退到 %.2f）\n",
+                           (double)d_req, (double)d_lo, (double)d_hi, (double)d_goal);
+                finish(s.cfg.ring_stages ? VISION_SERVO_MOVE_FAIL : VISION_SERVO_UNREACHABLE);
+                return;
+            }
+            if (!ctrl_retract_to_mm(d_goal, ARM_SETTLE_TRANSIT)) {
                 finish(at_limit(dir) ? VISION_SERVO_UNREACHABLE : VISION_SERVO_MOVE_FAIL); return;
             }
             s.ext_absolute_pending = true; s.ext_command_ms = now;

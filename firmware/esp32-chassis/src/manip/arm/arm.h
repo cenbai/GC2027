@@ -118,7 +118,17 @@ bool arm_chain_set_map(const uint8_t map[3]);
 bool arm_chain_set_plan(const uint8_t map[3], const uint8_t order[3]);
 
 // 原料本批三色 palette（0x3F ARM_RAW_PALETTE）：相机用它做 LAB 排列配对。
-bool arm_set_raw_palette(const uint8_t colors[3]);
+// **同时是"一条指令抓完一批"（0x20 action=12）的批次规格**：颜色顺序 = 配方顺序，
+// 件数 = palette 条数（task 侧不再写死 3）。n 超出 ARM_RAW_PALETTE_MAX 或颜色非法 ⇒ false。
+bool arm_set_raw_palette(const uint8_t *colors, uint8_t n);
+
+// 原料事实表失效（D2）：任何"底盘可能动过 / 臂被 STOP 打断 / 新批次开始"的事件之后调用。
+// 作废的是**臂系**事实（示教位在位位姿、示教位可用性）；停-转-停周期是转盘自身
+// 节拍，不受底盘位姿影响，保留。为什么必须作废：底盘一动，三槽相对臂系整体平移，旧值不再
+// 描述任何物理位置；未知必须回到未知，**不许拿旧值判**。
+// 调用点（五处，见 src/main.cpp 与 task/task.cpp）：0x06 重播种 / 0x1B 到站事务 /
+// 0x16 站点纠偏 / 0x20 action=12 整批启动 / 0x02 STOP 收尾。
+void arm_raws_facts_invalidate(const char *why);
 bool arm_chain_get_map(uint8_t out[3]);
 const char *arm_action_name(uint8_t action);
 const char *arm_action_result_name(uint8_t result);

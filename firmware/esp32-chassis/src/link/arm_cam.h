@@ -64,6 +64,11 @@ typedef struct {
     uint32_t event;
     uint32_t err;
     uint32_t log;
+    uint32_t ack;            // 相机回执（ARM_MSG_ACK）帧数：body[0]=被确认的 cmd
+    uint32_t palette_ack_ms; // 最近一次"EXPECTED_PALETTE 回执"的到达时刻（0=从未）
+    uint8_t  palette_ack[3]; // 该回执回显的三色（相机说它实际记下了什么）
+    uint32_t color_ack_ms;   // 最近一次"EXPECTED_COLOR 回执"的到达时刻（0=从未）
+    uint8_t  color_ack;      // 该回执回显的目标色（0=任意）
     uint32_t last_vision_ms; // 最近一帧 VISION_RESULT 时刻（0=从未）
     uint32_t last_hello_ms;
     uint32_t pose_echo_bad;  // 位姿回显与本地不符的次数（消费方判定，见 §7.4）
@@ -89,6 +94,13 @@ bool arm_cam_set_expected_color(uint8_t color_id);
 
 // 下发 0x09 CMD_EXPECTED_PALETTE：本批三种任务码颜色（各 1..6，互不相同）。
 bool arm_cam_set_expected_palette(const uint8_t colors[3]);
+
+// 回执校验（D7）：相机收到 EXPECTED_PALETTE 后会回 ARM_MSG_ACK 并回显三色。
+// 判定 = 回执到达时刻 ≥ since_ms（这次下发之后）**且**回显与下发一致。
+// 相机 side 的 palette 在 RAM 里，相机进程重启即丢 ⇒ 回执缺失/不一致就是"丢了"，
+// 调用方必须重发并打印，**不许静默退化**成单帧判色（单帧判色会抖：只看到一颗时
+// 只能配 palette 里最像的一个，颜色会周期性地自相矛盾）。
+bool arm_cam_expected_palette_acked(const uint8_t colors[3], uint32_t since_ms);
 
 // 是否"能用"：链路在 + 近期收到过 VISION_RESULT（§7.7 红线的 fail-safe 入口）。
 // ttl_ms=0 时取默认 ARM_CAM_FRAME_TTL_MS。

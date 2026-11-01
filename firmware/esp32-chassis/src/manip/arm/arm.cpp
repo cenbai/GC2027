@@ -22,6 +22,7 @@
 #include "manip/arm/getring/getring.h"
 #include "manip/arm/getring/scan/scan.h"
 #include "manip/arm/task/task.h"
+#include "manip/arm/getRaws/getRaws.h" // 本批三色 palette 的固件侧副本
 #include "manip/arm/task/chain.h"      // 链式取放（环→槽映射入口）
 #include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
 
@@ -32,12 +33,13 @@ static arm_calib_cb_t s_calib_cb = NULL;
 void arm_set_calib_cb(arm_calib_cb_t cb) { s_calib_cb = cb; }
 
 // 停止中断标志：USB RX 任务收到 0x02 时置位，阻塞等待循环消费。
-// 这是打断阻塞动作的唯一通道；同一标志也打断软接触回零（见下方 arm_request_stop）。
-static volatile bool s_stop_req = false;
+// **唯一存储落在 ctrl**（ctrl_request_stop/ctrl_stop_requested）——因为 task 的原料看色/
+// 回退循环也要查它，而 task 不能反向依赖本门面（见 arm AGENTS 的依赖树）。这里只做转发，
+// 不再保存第二份副本（同一语义两处存储 = 口径债，会让两侧看到不同的 STOP 状态）。
 // 同时打断软接触回零（完整校准是最长的阻塞动作，90s 量级；它自己的轮询周期内退出）。
-void arm_request_stop(void)       { s_stop_req = true; ctrl_request_abort(); }
-bool arm_stop_requested(void)     { return s_stop_req; }
-void arm_clear_stop_request(void) { s_stop_req = false; }
+void arm_request_stop(void)       { ctrl_request_stop(); ctrl_request_abort(); }
+bool arm_stop_requested(void)     { return ctrl_stop_requested(); }
+void arm_clear_stop_request(void) { ctrl_clear_stop_request(); }
 
 // ── 生命周期 ────────────────────────────────────────────────────────
 bool arm_init(void) {
@@ -117,7 +119,7 @@ bool arm_calibrate(arm_calib_result_t *out) {
 // ── 停止 ────────────────────────────────────────────────────────────
 bool arm_stop(void) {
     const bool ok = ctrl_stop();
-    s_stop_req = false;   // 停止已执行：中断标志由本次停止消费掉
+    ctrl_clear_stop_request();   // 停止已执行：中断标志由本次停止消费掉（唯一存储见 ctrl）
     return ok;
 }
 
@@ -162,7 +164,7 @@ bool arm_station_rings_establish(float line_ref_psi_deg) {
     // 观测位姿摆位后转臂可能还在按斜坡走（舵机无位置反馈）：等两轴都停稳再起测量，
     // 否则 align/scan 的构型准入会把"还在动"当成启动失败。
     while (ctrl_is_busy() || ctrl_rotate_busy()) {
-        if (s_stop_req) { ctrl_stop(); return false; }
+        if (ctrl_stop_requested()) { ctrl_stop(); return false; }
         arm_yield_tick();
     }
     getring_station_request_t req;
@@ -175,7 +177,7 @@ bool arm_station_rings_establish(float line_ref_psi_deg) {
     req.line_ref_psi_deg = line_ref_psi_deg;   // 环线参考方向（站点标定常量）
     if (!getring_station_start(&req)) return false;
     while (getring_busy()) {
-        if (s_stop_req) { getring_abort(); return false; }
+        if (ctrl_stop_requested()) { getring_abort(); return false; }
         arm_orchestration_step();
         arm_yield_tick();
     }
@@ -199,7 +201,7 @@ void arm_action_wait(void) {
         // 冻结后再补一次 ctrl_stop：停止标志可能刚好落在"本步日志已打印、命令还没下发"的
         // 窗口里，那条命令会抢在停止处理之后再启动闭环（多轴协同步尤其明显：一次就下三轴）。
         // 这里停轴是幂等的，正常路径不会多动作，只兜这个竞态。
-        if (s_stop_req) { task_abort_freeze(); ctrl_stop(); return; }
+        if (ctrl_stop_requested()) { task_abort_freeze(); ctrl_stop(); return; }
         arm_orchestration_step();
         arm_yield_tick();
     }
@@ -212,8 +214,17 @@ bool arm_chain_set_map(const uint8_t map[3]) { return chain_set_map(map); }
 bool arm_chain_set_plan(const uint8_t map[3], const uint8_t order[3]) {
     return chain_set_plan(map, order);
 }
-bool arm_set_raw_palette(const uint8_t colors[3]) {
-    return arm_cam_set_expected_palette(colors);
+bool arm_set_raw_palette(const uint8_t *colors, uint8_t n) {
+    // 固件侧留一份（"一条指令抓完一批" action=12 的**批次规格**：件数 = palette 条数），
+    // 同时转发给相机做三色配对；回执校验/丢失重发在 getRaws 的 palette_ensure 里。
+    return arm_raws_set_palette(colors, n);
+}
+// 原料事实表失效（D2）：底盘可能动过 / 臂被 STOP 打断 / 新批次开始 ⇒ 全部回到未知。
+// 由 main 与 task 在五个事件点调用；这里只做分发，判据在 getRaws。
+void arm_raws_facts_invalidate(const char *why) {
+    LOG.printf("[RAW] 原料事实表作废（%s）：在位位姿/示教位可用性回到未知\n",
+               why ? why : "未注名");
+    arm_raws_slot_clear();
 }
 bool arm_chain_get_map(uint8_t out[3])      { return chain_get_map(out); }
 const char *arm_action_name(uint8_t action) { return task_action_name(action); }
@@ -232,7 +243,7 @@ bool arm_align_start(float psi_target_deg, float retract_mm) {
 }
 void arm_align_wait(void) {
     while (align_busy()) {
-        if (s_stop_req) { align_abort(); return; }
+        if (ctrl_stop_requested()) { align_abort(); return; }
         arm_orchestration_step();
         arm_yield_tick();
     }
@@ -258,7 +269,7 @@ bool arm_scan_run(float rotate_lo_deg, float rotate_hi_deg, float step_deg) {
 }
 void arm_scan_wait(void) {
     while (scan_busy()) {
-        if (s_stop_req) { scan_abort(); return; }
+        if (ctrl_stop_requested()) { scan_abort(); return; }
         arm_orchestration_step();
         arm_yield_tick();
     }
@@ -296,7 +307,7 @@ bool arm_move_mm_pos(uint8_t axis, float mm, uint16_t rpm) {
 
 void arm_wait_axes_idle(void) {
     while (ctrl_is_busy()) {
-        if (s_stop_req) { ctrl_stop(); return; }
+        if (ctrl_stop_requested()) { ctrl_stop(); return; }
         arm_yield_tick();
     }
 }

@@ -20,9 +20,13 @@ typedef enum {
     VISION_SERVO_DONE, VISION_SERVO_FAILED
 } vision_servo_phase_t;
 // 结束原因：STOPPED 必须由 task 冻结且不发 0x29；其余真实失败才允许上报。
+// BLIND_SLOT 只由原料"看色"入口（arm_raws_peek_stable）返回：该示教位有帧但零可用观测
+// ⇒ 调用方回退到可用示教位（R2-D3/D4）。
+// **不存在"缺色/取料失败"这一档**（设计公理 A0-1/A0-4：原料抓取没有失败，也不可能有失败）。
 typedef enum {
     VISION_SERVO_RUNNING = 0, VISION_SERVO_POSE_READY, VISION_SERVO_STOPPED,
-    VISION_SERVO_OFFLINE, VISION_SERVO_MOVE_FAIL, VISION_SERVO_UNREACHABLE
+    VISION_SERVO_OFFLINE, VISION_SERVO_MOVE_FAIL, VISION_SERVO_UNREACHABLE,
+    VISION_SERVO_BLIND_SLOT
 } vision_servo_result_t;
 typedef enum {
     VISION_SERVO_EVENT_COARSE_DONE = 0,

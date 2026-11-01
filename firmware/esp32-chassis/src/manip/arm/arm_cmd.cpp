@@ -192,9 +192,10 @@ bool arm_cmd_handle(const uint8_t *d, uint8_t len) {
         return true;
 
     case 0x3F: // ARM_RAW_PALETTE [c1][c2][c3] —— 本批原料三种任务码颜色
-        if (len == 5) {
-            const uint8_t colors[3] = { d[2], d[3], d[4] };
-            link_ack(arm_set_raw_palette(colors) ? 1 : 0);
+        // 条数按帧长派生（n = len − 2），不在固件里写死 3：palette 条数就是 action=12 的
+        // 批次件数，也是相机三色配对的容量上限（ARM_RAW_PALETTE_MAX）。
+        if (len >= 3 && (uint8_t)(len - 2u) <= ARM_RAW_PALETTE_MAX) {
+            link_ack(arm_set_raw_palette(&d[2], (uint8_t)(len - 2u)) ? 1 : 0);
         } else link_ack(0);
         return true;
 

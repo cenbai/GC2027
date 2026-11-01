@@ -114,6 +114,21 @@ static void on_frame(const uint8_t *payload, uint8_t len) {
         if (s_st.vision != previous) { s_have_vision_stamp = true; s_vision_stamp = m.ts_ms; }
         break;
     }
+    case ARM_MSG_ACK: {
+        // 相机回执：body = [被确认的 cmd][回显字段…]（见 maixcam-detect/app/detect_stream.py）。
+        // 只做"相机说它记下了什么"的落账，不做判据；校验在 arm_cam_expected_palette_acked。
+        s_st.ack++;
+        if (m.body_len >= 4 && m.body[0] == ARM_MSG_CMD_EXPECTED_PALETTE) {
+            s_st.palette_ack[0] = m.body[1];
+            s_st.palette_ack[1] = m.body[2];
+            s_st.palette_ack[2] = m.body[3];
+            s_st.palette_ack_ms = millis() ? millis() : 1u;
+        } else if (m.body_len >= 2 && m.body[0] == ARM_MSG_CMD_EXPECTED_COLOR) {
+            s_st.color_ack = m.body[1];
+            s_st.color_ack_ms = millis() ? millis() : 1u;
+        }
+        break;
+    }
     case ARM_MSG_EVENT:
         s_st.event++;
         break;
@@ -197,6 +212,19 @@ bool arm_cam_set_expected_palette(const uint8_t colors[3]) {
         colors[0] == colors[2] || colors[1] == colors[2]) return false;
     arm_link_send_msg(ARM_MSG_SRC_CAMERA, ARM_MSG_CMD_EXPECTED_PALETTE, 0, colors, 3);
     return true;
+}
+
+bool arm_cam_expected_palette_acked(const uint8_t colors[3], uint32_t since_ms) {
+    if (!colors) return false;
+    if (s_st.palette_ack_ms == 0u) return false;
+    // 相机重启过（HELLO 晚于这条回执）⇒ 旧回执描述的是上一个相机进程的状态，
+    // 不能拿它证明"现在相机里还有这份 palette"（palette 在相机 RAM 里，重启即丢）。
+    if (s_st.last_hello_ms != 0u &&
+        (int32_t)(s_st.last_hello_ms - s_st.palette_ack_ms) >= 0) return false;
+    // millis() 回绕按无符号差值判：ack 在 since 之后（含相等）才算这次下发的回执。
+    if ((int32_t)(s_st.palette_ack_ms - since_ms) < 0) return false;
+    return s_st.palette_ack[0] == colors[0] && s_st.palette_ack[1] == colors[1] &&
+           s_st.palette_ack[2] == colors[2];
 }
 
 bool arm_cam_vision_ready(uint32_t ttl_ms) {

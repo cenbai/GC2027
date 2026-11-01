@@ -14,21 +14,24 @@ static void test_track_continuity(void) {
     arm_raw_track_t track;
     arm_raws_track_reset(&track);
     CHECK(!track.active);
-    CHECK(!arm_raws_track_update(&track, 100.0f, 100.0f, 0u));
-    CHECK(!arm_raws_track_update(&track, 101.0f, 100.0f, ARM_RAW_STABLE_MS - 1u));
-    CHECK(arm_raws_track_update(&track, 102.0f, 100.0f, ARM_RAW_STABLE_MS));
+    // 放行 = "窗口时间够" **且** "窗口内有足够独立样本"（防丢帧把转动的料误判成静止）
+    CHECK(!arm_raws_track_update(&track, 100.0f, 100.0f, 0u));          // 锚点
+    CHECK(!arm_raws_track_update(&track, 101.0f, 100.0f, 40u));
+    CHECK(!arm_raws_track_update(&track, 101.0f, 100.0f, 80u));
+    CHECK(!arm_raws_track_update(&track, 102.0f, 100.0f, 120u));
+    CHECK(arm_raws_track_update(&track, 102.0f, 100.0f, ARM_RAW_STABLE_MS));  // 时间够 + 样本够
+    // 只有时间够、中间没样本（模拟丢帧）⇒ 不放行
+    arm_raws_track_reset(&track);
+    CHECK(!arm_raws_track_update(&track, 200.0f, 100.0f, 1000u));
+    CHECK(!arm_raws_track_update(&track, 200.0f, 100.0f, 1000u + ARM_RAW_STABLE_MS));
     // 单帧超带即判"仍在动"并重锚（刻意保留：它同时挡住"臂运动中的帧"进测量窗）
-    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 400u));
-    CHECK(track.stable_since_ms == 400u);
-    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 400u + ARM_RAW_STABLE_MS - 1u));
-    CHECK(arm_raws_track_update(&track, 116.0f, 100.0f, 400u + ARM_RAW_STABLE_MS));
+    CHECK(!arm_raws_track_update(&track, 216.0f, 100.0f, 1400u));
+    CHECK(track.stable_since_ms == 1400u);
+    CHECK(!arm_raws_track_update(&track, 216.0f, 100.0f, 1440u));
+    CHECK(!arm_raws_track_update(&track, 216.0f, 100.0f, 1480u));
+    CHECK(arm_raws_track_update(&track, 216.0f, 100.0f, 1400u + ARM_RAW_STABLE_MS));
     arm_raws_track_miss(&track);
     CHECK(!track.active);
-    CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 800u));
-    CHECK(!arm_raws_track_update(&track, 220.0f, 100.0f, 900u));
-    CHECK(track.stable_since_ms == 900u);
-    CHECK(!arm_raws_track_update(&track, 220.0f, 100.0f, 900u + ARM_RAW_STABLE_MS - 1u));
-    CHECK(arm_raws_track_update(&track, 220.0f, 100.0f, 900u + ARM_RAW_STABLE_MS));
 
     // 转盘匀速转动（每帧 5px @30fps ≈ 150px/s，10 秒/圈量级）不得判停稳：
     // 停稳判据是"窗口锚点起 ARM_RAW_STABLE_MS 内累计位移 ≤ 6px"，单帧位移只有 5px，
@@ -40,9 +43,11 @@ static void test_track_continuity(void) {
     }
     // 停住后：最多再等一个窗口才放行（窗口锚点最后一次重算在停住前 ~66ms 内）
     const float stop_u = 100.0f + 5.0f * 19.0f;
-    // 停住后：故意再跳 10px 强制把窗口锚点钉在 t，再验"过了一个窗口就放行"。
+    // 停住后：故意再跳 10px 把窗口锚点钉在 t，再连给样本，验"一个窗口 + 足够样本"才放行。
     CHECK(!arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t));
-    CHECK(!arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t + ARM_RAW_STABLE_MS - 1u));
+    CHECK(!arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t + 40u));
+    CHECK(!arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t + 80u));
+    CHECK(!arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t + 120u));
     CHECK(arm_raws_track_update(&track, stop_u + 10.0f, 100.0f, t + ARM_RAW_STABLE_MS));
 }
 
@@ -56,11 +61,13 @@ static bool observe_pose(void) {
 // 指定物理命令是否与第 i 条在同一控制拍内下发（= 三轴协同步真并行，不是串行）。
 // 窗口取 3 个控制拍（60ms）：三条命令在同一个 task_tick 里下发，但速度环的物理帧
 // 由下一拍控制任务发出，日志落点最多差 1~2 拍；串行执行时相邻两轴的间隔是几百毫秒。
+// 轴可能是速度命令（kind=0）也可能是位置模式（kind=1，0xFD）：断言只关心"这个轴会不会在
+// 同一控制拍里被下发"，两种物理帧都算数（2026-11-01 起 task 步表改走位置模式）。
 static bool same_tick_has(const fake_cmd_record_t *log, int n, int i, uint8_t kind, uint8_t id) {
     for (int j = i; j >= 0 && log[j].ms + 60u >= log[i].ms; --j)
-        if (log[j].kind == kind && log[j].id == id) return true;
+        if ((log[j].kind == kind || (kind == 0 && log[j].kind == 1)) && log[j].id == id) return true;
     for (int j = i + 1; j < n && log[j].ms <= log[i].ms + 60u; ++j)
-        if (log[j].kind == kind && log[j].id == id) return true;
+        if ((log[j].kind == kind || (kind == 0 && log[j].kind == 1)) && log[j].id == id) return true;
     return false;
 }
 
@@ -84,15 +91,19 @@ static void test_action9_three_arbitrary_stops(void) {
         uint8_t result[HOST_REPORT_BYTES];
         CHECK(arm_host_find_frame(0x29, result));
         CHECK(result[4] == 9 && result[5] == 0 && result[6] == 0);
-        CHECK(Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
+        // 抓取深度由 ARM_RAW_GRAB_LOWER_MM 决定（2026-11-01 用户口径 60.00mm），
+        // 断言用宏拼串，避免常量和测试各写一份。
+        char grab_mm[32];
+        std::snprintf(grab_mm, sizeof(grab_mm), "pos=%.2fmm", (double)ARM_RAW_GRAB_LOWER_MM);
+        CHECK(Serial.log.find(grab_mm, log_start) != std::string::npos);
         // 步表结构（2026-11-01 二次合并，原 22 步 → 18 步 → 16 步）：16 步；前缀不再单列
         // "抬到 2.00mm 持料高度"；抓取接近由"转臂 → 伸缩 → 下降"三条串行并成一条三轴协同步
-        // （type=6，位姿运行时写入，升降目标 = 抓取深 48.50mm）；车载槽放料与回观测构型
+        // （type=6，位姿运行时写入，升降目标 = 抓取深度）；车载槽放料与回观测构型
         // 各一条三轴协同步 ⇒ 全程 3 条 POSE。
         CHECK(Serial.log.find("启动，16 步", log_start) != std::string::npos);
         CHECK(Serial.log.find("步7/16 type=6", log_start) != std::string::npos);
         CHECK(Serial.log.find("步7/16 type=6", log_start) != std::string::npos &&
-              Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
+              Serial.log.find(grab_mm, log_start) != std::string::npos);
         CHECK(Serial.log.find("步16/16 type=6", log_start) != std::string::npos);
         bool saw_arbitrary_pose = false;
         const fake_cmd_record_t *log = fake_cmd_log();

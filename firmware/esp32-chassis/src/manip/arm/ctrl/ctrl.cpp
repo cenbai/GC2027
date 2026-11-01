@@ -111,6 +111,24 @@ bool ctrl_pose_start(const arm_pose_t *pose) {
     return true;
 }
 
+// 同 ctrl_pose_start，但升降/伸缩走**位置模式**（0xFD，交给驱动器内部规划器）。
+// 位置模式把速度闭环的收尾（20ms 拍量化 + rpm 整数化 + 回读滞后 + 提前收速带）从
+// 实测"升降固定 460ms / 伸缩固定 371ms"压到 176ms / 251ms，落点也更准
+// （残差 0.36/1.28mm vs 0.82/2.33mm）。采信依据：链式取放两轴 n=10 轮 result=0，
+// 以及 docs/实测/2026-10-31-臂指令冗余削减与限速上调实测.md（整链 18.1s vs 19.1~20.6s）。
+bool ctrl_pose_start_pos(const arm_pose_t *pose, uint16_t rpm, arm_settle_t settle) {
+    if (!pose) return false;
+    arm_safe_error_t err = ARM_SAFE_OK;
+    if (!device_check_pose(pose, &err)) return false;
+    if (!(device_lower_to_mm_pos(pose->lower_mm, rpm, settle) &&
+          device_retract_to_mm_pos(pose->retract_mm, rpm, settle) &&
+          device_rotate_to_deg(pose->rotate_cmd_deg))) {
+        device_stop_all();
+        return false;
+    }
+    return true;
+}
+
 // ── 单轴绝对目标（只动这一根轴，其余轴不下发）────────────────────
 // 语义：三轴各自闭环、互不打断；已在下发中的轴不会被"顺手重发"顶掉
 // （器件层对进行中的闭环会拒绝新命令）。准入与拒绝原因由 device 在内部判并打印。
@@ -219,6 +237,14 @@ bool ctrl_get_arm_state(arm_state_t *out)    { return device_get_state(out); }
 void ctrl_request_abort(void) {
     s_soft_home_abort = true;
 }
+
+// ── 0x02 STOP 请求位（唯一来源；见 ctrl.h 的说明）──────────────────────
+// 只置位/清零，不做事；读取方是各阻塞动作的等待循环（arm 门面、task 原料看色等）。
+// volatile：置位方是 USB RX 任务，读取方是命令任务。
+static volatile bool s_stop_req = false;
+void ctrl_request_stop(void)       { s_stop_req = true; }
+bool ctrl_stop_requested(void)     { return s_stop_req; }
+void ctrl_clear_stop_request(void) { s_stop_req = false; }
 
 // 停止：置两轴待发停止帧（控制拍下发，每轴一帧，不补发、不等待确认），
 // 同时置校准中止标志（STOP 语义一致：校准期间 0x02 也要能停下）。
