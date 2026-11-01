@@ -219,13 +219,6 @@ bool arm_set_raw_palette(const uint8_t *colors, uint8_t n) {
     // 同时转发给相机做三色配对；回执校验/丢失重发在 getRaws 的 palette_ensure 里。
     return arm_raws_set_palette(colors, n);
 }
-// 原料事实表失效（D2）：底盘可能动过 / 臂被 STOP 打断 / 新批次开始 ⇒ 全部回到未知。
-// 由 main 与 task 在五个事件点调用；这里只做分发，判据在 getRaws。
-void arm_raws_facts_invalidate(const char *why) {
-    LOG.printf("[RAW] 原料事实表作废（%s）：在位位姿/示教位可用性回到未知\n",
-               why ? why : "未注名");
-    arm_raws_slot_clear();
-}
 bool arm_chain_get_map(uint8_t out[3])      { return chain_get_map(out); }
 const char *arm_action_name(uint8_t action) { return task_action_name(action); }
 const char *arm_action_result_name(uint8_t result) { return task_result_name(result); }

@@ -322,11 +322,10 @@ def _wait_arrival(bridge, since, timeout_s=60.0, context=None):
     raise RoutineError("等 ARRIVED 超时 %.0fs（未确认到位）" % timeout_s)
 
 
-def _wait_action(bridge, action, since, context=None, tolerate=-1):
+def _wait_action(bridge, action, since, context=None):
     """等新的 0x29 ACTION_RESULT(action)；不设累计超时配额。
 
     真实中止只有执行上下文失效（STOP/BOOT/维护）与固件明确失败。
-    tolerate = 允许"不当作失败"的结果码（原料不可达 result=5 由调用方处置）。
     """
     while True:
         if (context is not None and hasattr(bridge, "sequence_epoch")
@@ -334,48 +333,19 @@ def _wait_action(bridge, action, since, context=None, tolerate=-1):
             raise RoutineError("执行上下文失效（STOP/BOOT/维护），等待 0x29 中止")
         ar = bridge.snapshot().get("action_result") or {}
         if int(ar.get("action", -1)) == int(action) and float(ar.get("at", 0.0)) > since:
-            res = int(ar.get("result", -1))
-            if res != 0 and res != int(tolerate):
+            if int(ar.get("result", -1)) != 0:
                 raise RoutineError("MANIP_ACTION(%d) 失败 result=%s"
                                    % (int(action), ar.get("result")))
             return ar
         time.sleep(0.05)
 
 
-# ── 原料"够不着"的出口（任一示教位统一；0x29 result=5）────────────────────
-# 固件口径（D3）：result=TASK_RES_RAW_UNREACH(5) 是**可达性事实**，不是故障。
-# 判据 = 三个示教位的未夹紧需求量全部出可达带（底盘停位误差把三槽整体推出了伸缩行程）。
-# 固件日志里带槽号与超带量；0x29 帧保持定长，不扩字段（协议字段扩展记 TODO）。
-# 桥侧：**任一示教位**都可能给出这个数字 ⇒ 一律如实上报，不发任何位移命令。
-_RAW_UNREACH = 5
-
-
-def _raw_unreach_handle(bridge, label=""):
-    """原料不可达（任一示教位统一出口）⇒ 如实上报并中止本段序列。
-
-    **当前无底盘纠位路径**：桥不发 0x01/0x04/0x07/0x08/0x16/0x1B 任何位移命令 ——
-    需人工把底盘摆到使三槽进可达带的位置后重发。
-    """
-    tag = (" " + label) if label else ""
-    bridge.log("[TASK] 原料不可达：当前无底盘纠位路径，只如实上报%s" % tag)
-    raise RoutineError(
-        "原料不可达（0x29 result=%d）：三槽未夹紧需求量全部出可达带%s；"
-        "当前无底盘纠位路径，需人工把底盘摆到使三槽进可达带的位置后重发"
-        % (_RAW_UNREACH, tag))
-
-
 def _manip_action(bridge, action, param=0, context=None, label=""):
-    """下发一个 0x20 原子动作，等它自己的 0x29 结果。不重试、不叠超时。
-
-    唯一例外：原料动作（action=9/12）的 result=5 是**可达性事实**（不是故障），
-    由 _raw_unreach_handle 如实上报（**当前无底盘纠位路径**）。
-    """
+    """下发一个 0x20 原子动作，等它自己的 0x29 结果。不重试、不叠超时。"""
     since = float((bridge.snapshot().get("action_result") or {}).get("at", 0.0))
     _send(bridge, "MANIP_ACTION(%d,%d)" % (int(action), int(param)),
           protocol.pack_manip_action(int(action), int(param)))
-    ar = _wait_action(bridge, action, since, context=context, tolerate=_RAW_UNREACH)
-    if int(ar.get("result", -1)) == _RAW_UNREACH and int(action) in (9, 12):
-        return _raw_unreach_handle(bridge, label)
+    ar = _wait_action(bridge, action, since, context=context)
     bridge.log("[TASK] action=%d param=%d 完成%s"
                % (int(action), int(param), (" " + label) if label else ""))
     return ar

@@ -125,9 +125,6 @@ static void handle_command(const cmd_item_t *cmd) {
         arm_scan_stop();
         arm_align_abort();
         arm_stop();                     // 停臂两轴
-        // D2：臂被 STOP 打断 ⇒ 本次停靠的原料事实（示教位在位位姿/示教位可用性）
-        // 不再可信（动作被打断，位姿可能停在半途）⇒ 回到未知，不拿旧值判。
-        arm_raws_facts_invalidate("0x02 STOP");
         Chassis_ClearStopRequest();     // 标志清掉：后续命令正常执行
         break;
 
@@ -161,8 +158,6 @@ static void handle_command(const cmd_item_t *cmd) {
             Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             Imu_BiasRestart();          // 0x06 车静止：重采软件零偏长窗（唯一权威；不写模块寄存器）
-            // D2：重播种 = 底盘位姿被重新定义 ⇒ 原料槽位事实整体平移，旧值作废。
-            arm_raws_facts_invalidate("0x06 重播种");
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
@@ -172,8 +167,6 @@ static void handle_command(const cmd_item_t *cmd) {
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
             radar_obst_accum_clear();
             Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
-            // D2：带航向的整机 odom 重置同样是"底盘位姿被重新定义"⇒ 原料槽位事实作废。
-            arm_raws_facts_invalidate("0x06 重播种(带航向)");
             link_ack(1);
         } else link_ack(0);
         break;
@@ -207,11 +200,6 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
         link_ack(1);
-        // D2：0x1B = 站间运动，底盘必动 ⇒ 到站后三槽相对臂系整体平移，旧的原料槽位事实
-        // 不再描述任何物理位置。挂在**本段入口**（早于任何运动），运动途中/之后都不会
-        // 用旧值判；到站修正（0x16 链路）另有自己的作废点。
-        arm_raws_facts_invalidate("0x1B 到站事务");
-
         // 离站纠正：上一站（有真值的站）的航向在本站动作结束后才纠（环位姿有效期边界）。
         // 桥只发站号；纠正在站位上完成后再规划本段，不把本站航向偏差带进下一段。
         if (!Chassis_Correct_StationDepart()) { send_arrived(2); break; }
@@ -304,8 +292,6 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);   // ACK 先于阻塞精定位；结果看 0x3B
             // 0x16 会动车（像素伺服）⇒ 本次停靠的环表不再对应当前车体，待离站纠正作废。
             Chassis_Correct_CancelDepart();
-            // D2：同一条理由也适用原料槽位事实（三槽相对臂系整体平移）⇒ 纠偏前后一律作废。
-            arm_raws_facts_invalidate("0x16 站点纠偏");
             chassis_align_result_t res;
             // 体与到站事务共用同一份实现（Chassis_Correct_AlignStation）：像素伺服 + 成功后
             // 按站点标称重播种位置/odom；航向基准不在这里写（到站事务由量测真值写）。
