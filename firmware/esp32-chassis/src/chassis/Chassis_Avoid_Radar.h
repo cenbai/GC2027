@@ -31,7 +31,7 @@ uint8_t Chassis_Avoid_RadarBatchCount(void);
 // 清空规划集（只在地图基准确实换场地时调用；赛时障碍不变 ⇒ 正常不调用）。
 void Chassis_Avoid_RadarClear(void);
 
-// 可通行通道（0x1A 现状路径）：用当前快照的点调纯核。
+// 可通行通道（0x1B 的节点序列由它决定）：用当前快照的点调纯核。
 bool Chassis_Avoid_BuildChannelRadar(float sx_mm, float sy_mm, float gx_mm, float gy_mm,
                                      avoid_channel_t *out);
 

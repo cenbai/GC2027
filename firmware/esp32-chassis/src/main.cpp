@@ -10,14 +10,13 @@
 
 #include "chassis/Chassis.h"
 #include "chassis/Chassis_Config.h"
-#include "chassis/Chassis_Route.h"     // 0x1A 站间规划（站点表/Route）
-#include "chassis/Chassis_RouteTask.h" // 0x1A 站间规划（core0 规划任务；雷达唯一入口）
+#include "chassis/Chassis_Stations.h"  // 站点表（站号 → 标称位姿 + has_ring）
 #include "chassis/Chassis_Fallback.h"  // 0x1B 保底跑图：Avoid 通道 → TURN_TO/MOVE_TO
 #include "chassis/Imu.h"
 #include "chassis/Map.h"
 #include "chassis/Mecanum.h"
 #include "chassis/StepMotor.h"
-#include "chassis/Chassis_Correct.h"  // 到站纠偏：0x16/0x17 量测核 + 0x1A/0x1B 到站锚定
+#include "chassis/Chassis_Correct.h"  // 站点事务：0x16/0x17 量测核 + 0x1B 到站锚定
 #include "est/Station_Error.h"     // 站点点集刚体拟合（0x18 转向误差量测）
 #include "config/manip.h"          // ARM_RING_PITCH_MM（三环环心距，唯一来源）
 
@@ -44,7 +43,7 @@
 // 任务模型（docs/底盘固件架构与编码规范.md §四）：
 //   · loop()＝命令任务（Arduino 主任务，优先级 1）：出队 → ACK → 执行一条命令。
 //     一次一条、串行执行本身就是互斥，不需要任何锁。单条动作可阻塞数秒
-//     （平移/转向/站点精定位/整条腿连续路径），期间控制拍照常运行。
+//     （平移/转向/站点精定位/整段站点事务），期间控制拍照常运行。
 //   · USB RX 任务（4）：只读 Serial → 成帧 → 压入 16 深环形队列；
 //     0x02 STOP / 0x16 op=2 额外置 STOP 标志——这是打断阻塞动作的唯一出口
 //     （用户显式命令，不是安全网）。只有本任务读 Serial 输入。
@@ -53,14 +52,12 @@
 //     命令任务阻塞数秒期间照常运行。
 //
 // 命令分发（handle_command 的 switch(d[1])）：0x01/0x04 车体系相对动作、0x02 STOP、
-// 0x03 ENABLE、0x06 重播种、0x07/0x08 场地系点到点/转向、0x0C PATH_LEG 连续路径
-// 一条腿（先 ACK 后执行；被 0x02 STOP 中止不发 ARRIVED）、0x11/0x12/0x13/0x16
-// 设备与标定；其余 0x20+ 机械臂/舵机命令交给 arm_cmd_handle（其内部回 ACK）。
+// 0x03 ENABLE、0x06 重播种、0x07/0x08 场地系点到点/转向、0x11/0x12/0x13/0x16
+// 设备与标定、0x1B FALLBACK_GOTO_STATION 保底到站（先 ACK 后执行；被 0x02 STOP
+// 中止不发 ARRIVED）；其余 0x20+ 机械臂/舵机命令交给 arm_cmd_handle（其内部回 ACK）。
 // 航向链路（唯一规则，见 Chassis.h/Imu.h/Map.h）：IMU yaw 只在开机归零；Map 航向基准
-// 只在开机、0x06 带航向（整机 odom 重置）、站点事务（按量测真值）三处写；航向目标由命令给出（0x04/0x08/0x0C 计划/
-// 0x06 带航向传命令值）；动作、停车、0x11/0x12 都不重取实测、不重锚。
-// 0x0C 载荷（payload，不含 CRC）：[n u8][speed_u16][(x_i16, y_i16)]×n，点位为场地系
-// mm，payload 长 5+4n，1≤n≤CHASSIS_PATH_MAX_WP；speed=0 取 PATH_SPEED_DEFAULT_MM_S。
+// 只在开机、0x06 带航向（整机 odom 重置）、站点事务（按量测真值）三处写；航向目标由命令
+// 给出（0x04/0x08/0x06 带航向传命令值）；动作、停车、0x11/0x12 都不重取实测、不重锚。
 // 命令/上报字节布局权威：firmware/maixcam-chassis/app/protocol.py。
 // 帧完整性（见 link/link.h）：0xAA [len] [payload] [crc8]，len = payload + 1（含 CRC），
 // CRC 覆盖 len 字节 + payload；上报帧 payload 定长 13B ⇒ 线上 16B；
@@ -113,7 +110,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const uint16_t speed = link_read_u16(&d[10]);
         // ACK 先于阻塞动作：桥的 CMD_TIMEOUT_S=1.5s 等不到长动作结束。
         link_ack(1);
-        Map_ClearStationTarget();   // 离开站点后"最近 0x1A 站号"不再成立（0x16 站点重锚触发用）
+        Map_ClearStationTarget();   // 离开站点后"最近到站站号"不再成立（0x16 站点重锚触发用）
         Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废（环表只属那次停靠）
         if (Chassis_MoveBody(dx_mm, dy_mm, speed)) send_arrived(0);
         break;
@@ -146,7 +143,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 6) { link_ack(0); break; }
         const int32_t delta_deg = link_read_i32(&d[2]);
         link_ack(1);
-        Map_ClearStationTarget();   // 原地/相对动作后不再是 0x1A 到站态
+        Map_ClearStationTarget();   // 原地/相对动作后不再是 0x1B 到站态
         Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_TurnBy((float)delta_deg)) send_arrived(1);
         break;
@@ -180,7 +177,7 @@ static void handle_command(const cmd_item_t *cmd) {
         const int32_t ty_mm = link_read_i32(&d[6]);
         const uint16_t speed = link_read_u16(&d[10]);
         link_ack(1);
-        Map_ClearStationTarget();   // 自由移动后不再是 0x1A 到站态
+        Map_ClearStationTarget();   // 自由移动后不再是 0x1B 到站态
         Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_MoveTo(tx_mm, ty_mm, speed)) send_arrived(0);
         break;
@@ -190,46 +187,15 @@ static void handle_command(const cmd_item_t *cmd) {
         if (len != 6) { link_ack(0); break; }
         const int32_t target_c = link_read_i32(&d[2]);
         link_ack(1);
-        Map_ClearStationTarget();   // 转向后不再是 0x1A 到站态
+        Map_ClearStationTarget();   // 转向后不再是 0x1B 到站态
         Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
         if (Chassis_TurnTo((float)target_c / 100.0f)) send_arrived(1);
         break;
     }
 
-    case 0x0C: { // PATH_LEG 连续路径（一条腿）：[n][speed_u16][(x_i16, y_i16)]×n
-        // 点位为场地系 mm（起点 = 当前 Map 位姿，由 Chassis_RunPath 取）。
-        // payload 长 5+4n 且 1≤n≤CHASSIS_PATH_MAX_WP；speed=0 用默认腿速（Chassis_Path 契约）。
-// 注：本文件的 len 变量一律是**payload 长度**（帧内 len 字段 = payload + CRC，见 link/link.h）。
-        // ACK 先于阻塞动作：桥 CMD_TIMEOUT=1.5s，而一条腿可达数秒。
-        // 正常走完 → ARRIVED(reason 0)；被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP 收尾）；
-        // 无法执行（几何退化/IMU 停更）→ ARRIVED(reason 2)，桥按故障如实中止本序列。
-        if (len < 5) { link_ack(0); break; }   // 至少 [n][speed]
-        const uint8_t n = d[2];
-        if (n < 1 || n > CHASSIS_PATH_MAX_WP || (int)len != 5 + 4 * (int)n) {
-            link_ack(0);
-            break;
-        }
-        const uint16_t speed = link_read_u16(&d[3]);
-        chassis_wp_t wps[CHASSIS_PATH_MAX_WP];
-        const uint8_t *p = &d[5];
-        for (uint8_t i = 0; i < n; i++) {
-            wps[i].x_mm = (float)link_read_i16(p); p += 2;
-            wps[i].y_mm = (float)link_read_i16(p); p += 2;
-        }
-        link_ack(1);
-        Map_ClearStationTarget();   // 0x0C 调试腿移动后不再是 0x1A 到站态
-        Chassis_Correct_CancelDepart();   // 车动过 ⇒ 待离站纠正作废
-        // 0=走完→ARRIVED(0)；1=STOP→不回（桥按 STOP epoch 收尾）；
-        // 2=无法执行（几何退化/IMU 停更）→ARRIVED(2)，桥按本腿失败如实中止。
-        const int path_ret = Chassis_RunPath(wps, n, speed);
-        if (path_ret == 0) send_arrived(0);
-        else if (path_ret == 2) send_arrived(2);
-        break;
-    }
-
     case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：固定走廊路网 → 轴对齐动作
-        // 与 0x1A 完全独立：不经过 Avoid/Route/Path，不选路、不建通道、不读雷达点；
-        // 只发 MOVE_TO(沿常量走廊线，轴对齐) + TURN_TO(到站航向)，几何见 Chassis_Fallback.h。
+        // 本层不做几何、不选路：走哪条路只由 Avoid 的节点序列决定（雷达点的唯一消费者也是 Avoid），
+        // 这里只把站点表里的到站位姿/航向翻成轴对齐 MOVE_TO + TURN_TO，几何见 Chassis_Fallback.h。
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
@@ -240,7 +206,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (!Chassis_Correct_StationDepart()) { send_arrived(2); break; }
 
         route_station_t st;
-        if (!Chassis_Route_Station(sid, &st)) { send_arrived(2); break; }
+        if (!Chassis_Station_Get(sid, &st)) { send_arrived(2); break; }
         Map_ClearStationTarget();
 
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
@@ -291,127 +257,6 @@ static void handle_command(const cmd_item_t *cmd) {
                 send_arrived(2);
             }
         } else if (rc == 2) {
-            send_arrived(2);
-        }
-        break;
-    }
-
-    case 0x1A: { // GOTO_STATION [station_id u8][speed_u16] —— 只给站点 ID，路径由固件三层生成
-        // 为什么只有站点 ID：设计约定"任务序列里不出现场地坐标"（A2.1）。core0 规划流水线
-        // = Avoid（雷达点 → 5×5 节点序列，只回答"走哪条路"）→ Route（节点序列 → 折线腿
-        // wp/end_h/speed）→ Path（C2/时间参数化/速度·航向窗口/tail/真实扫掠最终优化与复核）；
-        // core1 命令任务只执行 Path 产出的腿（规范 §四：core0 后台规划、core1 实时运动域）。
-        // len==5：ACK 先于阻塞动作（桥 CMD_TIMEOUT_S=1.5s 等不到整段移动）。
-        if (len != 5) { link_ack(0); break; }
-        const uint8_t sid = d[2];
-        const uint16_t spd = link_read_u16(&d[3]);
-        link_ack(1);
-
-        // 离站纠正：上一站（有真值的站）的航向在本站动作结束后才纠（环位姿有效期边界）。
-        if (!Chassis_Correct_StationDepart()) { send_arrived(2); break; }
-
-        // 站号只在正常到站后写、由 0x16 消费；本段若失败/中止，不能让旧站号残留。
-        // 位姿重锚点唯一：0x16 成功时的站点绝对重锚（见 0x16 分支）；入口不再写 Map。
-        Map_ClearStationTarget();
-
-        // 规划输入：当前位姿（Map 唯一权威）。**雷达点不在本层取**——雷达的唯一消费者是 Avoid
-        // （chassis/Chassis_Avoid_Radar.cpp）；这里只让 Avoid 拍一次点快照，规划任务读同一份。
-        // 位姿只作规划输入，不进入控制环（动作仍按"方向+距离+航向"执行）。
-        float sx = 0.0f, sy = 0.0f, sh = 0.0f;
-        Map_Pose(&sx, &sy, &sh);
-        Chassis_Avoid_RadarCapture();
-
-        // 规划在 core0 路由任务（Chassis_RouteTask，优先级 2）里算，执行在 core1 命令任务
-        // （本函数）里跑；两任务互不抢占（规范 §四：core1 = 实时运动域，core0 = 后台规划域），
-        // 所以这里**只读**测规划墙钟（micros 包围一次投递+取结果），不改任何行为/判据。
-        chassis_path_plan_t plan;
-        const uint32_t plan_t0_us = micros();
-        const bool plan_ok = Chassis_RouteTask_Plan(sid, sx, sy, sh, spd, &plan);
-        const float plan_ms = (float)(micros() - plan_t0_us) * 0.001f;
-        if (!plan_ok || !plan.feasible) {
-            // 规划不可行 = 如实上报（错误上报，不是安全门/兜底）：桥按失败中止本序列。
-            // reason：1=入参 2=无航向窗口 3=扫掠越界 4=几何/圆角/G1 5=跟踪约束 6=可通行通道无解。
-            Serial.printf("[R!] GOTO_STATION sid=%u 不可行 reason=%u plan_ms=%.2f"
-                          "（起点 %.0f,%.0f,%.0f 障碍=%u）\n",
-                          (unsigned)sid, (unsigned)plan.reason, (double)plan_ms,
-                          (double)sx, (double)sy, (double)sh,
-                          (unsigned)Chassis_Avoid_RadarCount());
-            send_arrived(2);
-            break;
-        }
-        // 只读诊断（不改行为）：plan_ms = 0x1A 规划墙钟（core0 任务 + 握手）；
-        // margin = Path 扫掠判据最小余量（静态块 25mm/雷达点 75mm 已计入）；
-        // min_static = 四个静态块物理最小间距（合规判据 ≥CHASSIS_PATH_STATIC_CLEAR_MM=25mm）。
-        Serial.printf("[R] GOTO_STATION sid=%u legs=%u est=%.2fs len=%.0fmm margin=%.1fmm "
-                      "min_static=%.1fmm plan_ms=%.2f\n",
-                      (unsigned)sid, (unsigned)plan.n_leg, (double)plan.est_s,
-                      (double)plan.total_len_mm, (double)plan.min_margin_mm,
-                      (double)plan.min_static_margin_mm, (double)plan_ms);
-
-        bool aborted = false;
-        if (plan.n_leg == 0) {
-            // 已在站内（Route 判据：距站点 ≤ROUTE_STATION_OK_MM）：没有腿可执行；只有航向残差时
-            // 用既有绝对转向补到站航向（到站航向是契约，不是重新规划/兜底）。
-            route_station_t st;
-            if (Chassis_Route_Station(sid, &st) &&
-                fabsf(Chassis_Path_Wrap180(sh - st.heading_deg)) > 0.5f) {
-                if (!Chassis_TurnTo(st.heading_deg)) aborted = true;
-            }
-        }
-        // 逐腿执行 Path 产出的腿：w0/w1/tail/速度/末航向全部来自 Path 最终优化结果，
-        // 执行端用同一编译入口复现（同一份输入 ⇒ 同一条 C2 轨迹）。
-        // 被 0x02 STOP 中止 → 不发 ARRIVED（桥按 STOP epoch 收尾）；rc=2 → ARRIVED(2)。
-        for (uint8_t L = 0; L < plan.n_leg && !aborted; ++L) {
-            const chassis_path_leg_t *leg = &plan.leg[L];
-            if (leg->pure_turn) {
-                // 纯转向腿（站端原地转）：Route 的**显式标志**（不是按点位距离猜）⇒ 直接调
-                // Chassis_TurnTo(end_h)（实机验证过的阻塞转向动作）；不编译位移腿、不走 RunPathTo，
-                // 位姿不动（|Δp| = 0）。turn=1 打进 [R] 行便于实机核对走的是哪条分支。
-                float tx = 0.0f, ty = 0.0f, th = 0.0f;
-                Map_Pose(&tx, &ty, &th);
-                Serial.printf("[R] leg%u turn=1 end_h=%.1f est=%.2fs start=(%.0f,%.0f,%.1f)\n",
-                              (unsigned)(L + 1), (double)leg->end_h_deg, (double)leg->est_s,
-                              (double)tx, (double)ty, (double)th);
-                const bool turn_ok = Chassis_TurnTo(leg->end_h_deg);
-                float ex = 0.0f, ey = 0.0f, eh = 0.0f;
-                Map_Pose(&ex, &ey, &eh);
-                Serial.printf("[R] leg%u turn rc=%d end=(%.0f,%.0f,%.1f)\n",
-                              (unsigned)(L + 1), turn_ok ? 0 : 2,
-                              (double)ex, (double)ey, (double)eh);
-                if (!turn_ok) aborted = true;   // STOP 中止 / IMU 停更：都不发 ARRIVED
-                continue;
-            }
-            if (leg->n_wp < 2) { aborted = true; break; }   // 契约：位移腿不产 1 点腿
-            {   // 只读诊断：腿参数 + 起点位姿（不改行为）
-                float lx = 0.0f, ly = 0.0f, lh = 0.0f;
-                Map_Pose(&lx, &ly, &lh);
-                // G8 只读诊断：旋转窗口 45° 包络最小余量（mm）/窗口弧长/mm/ω 峰值（°/s）。
-                Serial.printf("[R] leg%u n_wp=%u end_h=%.1f tail=%.0f w0=%.3f w1=%.3f spd=%u "
-                              "win_s=%.2fmm win_len=%.0fmm wz=%.1f start=(%.0f,%.0f,%.1f)\n",
-                              (unsigned)(L + 1), (unsigned)leg->n_wp,
-                              (double)leg->end_h_deg, (double)leg->tail_mm,
-                              (double)leg->w0, (double)leg->w1, (unsigned)leg->speed_mm_s,
-                              (double)leg->win_s_min_mm, (double)leg->win_len_mm,
-                              (double)leg->rot_w_pk_dps,
-                              (double)lx, (double)ly, (double)lh);
-            }
-            const int rc = Chassis_RunPathTo(leg->wp, leg->n_wp, leg->speed_mm_s,
-                                             leg->h_end_deg, leg->tail_mm, leg->w0, leg->w1);
-            {   // 只读诊断：腿结束位姿 + 返回码（不改行为）
-                float ex = 0.0f, ey = 0.0f, eh = 0.0f;
-                Map_Pose(&ex, &ey, &eh);
-                Serial.printf("[R] leg%u rc=%d end=(%.0f,%.0f,%.1f)\n",
-                              (unsigned)(L + 1), rc, (double)ex, (double)ey, (double)eh);
-            }
-            if (rc != 0) aborted = true;   // 1=STOP 中止 / 2=无法执行：都不发 ARRIVED
-        }
-        if (aborted) break;
-        // 到站 = 走到 + 一次到站纠偏（有真值才纠位置/航向）；纠完才 ARRIVED。
-        if (Chassis_Correct_StationArrive(sid)) {
-            send_arrived(0);
-        } else {
-            Serial.printf("[R!] GOTO_STATION sid=%u 到站纠偏失败（未纠回正确位姿）\n",
-                          (unsigned)sid);
             send_arrived(2);
         }
         break;
@@ -698,12 +543,6 @@ void setup() {
     Serial.printf("[B4 Chassis(2ms)] @%lums\n", (unsigned long)millis());
     Chassis_Init();
 
-    // 4b) 站间规划任务（core0）：0x1A 要用。必须在命令链路前起好——
-    //     Chassis_RouteTask_Plan 只投递/取结果，任务没起来就如实返回失败（不在 core1 偷算）。
-    Serial.printf("[B5 RouteTask] @%lums\n", (unsigned long)millis());
-    Serial.println(Chassis_RouteTask_Start() ? "[R] Route task OK (core0)"
-                                             : "[R] Route task init FAIL");
-
     // 5) 上位机链路：完整帧回调（USB RX 任务启动后才会进来）
     link_set_cmd_handler(on_usb_frame);
 
@@ -735,8 +574,8 @@ void setup() {
     Cmd_PushInternal(CMD_INTERNAL_ARM_BOOT, ARM_CAL_AUTO_DELAY_MS);
     Serial.printf("[B10] Cmd 域就绪 @%lums\n", (unsigned long)millis());
 
-    Serial.println("[M] FW build 2026-10-23 chassis_plus rewrite=linear-actions "
-                   "map=field-pose cmdq=16 path=0x0C kf=on stn=0x17 turnmeas=0x18 imu=bias2");
+    Serial.println("[M] FW build 2026-11-01 chassis_plus rewrite=linear-actions "
+                   "map=field-pose cmdq=16 goto=0x1B kf=on stn=0x17 turnmeas=0x18 imu=bias2");
     Serial.println("Ready.");
 
     app_send_boot_report();   // 0x0A + 0x0B 真值回读

@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """站点位置事实表只读一致性校验（单源方案 A）。
 
-用途：把「0x1A 站点位姿」的复制品放在同一把尺子下核对：
-  固件 RT_ST（firmware/esp32-chassis/src/chassis/Chassis_Route.cpp）
+用途：把「站点位姿」的复制品放在同一把尺子下核对：
+  固件 ST（firmware/esp32-chassis/src/chassis/Chassis_Stations.cpp）
     ↔ 桥镜像 params.STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG
     ↔ docs 规范 §十二 站点表 / docs 跑图方案 §6.1 粗站点引用
 
@@ -27,7 +27,7 @@
 退出码：
   0 = PASS：固件 ↔ 桥 6 站位置/航向全部一致（docs 差异按 WARN 列出，不影响退出码）
   1 = FAIL：固件 ↔ 桥存在任一不一致；或 --strict-docs 时 docs 存在不一致/不可解析
-  2 = ENV ：固件 Chassis_Route.cpp 或桥 params.py 无法读取/解析（关键口径缺失）
+  2 = ENV ：固件 Chassis_Stations.cpp 或桥 params.py 无法读取/解析（关键口径缺失）
 """
 import argparse
 import ast
@@ -37,7 +37,7 @@ import re
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FW_ROUTE = os.path.join("firmware", "esp32-chassis", "src", "chassis", "Chassis_Route.cpp")
+FW_STATIONS = os.path.join("firmware", "esp32-chassis", "src", "chassis", "Chassis_Stations.cpp")
 BRIDGE_PARAMS = os.path.join("firmware", "maixcam-chassis", "app", "params.py")
 DOC_SPEC = os.path.join("docs", "底盘固件架构与编码规范.md")
 DOC_RUNMAP = os.path.join("docs", "跑图方案.md")
@@ -48,7 +48,7 @@ NAME_TO_SID = {
     "原料区": 3, "原料": 3, "粗加工区": 4, "粗加工": 4, "暂存区": 5, "暂存": 5,
 }
 ROW_RE = re.compile(
-    r"\{\s*(-?\d+(?:\.\d+)?)\s*f?\s*,\s*(-?\d+(?:\.\d+)?)\s*f?\s*,\s*(-?\d+(?:\.\d+)?)\s*f?\s*\}")
+    r"\{\s*(-?\d+(?:\.\d+)?)\s*f?\s*,\s*(-?\d+(?:\.\d+)?)\s*f?\s*,\s*(-?\d+(?:\.\d+)?)\s*f?\s*(?:,\s*-?\d+)?\s*\}")
 DOC_SPEC_ROW_RE = re.compile(
     r"\|\s*(\d)\s*\|\s*[^|]+\|\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)\s*\|\s*(-?\d+)\s*\|")
 DOC_RUNMAP_RE = re.compile(
@@ -77,14 +77,14 @@ def _rel(path, base=None):
     return rp.replace("\\", "/")
 
 
-def parse_firmware_rt_st(text):
-    """解析 Chassis_Route.cpp 的 static RT_ST 表 → {sid: {x,y,h}}。
+def parse_firmware_st(text):
+    """解析 Chassis_Stations.cpp 的 static ST 表 → {sid: {x,y,h}}。
     返回 (values, line)；values 必须恰好 6 行，否则 ParseError。"""
     m = re.search(
-        r"static\s+const\s+route_station_t\s+RT_ST\s*\[\s*ROUTE_ST_COUNT\s*\]\s*=\s*\{(.*?)\};",
+        r"static\s+const\s+route_station_t\s+ST\s*\[\s*ROUTE_ST_COUNT\s*\]\s*=\s*\{(.*?)\};",
         text, re.S)
     if not m:
-        raise ParseError("找不到 RT_ST 表（static const route_station_t RT_ST[...] = {...};）")
+        raise ParseError("找不到 ST 表（static const route_station_t ST[...] = {...};）")
     body = m.group(1)
     start_line = text.count("\n", 0, m.start(1)) + 1
     vals = {}
@@ -99,7 +99,7 @@ def parse_firmware_rt_st(text):
             "h": float(rm.group(3)),
         }
     if len(vals) != 6:
-        raise ParseError("RT_ST 解析出 %d 行（期望 6 行）" % len(vals))
+        raise ParseError("ST 解析出 %d 行（期望 6 行）" % len(vals))
     return vals, start_line
 
 
@@ -198,7 +198,7 @@ def compare(fw, bridge_pos, bridge_hdg, doc_spec, doc_runmap, doc_errors=None):
         f = fw.get(sid)
         if f is None:
             critical.append({"sid": sid, "station": name, "field": "missing",
-                             "source": "firmware", "detail": "RT_ST 缺 sid%d" % sid})
+                             "source": "firmware", "detail": "站点表缺 sid%d" % sid})
             continue
         p = bridge_pos.get(sid)
         if p is None:
@@ -278,8 +278,8 @@ def run_repo(repo_root, strict_docs=False):
     def p(rel):
         return os.path.join(repo_root, rel)
 
-    fw_text = _read(p(FW_ROUTE))
-    fw, fw_line = parse_firmware_rt_st(fw_text)
+    fw_text = _read(p(FW_STATIONS))
+    fw, fw_line = parse_firmware_st(fw_text)
     bridge_pos, bridge_hdg = parse_bridge_params(_read(p(BRIDGE_PARAMS)))
     doc_errors = {}
     doc_spec = _load_doc_source(parse_doc_spec_table, p(DOC_SPEC), "docs/规范",
@@ -289,7 +289,7 @@ def run_repo(repo_root, strict_docs=False):
     res = evaluate(fw, bridge_pos, bridge_hdg, doc_spec, doc_runmap, strict_docs=strict_docs,
                    doc_errors=doc_errors)
     res["paths"] = {
-        "firmware": _rel(p(FW_ROUTE), repo_root), "firmware_line": fw_line,
+        "firmware": _rel(p(FW_STATIONS), repo_root), "firmware_line": fw_line,
         "bridge": _rel(p(BRIDGE_PARAMS), repo_root),
         "docs_spec": _rel(p(DOC_SPEC), repo_root),
         "docs_runmap": _rel(p(DOC_RUNMAP), repo_root),
@@ -300,7 +300,7 @@ def run_repo(repo_root, strict_docs=False):
 def print_human(res):
     paths = res["paths"]
     print("== 站点位置事实表一致性（只读）==")
-    print("固件 RT_ST   : %s:%d（6 站）" % (paths["firmware"], paths["firmware_line"]))
+    print("固件站点表   : %s:%d（6 站）" % (paths["firmware"], paths["firmware_line"]))
     print("桥镜像       : %s（STATION_POS_MM / STATION_ARRIVAL_HEADING_DEG）" % paths["bridge"])
     print("docs 规范    : %s" % paths["docs_spec"])
     print("docs 跑图方案: %s（§6.1 粗站点引用）" % paths["docs_runmap"])
@@ -340,7 +340,7 @@ def print_human(res):
 # ── selftest（合成样本；不读仓库）──────────────────────────────────────
 def _sample_fw_text():
     return """
-static const route_station_t RT_ST[ROUTE_ST_COUNT] = {
+static const route_station_t ST[ROUTE_ST_COUNT] = {
     {2250.0f,  150.0f, 180.0f},   // 0 启停区1
     {2250.0f, 2250.0f, 180.0f},   // 1 启停区2
     {2200.0f, 1200.0f,  90.0f},   // 2 二维码
@@ -367,7 +367,7 @@ def _sample_params_text(pos_y4=2050, hdg2=90):
 
 def _sample_spec_text(y4=2050, x5=350):
     return """
-### 站点表（唯一来源：固件 Chassis_Route.cpp 的 static 表）
+### 站点表（唯一来源：固件 Chassis_Stations.cpp 的 static 表）
 | ID | 站点 | 停靠点 mm | 到站航向 ° |
 |---|---|---|---|
 | 0 | 启停区1 | (2250, 150) | 180 |
@@ -380,7 +380,7 @@ def _sample_spec_text(y4=2050, x5=350):
 
 
 def _sample_runmap_text(y4=2050, x5=350):
-    return ("> **层级口径**：固件 0x1A 站点表是**每区一个粗站点**——启停区1 (2250,150) yaw 180、"
+    return ("> **层级口径**：固件站点表是**每区一个粗站点**——启停区1 (2250,150) yaw 180、"
             "启停区2 (2250,2250) yaw 180、\n"
             "> 二维码 (2050,1200) yaw 90、原料 (1200,350) yaw 180、粗加工 (1200,%d) yaw 0、"
             "暂存 (%d,1200) yaw 90\n" % (y4, x5))
@@ -392,9 +392,9 @@ def selftest():
     def check(name, cond, detail=""):
         checks.append((name, bool(cond), detail))
 
-    # 1) RT_ST 解析
-    fw, _ = parse_firmware_rt_st(_sample_fw_text())
-    check("RT_ST 解析 6 站", len(fw) == 6 and fw[4]["y"] == 2050 and fw[5]["x"] == 350,
+    # 1) 固件站点表解析
+    fw, _ = parse_firmware_st(_sample_fw_text())
+    check("站点表解析 6 站", len(fw) == 6 and fw[4]["y"] == 2050 and fw[5]["x"] == 350,
           "len=%d sid4.y=%s sid5.x=%s" % (len(fw), fw.get(4, {}).get("y"), fw.get(5, {}).get("x")))
 
     # 2) 桥 params 解析（AST 字面量）
@@ -429,12 +429,12 @@ def selftest():
 
     # 7) 表行数错误 → ParseError（固件是唯一权威，缺行必须 ENV 失败，不能静默）
     try:
-        parse_firmware_rt_st("static const route_station_t RT_ST[ROUTE_ST_COUNT] = {\n"
+        parse_firmware_st("static const route_station_t ST[ROUTE_ST_COUNT] = {\n"
                              "    {2250.0f, 150.0f, 180.0f},\n};")
         bad_parse = False
     except ParseError:
         bad_parse = True
-    check("RT_ST 行数不正 → ParseError", bad_parse)
+    check("站点表行数不全 → ParseError", bad_parse)
 
     # 8) docs 格式变化 → 宽松解析不抛异常、不 crash（行数不齐由调用方 WARN）
     ds_bad = parse_doc_spec_table("### 站点表\n\n| 站点 | 停靠点 |\n\n格式已变化。\n")

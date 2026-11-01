@@ -19,7 +19,7 @@
 #include <string.h>
 
 #include "Chassis_Config.h"
-#include "Chassis_Route.h"
+#include "Chassis_Stations.h"
 #include "Map.h"
 #include "config/manip.h"        // ARM_RING_PITCH_MM（三环环心距）/ 安全深度 / 单轴速度
 #include "est/Station_Heading.h"
@@ -28,7 +28,7 @@
 // 站点航向测量状态：参考线角 = 标定常量，开机装入；RAM，复位回常量。
 static station_heading_t s_station_heading;
 
-// 离站纠正待办：到站事务收尾置位（记站号），离站（下一段 0x1A/0x1B 入口）消费一次。
+// 离站纠正待办：到站事务收尾置位（记站号），离站（下一段 0x1B 入口）消费一次。
 // 为什么站号单独存：Map 的站号 latch 只服务 0x16 重锚，会被运动/标定清掉。
 static bool    s_depart_pending = false;
 static uint8_t s_depart_sid = 0;
@@ -108,7 +108,7 @@ bool Chassis_Correct_AlignStation(chassis_align_result_t *res) {
     const int meas_sid = Map_StationTarget();
     if (res->code == 0 && meas_sid >= 0) {
         route_station_t meas_st;
-        if (Chassis_Route_Station((uint8_t)meas_sid, &meas_st)) {
+        if (Chassis_Station_Get((uint8_t)meas_sid, &meas_st)) {
             Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
             Serial.printf("[M] 站点重锚 sid=%d z=(%.1f,%.1f)\n",
                           meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
@@ -185,13 +185,13 @@ static bool correct_arm_observe(void) {
     return true;
 }
 
-// ── 到站（0x1A / 0x1B 共用）：位置重锚 + 本站三环位姿 ────────────────────
+// ── 到站（0x1B 调用）：位置重锚 + 本站三环位姿 ──────────────────────────
 // 顺序（**不得改序**）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立 → 记录待离站纠正。
 // 为什么三环位姿在 0x16 之后：0x16 把车拉到站点精确位置，环位姿必须来自同一次停靠的
 // 车体位姿；而且那一刻臂就在 0x16 观测构型上，环2 在参考像素附近 ⇒ 环2 精定位的粗修最小。
 bool Chassis_Correct_StationArrive(uint8_t station_id) {
     route_station_t st;
-    if (!Chassis_Route_Station(station_id, &st)) return false;
+    if (!Chassis_Station_Get(station_id, &st)) return false;
     // 站号 latch：0x16 靠它查该站标称位姿（无真值的站也记，供调试命令使用）。
     Map_NoteStationTarget(station_id);
     s_depart_pending = false;                   // 新到站：上一站未纠正的航向不再处理
@@ -238,7 +238,7 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
 }
 
 // ── 离站纠正：环2/环3 两点定线 → 航向真值 → 落基准 → 转身 → 落站点标称 ────
-// 由 0x1A / 0x1B 入口调用（桥只发站号，不发坐标、不发锚定步骤）。没有待纠正的站点时
+// 由 0x1B 入口调用（桥只发站号，不发坐标、不发锚定步骤）。没有待纠正的站点时
 // 直接返回 true（普通站位/调试移动后的第一段都走这条）。
 // 只纠一次：失败如实返回 false（调用方按失败中止本序列），不重试、不留待办。
 void Chassis_Correct_CancelDepart(void) { s_depart_pending = false; }
@@ -248,7 +248,7 @@ bool Chassis_Correct_StationDepart(void) {
     const uint8_t sid = s_depart_sid;
     s_depart_pending = false;
     route_station_t st;
-    if (!Chassis_Route_Station(sid, &st)) return false;
+    if (!Chassis_Station_Get(sid, &st)) return false;
     float e_deg = 0.0f, h_true = 0.0f;
     if (!Chassis_Correct_MeasureHeading(st.heading_deg, &e_deg, &h_true, NULL, NULL)) {
         Serial.printf("[ST!] 离站纠正 sid=%u：航向量测不可用\n", (unsigned)sid);

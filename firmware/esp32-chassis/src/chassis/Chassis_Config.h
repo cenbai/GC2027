@@ -87,12 +87,12 @@
                                      // 45° 斜行 √2）：驱动器限幅加在轮上，四轮速是两分量之和。
                                      // 0.5 ⇒ a_brake=935mm/s²：2026-10-29 实机反推驱动器实际减速度
                                      // ≈1000mm/s²（0.7 档 1309 时每段冲过 2.5~4%、20~40mm）。
-#define MOVE_END_TOL_MM       1.5f   // 到位容差（里程位置与目标的差；与 PATH_TRACK_END_TOL_MM 同口径）
-#define MOVE_CREEP_MIN_MM_S   25.0f  // 起步/收尾最小速度（抵消静摩擦；与 PATH_TRACK_CREEP_MIN_MM_S 同口径）
+#define MOVE_END_TOL_MM       1.5f   // 到位容差（里程位置与目标的差）
+#define MOVE_CREEP_MIN_MM_S   25.0f  // 起步/收尾最小速度（抵消静摩擦）
 
 // ── 中止条件（两类：传感器无数据的故障检测 + 参考队同款动作超时）──────
 #define IMU_STALE_ABORT_MS  500      // 陀螺样本停止更新 > 此值 ⇒ 航向环不可能收敛（传感器故障）
-#define ODOM_STALE_ABORT_MS 500      // 里程增量停止更新 > 此值 ⇒ 腿内闭环完成判据不可能成立（编码器/CAN 故障）
+#define ODOM_STALE_ABORT_MS 500      // 里程增量停止更新 > 此值 ⇒ 距离域完成判据不可能成立（编码器/CAN 故障）
 #define ALIGN_FRAME_TIMEOUT_MS 2500  // 精定位测量窗内无新视觉帧（相机/链路故障）
 
 // ── 站点精定位（0x16；参考 zpclyn Chassis_SeHuanOrientate 的"测→动→再测"）──
@@ -133,100 +133,9 @@
 #define ALIGN_GAIN_MAX        4.0f
 #define ALIGN_GAIN_FIRST_DAMP 0.5f   // 未知增益时首步的阻尼（×0.5）
 
-// ── 连续路径（0x0C PATH_LEG / 0x1A GOTO_STATION）──────────────────
-// 位置 = C2 连续曲线：折线 + 内点 κ 连续圆角（两段回旋线、三角形 κ 剖面，无曲率阶跃）。
-// 速度 = 时间最优剖面（|a|、横向 v²κ、限速约束；首末速度 0）。
-// 航向 = 与平移切线解耦的梯形 ω（mecanum 边走边转），在路线层给的弧长窗口内走完 Δψ。
-// 依据与实测：docs/底盘固件架构与编码规范.md §十二、temp/landing/EVIDENCE.md。
-#ifndef PATH_TURN_R90_MM   // 离线比选可用 -D 覆盖（99/150/200）；默认值 = 本批选定
-#define PATH_TURN_R90_MM        150.0f  // **90° 圆角目标半径**（唯一来源，2026-10-28 用户裁决：转角更缓）。
-                                        // Path 由它反解目标 λ（Chassis_Path.cpp: path_lam_target）：
-                                        //   圆角模型 κ_pk = √(θλ) ⇒ λ = κ_pk²/θ；κ_pk = 1/R90。
-                                        // 相似律：κ_pk ∝ √λ、切点长 T ∝ 1/√λ、内切 inset ∝ 1/√λ
-                                        //   ⇒ R 99→150 时 T 185→~226、inset 38.9→~47.6、κ_pk 0.0101→0.00667。
-                                        // 硬门槛不变：G1（λ ≤ PTH_G1_DKAPPA_MAX/5）与 PATH_KAPPA_DOT_HARD 先夹后取。
-                                        // 转弯更缓的代价：inset 变大 ⇒ 外廊侧 25mm 余量更紧，由 Path 真实扫掠裁定。
-#endif
-#define PATH_KAPPA_DOT_TARGET   6.5e-5f // 圆角模型的**参考 λ**（对应 90° 时 R≈99mm）；只作反解基准。
-                                        // 取 6.5e-5 而非 9.0e-5：独立复核按 5mm 弧长重采样实测比
-                                        // 名义值高约 12%，9e-5 会贴 5e-4 门槛（2026-10-25 定）。
-#define PATH_KAPPA_DOT_HARD     2.0e-3f // 极端紧凑几何的允许上限；超出 ⇒ 该腿不可执行
-#define PATH_LAT_ACC_MM_S2      800.0f  // 曲率横向加速度上限：v ≤ sqrt(a_lat/|κ|)
-#define PATH_ROT_W_MAX_DPS      180.0f  // 航向角速率上限（梯形 ω 峰值；与 YAW_MAX_DPS 同量级）
-#define PATH_ROT_W_TRACK_MAX_DPS 120.0f // 跟踪约束：旋转窗口内 ω 峰值上限 °/s（Lead 2026-10-26 确定性策略）
-                                        // 依据：航向环 τ≈80ms ⇒ 滞后 ≈ω_pk·τ；ω_pk≤120° 时 ≈9.6°（旧 180° 时
-                                        // ≈14~20° 会把平移方向掰弯）。等价"窗时长 ≥ 1.15×最短旋转时长"量级
-                                        // （90° 时 1.15×0.863=0.993s vs 120°档 0.992s；180° 时 1.742s > 1.567s）。
-#define PATH_ROT_W_TURN_TARGET_DPS 90.0f // 转弯段 ω 目标（Lead 2026-10-28 裁决）：旋转窗口的**长度**与
-                                        // 转弯腿**速度**都由它反解（不再由"最宽安全段"决定窗口）。
-                                        // 硬上限仍是 PATH_ROT_W_TRACK_MAX_DPS(120)：本值只决定"窗口多长 / 腿多快"，
-                                        // 放慢转弯是为了让车身在**路径转角处**转完，而不是在直段上提前横过来。
-#define PATH_TURN_WIN_MARGIN     1.25f // 转角窗时长余量：窗口长 = v·T_ω90·1.25 ⇒ 几何允许时 ω_pk ≈ 72°/s
-// ── 站端原地转（B 阶段，Lead 2026-10-28）──
-// 1 = Route 为 180° 站端 pivot 输出"纯转向腿（位移 0）+ 定航向直行"；Path 按零位移航向剖面编译，
-// 执行端 Chassis_RunPathTo 走时间域纯转向分支。三处必须**同批**（只开 Route 会停在转向腿上）。
-#ifndef ROUTE_PIVOT_IN_PLACE   // 探针可用 -D 覆盖
-#define ROUTE_PIVOT_IN_PLACE     1
-#endif
-#define PATH_W_DOT_TARGET       495.5f  // 航向角加速度目标 °/s²（物理上限 496.0，float32 留余量）
-#define PATH_WHEEL_ACC_MM_S2    1870.0f // 轮速加速度上限（实机标定；ω̇_max = 1870/216 = 496.03 °/s²）
-#define PATH_WHEEL_LEVER_MM     216.0f  // 轮加速度杠杆：ω̇(rad/s²)×216mm = 轮线加速度 mm/s²
-                                        // 轮加速度需求 = |平移加速度| + |ω̇|×该杠杆，必须 ≤ PATH_WHEEL_ACC_MM_S2
-#define PATH_ACC_MM_S2          800.0f  // 平移加速度
-#define PATH_DEC_MM_S2          800.0f  // 平移减速度
-#define PATH_TURN_MIN_DEG       5.0f    // 航向差小于该值不安排转向
-#define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认腿速
-// 0x0C PATH_LEG 帧不带 end_h/tail/w0/w1（协议只到 [n][speed][点位]）⇒ Chassis_RunPath 用
-// 默认到站航向 = 末段方向、旋转窗口占整腿弧长。腿末留该比例弧长恒航向（w0=0, w1=1-该值），
-// 让航向环在腿末 settle 前收稳：孪生同实跑 legs 回放，**相对计划末段方向的跟踪残差** 2.75°→0.52°
-// （w1=0.95；w1=0.90 档 0.27°），代价≈0（旋转仍在窗口内完成、v_scale=1；终点 Map 约 +7mm trade-off）。
-// 注意跟踪残差 ≠ 验收口径：1 点腿的计划末段方向可被 Map 起点漂移带偏（几何项，P1 不修）。0x1A 腿带显式 w0/w1。
-// 该默认窗口服务 0x0C 调试通路（桥 POST /goto → 0x0C PATH_LEG，仅调试）；赛时 POST /run
-// 只发 0x1A 站点 ID（腿带显式 w0/w1），不经这条默认窗口。
-#define PATH_RUN_TAIL_FRAC      0.05f   // 腿末恒航向尾段占弧长比例（5%）。10% 会压缩大转角腿的旋转窗口、把 ω_pk 顶高（leg5 180° 腿实测 -41.69°/819mm 失控），禁止增大
-
-// ── 连续路径执行闭环（腿内轨迹跟踪；用户 2026-10-26 裁决"轨迹必须闭环"）──────
-// 语义：位置闭环在**本腿里程**上（腿起点为原点的车体系位移经实测航向旋到场地轴向），
-// 不读 Map 绝对位姿；闭环量 = 沿程弧长 s 与横向误差（由里程位置投影路径得到）。
-// 完成判据 = 里程位置到达计划终点（位置判据），而不是墙钟到点即停。
-#define PATH_TRACK_LOOKAHEAD_MM 60.0f   // 纯追踪前视距离（沿路径切线方向量）
-#define PATH_TRACK_END_TOL_MM   1.5f    // 到达计划终点的判据（里程位置距终点）
-#define PATH_TRACK_CREEP_MM_S   120.0f  // 计划时长走完后若尚未到达：末端爬行速度上限
-#define PATH_TRACK_CREEP_GAIN   2.5f    // 末端爬行速度 = 增益 × 距终点距离（mm/s per mm）
-#define PATH_TRACK_CREEP_MIN_MM_S 25.0f // 末端最小爬行速度（抵消静摩擦；不是稳定窗/到位复核）
-#define PATH_TRACK_CURV_LA_FRAC 0.35f   // 前视距离随曲率缩短：la ≤ 该值/|κ|（0.35 rad 弧长）
-#define PATH_TRACK_LA_MIN_MM    15.0f   // 前视距离下限（过短会随里程噪声左右摆）
-// 起步保底与末端收口（速度指令 = 里程域计划前馈 + 起步保底 + creep 收口，不做速度域闭环）
-#define PATH_TRACK_LAUNCH_MM    5.0f    // 起步保底生效的弧长范围（起点处计划速度=0，必须给起动力）
-#define PATH_TRACK_MIN_MOVE_MM_S 60.0f  // 起步保底速度（mm/s；只在 PATH_TRACK_LAUNCH_MM 内生效）
-#define PATH_TRACK_DSDT_WIN_N   6       // 实测里程推进速率 ds/dt 的观测窗 = 6 组里程增量
-                                        // （ODOM_PERIOD_MS=20 ⇒ 5 个间隔 = 100ms；单组 20ms 太抖）。
-                                        // 只为**航向**速率前馈提供 ds/dt（hr = dθ/ds × ds/dt），
-                                        // 不参与速度指令。
-
-// ── 腿内航向环（**主攻**：et 的主因是航向没跟上参考，见 CLOSED_LOOP_TRAJ_DIFF.md §2.4/§2.5）──
-// 参考航向的域 = 里程域（Chassis_Path_TAtS 把 s 映射回计划 t）；本区参数只描述"怎么把参考
-// 变成前馈"与"控制器要知道多少滞后"，不含任何时间窗/稳定窗判据。
-// 执行滞后前馈 lead = v_meas · τ：评估点取"车在 τ 秒后将走到的弧长"，而不是当前弧长。
-// 为什么：航向环 = 2ms 控制拍 + ZDT 轮速度环，整体是一个一阶滞后环节；按当前 s 查表前馈
-// 永远落后这个环节一个相位。依据 CLOSED_LOOP_TRAJ_DIFF.md §2.4：出窗瞬间的收尾超调形态
-// 与一阶滞后一致，τ≈0.13s。这是补偿执行器相位，不是"等稳定"、不是时间窗判据。
-// 前馈公式 = ω_plan(s_lead)（**解析**时间域角速率，经 TAtS 映射到 lead 弧长）。
-// 已用同 plant 双公式 A/B 裁决（用例 test_heading_ff_formula_ab 每次回归都复跑并打印）：
-//          g=1.0（实况）        g=0.78（欠交付，仅鲁棒性参考）
-//   τ=0.10  A 4.78  B 3.68      A 3.25  B 5.08
-//   τ=0.13  A 3.88  B 2.76      A 2.53  B 5.13     ← 选定 B+0.13
-//   τ=0.20  A 5.83  B 6.43      A 3.54  B 5.76
-//   （A = dθ/ds·v_meas，B = ω_plan；指标 = max|h − 计划在该弧长航向|，单位度）
-// 按 g=1.0 选型（机轮速交付 ≈100%，g≈1 才是真实工况）：B 比 A 优 29% ⇒ 采纳 B。
-// g<1 时反过来是 A 更贴（A 用实测速率、B 高估 1/g 倍），差异随欠交付加剧 ⇒ 若实机出现
-// 明显欠交付，先查轮速标定，不要为了让 A 好看而换公式。
-// τ 取 g=1.0 档最优点 0.13s：lead=0 → 6.8°、0.05 → 6.7°、**0.13 → 2.76°（最优）**、
-// 0.20 → 6.43°；改前的弦差分前馈同 plant 是 8.2°。实机若整体滞后更大，τ 是唯一要动的旋钮。
-// 注意：lead 只前移**评估点**，不加 τ·ω̇ 二次项（那是把同一相位重复计入）。
-#define PATH_TRACK_YAW_TAU_LEAD_S 0.13f
-// 前馈增益（1.0 = 完全按计划的 ω_plan 前馈）。单留常量供实机 A/B：>1 会把滞后补过头成超前。
-#define PATH_TRACK_YAW_FF_GAIN   1.0f
+// ── 默认腿速（协议帧 speed=0 时的兜底）────────────────────────────
+// 0x1B FALLBACK_GOTO_STATION 的 speed 字段为 0 表示"未给限速"，用本值作为轴对齐动作的速度。
+#define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认速度（mm/s）
 
 // ── 航向误差估计（KF；仅航向状态 [heading_deg, gyro_bias_dps]）───────────
 // 已接估计层（Map 20ms 航向预测 + 0x17 三环航向量测）；位置 = Map 里程计纯积分，不经 KF；

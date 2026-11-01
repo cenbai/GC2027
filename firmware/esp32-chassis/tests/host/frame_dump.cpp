@@ -21,9 +21,8 @@
 #include "manip/mast.h"        // mast_state_known / mast_is_settling
 #include "esp_system.h"        // esp_reset_reason
 #include "app/chassis_events.h"
-#include "chassis/Chassis_Path.h"   // CHASSIS_PATH_MAX_WP（0x0C 单帧点数上限）
 #include "link/link.h"              // LINK_MAX_PAYLOAD / LINK_REPORT_LEN / link_crc8_*
-#include "chassis/Chassis_Config.h" // LINK_MAX_PAYLOAD/CHASSIS_PATH_MAX_WP 等常量导出
+#include "chassis/Chassis_Config.h" // LINK_MAX_PAYLOAD 等常量导出
 
 // ── 依赖替身 ────────────────────────────────────────────────────────────
 static float g_x = 1234.0f, g_y = 567.0f, g_h = 180.25f;
@@ -156,7 +155,6 @@ int main(void) {
     std::printf("# link_report_len %d\n", LINK_REPORT_LEN);            // len 字段值
     std::printf("# link_report_bytes %d\n", LINK_REPORT_LEN + 2);      // 线上字节数
     std::printf("# link_ack_len %d\n", LINK_ACK_LEN);                  // ACK len 字段值
-    std::printf("# path_max_wp %d\n", CHASSIS_PATH_MAX_WP);
 
     // 顺序固定，Python 侧按序核对：BOOT 内部 = 0x0A + 0x0B
     Serial.tx.clear();

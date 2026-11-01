@@ -370,20 +370,6 @@ class Bridge:
                     if len(self.locate_log) > params.LOCATE_LOG_KEEP:
                         del self.locate_log[:-params.LOCATE_LOG_KEEP]
 
-    @staticmethod
-    def _reset_planner_planset(reason):
-        """结束"本次运行"：清空规划集（见 app/planner.py 顶部 K6 注释）。
-
-        必须在**场地系基准变化**时调用，否则旧坐标下的障碍会永久留在规划集里
-        ——2026-10-06 实机 R7：跨标定/跨时攒出 11 条假障碍 ⇒ 整场 TASK_NODE_BLOCKED，
-        车直接无法发车。planner 导入失败时静默跳过，不影响主链路。
-        """
-        try:
-            from . import planner
-            planner.reset_planset()
-        except Exception:
-            return
-
     def _on_report(self, frame):
         r = protocol.parse_report(frame)
         now = time.time()
@@ -489,7 +475,6 @@ class Bridge:
                 self.locate_log = []
                 self._radar_batch = []
                 self._radar_batch_seq = 0
-                Bridge._reset_planner_planset("ESP32 BOOT")
                 self.gyro_scale = None   # 复位后标度回编译期宏值：等 0x0B 回读再显示
                 self.log("ESP32 BOOT 事件 reason=%d seq=%d（需重新标定）"
                          % (r["reason"], r["seq"]))

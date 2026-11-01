@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""赛时一键入口 POST /run {zone} 的桥级回归（FakeBridge，无硬件）。
+"""赛时一键入口 POST /run 的桥级回归（FakeBridge，无硬件）。
 
-被测链路：HTTP POST /run {"zone":1|2} → routine race(zone) 线程 → 0x1A GOTO_STATION。
-断言（唯一赛时执行链口径，规范 §十二）：
-1) 只发 0x1A（protocol.pack_goto_station）；站点顺序 == planner.mission_station_sequence(zone)
-   （唯一来源，不是硬编码——本测试会把该函数替换成自定义序列再验一次）；
-2) 全程不调用 planner.current_plan（monkeypatch 成 raise）、不发 0x0C/0x07/0x08/0x06/0x01/0x04；
-3) zone 缺失/非法 → 400 且**未发任何帧**；已有序列在跑时再 POST /run → 409
+被测链路：HTTP POST /run {"zone":1|2,"mode":"fallback"} → routine fallback(zone) 线程 →
+0x1B FALLBACK_GOTO_STATION。断言（唯一赛时执行链口径）：
+1) 只发 0x1B（protocol.pack_fallback_goto_station）；站点顺序 ==
+   planner.mission_station_sequence(zone)（唯一来源，不是硬编码——本测试会把该函数
+   替换成自定义序列再验一次）；
+2) 全程不发 0x07/0x08（MOVE_TO/TURN_TO）/0x01 MOVE/0x04 TURN；
+   桥不再有 0x1A（GOTO_STATION）与 0x0C（PATH_LEG）两条通路；
+3) mode 缺省 = fallback；传 "race" 等其它值 → 400 且**未发任何帧**（0x1A 已废弃）；
+   zone 缺失/非法 → 400 且未发任何帧；已有序列在跑时再 POST /run → 409
    （rejected_by=concurrency）且未发任何帧；
 4) 站点级 ARRIVED reason=2（固件如实上报"无法执行"）→ 序列如实中止，不发下一站。
 
-运行：cd firmware/maixcam-chassis && python tests/test_race_sequence.py
+运行：cd firmware/maixcam-chassis && python tests/test_run_fallback.py
 """
 import json
 import os
@@ -30,7 +33,6 @@ from app.task_code import TaskCode  # noqa: E402
 TASK_CODE = "156+123+516+231"
 
 FORBIDDEN_CMDS = {
-    "0x0C PATH_LEG": protocol.CMD_PATH_LEG,
     "0x07 MOVE_TO": protocol.CMD_MOVE_TO,
     "0x08 TURN_TO": protocol.CMD_TURN_TO,
     "0x01 MOVE": protocol.CMD_MOVE,
@@ -39,7 +41,7 @@ FORBIDDEN_CMDS = {
 
 
 class FakeBridge(object):
-    """只实现 race 执行链用到的桥接口；记录每一帧并按脚本回 ARRIVED。
+    """只实现赛时执行链用到的桥接口；记录每一帧并按脚本回 ARRIVED。
 
     reasons: 每个 GOTO 对应的 ARRIVED reason（缺省 0=到位；2=固件上报无法执行）。
     gate_at: 第 N 帧 send 时阻塞（模拟"序列正在执行"以测并发拒绝）。
@@ -120,8 +122,8 @@ class FakeBridge(object):
             self.x, self.y = _struct.unpack(">ii", payload[2:10])
             self.heading_deg = _struct.unpack(">i", payload[10:14])[0] / 100.0
             self.calibrated = True
-        elif cmd == protocol.CMD_GOTO_STATION:
-            # 0x1A 的完成事件：立刻回一条 ARRIVED（reason 由脚本给定，缺省 0）
+        elif cmd == protocol.CMD_FALLBACK_GOTO_STATION:
+            # 0x1B 的完成事件：立刻回一条 ARRIVED（reason 由脚本给定，缺省 0）
             reason = self.reasons[self._i] if self._i < len(self.reasons) else 0
             self._i += 1
             self._arrived_at += 0.001
@@ -159,8 +161,8 @@ def _wait_routine(port, timeout_s=8.0):
 
 
 def _stations(bridge):
-    """只取 0x1A 站点帧（线格式 FE 1A [sid][speed_u16]）。"""
-    return [p[2] for _, p in bridge.sends if p[1] == protocol.CMD_GOTO_STATION]
+    """只取 0x1B 站点帧（线格式 FE 1B [sid][speed_u16]）。"""
+    return [p[2] for _, p in bridge.sends if p[1] == protocol.CMD_FALLBACK_GOTO_STATION]
 
 
 def _cmds(bridge):
@@ -168,9 +170,9 @@ def _cmds(bridge):
 
 
 def _speeds(bridge):
-    """只取 0x1A 的腿速（线格式 FE 1A [sid][speed_u16]）。"""
+    """只取 0x1B 的站点帧速度（线格式 FE 1B [sid][speed_u16]）。"""
     return [(p[3] << 8) | p[4] for _, p in bridge.sends
-            if p[1] == protocol.CMD_GOTO_STATION]
+            if p[1] == protocol.CMD_FALLBACK_GOTO_STATION]
 
 
 def _actions(bridge):
@@ -185,23 +187,23 @@ def _check_stats(fails, tag, rt):
         fails.append("%s 物料统计 %r != %r" % (tag, got, want))
 
 
-def _check_race(fails, tag, bridge, zone):
+def _check_chain(fails, tag, bridge, zone):
     got = _stations(bridge)
     want = list(planner.mission_station_sequence(zone))
     if got != want:
         fails.append("%s 站点序列 %r != planner.mission_station_sequence(%d)=%r"
-                     % (tag, got, zone, want))
+                     % (tag, got, want, zone))
     cmds = _cmds(bridge)
-    allowed = {protocol.CMD_GOTO_STATION, protocol.CMD_MANIP_ACTION,
+    allowed = {protocol.CMD_FALLBACK_GOTO_STATION, protocol.CMD_MANIP_ACTION,
                protocol.CMD_CHAIN_MAP, protocol.CMD_RAW_PALETTE,
                protocol.CMD_CALIBRATE}
     bad = [c for c in cmds if c not in allowed]
     if bad:
         fails.append("%s 出现非任务帧：%r" % (tag, bad))
     spd = _speeds(bridge)
-    if any(s != int(planner.ROUTE_SPEED) for s in spd):
-        fails.append("%s 赛时腿速 %r != planner.ROUTE_SPEED=%d"
-                     % (tag, spd, int(planner.ROUTE_SPEED)))
+    if any(s != int(params.DEFAULT_SPEED_MM_S) for s in spd):
+        fails.append("%s 站点帧速度 %r != params.DEFAULT_SPEED_MM_S=%d"
+                     % (tag, spd, int(params.DEFAULT_SPEED_MM_S)))
     hit = [(name, c) for (name, _), c in zip(bridge.sends, cmds) if c in FORBIDDEN_CMDS.values()]
     if hit:
         fails.append("%s 赛时路径发了调试/坐标命令：%r" % (tag, hit))
@@ -210,9 +212,9 @@ def _check_race(fails, tag, bridge, zone):
     got_actions = [a for a, _ in _actions(bridge)]
     if got_actions != want_actions:
         fails.append("%s 物料动作序列 %r != %r" % (tag, got_actions, want_actions))
-    params = [p for a, p in _actions(bridge) if a == 9]
-    if params != [0x11, 0x52, 0xE3, 0x51, 0x12, 0xE3]:
-        fails.append("%s 原料颜色/槽参数 %r 不符合任务码" % (tag, params))
+    params9 = [p for a, p in _actions(bridge) if a == 9]
+    if params9 != [0x11, 0x52, 0xE3, 0x51, 0x12, 0xE3]:
+        fails.append("%s 原料颜色/槽参数 %r 不符合任务码" % (tag, params9))
     palettes = [tuple(p[2:]) for _, p in bridge.sends if p[1] == protocol.CMD_RAW_PALETTE]
     if palettes != [(1, 5, 6), (5, 1, 6)]:
         fails.append("%s 原料 palette %r 不符合任务码" % (tag, palettes))
@@ -228,35 +230,50 @@ def main():
     thread.start()
     port = srv.server_address[1]
 
-    # planner.current_plan 必须不被调用：赛时路径不读 /plan、不校验 plan_id
-    orig_current_plan = planner.current_plan
     orig_mission = planner.mission_station_sequence
-
-    def _forbidden_current_plan(*a, **kw):
-        raise AssertionError("赛时 /run 不得调用 planner.current_plan")
-
-    planner.current_plan = _forbidden_current_plan
     try:
         # 二维码是赛时唯一任务码来源；测试桥的 scan_qr 返回固定合法码。
         st0, js0 = _post(port, "/task_code", {"task_code": TASK_CODE})
         if st0 != 200 or not js0.get("ok"):
             fails.append("POST /task_code 失败：%s %r" % (st0, js0))
-        # ── 1) 真实任务序列（zone 1/2 各跑一遍）──
+        # ── 1) 真实任务序列（zone 1/2 各跑一遍；mode 显式 fallback）──
         for zone in (1, 2):
             bridge.reset()
-            st, js = _post(port, "/run", {"zone": zone})
+            st, js = _post(port, "/run", {"zone": zone, "mode": "fallback"})
             if st != 200 or not js.get("ok") or not js.get("started"):
                 fails.append("zone=%d POST /run -> %s %r" % (zone, st, js))
                 continue
+            if js.get("mode") != "fallback":
+                fails.append("zone=%d /run 响应 mode=%r（应 fallback）" % (zone, js.get("mode")))
             rt = _wait_routine(port)
             if rt.get("error") or not rt.get("done"):
                 fails.append("zone=%d routine 未正常完成：%r" % (zone, rt))
             if rt.get("step") != rt.get("total"):
                 fails.append("zone=%d 进度不完整：%r" % (zone, rt))
             _check_stats(fails, "zone=%d" % zone, rt)
-            _check_race(fails, "zone=%d" % zone, bridge, zone)
+            _check_chain(fails, "zone=%d" % zone, bridge, zone)
 
-        # ── 2) 序列唯一来源：把 mission_station_sequence 换成自定义序列，帧必须跟着变 ──
+        # ── 2) mode 缺省 = fallback（唯一剩下的模式）──
+        bridge.reset()
+        st, js = _post(port, "/run", {"zone": 1})
+        if st != 200 or not js.get("started") or js.get("mode") != "fallback":
+            fails.append("缺省 mode 的 /run 应走 fallback：%s %r" % (st, js))
+        else:
+            _wait_routine(port)
+
+        # ── 3) mode=race 已废弃：400 且不发任何帧 ──
+        for body in ({"zone": 1, "mode": "race"}, {"zone": 1, "mode": "full"},
+                     {"zone": 1, "mode": 0}):
+            bridge.reset()
+            st, js = _post(port, "/run", body)
+            if st != 400:
+                fails.append("非 fallback 的 mode %r 应 400，实际 %s %r" % (body, st, js))
+            if "已废弃" not in str(js.get("error")):
+                fails.append("拒绝理由应写清 0x1A/race 已废弃：%r" % (js,))
+            if bridge.sends:
+                fails.append("非法 mode %r 发出了帧：%r" % (body, bridge.sends))
+
+        # ── 4) 序列唯一来源：把 mission_station_sequence 换成自定义序列，帧必须跟着变 ──
         planner.mission_station_sequence = lambda z: [2, 3, 4, 0]
         bridge.reset()
         st, js = _post(port, "/run", {"zone": 1})
@@ -268,7 +285,7 @@ def main():
                 fails.append("自定义站点序列未生效（说明有硬编码）：%r" % (_stations(bridge),))
         planner.mission_station_sequence = orig_mission
 
-        # ── 3) 参数错：400 且不发任何帧 ──
+        # ── 5) 参数错：400 且不发任何帧 ──
         for body in ({}, {"zone": 3}, {"zone": "x"}, {"zone": None}):
             bridge.reset()
             st, js = _post(port, "/run", body)
@@ -277,7 +294,7 @@ def main():
             if bridge.sends:
                 fails.append("非法 body %r 发出了帧：%r" % (body, bridge.sends))
 
-        # ── 4) 并发：序列在跑时再 POST /run / POST /goto 都 409 且不发帧 ──
+        # ── 6) 并发：序列在跑时再 POST /run / POST /goto /goto 都 409 且不发帧 ──
         gate_bridge = FakeBridge(gate_at=0)
         params.HTTP_BIND, params.HTTP_PORT = "127.0.0.1", 0
         srv2 = httpd.make_server(gate_bridge, object())
@@ -285,7 +302,7 @@ def main():
         th2.start()
         port2 = srv2.server_address[1]
         try:
-            st, js = _post(port2, "/run", {"zone": 1, "task_code": TASK_CODE})
+            st, js = _post(port2, "/run", {"zone": 1, "mode": "fallback"})
             if st != 200 or not js.get("started"):
                 fails.append("并发用例启动失败：%s %r" % (st, js))
             if not gate_bridge.gate_hit.wait(5.0):
@@ -306,21 +323,21 @@ def main():
             if rt.get("error") or not rt.get("done"):
                 fails.append("并发用例 routine 未正常完成：%r" % (rt,))
             _check_stats(fails, "并发用例", rt)
-            _check_race(fails, "并发用例", gate_bridge, 1)
+            _check_chain(fails, "并发用例", gate_bridge, 1)
         finally:
             gate_bridge.gate.set() if gate_bridge.gate else None
             srv2.shutdown()
             srv2.server_close()
             th2.join(timeout=2.0)
 
-        # ── 5) 站点失败 reason=2：如实中止，不发下一站 ──
+        # ── 7) 站点失败 reason=2：如实中止，不发下一站 ──
         fail_bridge = FakeBridge(reasons=[0, 2])
         srv3 = httpd.make_server(fail_bridge, object())
         th3 = threading.Thread(target=srv3.serve_forever, daemon=True)
         th3.start()
         port3 = srv3.server_address[1]
         try:
-            st, js = _post(port3, "/run", {"zone": 1, "task_code": TASK_CODE})
+            st, js = _post(port3, "/run", {"zone": 1, "mode": "fallback"})
             if st != 200 or not js.get("started"):
                 fails.append("失败用例启动失败：%s %r" % (st, js))
             rt = _wait_routine(port3)
@@ -339,7 +356,6 @@ def main():
             srv3.server_close()
             th3.join(timeout=2.0)
     finally:
-        planner.current_plan = orig_current_plan
         planner.mission_station_sequence = orig_mission
         srv.shutdown()
         srv.server_close()
@@ -347,11 +363,11 @@ def main():
         params.HTTP_BIND, params.HTTP_PORT = old_bind, old_port
 
     if fails:
-        print("FAIL test_race_sequence")
+        print("FAIL test_run_fallback")
         for f in fails:
             print(" -", f)
         return 1
-    print("PASS test_race_sequence")
+    print("PASS test_run_fallback")
     return 0
 
 

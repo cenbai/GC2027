@@ -4,7 +4,7 @@
 // 坐标/单位：heading = 车头场地视觉角（deg，0=东 90=南 180=西 270=北，误差 wrap180）；
 //       deg·s⁻¹ / dps / s。
 // 依赖：Chassis_KF.h + Chassis_Config.h（KF_* 唯一参数源）+ math.h/string.h；
-//       无 Arduino/FreeRTOS/Map/Imu/Chassis_Path 依赖，可主机编译测试。
+//       无 Arduino/FreeRTOS/Map/Imu 依赖，可主机编译测试。
 // 纪律：不调参（数值只来自调用方给的 params）、无全局状态、不做"是否到位/是否失败"判据。
 //       估计器只报告估计与不确定度；运动何时停/何时继续由计划与时间决定。
 //

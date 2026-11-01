@@ -37,7 +37,7 @@
 //   · 不做任何"是否到位/是否失败/是否放弃"判断（EST_MOD 只估计，不决策）；
 //   · 不做视觉像素→场地坐标的几何换算（属站点/视觉域）。
 //
-// 纯逻辑模块：不依赖 Arduino/FreeRTOS/Map/Imu/Chassis_Path；无全局状态，可在主机编译测试。
+// 纯逻辑模块：不依赖 Arduino/FreeRTOS/Map/Imu；无全局状态，可在主机编译测试。
 
 #define CHASSIS_KF_N 2   // 状态维数：[heading_deg, gyro_bias_dps]
 

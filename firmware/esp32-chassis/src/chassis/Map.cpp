@@ -39,7 +39,7 @@ static bool  s_calibrated = false;                    // 位姿可信（= 已重
 // KF 不进入控制环、不作为到位/失败判据、不写回 Map（只做站间预测与诊断）。
 static chassis_kf_t s_kf;
 static bool  s_kf_ready = false;
-static int   s_station_target = -1;      // 最近一次 0x1A 正常到站站号（-1=无；只命令任务读写）
+static int   s_station_target = -1;      // 最近一次 0x1B 正常到站站号（-1=无；只命令任务读写）
 
 static float s_last_yaw_rad = 0.0f;            // 上一拍陀螺积分角（只在本任务写）
 static uint32_t s_last_kf_ms = 0;              // 上一拍时间（dt 用实际节拍）
@@ -272,13 +272,13 @@ bool Map_RadarToField(int32_t ang_cdeg, int32_t dist_mm, int32_t *fx_mm, int32_t
 }
 
 // ── 站点视觉重锚（用户 2026-10-26 裁决）────────────────────────────────
-// 链路：0x1A 正常到站记录站号 → 0x16 成功且站号有效 ⇒ Map_Calibrate(站点标称)：
+// 链路：0x1B 正常到站记录站号 → 0x16 成功且站号有效 ⇒ Map_Calibrate(站点标称)：
 //       Map 位姿/odom 重播种到站点标称、KF 航向同步 Reset（等价 0x06 的航向重锚语义）。
 // 为什么是硬重锚而不是"KF 量测写回 Map"：后者会把带偏的后验写回，每站残差逐轮累计
 //       （实测 194~240mm/站），连续运行不可用；硬重锚每站清零，KF 只在站间做预测。
 // 红线：不写 heading_origin（航向基准只属 Map_Init / 0x06 带航向）；KF 不进入控制环。
 void Map_NoteStationTarget(uint8_t sid) {
-    // 隐式触发（无协议改动）：只由命令任务的 0x1A 正常到站写；0x06 与运动命令清除。
+    // 隐式触发（无协议改动）：只由命令任务的 0x1B 正常到站写；0x06 与运动命令清除。
     s_station_target = (int)sid;
 }
 

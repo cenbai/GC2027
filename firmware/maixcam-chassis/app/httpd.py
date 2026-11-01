@@ -16,25 +16,23 @@
                                       GET /status 的 locate/locate_log（固件 [T] 行）
   GET  /task_code                   → 当前已解析任务码（A/B/C/D 与两批物料去向）
   POST /task_code {task_code}       → 手动调试任务码：解析/校验/保存，不发运动帧（赛时扫码为准）
-  POST /run       {zone:1|2,mode?} → 【一键启动】mode=race/fallback；先到二维码站扫码，执行：
+  POST /run       {zone:1|2}        → 【一键启动，唯一赛时入口】先到二维码站扫码，执行：
                                       planner.mission_steps(zone,task)=站点移动+原料/三环
-                                      取放/回取/码垛；逐站 0x1A/0x1B + 等 ARRIVED，站内
-                                      `0x20/0x3A/0x3F`。不调用 planner.current_plan、不读 /plan、
-                                      不生成 plan_id、不发 0x07/0x08/0x0C。
+                                      取放/回取/码垛；逐站 0x1B FALLBACK_GOTO_STATION + 等 ARRIVED，
+                                      站内 `0x20/0x3A/0x3F`。桥不规划路径、不读计划、不生成
+                                      plan_id、不发 0x07/0x08。
+                                      mode 只接受 "fallback"（缺省即 fallback）；传 "race" 等其它值
+                                      按参数非法 400 拒绝（0x1A 已废弃）。
                                       立即返回 started=true，进度轮询 GET /routine；
                                       参数错 400、已有序列在跑 409（均未发任何帧）。
   POST /goto      {zone, steps[]}   → 【调试执行】逐 step 标定序列：入口先重置【航向+odom】
-                                      (带航向 0x06)，再按序原样执行 steps 里的 turn/move，
-                                      每条等到位；任一步中止即返回未完成步骤。
-                  {zone, legs[]}    → 连续路径（无 steps 时走这条）：planner 的 legs 原样传入，
-                                      逐腿发一帧 0x0C PATH_LEG（固件腿内不停车、C2 连续路径、
-                                      航向与平移解耦），每条腿只等一次 ARRIVED；
-                                      腿末 trailing turn 由桥补 TURN_TO。
+                                      (带航向 0x06)，再按序原样执行 steps 里的 turn/move
+                                      （0x07 MOVE_TO / 0x08 TURN_TO），每条等到位；
+                                      任一步中止即返回未完成步骤。
                                       zone=1|2 必填（坐标见 params.ZONES），
                                       heading_deg 可选（默认 180=车头朝西，按实际摆放传）
-  GET  /routine                     → 桥本机序列状态（race/round/...）：running/zone/step/
+  GET  /routine                     → 桥本机序列状态（fallback/round/...）：running/zone/step/
                                       total/step_label/done/error
-  GET  /plan、POST /plan/eval       → 桥内 planner 的调试预览/模拟（只读零动作；**赛时不使用**）
 
 桥内烧录 ESP32（烧录是高频操作，不再停桥/重启，见 app/flash.py）：
   POST /esp/firmware {bin}          → 上传固件（raw body，ESP32 镜像，原子落盘）
@@ -45,9 +43,8 @@
   POST /arm_release {state}         → 0x37 维护态：1=臂两轴+四轮松轴、四路舵机失能；0=恢复
 
 只有收到 ESP32 ACK 才回 ok:true；ACK=0 返回 403 —— 不允许"写串口成功就算成功"。
-赛时执行面 = POST /run（桥任务序列 → 0x1A/0x1B + 站内 0x20/0x3A/0x3F，路线/轨迹/闭环在 ESP32）；
-调试执行面 = POST /goto（逐 step 或连续路径 body.legs）+ /move /turn 单动作调试接口；
-连续运动只经 0x0C PATH_LEG（一条腿一帧），点位执行器只有这一条通路。
+赛时执行面 = POST /run（桥任务序列 → 0x1B 逐站 + 站内 0x20/0x3A/0x3F，站间运动全在 ESP32）；
+调试执行面 = POST /goto（逐 step：0x07/0x08）+ /move /turn 单动作调试接口。
 """
 
 import json
@@ -67,10 +64,10 @@ MANIP_ACTION_PICK_ONBOARD = 6
 MANIP_ACTION_LOCATE_RINGS = 8
 
 # 序列忙时仍放行的 POST（只读/急停）：其余会向固件发帧的 POST 一律 409 + rejected_by=concurrency，
-# 且**不发任何帧**。原因：21:49 跑偏事故中，0x1A 阻塞动作未完成时并发下发 /align_station、/goto_station
-# 等命令；ACK 虽超时，但命令可能已入固件队列，在 0x1A 结束后被依次执行 ⇒ 车被带偏。
+# 且**不发任何帧**。原因：21:49 跑偏事故中，0x1B 阻塞动作未完成时并发下发 /align_station、
+# 单站站点命令等；ACK 虽超时，但命令可能已入固件队列，在阻塞动作结束后被依次执行 ⇒ 车被带偏。
 # 本保护只做「忙时拒绝」，不排队、不重试、不改固件语义（急停 /stop 永远放行）。
-_SEQ_BUSY_EXEMPT_POST = ("/stop", "/plan/eval")
+_SEQ_BUSY_EXEMPT_POST = ("/stop",)
 
 
 def make_server(bridge, panel, flash=None):
@@ -138,39 +135,6 @@ def make_server(bridge, panel, flash=None):
             self._cors()
             self.end_headers()
 
-        def _reply_plan(self, bridge, simulated=False):
-            """GET /plan 与 POST /plan/eval 的共用实现（同源同算法，见设计 §4.4.1/§4.4.2）。
-
-            语义分工（裁决 D 上报的 A §6.1 vs B §7.6 冲突，取折中且两边都不失真）：
-              · 本端点走 planner.current_plan()：未标定/雷达失效时回**静态几何计划**
-                并置 degraded=true（呈现层"能看见路"，但不假装传感器正常）；
-              · POST /goto（调试执行）仍走 planner 的严格判据（不可行/感知致命一律拒绝下发）。
-            赛时 POST /run 不读本端点、不调用 planner.current_plan（站点序列 → 0x1A，由 ESP 规划）。
-            **红线：本端点纯只读——绝不调用 bridge.send()**（测试会断言 cmds.sent 不变）。
-            """
-            try:
-                from . import planner as _planner
-            except Exception as exc:
-                self._json({"ok": False, "error": "planner 不可用：%s" % exc}, 500)
-                return
-            try:
-                plan = _planner.current_plan(bridge)
-            except Exception as exc:
-                self._json({"ok": False, "error": "规划失败：%s" % exc}, 500)
-                return
-            if plan is None:
-                self._json({"ok": False, "feasible": False, "degraded": True,
-                            "error": "无法生成计划（未标定/雷达失效/链路异常）"}, 200)
-                return
-            # 响应契约（设计 §4.4.1）：ok + plan_id/feasible/reason/inputs/steps/legs。
-            # ok 表示"本次调用成功拿到计划"，与 feasible（几何上是否可行）是两件事：
-            # 无解时 ok=true/feasible=false（如实回报），拿不到计划才 ok=false。
-            plan = dict(plan)
-            plan["ok"] = True
-            if simulated:
-                plan["simulated"] = True
-            self._json(plan, 200)
-
         def do_GET(self):
             bridge.count_http()
             if self.path.startswith("/status"):
@@ -204,11 +168,6 @@ def make_server(bridge, panel, flash=None):
                 self._json({"ok": True, "task_code": task.as_dict() if task else None})
             elif self.path.startswith("/ping"):
                 self._json({"ok": True})
-            elif self.path.startswith("/plan"):
-                # GET /plan（只读）：拿"如果现在就跑，计划是什么"。
-                # 与 POST /plan/eval 同源同算法（§4.4.1/§4.4.2）；本端点**绝不发命令**。
-                self._reply_plan(bridge, simulated=False)
-                return
             elif self.path.startswith("/routine"):
                 # 场景序列状态（只读）：running/step/total/done/error/observations。
                 self._json({"ok": True, "routine": routine.snapshot()})
@@ -262,7 +221,7 @@ def make_server(bridge, panel, flash=None):
                                           "GET /esp/state", "GET /esp/log",
                                           "GET /qr_scan", "POST /run", "POST /task_code",
                                           "POST /goto", "POST /routine",
-                                          "POST /goto_station", "POST /calibrate",
+                                          "POST /fallback_station", "POST /calibrate",
                                           "POST /move", "POST /turn", "POST /stop",
                                           "POST /imu_calib", "POST /gyro_scale",
                                           "POST /align_station", "POST /turn_meas",
@@ -339,8 +298,8 @@ def make_server(bridge, panel, flash=None):
 
             # ── 序列忙保护（Lead 2026-10-25 事故后裁决）────────────────────────
             # 序列/长动作执行期间，任何会向固件发帧的 POST 一律 409 + rejected_by=concurrency，
-            # **不发帧、不排队**；只放行 /stop（急停）与 /plan/eval（纯只读模拟，不调用 send）。
-            # 目的：杜绝「0x1A 阻塞动作期间的命令在动作结束后被固件队列依次执行」的跑偏路径。
+            # **不发帧、不排队**；只放行 /stop（急停，不调用 send 之外的路径）。
+            # 目的：杜绝「0x1B 阻塞动作期间的命令在动作结束后被固件队列依次执行」的跑偏路径。
             # 忙的两种载体：sequence.SEQ_LOCK（/goto 调试通路，同步执行）与本机序列执行器
             # routine.Routine（/run 赛时一键 + /routine 调试序列，异步线程）。同一保护语义。
             if ((sequence.is_active() or routine.is_running())
@@ -361,11 +320,6 @@ def make_server(bridge, panel, flash=None):
                 self._json({"ok": True, "task_code": task.as_dict()})
                 return
 
-            if self.path.startswith("/plan/eval"):
-                # POST /plan/eval（模拟运行）：真数据、**零动作**（内部不发任何串口命令）
-                self._reply_plan(bridge, simulated=True)
-                return
-
             if self.path.startswith("/routine"):
                 # POST /routine {"name":"seq1"}：启动一条桥本机序列（一次触发、本地执行）。
                 # 状态用 GET /routine 查；观测来自协议帧（0x3B 站点精定位结果），不是文本日志。
@@ -379,12 +333,12 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/run"):
-                # 赛时一键启动（唯一赛时执行入口）：body {"zone":1|2}。
-                # 桥只做两件事：校验 zone、确认没有并发序列；随后在本机线程里按
+                # 赛时一键启动（唯一赛时执行入口）：body {"zone":1|2[,"mode":"fallback"]}。
+                # 桥只做两件事：校验 zone/mode、确认没有并发序列；随后在本机线程里按
                 # planner.mission_station_sequence(zone)（站点序列唯一来源）逐站发
-                # 0x1A GOTO_STATION 并等 ARRIVED。站间避障选路/C2 轨迹/闭环全在 ESP32；
-                # 桥**不调用 planner.current_plan、不读 /plan、不生成 plan_id、
-                # 不发 0x07/0x08/0x0C**。立即返回，进度轮询 GET /routine。
+                # 0x1B FALLBACK_GOTO_STATION 并等 ARRIVED。站间运动（固定走廊路网）全在 ESP32；
+                # 桥**不规划路径、不读计划、不生成 plan_id、不发 0x07/0x08**。
+                # 立即返回，进度轮询 GET /routine。
                 try:
                     zone = int(body.get("zone"))
                 except (TypeError, ValueError):
@@ -393,10 +347,14 @@ def make_server(bridge, panel, flash=None):
                     self._json({"ok": False,
                                 "error": 'bad body: {"zone":1|2}（启停区 1 或 2）'}, 400)
                     return
-                mode = str(body.get("mode", "race"))
-                if mode not in ("race", "fallback"):
+                # 站间运动只剩 0x1B：mode 缺省即 fallback；race（原 0x1A GOTO_STATION）已废弃，
+                # 显式拒绝而不是静默降级——静默降级会让"以为在跑全图规划"的人看到车按保底走。
+                mode = str(body.get("mode", "fallback"))
+                if mode != "fallback":
                     self._json({"ok": False,
-                                "error": 'bad body: {"mode":"race"|"fallback"}'}, 400)
+                                "error": 'bad body: {"mode":"fallback"}'
+                                         '（race/0x1A 已废弃：站间运动只有 0x1B 保底固定走廊路网）'},
+                               400)
                     return
                 if routine.is_running():
                     self._json({"ok": False, "rejected_by": "concurrency",
@@ -404,9 +362,7 @@ def make_server(bridge, panel, flash=None):
                                          % routine.snapshot().get("name")}, 409)
                     return
                 try:
-                    st = routine.start(bridge,
-                                       "race" if mode == "race" else "fallback",
-                                       zone=zone)
+                    st = routine.start(bridge, "fallback", zone=zone)
                 except routine_mod.TaskCodeError as exc:
                     self._json({"ok": False, "error": "任务码非法：%s" % exc}, 400)
                     return
@@ -414,70 +370,42 @@ def make_server(bridge, panel, flash=None):
                     self._json({"ok": False, "rejected_by": "concurrency",
                                 "error": str(exc)}, 409)
                     return
-                if mode == "fallback":
-                    self._json({"ok": True, "started": True, "mode": "fallback", "zone": zone,
-                                "routine": st,
-                                "note": "保底跑图：逐站 0x1B（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO），"
-                                        "粗加工/暂存到站后做 0x20/0x17/0x16/0x06 重锚；"
-                                        "进度轮询 GET /routine，中止用 POST /stop"})
-                else:
-                    self._json({"ok": True, "started": True, "mode": "race", "zone": zone,
-                                "routine": st,
-                                "note": "赛时站点序列：桥只发 0x1A GOTO_STATION（ESP 内部避障规划+"
-                                        "轨迹生成+闭环）；进度轮询 GET /routine，中止用 POST /stop"})
+                self._json({"ok": True, "started": True, "mode": "fallback", "zone": zone,
+                            "routine": st,
+                            "note": "赛时一键：逐站 0x1B（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO），"
+                                    "站内 0x20/0x3A/0x3F；进度轮询 GET /routine，中止用 POST /stop"})
                 return
 
             if self.path.split("?", 1)[0] == "/goto":
                 # 调试执行（内核见 app/sequence.py；这是原 POST /run 的语义，行为不变）。
-                # 注意：这里必须精确匹配 /goto；若用 startswith("/goto") 会把
-                # /goto_station 也吞进来，导致它被当成 steps/legs 调试请求拒绝。
-                # 两条通路：
-                #   · body.legs 非空 → 连续路径：planner 的 legs 原样传入，逐腿发一帧
-                #     0x0C PATH_LEG（腿内不停车、C2 连续路径、航向与平移解耦），每条腿只等一次
-                #     ARRIVED；腿末 trailing turn 由桥补 TURN_TO。
-                #   · 无 legs → 逐 step 通路（turn/move 原样逐条下发、每条等 ARRIVED），
-                #     兼容 script/*.py 与不带 legs 的裸 steps 调用。
+                # 只有逐 step 一条通路：turn/move 原样逐条下发（0x08 TURN_TO / 0x07 MOVE_TO），
+                # 每条等一次 ARRIVED。连续路径（0x0C PATH_LEG）已随 0x1A 一并撤除。
+                # 注意：这里必须精确匹配 /goto（不用 startswith），否则相邻的
+                # /goto... 类路由会被当成 steps 请求吞掉。
                 # 长序列会占用本请求（ThreadingHTTPServer，其它接口不受影响），
                 # 调用方请给足超时；中途可用 POST /stop 打断（序列会因上下文失效而中止）。
                 # reset=False（默认 True）：不重置、从当前已标定位姿续跑——逐段下发用
-                # （分段规划路径时每段单独下发，不能每段都把位姿拉回启停区中心）。
+                # （分段下发时每段单独发，不能每段都把位姿拉回启停区中心）。
                 reset = bool(body.get("reset", True))
-                legs = body.get("legs")
-                continuous = isinstance(legs, (list, tuple)) and len(legs) > 0
                 try:
                     zone = body["zone"] if reset else body.get("zone")
-                    if not continuous:
-                        steps = body["steps"]
+                    steps = body["steps"]
                 except Exception:
                     self._json({"ok": False,
-                                "error": 'bad body: {"zone":1|2,"legs":[...],"reset":true}'
-                                         '（连续路径，legs=planner 输出的原样）或 '
-                                         '{"zone":1|2,"steps":[{"turn":90},{"move":[tx,ty]}],'
-                                         '"reset":true}（逐 step）'}, 400)
+                                "error": 'bad body: {"zone":1|2,'
+                                         '"steps":[{"turn":90},{"move":[tx,ty]}],'
+                                         '"reset":true}'}, 400)
                     return
-                # plan_id（可选）：给了就用当前快照重算校验，不符则 409 且**不发任何命令**
-                # （防"拿旧计划发实车"）。不传时行为与以前完全一致（script/*.py 兼容红线）。
-                plan_id = body.get("plan_id")
                 try:
-                    if continuous:
-                        result = sequence.run_plan_continuous(
-                            bridge, zone, legs,
-                            heading_deg=body.get("heading_deg"), speed=body.get("speed"),
-                            reset=reset, plan_id=plan_id)
-                    else:
-                        result = sequence.run_sequence(
-                            bridge, zone, steps,
-                            heading_deg=body.get("heading_deg"), speed=body.get("speed"),
-                            reset=reset, plan_id=plan_id)
+                    result = sequence.run_sequence(
+                        bridge, zone, steps,
+                        heading_deg=body.get("heading_deg"), speed=body.get("speed"),
+                        reset=reset)
                 except sequence.SeqError as exc:
-                    # 状态类失败 → 409（"当前状态不允许这次下发"）：plan_id 不符/不可行、
-                    # 并发被拒、参数以外的前置条件不满足；纯格式错 → 400。
+                    # 状态类失败 → 409（"当前状态不允许这次下发"）：并发被拒、参数以外的
+                    # 前置条件不满足；纯格式错 → 400。
                     msg = str(exc)
-                    rejected_by = None
-                    if plan_id is not None:
-                        rejected_by = "plan_id"
-                    elif "已有序列在执行中" in msg:
-                        rejected_by = "concurrency"
+                    rejected_by = "concurrency" if "已有序列在执行中" in msg else None
                     code = 409 if rejected_by else 400
                     self._json({"ok": False, "error": msg, "rejected_by": rejected_by}, code)
                     return
@@ -485,7 +413,7 @@ def make_server(bridge, panel, flash=None):
                 return
 
             if self.path.startswith("/fallback_station"):
-                # 保底跑图（显式模式）：只发 0x1B；不走 Route 模板/C2。
+                # 单站 0x1B 调试入口：桥只发站点 ID（固定走廊路网在固件里）。
                 try:
                     sid = int(body["station_id"])
                 except Exception:
@@ -495,32 +423,6 @@ def make_server(bridge, panel, flash=None):
                 try:
                     result = sequence.run_fallback_goto_station(
                         bridge, sid, speed=body.get("speed"))
-                except sequence.SeqError as exc:
-                    msg = str(exc)
-                    rejected_by = "concurrency" if "已有序列在执行中" in msg else None
-                    self._json({"ok": False, "error": msg,
-                                "rejected_by": rejected_by}, 409 if rejected_by else 400)
-                    return
-                self._json(result, 200 if result.get("ok") else 409)
-                return
-
-            if self.path.startswith("/goto_station"):
-                # 去站点（赛时主通路）：桥只发站点 ID，站间路径由固件 core0 生成。
-                # body: {"station_id":0..5, "speed":mm/s(可选), "reset":false(默认),
-                #        "zone":1|2(仅 reset=true 时用), "heading_deg":θ(可选)}
-                # reset 默认 False：去站点是从当前位置出发，重置会把位姿拉回启停区中心。
-                try:
-                    sid = int(body["station_id"])
-                except Exception:
-                    self._json({"ok": False,
-                                "error": 'bad body: {"station_id":0..5}'
-                                         '（0=启停区1 1=启停区2 2=二维码 3=原料区 4=粗加工 5=暂存区）'}, 400)
-                    return
-                try:
-                    result = sequence.run_goto_station(
-                        bridge, sid, zone=body.get("zone"),
-                        heading_deg=body.get("heading_deg"), speed=body.get("speed"),
-                        reset=bool(body.get("reset", False)))
                 except sequence.SeqError as exc:
                     msg = str(exc)
                     rejected_by = "concurrency" if "已有序列在执行中" in msg else None
@@ -545,11 +447,6 @@ def make_server(bridge, panel, flash=None):
                         return
                 payload = protocol.pack_calibrate(x, y, heading_c)
                 written, acked, status = bridge.send("CALIBRATE(%d,%d)" % (x, y), payload)
-                # 标定改变了场地系基准 ⇒ 规划集里的旧坐标全部失效，必须清。
-                # 不清的后果（2026-10-06 实机 R7）：跨标定攒下的假障碍永久留在规划集里，
-                # 整场被判 TASK_NODE_BLOCKED，车无法发车。
-                if acked:
-                    bridge._reset_planner_planset("CALIBRATE")
                 detail = {"calibrated": True}
                 if heading_c is None:
                     # 2 参数形态不重定义"当前朝向=哪个场地方向"：搬车/ESP32 单独复位后

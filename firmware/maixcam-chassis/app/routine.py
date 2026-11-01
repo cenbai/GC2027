@@ -6,19 +6,14 @@
 （机器人自己的决策层）：一次 POST 触发，桥本地逐步推进、本地取 ESP32 侧观测；
 上位机只读状态，不参与每一步。
 
-赛时序列 race(zone)（唯一赛时执行链，POST /run）：
+赛时序列 fallback(zone)（唯一赛时执行链，POST /run mode=fallback）：
   步骤表由 planner.mission_station_sequence(zone) 派生（站点序列唯一来源，禁止硬编码），
-  只含站点级移动 ("GOTO", sid)：桥只发站点 ID（0x1A GOTO_STATION），站间避障选路、
-  C2 轨迹生成与闭环全在 ESP32（core0 规划 / core1 执行）；桥不保存、不下发运动坐标。
-
-保底序列 fallback(zone)（POST /run mode=fallback）：
-  同一站点序列，逐站改发 ("FALLBACK", sid)（0x1B：Avoid 通道→TURN_TO/MOVE_TO，不走 Route/C2）；
-  到粗加工/暂存（params.ALIGN_STATION_IDS）后 ("ANCHOR", x, y, heading) 做站点重锚：
-  0x16 → 0x20 → 0x17 → 0x06 → 0x08（与 script/measure_straight_crab.py 同序同容错）。
+  只含站点级移动 ("GOTO", sid)：桥只发站点 ID（0x1B FALLBACK_GOTO_STATION），
+  站间固定走廊路网（轴对齐 MOVE_TO + 到站 TURN_TO）全在 ESP32；桥不保存、不下发运动坐标。
+  站内按任务码执行 0x20 原料/三环动作 + 0x3A 环序映射 + 0x3F 三色 palette。
 
 序列 = 步骤表（纯数据，加新序列只加一个 tuple 列表）：
-  ("GOTO", sid)                  0x1A GOTO_STATION：只发站点 ID，等 ARRIVED（reason=2=真实失败）
-  ("FALLBACK", sid, speed)       0x1B 保底去站点：Avoid 通道 → TURN_TO/MOVE_TO（不走 Route/C2）
+  ("GOTO", sid)                  0x1B FALLBACK_GOTO_STATION：只发站点 ID，等 ARRIVED（reason=2=真实失败）
   ("STOW",)                      出发前收臂：先升到顶再缩回（最稳的收拢顺序）
   ("MOVE", x, y, speed)          0x07 MOVE_TO：锁当前航向 ⇒ 平移不改航向（调试序列用）
   ("TURN", heading_deg)          0x08 TURN_TO：原地转向（调试序列用）
@@ -59,8 +54,8 @@ OBS_LOWER_MM = 100.0
 
 
 # ── 序列定义 ─────────────────────────────────────────────────────────
-# round：粗加工区 ⇄ 暂存区；站间移动只发站点 ID（0x1A GOTO_STATION，路线/轨迹/闭环在
-# ESP32），每站「精定位 → 重播种标定」。桥不保存/下发运动坐标：去哪个站由站点编号决定。
+# round：粗加工区 ⇄ 暂存区；站间移动只发站点 ID（0x1B FALLBACK_GOTO_STATION，固定走廊路网/
+# 轴对齐动作全在 ESP32），每站「精定位 → 重播种标定」。桥不保存/下发运动坐标：去哪个站由站点编号决定。
 #
 # 航向约定：场地系 x 右正 = 东、y 下正 = 南；航向 = 车头方向角（0=东 90=南 180=西 270=北）。
 # 臂端相机在 ψ=180° 观测位姿下看向**车体右侧**（实测：粗加工区站位车头朝东即可把环
@@ -87,7 +82,7 @@ ROUND_TRIP = [
     ("ARM", 180.0, 80.0, 100.0),   # 标准观测位姿
     ("ALIGN",),                    # 0x16 位置闭环（航向已订正；标称位姿留给 CALIB）
     ("CALIB", 1200, 2050, 0.0),    # 重播种：位置=标称、航向=订正后的目标
-    # ── 去程：粗加工区 → 暂存区（0x1A 站点级移动，路线/轨迹由 ESP 生成）──
+    # ── 去程：粗加工区 → 暂存区（0x1B 站点级移动，固定走廊路网由 ESP 执行）──
     ("GOTO", 5),                   # 站 5=暂存区，到站航向南 90°（臂指向暂存区环）
     # ── 暂存区（站 5，到站航向南 90°）：三环定位 → 航向订正 → 位置闭环 → 重播种 ──
     ("LOCATE",),
@@ -110,7 +105,7 @@ ROUND_TRIP = [
 # 前置：地图大致可信（当前站点事务已完成过或在途）；臂会被收拢。
 RETURN = [
     ("STOW",),
-    ("GOTO", 4),                   # 终点站 4=粗加工区（路线/避障/轨迹由 ESP 0x1A 生成）
+    ("GOTO", 4),                   # 终点站 4=粗加工区（固定走廊路网由 ESP 0x1B 执行）
 ]
 
 # 回归序列（observe）：复现卡死原路径——LOCATE 结束时臂停在环1 工作深度
@@ -224,12 +219,6 @@ def _validate_zone(zone):
     return z
 
 
-def _route_speed():
-    """赛时 0x1A 腿速唯一来源 = planner.ROUTE_SPEED（1000mm/s；本模块不复制数值）。"""
-    from . import planner
-    return int(planner.ROUTE_SPEED)
-
-
 def _new_mission_stats():
     return {"raw_pick": 0, "rough_place": 0, "rough_pick": 0,
             "temp_place": 0, "actions": 0}
@@ -270,7 +259,7 @@ def station_steps(zone):
     """站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
 
     只有一步一个站：("GOTO", sid)。**不出现场地坐标、不出现锚定/收臂等执行层动作**：
-    - 站间怎么走 = ESP32 的事（0x1A 走 Avoid→Route→Path；0x1B 走固定走廊路网）；
+    - 站间怎么走 = ESP32 的事（0x1B 固定走廊路网：轴对齐 MOVE_TO + 到站 TURN_TO）；
     - 到站后要不要重锚（把位置/航向偏移纠回正确值）= ESP32 的事（按站点表 has_ring 自己判断），
       桥只等 ARRIVED；ARRIVED 的语义 = 到位 **且**（有真值时）两笔偏移已纠回、基准已落。
     zone/序列参数错在**发任何命令前**抛 RoutineError（HTTP 4xx）。
@@ -366,27 +355,6 @@ def _chain_plan(bridge, ring_for_slot, ring_order):
     """0x3A：原子下发“环→槽映射 + 任务环序”，避免两步之间出现半套映射。"""
     _send(bridge, "CHAIN_MAP(%s|%s)" % (ring_for_slot, ring_order),
           protocol.pack_chain_map(list(ring_for_slot), list(ring_order)))
-
-
-def _goto_station(bridge, station_id, speed=None, context=None):
-    """0x1A GOTO_STATION：桥只发站点 ID，等一次 ARRIVED（权威完成事件）。
-
-    站间避障选路/C2 轨迹/闭环全在 ESP32（core0 规划、core1 执行），桥不参与、不持有坐标。
-    reason=2 = 固件如实上报"无法执行（规划不可行/传感器无数据）"⇒ 真实失败，如实抛错、
-    **不重试、不设超时配额**；其它 reason（0=腿完成/1=转向完成）视为到位。
-    等待期间只有执行上下文失效（STOP/BOOT/维护）才中止。
-    """
-    sid = int(station_id)
-    spd = params.DEFAULT_SPEED_MM_S if speed is None else int(speed)
-    since = (bridge.last_arrived() or {}).get("at", 0.0)
-    _send(bridge, "GOTO_STATION(%d %s)"
-          % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
-          protocol.pack_goto_station(sid, spd))
-    arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
-    if int(arr.get("reason", -1)) == 2:
-        raise RoutineError("到站点 %d(%s) 无法执行（ARRIVED reason=2：固件规划不可行/传感器无数据）"
-                           % (sid, protocol.GOTO_STATIONS.get(sid, "?")))
-    return arr
 
 
 def _arm_pos(bridge, axis, tries=4):
@@ -746,8 +714,8 @@ def _anchor_station(bridge, x_nom, y_nom, target_deg):
 class Routine:
     """序列执行器（单例由 httpd 持有）。一次只跑一条序列；STOP 由 bridge 上下文失效自然中止。
 
-    序列来源：静态表 SEQUENCES（round/return/observe/... 调试与验收序列）+ 动态 race(zone)
-    （赛时站点序列，派生自 planner.mission_station_sequence）。POST /run 启动 race，
+    序列来源：静态表 SEQUENCES（round/return/observe/... 调试与验收序列）+ 动态 fallback(zone)
+    （赛时站点序列，派生自 planner.mission_station_sequence）。POST /run 启动 fallback，
     立即返回；进度/结果用 GET /routine 轮询（running/step/total/zone/step_label/error）。
     """
 
@@ -783,23 +751,23 @@ class Routine:
             return bool(self._state["running"])
 
     def steps_for(self, name, zone=None, task=None):
-        """序列名 → 步骤表。race/fallback 是动态任务（站点+物料来源 planner）。
+        """序列名 → 步骤表。fallback 是动态任务（站点+物料来源 planner）。
 
         参数/来源错误在**发任何命令前**抛 RoutineError（HTTP 4xx）。
         """
-        if name in ("race", "fallback"):
-            # 两种模式**同一条任务**：任务码尚未知时只走二维码前缀。
+        if name == "fallback":
+            # 任务码尚未知时只走二维码前缀。
             if task is None:
                 return mission_prefix_steps(zone)
             return mission_steps(zone, task)
         if name not in SEQUENCES:
             raise RoutineError("未知序列 %r（可选：%s）"
-                               % (name, ",".join(sorted(list(SEQUENCES) + ["race", "fallback"]))))
+                               % (name, ",".join(sorted(list(SEQUENCES) + ["fallback"]))))
         return list(SEQUENCES[name])
 
     def start(self, bridge, name, zone=None, task_code=None):
         task = None
-        if name in ("race", "fallback"):
+        if name == "fallback":
             zone = _validate_zone(zone)     # 先校验再起线程：参数错不发任何帧
             # 赛时以二维码为唯一任务码来源；启动时只走二维码前缀。
             # task_code 参数只保留兼容，不参与赛时任务生成。
@@ -829,7 +797,7 @@ class Routine:
             self._state.update(kw)
 
     def _run(self, bridge, name, steps, task=None):
-        zone = self.snapshot().get("zone")   # race/fallback 的区号由 start() 存入状态
+        zone = self.snapshot().get("zone")   # fallback 的区号由 start() 存入状态
         stats = _new_mission_stats()
         def bump(key):
             stats[key] = int(stats.get(key, 0)) + 1
@@ -839,7 +807,7 @@ class Routine:
             # 前置：坐标系已建立（calibrated）**且航向与物理大致一致**。复位后的自动标定
             # 把车播种到启停区1/朝西，与实际站位/朝向完全不符 —— 那种状态下精定位的场地系
             # 换算会整体旋转 2δ（δ=地图航向−真实航向），δ 接近 90° 时修正方向会反向；
-            # race 的站点级移动同样以 Map 位姿为 0x1A 规划输入。所以真值必须由 /calibrate
+            # fallback 的站点级移动同样以 Map 位姿为 0x1B 执行输入。所以真值必须由 /calibrate
             # 建立；本序列只在精定位成功后标定，不拿未验证的位姿去改地图。
             # 这是既有前置（/routine 各序列共用），不是新增安全门：只声明"没标定就没法执行"。
             st = bridge.snapshot()
@@ -849,7 +817,7 @@ class Routine:
             # 一键入口必须先把 odom 重置到本区启停区：ESP 复位后 Map 默认播种启停区1，
             # 若发车区是2（或车被搬过），直接跑会把整条路线按错误起点规划、跑出地图。
             # 这里用带航向的 0x06 把地图锚到 dock 位姿，并回读 /status 核对后才发运动。
-            if name in ("race", "fallback") and zone is not None:
+            if name == "fallback" and zone is not None:
                 dz = params.ZONES[int(zone)]
                 hd = float(params.RUN_DEFAULT_HEADING_DEG)
                 _calib(bridge, float(dz["x"]), float(dz["y"]), hd)
@@ -868,29 +836,24 @@ class Routine:
             for i, step in enumerate(steps):
                 op = step[0]
                 if op == "GOTO":
-                    label = ("保底去" if name == "fallback" else "去") + \
-                            protocol.GOTO_STATIONS[step[1]]
+                    label = "保底去" + protocol.GOTO_STATIONS[step[1]]
                 else:
                     label = None
                 self._set(step=i + 1, step_op=op, step_label=label)
                 if op == "GOTO":
-                    # 同一站点、两种执行方式：race → 0x1A（core0 规划），fallback → 0x1B（固定路网）。
-                    # 桥只发站号（0x1B 只多一个速度上限），不参与选路/坐标/锚定。
+                    # 站间运动只有 0x1B（固定走廊路网）。桥只发站号，不参与选路/坐标/锚定。
                     sid = int(step[1])
-                    if name == "fallback":
-                        spd = int(params.DEFAULT_SPEED_MM_S)
-                        since = (bridge.last_arrived() or {}).get("at", 0.0)
-                        _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
-                              % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
-                              protocol.pack_fallback_goto_station(sid, spd))
-                        arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
-                        if int(arr.get("reason", -1)) == 2:
-                            raise RoutineError(
-                                "保底到站失败（reason=2：走不通，或站点事务未把位姿纠回）")
-                        obs.append({"fallback": {"station_id": sid, "arrived": arr}})
-                        self._set(observations=list(obs))
-                    else:
-                        _goto_station(bridge, sid, speed=_route_speed(), context=context)
+                    spd = int(params.DEFAULT_SPEED_MM_S)
+                    since = (bridge.last_arrived() or {}).get("at", 0.0)
+                    _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
+                          % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
+                          protocol.pack_fallback_goto_station(sid, spd))
+                    arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
+                    if int(arr.get("reason", -1)) == 2:
+                        raise RoutineError(
+                            "保底到站失败（reason=2：走不通，或站点事务未把位姿纠回）")
+                    obs.append({"fallback": {"station_id": sid, "arrived": arr}})
+                    self._set(observations=list(obs))
                 elif op == "TASK_CODE":
                     if task is None:
                         # 赛时唯一来源：底盘相机扫码；未识别就原地继续等。

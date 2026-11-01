@@ -22,8 +22,8 @@ void  Map_Calibrate(float x_mm, float y_mm);
 // 0x06 三参数：锚位置 + 航向基准（把当前车头方向定义为 heading_deg）。
 void  Map_CalibrateHeading(float x_mm, float y_mm, float heading_deg);
 
-// ── 站点目标站号（0x1A 到站写、0x16 消费；用户 2026-10-26 裁决为“硬重锚”语义）──
-// 0x1A 正常到站后记录目标站号（隐式触发，无协议改动）；0x16 成功后用它查站点标称位姿并
+// ── 站点目标站号（0x1B 到站写、0x16 消费；用户 2026-10-26 裁决为“硬重锚”语义）──
+// 0x1B 正常到站后记录目标站号（隐式触发，无协议改动）；0x16 成功后用它查站点标称位姿并
 // 调 Map_Calibrate 把 Map 位姿/odom 重播种到该站标称（每站残差清零，不再逐轮累计）。
 void  Map_NoteStationTarget(uint8_t sid);
 void  Map_ClearStationTarget(void);

@@ -30,7 +30,6 @@ import argparse
 import glob
 import os
 import subprocess
-import io
 import sys
 
 # Windows 控制台默认 GBK：用例输出里的 °/mm² 等字符会让 print 直接崩，
@@ -57,18 +56,15 @@ CXXFLAGS = [
     "-I", os.path.join(SRC, "app"),
 ]
 
-# 连续路径执行：Chassis.cpp 引用 Chassis_Path_Build/At/Duration，必须同链接。
 _chassis_test_sources = [
     "test_chassis.cpp",
     os.path.join(SRC, "chassis", "Chassis_PID.cpp"),
-    os.path.join(SRC, "chassis", "Chassis_Path.cpp"),
 ]
 
 TARGETS = [
     # (输出名, 源文件列表)
     ("test_pid_wrap", ["test_pid_wrap.cpp", os.path.join(SRC, "chassis", "Chassis_PID.cpp")]),
     ("test_chassis", _chassis_test_sources),
-    ("test_path", ["test_path.cpp", os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     # 可通行区域/通道（C 变体）：纯逻辑，自检测试（无 planner 夹具）
     ("test_avoid", ["test_avoid.cpp", os.path.join(SRC, "chassis", "Chassis_Avoid.cpp")]),
     # 上游全链路：X3 整圈点云 → radar_obst 聚类/发布 → Avoid 适配层 → 节点序列
@@ -76,16 +72,10 @@ TARGETS = [
                              os.path.join(SRC, "radar_obst.cpp"),
                              os.path.join(SRC, "chassis", "Chassis_Avoid.cpp"),
                              os.path.join(SRC, "chassis", "Chassis_Avoid_Radar.cpp")]),
-    # 保底跑图（0x1B）：消费 Avoid 的节点序列 → 轴对齐 MOVE_TO/TURN_TO，不经过 Route/Path
+    # 保底跑图（0x1B）：消费 Avoid 的节点序列 → 轴对齐 MOVE_TO/TURN_TO
     ("test_fallback", ["test_fallback.cpp",
                        os.path.join(SRC, "chassis", "Chassis_Fallback.cpp"),
                        os.path.join(SRC, "chassis", "Chassis_Avoid.cpp")]),
-    # 通道内具体路径（C 变体：90° 通道模板 + 180° 站端 pivot）+ Path 最终优化：纯逻辑，
-    # 不链接 Chassis_RouteTask.cpp；Route 用 Avoid 的可通行判据做通道校验，所以必须同链接。
-    ("test_route", ["test_route.cpp",
-                    os.path.join(SRC, "chassis", "Chassis_Route.cpp"),
-                    os.path.join(SRC, "chassis", "Chassis_Avoid.cpp"),
-                    os.path.join(SRC, "chassis", "Chassis_Path.cpp")]),
     ("test_kf", ["test_kf.cpp"]),
     ("test_mecanum", ["test_mecanum.cpp"]),
     ("test_station", ["test_station.cpp", os.path.join(SRC, "est", "Station_Error.cpp"),
@@ -184,49 +174,6 @@ def _find_cxx(requested):
 
 
 
-# ── 栈帧预算检查：编 Chassis_Route.cpp 量函数静态帧，门槛 = 8192 - 1KB 余量 = 7168B ──
-ROUTE_STACK_LIMIT = 7168
-
-def check_stack_budget(cxx):
-    import tempfile, shutil, glob
-    src = os.path.join(SRC, "chassis", "Chassis_Route.cpp")
-    tmpd = tempfile.mkdtemp(prefix="stackusage_")
-    try:
-        obj = os.path.join(tmpd, "cr.o")
-        cmd = [cxx] + CXXFLAGS + ["-fstack-usage", "-c", src, "-o", obj]
-        print("[run]   stack_budget")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            print("[FAIL] stack_budget（编译失败）")
-            sys.stderr.write(r.stderr or "")
-            return False
-        su = os.path.join(tmpd, "cr.su")
-        if not os.path.exists(su):
-            su = glob.glob(os.path.join(tmpd, "*.su"))[0] if glob.glob(os.path.join(tmpd, "*.su")) else None
-        if not su:
-            print("[FAIL] stack_budget（无 .su 产物：当前编译器不支持 -fstack-usage）")
-            return False
-        worst = 0
-        worst_name = ""
-        for line in io.open(su, encoding="utf-8", errors="replace"):
-            parts = line.rstrip().split("\t")
-            if len(parts) < 2:
-                continue
-            try:
-                v = int(parts[1])
-            except ValueError:
-                continue
-            if v > worst:
-                worst, worst_name = v, parts[0].split(":")[-1]
-        ok = worst <= ROUTE_STACK_LIMIT
-        print("       规划器最大静态栈帧 = %d B（门槛 %d B，任务栈 8192 B）%s"
-              % (worst, ROUTE_STACK_LIMIT, "" if ok else "  <== 超限"))
-        if not ok:
-            print("[FAIL] stack_budget: %s" % worst_name)
-        return ok
-    finally:
-        shutil.rmtree(tmpd, ignore_errors=True)
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cxx", default=os.environ.get("CXX", "g++"), help="C++ 编译器（默认 g++）")
@@ -251,8 +198,7 @@ def main():
         sys.stderr.write(gen_res.stderr or "")
         return 1
 
-    # Avoid/Route 自 2026-10-28 用户批准 C 变体落地起不再与 planner.py 对拍：
-    # 通道/模板几何为固件自身口径，测试为自检（见 test_avoid.cpp / test_route.cpp）。
+    # Avoid 的通道/节点几何是固件自身口径，测试为自检（见 test_avoid.cpp）。
     # 任务链仍必须来自真实规划器（gen_mission_chain.py，上一段已生成）。
 
     results = []
@@ -302,11 +248,6 @@ def main():
             results.append(("test_arm_proto_cross", res.returncode == 0))
     else:
         results.append(("test_arm_proto_cross", False))
-
-    # ── 栈帧门槛（core0 规划任务栈 8192B）：用 -fstack-usage 量真实静态帧。
-    # 为什么要自动化：曾实测 Chassis_Route_Plan 静态帧 11328B > 8192B，任务一跑就溢出；
-    # 这种问题主机功能测试全绿也发现不了，必须由构建期门槛兜住。
-    results.append(("stack_budget", check_stack_budget(cxx)))
 
     bad = [n for n, ok in results if not ok]
     print("\n==== host regression: %d/%d passed ====" % (len(results) - len(bad), len(results)))

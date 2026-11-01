@@ -22,7 +22,7 @@
 //         ⑤ 收尾：按站点标称落基准（位置+航向一起，等价原 0x06 三参数那一步）
 // 实现只做**顺序编排与落基准**：几何/控制/真值换算全部复用既有已验证链路
 //   （Chassis_AlignRing / est/Station_Heading / Mecanum / Map / arm 公开门面），不复制公式。
-// 依赖：Chassis（转向、像素伺服）、Map（重锚、航向基准）、Chassis_Route（站点表 + has_ring）、
+// 依赖：Chassis（转向、像素伺服）、Map（重锚、航向基准）、Chassis_Stations（站点表 + has_ring）、
 //       est/Station_Heading（环线两点定线）、manip/arm 的公开门面（观测位姿、三环位姿、环坐标）。
 // 禁止：选路/路径/速度决策；协议帧收发（上报由调用方做）；重试/配额/稳定窗/失败分级。
 // 返回：true = 已完成（或该站无真值，无需做）；false = 真实失败（调用方如实上报）。
@@ -30,10 +30,10 @@
 // 模块初始化（开机一次）：装入环线参考方向常量、清离站待办。
 void Chassis_Correct_Init(void);
 
-// 到站统一入口（0x1A / 0x1B 共用）：位置重锚 + 本站三环位姿，并记下"待离站纠正"。
+// 到站入口（0x1B 调用）：位置重锚 + 本站三环位姿，并记下"待离站纠正"。
 bool Chassis_Correct_StationArrive(uint8_t station_id);
 
-// 离站纠正（0x1A / 0x1B 入口调用）：两点定线纠航向 + 转身 + 落站点标称。
+// 离站纠正（0x1B 入口调用）：两点定线纠航向 + 转身 + 落站点标称。
 // 没有待纠正的站点时直接返回 true。只纠一次，失败如实返回 false。
 bool Chassis_Correct_StationDepart(void);
 

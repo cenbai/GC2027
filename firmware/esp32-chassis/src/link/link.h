@@ -35,8 +35,9 @@ extern "C" {
 //   · 发：link_tx_usb() 组完整帧（含 CRC）后单次 Serial.write，保证跨任务整帧原子
 //     （状态帧任务 0x05/0x0B/0x3D 与命令任务 ACK/0x09/0x3B 并发发送时不交错）。
 
-// 64：容纳单帧连续路径命令（0x0C PATH_LEG：n≤14 点位 = payload 5+4n ≤ 61 字节）。
-// 上限变大只加解析缓冲，ACK/上报帧格式不变。
+// 64 = 解析缓冲上限（与桥 protocol.MAX_PAYLOAD 同值，两侧同口径）：当前最长命令是
+// 0x38 扫描（payload 11B），余量留给后续命令。上限变大只加解析缓冲，ACK/上报帧格式不变。
+// 上限只服务"接收缓冲容量"，不约束任何命令的具体长度。
 #define LINK_MAX_PAYLOAD 64
 // len 字段上限：payload + CRC（len 是 1 字节且含 CRC ⇒ payload ≤ 63 时恒成立）
 #define LINK_MAX_FRAME_LEN (LINK_MAX_PAYLOAD + 1)

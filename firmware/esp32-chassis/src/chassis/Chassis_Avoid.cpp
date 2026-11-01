@@ -12,7 +12,7 @@
 #include <math.h>
 #include <string.h>
 
-// ── 场地固定静态障碍：四个 450x450 四角块（与 Chassis_Path 的 PTH_BLOCK 同几何）──
+// ── 场地固定静态障碍：四个 450x450 四角块（场地四角各一块）──────────────
 typedef struct { float x0, y0, x1, y1; } av_rect_t;
 static const av_rect_t AV_BLK[4] = {
     {550.0f, 550.0f, 1000.0f, 1000.0f},

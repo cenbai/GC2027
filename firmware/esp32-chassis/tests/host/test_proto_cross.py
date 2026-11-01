@@ -57,10 +57,6 @@ def get_frames(binary):
             consts["link_report_bytes"] = int(line.split()[-1])
         elif line.startswith("# link_ack_len "):
             consts["link_ack_len"] = int(line.split()[-1])
-        elif line.startswith("# path_max_wp "):
-            consts["path_max_wp"] = int(line.split()[-1])
-        elif line.startswith("# path_corner_r_mm "):
-            consts["path_corner_r_mm"] = float(line.split()[-1])
         elif line.startswith("# parser "):
             # 固件侧解析器自检（成帧 → 喂回 → 通过 / 翻字节 → 拒收 / 超时复位）
             for p in line[2:].split()[1:]:
@@ -118,17 +114,9 @@ def main():
     binary = sys.argv[1]
     frames, order, fw_consts, selfcheck = get_frames(binary)
 
-    # ── 固件协议常量 ↔ 桥常量交叉核对（0x0C PATH_LEG 单帧上限/载荷上限）──
+    # ── 固件协议常量 ↔ 桥常量交叉核对（载荷上限/帧长/上报帧长/ACK 线长）──
     check(fw_consts.get("link_max_payload") is not None, "frame_dump 未导出 LINK_MAX_PAYLOAD")
-    check(fw_consts.get("path_max_wp") is not None, "frame_dump 未导出 CHASSIS_PATH_MAX_WP")
-    if fw_consts.get("path_max_wp") is not None:
-        check(protocol.MAX_PATH_LEG_POINTS == fw_consts["path_max_wp"],
-              "桥 MAX_PATH_LEG_POINTS=%d != 固件 CHASSIS_PATH_MAX_WP=%d"
-              % (protocol.MAX_PATH_LEG_POINTS, fw_consts["path_max_wp"]))
     if fw_consts.get("link_max_payload") is not None:
-        need = 5 + 4 * protocol.MAX_PATH_LEG_POINTS
-        check(need <= fw_consts["link_max_payload"],
-              "0x0C 满载 payload %d > 固件 LINK_MAX_PAYLOAD=%d" % (need, fw_consts["link_max_payload"]))
         check(protocol.MAX_PAYLOAD == fw_consts["link_max_payload"],
               "桥 MAX_PAYLOAD=%d != 固件 LINK_MAX_PAYLOAD=%d"
               % (protocol.MAX_PAYLOAD, fw_consts["link_max_payload"]))
@@ -152,8 +140,6 @@ def main():
         check(protocol.ACK_LEN_BYTE == fw_consts["link_ack_len"],
               "桥 ACK_LEN_BYTE=%d != 固件 LINK_ACK_LEN=%d"
               % (protocol.ACK_LEN_BYTE, fw_consts["link_ack_len"]))
-    # 注：圆弧半径不再是跨端常量——固件连续路径已改为 κ 连续圆角（PATH_KAPPA_DOT_*），
-    # 桥 params.CORNER_R_MM 只服务桥内 0x0C 调试通路的走廊复核，与固件几何不再同口径。
     # 顺序：boot(0A,0B) / status(05) / arrived(09) / gyro(0B) / align(3B) / attitude(3D) / turnmeas(3E)
     check(len(frames) == 8, "预期 8 帧，实得 %d" % len(frames))
     if len(frames) != 8:
@@ -301,11 +287,6 @@ def main():
         ("0x38 SCAN0",   protocol.pack_arm_scan(0, 9000, 23000, 50, 1), 11, 0x38),
         ("0x3A CHAIN",   protocol.pack_chain_map([2, 1, 3]),      5, 0x3A),
         ("0x3C MM_POS",  protocol.pack_arm_move_mm_pos(0, 9.1, 100), 7, 0x3C),
-        ("0x0C PATH(1pt)", protocol.pack_path_leg([(100, 200)], 600), 9, 0x0C),
-        ("0x0C PATH(3pt)", protocol.pack_path_leg([(100, 200), (300, 400), (500, 600)], 1000), 17, 0x0C),
-        ("0x0C PATH(14pt)", protocol.pack_path_leg([(100 + i * 10, 200) for i in range(14)], 0), 61, 0x0C),
-        ("0x1A GOTO_ST(s0)", protocol.pack_goto_station(0, 600),   5, 0x1A),
-        ("0x1A GOTO_ST(s5)", protocol.pack_goto_station(5, 0),     5, 0x1A),
     ]
     for name, payload, want_len, want_cmd in pack_cases:
         check(len(payload) == want_len,
@@ -347,43 +328,6 @@ def main():
     bad_crc[-1] ^= 0x01
     got4, _rest4, _junk4 = protocol.split_reports_ex(bytes(bad_crc))
     check(got4 == [], "CRC 字节被改的帧仍被接受：%r" % ([f.hex() for f in got4],))
-
-    # ── 0x0C PATH_LEG 逐字节布局（与 main.cpp case 0x0C 的解析偏移对齐）──
-    # 固件解析：d[2]=n；d[3..4]=speed_u16；点 i 在 d[5+4i]=x_i16、d[6+4i]=y_i16；len=5+4n。
-    pts = [(1234, -567), (-32768, 32767), (0, 0)]
-    # ── 0x1A GOTO_STATION 逐字节布局（与 main.cpp case 0x1A 的解析偏移对齐）──
-    # 固件解析：d[2]=station_id_u8；d[3..4]=speed_u16；len==5。
-    for sid in sorted(protocol.GOTO_STATIONS):
-        gf = protocol.pack_goto_station(sid, 1234)
-        check(gf == struct.pack(">BBBH", protocol.STREAM, protocol.CMD_GOTO_STATION, sid, 1234),
-              "0x1A station_id=%d 布局不符：%s" % (sid, gf.hex()))
-        check(len(gf) == 5, "0x1A payload len=%d，固件分发要求 5" % len(gf))
-        check(gf[2] == sid and struct.unpack(">H", gf[3:5])[0] == 1234,
-              "0x1A station_id/speed 偏移不符：%s" % gf.hex())
-    for bad_sid in (6, 255, -1):
-        try:
-            protocol.pack_goto_station(bad_sid)
-            check(False, "pack_goto_station 未拒绝 station_id=%r" % (bad_sid,))
-        except ValueError:
-            pass
-
-    leg = protocol.pack_path_leg(pts, 1000)
-    check(len(leg) == 5 + 4 * len(pts), "0x0C 帧长 %d != 5+4n" % len(leg))
-    check(leg[0] == protocol.STREAM and leg[1] == protocol.CMD_PATH_LEG,
-          "0x0C 帧体头=%s" % leg[:2].hex())
-    check(leg[2] == len(pts), "0x0C n=%d" % leg[2])
-    check(struct.unpack(">H", leg[3:5])[0] == 1000, "0x0C speed 字段=%r" % leg[3:5])
-    for i, (x, y) in enumerate(pts):
-        gx, gy = struct.unpack(">hh", leg[5 + 4 * i:9 + 4 * i])
-        check((gx, gy) == (x, y), "0x0C 点位 %d 解析=(%d,%d) 期望 (%d,%d)" % (i, gx, gy, x, y))
-    # 结构性拒绝：0 点 / 15 点 / i16 越界都必须报错（不得静默截断）
-    for bad_args, why in ((([], 100), "0 点"), (([(i, 0) for i in range(15)], 100), "15 点"),
-                          (([(40000, 0)], 100), "坐标越界")):
-        try:
-            protocol.pack_path_leg(*bad_args)
-            check(False, "pack_path_leg 未拒绝 %s" % why)
-        except ValueError:
-            pass
 
     # ── 0x01 MOVE / 0x04 TURN 逐字节布局（与 main.cpp case 0x01/0x04 的解析偏移对齐）──
     # 固件解析：0x01 d[2..5]=dx_i32、d[6..9]=dy_i32、d[10..11]=speed_u16（len=12）；
@@ -435,7 +379,7 @@ def main():
     bridge_events = []                        # 收桥事件日志（不往 stdout 打，避免污染回归输出）
     bridge.log = lambda text: bridge_events.append(text)
     txt = [
-        b"[R] Route task OK (core0)\n",
+        b"[F] FALLBACK sid=3 acts=5 nodes=3 obs=0 batch=0\n",
         b"[M] Map seeded (2250, 2250) heading 180 deg\n",
         "[KF] h=180.00 b=-0.0400 sig=(1.00,0.0200) n=1234\n".encode("utf-8"),
         # 含中文：「验」= E9 AA 8C ⇒ 日志里真的会出现 0xAA 字节（帧头误判的来源）
