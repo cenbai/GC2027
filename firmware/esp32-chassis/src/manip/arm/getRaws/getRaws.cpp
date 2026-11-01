@@ -13,6 +13,7 @@ static float dist2(float u0, float v0, float u1, float v1) {
     const float du = u0 - u1, dv = v0 - v1;
     return du * du + dv * dv;
 }
+static float clampf_local(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 // 转盘停稳门：关联跳变、窗口内累计位移超带或丢帧都从当前样本重新计时；
 // 这段只回答“能不能开始测量”，不是公共会话的终态收敛判据。
 //
@@ -71,6 +72,14 @@ static float s_lock_u, s_lock_v;
 static arm_raw_track_t s_track;
 static uint8_t s_required_color;   // 1..6=任务码颜色；0=调试不限色
 static uint32_t s_session_start_ms;  // 本次定位会话起点（停窗埋点用）
+// ── 交付前馈用的像素速度（px/s）──────────────────────────────────────
+// 停稳门放行只说明"窗口内位移够小"，不等于零速；从观测到夹爪真正闭合还有约
+// ARM_RAW_LEAD_MS 的机械时间，这段漂移必须补进交付位姿，否则会变成落点偏差。
+// 只取"臂没在动 + 本帧没有重新关联"的相邻帧算速度（自己摆臂造成的位移不是料的速度）。
+static float s_vel_u_ps, s_vel_v_ps;
+static bool s_vel_have;
+static float s_vel_pu, s_vel_pv;
+static uint32_t s_vel_ms;
 
 // 原料选目标：首次按“离工具轴最近”锁定，之后每帧只相对上一观测找最近候选；
 // 跳变/丢帧由停稳门重新计时。公共会话只消费这里选好的单个目标。
@@ -112,6 +121,19 @@ static bool select_raw(void *, const arm_cam_item_t *items, uint8_t n_items, uin
     else if (s_arm_idle_ms == 0) s_arm_idle_ms = now_ms;
     if (s_track_reanchored && !arm_busy && s_arm_idle_ms != 0 &&
         (uint32_t)(now_ms - s_arm_idle_ms) >= ARM_VIS_PSI_OBSERVE_MS) ++s_self_resets;
+    // 像素速度（交付前馈）：臂没在动、且这一帧没有跳变 ⇒ 位移只归因于料自己在动。
+    if (arm_busy || reassociated) { s_vel_have = false; }
+    else if (!s_vel_have) { s_vel_have = true; s_vel_pu = it.cu_px; s_vel_pv = it.cv_px; s_vel_ms = sample_ms; }
+    else {
+        const uint32_t dt_ms = sample_ms - s_vel_ms;
+        if (dt_ms >= 10u && dt_ms <= 250u) {
+            const float vu = (it.cu_px - s_vel_pu) * 1000.0f / (float)dt_ms;
+            const float vv = (it.cv_px - s_vel_pv) * 1000.0f / (float)dt_ms;
+            s_vel_u_ps = s_vel_u_ps + ARM_RAW_VEL_EMA * (vu - s_vel_u_ps);
+            s_vel_v_ps = s_vel_v_ps + ARM_RAW_VEL_EMA * (vv - s_vel_v_ps);
+        }
+        s_vel_pu = it.cu_px; s_vel_pv = it.cv_px; s_vel_ms = sample_ms;
+    }
     out->track_dirty = reassociated || s_self_resets != s_self_reset_seen;
     if (ready) s_self_reset_seen = s_self_resets;   // 只有被接受的观测才推进比较基准
     // 停稳放行边沿埋点：会话起多久才拿到"可测"的停窗、期间重锚几次。
@@ -135,16 +157,23 @@ static bool estimate_pose(const vision_servo_status_t &vs, arm_pose_t *out) {
                          ? vs.kd_px_per_mm : ARM_RAW_K_D_PX_PER_MM;
     const float psi_now = ctrl_rotate_command_deg();
     const float d_now = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    // 交付前馈：从这次观测到夹爪闭合还有约 ARM_RAW_LEAD_MS 的机械时间（一条三轴位姿的
+    // 下降段 + 落稳）。料若还在缓慢漂移，就按 v×LEAD 提前瞄准，而不是等它完全停住。
+    // 幅值夹在 ±ARM_RAW_LEAD_MAX_PX：估歪了最多多补这么多，不会把落点带跑。
+    const float lead_s = (float)ARM_RAW_LEAD_MS / 1000.0f;
+    const float lead_u = clampf_local(s_vel_u_ps * lead_s, -ARM_RAW_LEAD_MAX_PX, ARM_RAW_LEAD_MAX_PX);
+    const float lead_v = clampf_local(s_vel_v_ps * lead_s, -ARM_RAW_LEAD_MAX_PX, ARM_RAW_LEAD_MAX_PX);
     float psi_target = psi_now, d_target = d_now;
-    if (!arm_vs_estimate_pose(psi_now, d_now, vs.err_u_px, vs.err_v_px, kpsi, kd,
+    if (!arm_vs_estimate_pose(psi_now, d_now, vs.err_u_px + lead_u, vs.err_v_px + lead_v, kpsi, kd,
                               (float)ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM,
                               (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM,
                               &psi_target, &d_target)) return false;
     out->rotate_cmd_deg = psi_target;
     out->retract_mm = d_target;
     out->lower_mm = ctrl_axis_mm(ARM_AXIS_LIFT);
-    LOG.printf("[RAW] 目标位姿估计：u=%.2f v=%.2f kpsi=%.2f kd=%.2f ⇒ ψ %.2f→%.2f d %.2f→%.2f\n",
-               (double)vs.err_u_px, (double)vs.err_v_px, (double)kpsi, (double)kd,
+    LOG.printf("[RAW] 目标位姿估计：u=%.2f+lead=%.2f v=%.2f+lead=%.2f kpsi=%.2f kd=%.2f ⇒ ψ %.2f→%.2f d %.2f→%.2f\n",
+               (double)vs.err_u_px, (double)lead_u, (double)vs.err_v_px, (double)lead_v,
+               (double)kpsi, (double)kd,
                (double)psi_now, (double)psi_target, (double)d_now, (double)d_target);
     return true;
 }
@@ -160,6 +189,7 @@ vision_servo_result_t arm_raws_locate_target(arm_pose_t *out, uint8_t color_id) 
     arm_raws_track_reset(&s_track);
     s_win_resets = 0;
     s_track_reanchored = false; s_self_resets = 0; s_self_reset_seen = 0; s_arm_idle_ms = 0;
+    s_vel_u_ps = 0.0f; s_vel_v_ps = 0.0f; s_vel_have = false;
     s_session_start_ms = millis();
     vision_servo_config_t cfg = {};
     cfg.tool_u_px = ARM_VIS_CX_PX; cfg.tool_v_px = ARM_VIS_CY_PX;
