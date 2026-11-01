@@ -253,8 +253,13 @@
 #define ARM_RAW_OBSERVE_RETRACT_MM    65.50f
 #define ARM_RAW_GRAB_LOWER_MM         48.5f  // 2026-10-30 用户实测：原料盘物料抓取下降深度
 
-// 连续停稳：关联跳变重新跟目标，超过静止门重新计时，丢帧不延续停稳时长。
-// 初值来源（2026-10-30 软件联调，未实机）：320px 输入、参考队 10px 判据与约 30ms 帧周期。
+// 连续停稳：关联跳变重新跟目标，窗口内累计位移超带重新计时，丢帧不延续停稳时长。
+// 判据口径 = **窗口锚点起 STABLE_MS 内累计位移 ≤ STABLE_PX**（不是帧间位移）。
+// 为什么：命题图 2 的原料转盘匀速转动 6–10 秒/圈、只在随机位置间歇停；φ200 圆上的料
+// 在图像里约 130~260px/s，30fps 下单帧只有 4~9px，按帧间位移判会把转动当停稳
+// （2026-11-01 原料站实测 8~14 次迭代、单次定位 6.6~19.4s 就是追转动料造成的）。
+// 6px/300ms = 20px/s，远低于转动时的 130~260px/s ⇒ 转动段必然判“未停稳”。
+// 初值来源（2026-10-30 软件联调 + 2026-11-01 原料站实测）：320px 输入、30fps。
 #define ARM_RAW_ASSOC_PX              56.0f
 #define ARM_RAW_STABLE_PX             6.0f
 #define ARM_RAW_STABLE_MS             300u
@@ -266,6 +271,13 @@
 // 每轮先等停稳，再按误差走一步并重新观测；限幅只限制单拍控制步长，不是迭代配额。
 #define ARM_RAW_K_PSI                 4.66f
 #define ARM_RAW_K_D_PX_PER_MM         1.40f
+// 快速交付带（原料）：已下发 N 次修正、残余落在这条带内 ⇒ 直接按"当前位姿+残余"交付。
+// 依据：交付位姿本来就用残余反算（getRaws estimate_pose），继续迭代只把残余压小、
+// 不改变交付结果，却每步多花 250ms 观察窗 + 6 帧窗 ≈ 0.5~0.8s。
+// 带宽取 30px：实测模型 kψ 4.66 与真值 4.4~13 差 1~2.8 倍，30px 的换算误差 ≈1°~1.5°（≈5~7mm），
+// 且第二次修正后已经拿到实测割线，反算不再依赖模型；v 侧 50px 与 ARM_VIS_DZ_V_PX 同源。
+#define ARM_RAW_QUICK_U_PX 30.0f
+#define ARM_RAW_QUICK_V_PX 50.0f
 #define ARM_RAW_COARSE_MAX_PSI_STEP_DEG 8.0f
 #define ARM_RAW_COARSE_MAX_D_STEP_MM   12.0f
 

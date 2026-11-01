@@ -60,6 +60,7 @@ typedef struct {
     bool euclidean_final;                    // 最终容差形状；原料圆形，环分轴矩形
     bool ring_stages;                        // 只影响三环专有触边/多环/升降故障判据
     bool res_limited_exit;                   // 允许"转臂到机械分辨率就按当前残余交付"退出（原料用）
+    uint8_t deliver_after_iters;             // >0：已下发 N 次修正且残余在可用带内 ⇒ 直接按残余交付（原料用）
     vision_servo_select_cb select;           // 必须：选目标并给 ready（转盘停稳门在 raw 内）
     vision_servo_event_cb event;             // 可选：COARSE_DONE/SETTLED/MULTI_RING
     vision_servo_external_cb external;       // 可选：EXTERNAL 阶段每新帧调用

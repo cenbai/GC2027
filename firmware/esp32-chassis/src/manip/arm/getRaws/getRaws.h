@@ -13,7 +13,8 @@ extern "C" {
 typedef struct { float u_px, v_px; } arm_raw_target_t;
 typedef struct {
     bool active;
-    float u_px, v_px;
+    float u_px, v_px;         // 上一帧观测（帧间关联用）
+    float ref_u_px, ref_v_px; // 本轮停稳窗口的锚点（窗口内累计位移判据用）
     uint32_t stable_since_ms;
 } arm_raw_track_t;
 

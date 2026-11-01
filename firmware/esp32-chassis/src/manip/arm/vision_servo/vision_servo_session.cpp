@@ -516,6 +516,16 @@ static void do_fine(uint32_t now) {
         ? centered_value(mu, mv)
         : fabsf(mu) <= s.cfg.fine_u_px && fabsf(mv) <= s.cfg.fine_v_act_px;
     s.fine_margin_ok = s.fine_margin_ok && su <= ARM_VIS_FINE_SIGMA_MAX_PX && sv <= ARM_VIS_FINE_SIGMA_MAX_PX;
+    // 快速交付（原料专用）：交付位姿 = "当前命令位姿 + 残余反算"，把残余压小并不改变交付结果，
+    // 只是每一步多花 250ms 观察窗 + 6 帧窗 ≈ 0.5~0.8s。已下发 N 次修正、残余进入可用带 ⇒
+    // 直接把当前残余交给上层，不再追求机械对齐（三环仍走 SETTLE 验收，不受影响）。
+    if (s.cfg.deliver_after_iters && s.iters >= s.cfg.deliver_after_iters &&
+        fabsf(mu) <= ARM_RAW_QUICK_U_PX && fabsf(mv) <= ARM_RAW_QUICK_V_PX) {
+        s.fine_margin_ok = true;
+        release_extend();
+        finish(VISION_SERVO_POSE_READY);
+        return;
+    }
     if (s.fine_margin_ok && centered()) { release_extend(); enter(VISION_SERVO_SETTLE); return; }
     const bool v_action = s.cfg.euclidean_final
         ? !centered_value(mu, mv) && fabsf(mv) >= fabsf(mu) : fabsf(mv) > s.cfg.fine_v_act_px;

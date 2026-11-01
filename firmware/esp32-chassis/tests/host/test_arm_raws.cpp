@@ -17,6 +17,7 @@ static void test_track_continuity(void) {
     CHECK(!arm_raws_track_update(&track, 100.0f, 100.0f, 0u));
     CHECK(!arm_raws_track_update(&track, 101.0f, 100.0f, 299u));
     CHECK(arm_raws_track_update(&track, 102.0f, 100.0f, 300u));
+    // 单帧超带即判"仍在动"并重锚（刻意保留：它同时挡住"臂运动中的帧"进测量窗）
     CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 400u));
     CHECK(track.stable_since_ms == 400u);
     CHECK(!arm_raws_track_update(&track, 116.0f, 100.0f, 699u));
@@ -28,6 +29,19 @@ static void test_track_continuity(void) {
     CHECK(track.stable_since_ms == 900u);
     CHECK(!arm_raws_track_update(&track, 220.0f, 100.0f, 1199u));
     CHECK(arm_raws_track_update(&track, 220.0f, 100.0f, 1200u));
+
+    // 转盘匀速转动（每帧 5px @30fps ≈ 150px/s，10 秒/圈量级）不得判停稳：
+    // 停稳判据是"窗口锚点起 300ms 内累计位移 ≤ 6px"，单帧位移只有 5px，旧实现会误判静止。
+    arm_raws_track_reset(&track);
+    uint32_t t = 2000u;
+    for (int i = 0; i < 20; ++i, t += 33u) {
+        CHECK(!arm_raws_track_update(&track, 100.0f + 5.0f * (float)i, 100.0f, t));
+    }
+    // 停住后：最多再等一个窗口才放行（窗口锚点最后一次重算在停住前 ~66ms 内）
+    const float stop_u = 100.0f + 5.0f * 19.0f;
+    CHECK(!arm_raws_track_update(&track, stop_u, 100.0f, t));
+    CHECK(!arm_raws_track_update(&track, stop_u, 100.0f, t + 200u));
+    CHECK(arm_raws_track_update(&track, stop_u, 100.0f, t + 400u));
 }
 
 static bool observe_pose(void) {
