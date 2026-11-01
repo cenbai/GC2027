@@ -58,7 +58,7 @@ static void check_step_table(void) {
           CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT },
         // 三轴协调步：提到收拢 2mm + 收到该环半径 + 转到该环命令角（同一拍下发）
         { CHAIN_STEP_MOVE3,  0,                 ring.pose.rotate_cmd_deg,    (float)ARM_LIFT_CARRY_PULSES / ARM_LIFT_COUNTS_PER_MM,
-          CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
+          CHAIN_DEV_GRIP, ARM_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        ring.pose.lower_mm + ARM_CHAIN_PLACE_EXTRA_MM,
           CHAIN_DEV_EXT | CHAIN_DEV_ROT, 0, ARM_SETTLE_CONTACT },
         { CHAIN_STEP_SERVO,  ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG,      0.0f,
@@ -66,7 +66,7 @@ static void check_step_table(void) {
         // 抬离高度 = min(放料深−50mm, 转臂安全高度 45.00mm)：level=0 取 45.00（下一件第一步
         // 本来就是 45.00，不再停在 94.7 多耗一次停启）。
         { CHAIN_STEP_LIFT,   0,                 0.0f,                        (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
-          CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
+          CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT },
     };
     TEST_CHECK_NEAR((double)ring.pose.retract_mm, (double)st[7].retract_mm, 1e-3);
     for (uint8_t i = 0; i < 11; ++i) {

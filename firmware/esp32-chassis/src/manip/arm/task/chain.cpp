@@ -254,7 +254,7 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
     //   · 原先这三条是串行：提 2mm（589）→ 收半径（879）→ 转臂（278）≈ 1.75s/件；
     //     并行后取最长的一条。
     out[n++] = { CHAIN_STEP_MOVE3, 0, place_psi_deg, lift_carry_mm,
-                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT,
+                 CHAIN_DEV_GRIP, ARM_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT,
                  ring->pose.retract_mm };
 
     // [10] 降到该环落点：**等转臂到位 + 伸缩到位**。
@@ -284,7 +284,7 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
         const float lift_min_mm = (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM;
         if (clear_mm < lift_min_mm) clear_mm = lift_min_mm;   // 不能越过上端零点
         out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, clear_mm,
-                     CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_CHAIN_GRIP_SETTLE_MS,
+                     CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_GRIP_SETTLE_MS,
                      ARM_SETTLE_TRANSIT };
     }
     if (stow_after) n = append_stow_tail(out, n);
@@ -323,7 +323,7 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
     out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG, 0.0f,
                  CHAIN_DEV_LIFT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm,
-                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
+                 CHAIN_DEV_GRIP, ARM_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
     // [7] 物料盘转槽角；[8] 转到该槽取放角；[9] 伸到该槽半径。
     out[n++] = { CHAIN_STEP_SERVO, ARM_SERVO_TRAY, tray_deg, 0.0f, 0, 0,
                  ARM_SETTLE_CONTACT };
@@ -341,7 +341,7 @@ static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *
     //   下一件第一步本来就是 45.00 ⇒ 省掉"升到顶 2.00 再降回 45"的 96.9mm 往返
     //   （实测 884ms/次，全槽适用；用户口径 2026-11-01 实机确认）。
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, lift_safe_mm,
-                 CHAIN_DEV_GRIP, ARM_CHAIN_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
+                 CHAIN_DEV_GRIP, ARM_GRIP_SETTLE_MS, ARM_SETTLE_TRANSIT };
     if (stow_after) n = append_stow_tail(out, n);
     return n;
 }

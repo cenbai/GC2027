@@ -37,6 +37,17 @@ static bool observe_pose(void) {
     return arm_host_pump_until([] { return !ctrl_is_busy(); }, 15000);
 }
 
+// 指定物理命令是否与第 i 条在同一控制拍内下发（= 三轴协同步真并行，不是串行）。
+// 窗口取 3 个控制拍（60ms）：三条命令在同一个 task_tick 里下发，但速度环的物理帧
+// 由下一拍控制任务发出，日志落点最多差 1~2 拍；串行执行时相邻两轴的间隔是几百毫秒。
+static bool same_tick_has(const fake_cmd_record_t *log, int n, int i, uint8_t kind, uint8_t id) {
+    for (int j = i; j >= 0 && log[j].ms + 60u >= log[i].ms; --j)
+        if (log[j].kind == kind && log[j].id == id) return true;
+    for (int j = i + 1; j < n && log[j].ms <= log[i].ms + 60u; ++j)
+        if (log[j].kind == kind && log[j].id == id) return true;
+    return false;
+}
+
 static void test_action9_three_arbitrary_stops(void) {
     CHECK(arm_host_boot());
     CHECK(arm_host_calibrate());
@@ -58,6 +69,11 @@ static void test_action9_three_arbitrary_stops(void) {
         CHECK(arm_host_find_frame(0x29, result));
         CHECK(result[4] == 9 && result[5] == 0 && result[6] == 0);
         CHECK(Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
+        // 步表结构（2026-11-01 合并，原 22 步）：18 步；前缀不再单列"抬到 2.00mm 持料高度"，
+        // 抓取步因此前移一位；车载槽放料与回观测构型各用一条三轴协同步（type=6）。
+        CHECK(Serial.log.find("启动，18 步", log_start) != std::string::npos);
+        CHECK(Serial.log.find("步9/18 type=1 psi=0.000 pos=48.50mm", log_start) != std::string::npos);
+        CHECK(Serial.log.find("步18/18 type=6", log_start) != std::string::npos);
         bool saw_arbitrary_pose = false;
         const fake_cmd_record_t *log = fake_cmd_log();
         for (int i = 0; i < fake_cmd_log_count(); ++i) {
@@ -72,6 +88,25 @@ static void test_action9_three_arbitrary_stops(void) {
         CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_GRIPPER) - SERVO_GRIPPER_OPEN_DEG) < 0.01f);
         CHECK(fake_servo_cmd_count(ARM_SERVO_GRIPPER) >= grip_before + 2);
         CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_ROTATE) - ARM_RAW_OBSERVE_PSI_DEG) < 0.01f);
+        // 两条三轴协同步必须"同拍"下发：放料（转臂到槽取放角 ‖ 伸缩到槽半径）与
+        // 回观测构型（升降→0.81 ‖ 伸缩→65.50 ‖ 转臂→180）各一次。
+        float slot_psi = 0.0f, slot_retract = 0.0f;
+        CHECK(task_pick_slot_params(tc.slot, &slot_psi, &slot_retract));
+        bool pose_place_same_tick = false;
+        bool pose_home_same_tick = false;
+        const int cmd_n = fake_cmd_log_count();
+        for (int i = 0; i < cmd_n; ++i) {
+            if (log[i].kind != 2 || log[i].id != ARM_SERVO_ROTATE) continue;
+            if (std::fabs(log[i].value - slot_psi) < 0.01f &&
+                same_tick_has(log, cmd_n, i, 0, ARM_ZDT_ADDR_EXTEND))
+                pose_place_same_tick = true;
+            if (std::fabs(log[i].value - ARM_RAW_OBSERVE_PSI_DEG) < 0.01f &&
+                same_tick_has(log, cmd_n, i, 0, ARM_ZDT_ADDR_LIFT) &&
+                same_tick_has(log, cmd_n, i, 0, ARM_ZDT_ADDR_EXTEND))
+                pose_home_same_tick = true;
+        }
+        CHECK(pose_place_same_tick);
+        CHECK(pose_home_same_tick);
         CHECK(fake_cam_capture_mode() == 0);
         const float depth_tol_mm = (ARM_SERVO_DEAD_COUNTS + 1.0f) / ARM_LIFT_COUNTS_PER_MM;
         const float actual_depth = fake_axis_counts(ARM_ZDT_ADDR_LIFT) / ARM_LIFT_COUNTS_PER_MM;

@@ -31,6 +31,7 @@ typedef enum {
     TASK_STEP_WAIT   = 3,  // 纯等待（ms）；只用于夹爪动作后的料落稳
     TASK_STEP_ALIGN  = 4,  // 启动定位/对中，并把交付的已验证位姿记成本轮环位姿
     TASK_STEP_RAW_LOCATE = 5,  // 获取原料目标位姿，并写入后续接近步
+    TASK_STEP_POSE   = 6,  // 三轴协同位姿：升降+伸缩+转臂同拍启动，全部到位才算完成
 } task_step_type_t;
 
 // 对中步记录的本轮环位姿：回程步按它原路返回。
@@ -46,20 +47,29 @@ static bool s_raw_stow_after = false; // 本动作末尾内置收臂（批次最
 typedef struct {
     uint8_t  type;       // task_step_type_t
     uint8_t  servo;      // SERVO 步的舵机 id（arm_servo_id_t）
-    float    angle_deg;  // SERVO 步目标角（度）
-    float    pos_mm;     // LIFT/EXTEND 目标绝对位置（mm；零点语义同 arm_pose_t）
+    uint8_t  settle;     // LIFT/EXTEND 步的到位档位（arm_settle_t）；其它步型忽略
+    float    angle_deg;  // SERVO/POSE 步目标角（度）
+    float    pos_mm;     // LIFT/EXTEND 目标绝对位置；POSE 步的升降目标（mm）
+    float    retract_mm; // POSE 步的伸缩目标（mm）；其它步型忽略
     uint16_t wait_ms;    // WAIT 步等待时长（ms）；其它步忽略
 } task_step_t;
 
 // 模板目标值全部来自 config/manip.h（计数宏是标定真值），进模板时一次性换算成 mm。
-#define ST_SERVO(id, angle)  { TASK_STEP_SERVO,  (id), (angle), 0.0f, 0 }
-#define ST_LIFT(pulses)      { TASK_STEP_LIFT,   0, 0.0f, (float)(pulses) / ARM_LIFT_COUNTS_PER_MM, 0 }
-#define ST_EXTEND(pulses)    { TASK_STEP_EXTEND, 0, 0.0f, (float)(pulses) / ARM_EXTEND_COUNTS_PER_MM, 0 }
-#define ST_LIFT_MM(mm)       { TASK_STEP_LIFT,   0, 0.0f, (mm), 0 }
-#define ST_EXTEND_MM(mm)     { TASK_STEP_EXTEND, 0, 0.0f, (mm), 0 }
-#define ST_WAIT(wait_ms)     { TASK_STEP_WAIT,   0, 0.0f, 0.0f, (wait_ms) }
-#define ST_ALIGN             { TASK_STEP_ALIGN,  0, 0.0f, 0.0f, 0 }
-#define ST_RAW_LOCATE          { TASK_STEP_RAW_LOCATE, 0, 0.0f, 0.0f, 0 }
+// settle 档位见 arm_settle.h：只有"纯过渡、下一步动另一根轴"的步才用 TRANSIT。
+#define ST_SERVO(id, angle)  { TASK_STEP_SERVO,  (id), ARM_SETTLE_CONTACT, (angle), 0.0f, 0.0f, 0 }
+#define ST_LIFT(pulses)      { TASK_STEP_LIFT,   0, ARM_SETTLE_CONTACT, 0.0f, (float)(pulses) / ARM_LIFT_COUNTS_PER_MM, 0.0f, 0 }
+#define ST_LIFT_T(pulses)    { TASK_STEP_LIFT,   0, ARM_SETTLE_TRANSIT, 0.0f, (float)(pulses) / ARM_LIFT_COUNTS_PER_MM, 0.0f, 0 }
+#define ST_EXTEND(pulses)    { TASK_STEP_EXTEND, 0, ARM_SETTLE_CONTACT, 0.0f, (float)(pulses) / ARM_EXTEND_COUNTS_PER_MM, 0.0f, 0 }
+#define ST_LIFT_MM(mm)       { TASK_STEP_LIFT,   0, ARM_SETTLE_CONTACT, 0.0f, (mm), 0.0f, 0 }
+#define ST_LIFT_MM_T(mm)     { TASK_STEP_LIFT,   0, ARM_SETTLE_TRANSIT, 0.0f, (mm), 0.0f, 0 }
+#define ST_EXTEND_MM(mm)     { TASK_STEP_EXTEND, 0, ARM_SETTLE_CONTACT, 0.0f, (mm), 0.0f, 0 }
+#define ST_WAIT(wait_ms)     { TASK_STEP_WAIT,   0, ARM_SETTLE_CONTACT, 0.0f, 0.0f, 0.0f, (wait_ms) }
+#define ST_ALIGN             { TASK_STEP_ALIGN,  0, ARM_SETTLE_CONTACT, 0.0f, 0.0f, 0.0f, 0 }
+#define ST_RAW_LOCATE          { TASK_STEP_RAW_LOCATE, 0, ARM_SETTLE_CONTACT, 0.0f, 0.0f, 0.0f, 0 }
+// 三轴协同步：升降/伸缩/转臂同一拍下发，判据是三者都收尾。只允许用在两端下降深度都
+// ≤72mm（包络适用带之外）、且深度单调变浅的段（依据见 chain.cpp 的 CHAIN_STEP_MOVE3）。
+#define ST_POSE(lift_mm, retract_mm, angle) \
+    { TASK_STEP_POSE, 0, ARM_SETTLE_CONTACT, (angle), (lift_mm), (retract_mm), 0 }
 
 // STOW / HOME：松爪 → 缩回 → 转回 → 升顶。HOME 与 STOW 的机械序列一致。
 // 零点重定不在这里做：建步表不得有副作用，零点只能由 device 的软接触回零单独建立。
@@ -82,7 +92,7 @@ static const task_step_t s_tmpl_pick[] = {
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_APPROACH_DEG),
     ST_LIFT(ARM_LIFT_PICK_PULSES),
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),
-    ST_WAIT(GRIP_SETTLE_MS),
+    ST_WAIT(ARM_GRIP_SETTLE_MS),
     ST_LIFT(ARM_LIFT_CARRY_PULSES),
 };
 
@@ -93,7 +103,7 @@ static const task_step_t s_tmpl_place[] = {
     ST_EXTEND(ARM_EXTEND_PLACE_PULSES),
     ST_LIFT(0 /*放料深运行时代入*/),
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG),
-    ST_WAIT(GRIP_SETTLE_MS),
+    ST_WAIT(ARM_GRIP_SETTLE_MS),
     ST_LIFT(ARM_LIFT_STOW_PULSES),
     ST_EXTEND(ARM_EXTEND_HOME_PULSES),
     ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG),
@@ -112,14 +122,14 @@ static const task_step_t s_tmpl_onboard[] = {
     ST_SERVO(ARM_SERVO_ROTATE, ARM_ONBOARD_PSI_DEG),     // 5
     ST_LIFT(ARM_ONBOARD_LIFT_PULSES),                    // 6
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG),// 7
-    ST_WAIT(GRIP_SETTLE_MS),                             // 8
+    ST_WAIT(ARM_GRIP_SETTLE_MS),                             // 8
     ST_LIFT(ARM_ONBOARD_TRANSFER_PULSES),                // 9
     ST_EXTEND(0 /*本轮环伸缩*/),                         // 10
     ST_SERVO(ARM_SERVO_ROTATE, 0.0f /*本轮环角+高侧余量*/),// 11
     ST_SERVO(ARM_SERVO_ROTATE, 0.0f /*本轮完整环角*/),   // 12
     ST_LIFT(0 /*本轮环落点*/),                           // 13
     ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG), // 14
-    ST_WAIT(GRIP_SETTLE_MS),                             // 15
+    ST_WAIT(ARM_GRIP_SETTLE_MS),                             // 15
     ST_LIFT(0 /*本轮落点上方抬离*/),                     // 16
 };
 
@@ -237,6 +247,16 @@ bool task_busy(void) { return s_running || chain_busy(); }
 
 // 原料停位随机：getRaws 只交付目标位姿，task 不接触像素。
 // action=9 继续下降抓取；action=10 在位姿接近后停止，不含任何抓取/放料步。
+//
+// 位姿编排的三处合并（2026-11-01 实测，原 22 步 → 18 步）：
+//   ① 观测构型前缀不再先"抬到 2.00mm 持料高度"再回 0.81mm —— 上一条动作的收尾步
+//      （或收臂步）已经把臂放在 0.81mm 或更深处，0.81 比 2.00 更浅，转臂/伸缩在 0.81
+//      上做更安全；原"2.00→0.81"实测 823ms 换 1.19mm 净位移 0（日志 14:02:35.1/.9）。
+//   ② 车载槽放料：转臂与伸缩同拍（ST_POSE），两者都在 2.00mm 持料高度完成，深度不变；
+//      抬到 2.00mm 仍单独一步——它负责把料从物料盘里提出，不能与转臂并行（带料横扫）。
+//   ③ 回观测构型：升降 2.00→0.81 + 转臂→180 + 伸缩→65.50 三轴同拍（ST_POSE），
+//      全程深度 ≤2.00mm、单调变浅，远在 72mm 包络适用带之外。
+// 不做"料落稳"以外的任何等待；夹爪开合后的落稳时长与 chain 同值（ARM_GRIP_SETTLE_MS）。
 static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after) {
     if (!locate_only && (param < 1 || param > ARM_TRAY_SLOT_COUNT)) return 0;
     const float tray_deg = locate_only ? 0.0f : effector_tray_slot_deg(param);
@@ -247,10 +267,9 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     const float tray_lower_mm = ARM_LIFT_PICK_PULSES / ARM_LIFT_COUNTS_PER_MM;
     uint8_t n = 0;
     if (!locate_only) s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_TRAY, tray_deg);
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
+    s_steps[n++] = (task_step_t)ST_LIFT_MM_T(ARM_RAW_OBSERVE_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG);
     s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_OBSERVE_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
     s_steps[n++] = (task_step_t)ST_RAW_LOCATE;
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG); // 定位结果运行时写入
@@ -258,23 +277,22 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     if (locate_only) return n;  // 纯定位：无下降、闭爪、提料、放料
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_GRAB_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG);
-    s_steps[n++] = (task_step_t)ST_WAIT(GRIP_SETTLE_MS);
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
-    s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, tray_psi_deg);
-    s_steps[n++] = (task_step_t)ST_EXTEND_MM(tray_retract_mm);
+    s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
+    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 先把料提出物料盘
+    s_steps[n++] = (task_step_t)ST_POSE(ARM_LIFT_CARRY_MM, tray_retract_mm, tray_psi_deg);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(tray_lower_mm);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
-    s_steps[n++] = (task_step_t)ST_WAIT(GRIP_SETTLE_MS);
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
+    s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
+    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 抬离物料盘后再横扫
     if (stow_after) {
         // 批次最后一件：不再回观测构型，直接在动作内收臂，随后桥可发下一站。
         s_steps[n++] = (task_step_t)ST_EXTEND(ARM_EXTEND_HOME_PULSES);
         s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG);
         s_steps[n++] = (task_step_t)ST_LIFT(ARM_LIFT_STOW_PULSES);
     } else {
-        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG);
-        s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
-        s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_OBSERVE_LOWER_MM);
+        s_steps[n++] = (task_step_t)ST_POSE(ARM_RAW_OBSERVE_LOWER_MM,
+                                            ARM_RAW_OBSERVE_RETRACT_MM,
+                                            ARM_RAW_OBSERVE_PSI_DEG);
     }
     return n;
 }
@@ -506,12 +524,23 @@ static void issue_step(const task_step_t *st) {
     }
     case TASK_STEP_LIFT:
     case TASK_STEP_EXTEND: {
+        const arm_settle_t settle = (arm_settle_t)st->settle;
         const bool ok = (st->type == TASK_STEP_LIFT)
-                      ? ctrl_lower_to_mm(st->pos_mm)
-                      : ctrl_retract_to_mm(st->pos_mm);
+                      ? ctrl_lower_to_mm(st->pos_mm, settle)
+                      : ctrl_retract_to_mm(st->pos_mm, settle);
         if (!ctrl_is_present() || !ok) {
             s_step_fail = TASK_RES_ARM_ERR;
             LOG.printf("[P!] %s 第 %u 步臂命令失败（offline/被拒）\n",
+                       task_action_name(s_action), (unsigned)s_idx + 1);
+        }
+        break;
+    }
+    case TASK_STEP_POSE: {
+        // 三轴一次提交（全有或全无）：准入在 ctrl 里整条位姿一次判完，半条命令不落地。
+        const arm_pose_t pose = { st->pos_mm, st->retract_mm, st->angle_deg };
+        if (!ctrl_is_present() || !ctrl_pose_start(&pose)) {
+            s_step_fail = TASK_RES_ARM_ERR;
+            LOG.printf("[P!] %s 第 %u 步三轴位姿被拒（越限/杆件干涉/离线）\n",
                        task_action_name(s_action), (unsigned)s_idx + 1);
         }
         break;
@@ -680,6 +709,30 @@ void task_tick(void) {
     case TASK_STEP_EXTEND:
         if (ctrl_axis_failed(ARM_AXIS_EXTEND)) { fail_sequence(TASK_RES_ARM_ERR); return; }
         done = !ctrl_axis_busy(ARM_AXIS_EXTEND);
+        break;
+    case TASK_STEP_POSE:
+        // 三轴各自闭环；三条都收尾、且升降确实停在目标带内（3 拍确认）才算这一步完成。
+        // 与 TASK_STEP_LIFT 同一套到位判据：只信 busy 会漏掉"报完到位还在滑行"的那一拍。
+        if (ctrl_axis_failed(ARM_AXIS_LIFT) || ctrl_axis_failed(ARM_AXIS_EXTEND)) {
+            fail_sequence(TASK_RES_ARM_ERR); return;
+        }
+        if (ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND) ||
+            ctrl_rotate_busy()) {
+            s_lift_hold = 0; break;
+        }
+        if (fabsf(ctrl_axis_mm(ARM_AXIS_LIFT) - st->pos_mm) <= lift_target_tol_mm()) {
+            if (++s_lift_hold < 3) break;
+            done = true;
+        } else {
+            s_lift_hold = 0;
+            if ((uint32_t)(millis() - s_step_start_ms) > 300U) {
+                LOG.printf("[P!] 三轴步升降未到位：目标 %.2fmm 当前 %.2fmm（步 %u/%u）\n",
+                           (double)st->pos_mm, (double)ctrl_axis_mm(ARM_AXIS_LIFT),
+                           (unsigned)s_idx + 1, (unsigned)s_count);
+                fail_sequence(TASK_RES_ARM_ERR);
+                return;
+            }
+        }
         break;
     case TASK_STEP_RAW_LOCATE:
         done = true;  // 目标位姿已在 issue_step 内写入后续两个接近步
