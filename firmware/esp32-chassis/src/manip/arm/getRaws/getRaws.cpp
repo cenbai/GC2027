@@ -119,6 +119,11 @@ vision_servo_result_t arm_raws_locate_target(arm_pose_t *out, uint8_t color_id) 
     cfg.absolute_coarse = false;
     cfg.euclidean_final = false;
     cfg.ring_stages = false;
+    // 转臂到机械分辨率（上一步修正 ≤0.5°、本次观测无改善、残余 ≤20px）就按当前残余交付：
+    // 与三环同一判据；原料没有下降段，落点由 estimate_pose 用残余反算，不需要机械对齐。
+    // 依据：2026-11-01 原料站实测单次会话 17 次迭代里 9 次是 0.34° 地板步空转（每步 ~0.5s），
+    // 会话被拖到 19.4s；同类判据在三环已实机验证（docs/实测/2026-11-01-三环位姿段机械分辨率终止.md）。
+    cfg.res_limited_exit = true;
     cfg.select = select_raw;
     if (!vision_servo_start(&cfg)) return VISION_SERVO_MOVE_FAIL;
     while (vision_servo_busy()) {

@@ -105,7 +105,7 @@ static bool centered_value(float u, float v) {
 // 机械分辨率已到（且残余仍在可信带内）时，u 轴按"已达极限"处理：否则 SETTLE 判 !centered()
 // 会把人踢回 FINE，形成 FINE↔SETTLE 死循环。残余超过 ARM_VIS_PSI_RES_MAX_PX 时不放过。
 static bool centered(void) {
-    const bool ignore_u = s.cfg.ring_stages && s.u_res_limited &&
+    const bool ignore_u = (s.cfg.ring_stages || s.cfg.res_limited_exit) && s.u_res_limited &&
                           fabsf(s.err_u) <= ARM_VIS_PSI_RES_MAX_PX;
     return centered_value(ignore_u ? 0.0f : s.err_u, s.err_v);
 }
@@ -502,8 +502,14 @@ static void do_fine(uint32_t now) {
     learn_fine_kd(mv, ctrl_axis_mm(ARM_AXIS_EXTEND));
     if (s.fine_horiz_pending) {
         s.fine_horiz_pending = false;
-        const bool crossed = mu >= ARM_VIS_FINE_IMPROVE_PX;
-        if (fabsf(mu) < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX || crossed) s.fine_stall = 0;
+        // "有改善"只看 |u| 趋势：比上一步小至少 IMPROVE_PX，或已经落到最终带内。
+        // 旧判据把"u 同号且 ≥0.4px"也算跨越（crossed），于是 u 在 6~10px 同号抖动时
+        // 无进展计数永远清零 ⇒ 0.34° 地板步会一直空转发下去（2026-11-01 原料站实测
+        // 单次会话 17 次迭代里 9 次是这种空转，且把会话拖到 19.4s）。残余的符号不需要
+        // 单独判：过冲到另一侧同样由 |u| 趋势体现，交付位姿本来就用残余反算。
+        const bool improved = fabsf(mu) < s.fine_horiz_u0 - ARM_VIS_FINE_IMPROVE_PX ||
+                              fabsf(mu) <= ARM_VIS_FINE_IMPROVE_PX;
+        if (improved) s.fine_stall = 0;
         else if (s.fine_stall < VS_FINE_STALL_SAT) ++s.fine_stall;
     }
     s.fine_margin_ok = s.cfg.euclidean_final
@@ -523,7 +529,8 @@ static void do_fine(uint32_t now) {
     if (u_action) {
         // 机械分辨率终止：上一步已经小到机械分不出来（≤ ARM_VIS_PSI_RES_DEG）且这次观测没改善
         // ⇒ 再发同向小步也不会有位移，按当前残余交付（否则原地重发，每次空转 ~650ms）。
-        const bool res_limited = s.cfg.ring_stages && s.fine_stall >= 1 &&
+        const bool res_limited = (s.cfg.ring_stages || s.cfg.res_limited_exit) &&
+                                 s.fine_stall >= 1 &&
                                  fabsf(s.psi_step_cmd) <= ARM_VIS_PSI_RES_DEG &&
                                  fabsf(mu) <= ARM_VIS_PSI_RES_MAX_PX;
         if (res_limited) {
