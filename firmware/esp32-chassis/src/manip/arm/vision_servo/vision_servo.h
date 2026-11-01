@@ -25,6 +25,10 @@ extern "C" {
 #define ARM_VS_COARSE_SLOPE_MAX          25.0f
 #define ARM_VS_COARSE_LEARN_EMA          0.5f
 #define ARM_VS_COARSE_DAMP_MEASURED      0.9f
+// 首条实测 kd 直接采用（不做 EMA）的位移下限：位移太小信噪比不够，仍按 EMA 收敛。
+#define ARM_VS_KD_REPLACE_MIN_MOVE_MM    5.0f
+// 耦合步里有意义的伸缩分量下限（mm）：低于它就退回单轴路径，不为 0.1mm 走三轴位姿。
+#define ARM_VS_COUPLED_MIN_D_MM          0.5f
 #define ARM_VS_FINE_MIN_STEP_PWM         2.0f
 #define ARM_VS_FINE_KD_MIN_MOVE_MM       0.5f
 #define ARM_VS_FINE_KD_EMA               0.3f
@@ -85,9 +89,23 @@ float arm_vs_kd(const arm_vs_control_t *c, float model_kd);
 void arm_vs_learn_coarse(arm_vs_control_t *c,
                          float before_err_u, float before_psi_deg, float before_d_mm,
                          float now_err_u, float now_psi_deg, float now_d_mm);
+// 耦合步（转臂与伸缩同拍下发）的割线学习：只有 Δd 的采信门放宽到 couple_tol_mm，
+// 最小角增量、物理斜率带 [SLOPE_MIN, SLOPE_MAX] 与 EMA 全部不变 —— 放宽的是"两轴同时动
+// 过就不采信"，前提是 u 侧只归因于转臂变化、v 侧只归因于伸缩变化（调用方保证同拍同步）。
+void arm_vs_learn_coarse_coupled(arm_vs_control_t *c,
+                                 float before_err_u, float before_psi_deg, float before_d_mm,
+                                 float now_err_u, float now_psi_deg, float now_d_mm,
+                                 float couple_tol_mm);
 float arm_vs_coarse_kpsi(const arm_vs_control_t *c, float model_kpsi);
 float arm_vs_coarse_rotation_step(const arm_vs_control_t *c,
                                   float err_u_px, float model_kpsi);
+// 同上，但"视野位移上限"由调用方给：原料要首步走满残余（大上限），三环沿用
+// ARM_VIS_COARSE_MAX_PX。斜率夹持与符号完全相同，只有 lim 不同。
+float arm_vs_coarse_rotation_step_px(const arm_vs_control_t *c, float err_u_px,
+                                     float model_kpsi, float max_px);
+// 再放开阻尼（damp<=0 = 自动：有实测割线 0.9、否则 0.7）。原料固定 ARM_RAW_COARSE_DAMP。
+float arm_vs_coarse_rotation_step_px_damp(const arm_vs_control_t *c, float err_u_px,
+                                          float model_kpsi, float max_px, float damp);
 
 // 精修窗观测：用真实 Δv/Δd 更新 kd，再记录本窗供下一窗使用。
 void arm_vs_observe_fine(arm_vs_control_t *c, float mean_err_v_px, float d_mm);

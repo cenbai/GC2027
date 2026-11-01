@@ -35,6 +35,11 @@ typedef struct {
     float u_px, v_px, w_px, h_px;
     uint8_t target_count, edge_sides; // 环语义；原料填 count=1/edge=0
     bool shape_ok, ready;
+    // 割线配对是否被"目标自己动过"污染（适配层填；**零值 = 干净**，三环适配层不填 ⇒
+    // 行为与之前一字不变）。原料转盘在转时，两次观测之间料自己走了，Δu/Δv 里混进它的
+    // 位移（实测有会话把 kψ 学成 2.67、真值 7.5）⇒ 用脏割线反算交付位姿会偏 6°以上。
+    // true ⇒ 本次观测对应的这段 Δ 不可用于学习局部增益（丢弃样本，保留上次估计）。
+    bool track_dirty;
 } vision_servo_observation_t;
 // 选目标回调：只做领域选择/关联，不改公共状态。返回 false 或 ready=false = 本帧不可用，
 // 会话停伸缩并清窗等待；不得在这里发运动命令。
@@ -53,6 +58,21 @@ typedef struct {
     float final_u_px, final_v_px;            // 分轴最终验收带（px）
     float final_euclidean_px;                // >0 时改用欧氏最终容差（原料实际到位）
     float coarse_max_psi_deg, coarse_max_d_mm; // 粗修单步限幅（原料绝对粗修使用 d）
+    // 粗修单步的视野位移上限（px）；0=ARM_VIS_COARSE_MAX_PX（三环 35px）。
+    // 原料给大值（ARM_RAW_COARSE_MAX_PX=160px）才能"首步走满残差"：35px 封顶时 140px 残余要 4 步。
+    float coarse_max_px;
+    // 粗修单步阻尼；<=0 用公共控制律的自动档（无实测割线 0.7 / 有实测割线 0.9）。
+    // 原料固定 0.9（ARM_RAW_COARSE_DAMP）：现场"每多一步就多一次停稳窗重锚"，宁快不宁稳。
+    float coarse_damp;
+    // 耦合步的 Δd 采信上限（mm）；0=ARM_VS_COARSE_MAX_COUPLE_MM（2mm，两轴同时动就不学）。
+    // 耦合步必须放行到 ≥ 单步伸缩限幅，否则每条耦合样本都被丢 ⇒ kψ 永远学不到。
+    float coarse_couple_mm;
+    // true=COARSE 阶段 |u|、|v| 同时超带时，用一次 ctrl_pose_start 同时提交转臂与伸缩
+    // （运动耗时从 sum 变 max）；lower 传当前实测值、不驱动升降。单轴情形仍走原路径。
+    bool coupled_coarse;
+    // true=首条足够大的实测 kd 直接采用（与两条测量探针同口径），而不是从初值做 EMA；
+    // 原料交付位姿在 1~2 次移动后就要用 kd 反算，初值偏差会被 EMA 拖成落点误差。
+    bool kd_first_replace;
     bool start_acquire;                      // true=先 ACQUIRE 再 COARSE；false=直接 COARSE
     bool capture_already_running;            // true=任务层已开周期流，交接时不重启相机
     bool width_gain_model;                   // true=按框宽缩放 kpsi（环）；false=固定初值（原料）
@@ -60,7 +80,9 @@ typedef struct {
     bool euclidean_final;                    // 最终容差形状；原料圆形，环分轴矩形
     bool ring_stages;                        // 只影响三环专有触边/多环/升降故障判据
     bool res_limited_exit;                   // 允许"转臂到机械分辨率就按当前残余交付"退出（原料用）
-    uint8_t deliver_after_iters;             // >0：已下发 N 次修正且残余在可用带内 ⇒ 直接按残余交付（原料用）
+    // >0：已下发 N 次修正（转臂或伸缩绝对步都算一次）且残余进入 ARM_RAW_QUICK_* 带 ⇒
+    // COARSE 内直接交付，不等 FINE 的 6 帧窗；原料用，0=禁用（三环）。
+    uint8_t deliver_after_iters;
     vision_servo_select_cb select;           // 必须：选目标并给 ready（转盘停稳门在 raw 内）
     vision_servo_event_cb event;             // 可选：COARSE_DONE/SETTLED/MULTI_RING
     vision_servo_external_cb external;       // 可选：EXTERNAL 阶段每新帧调用

@@ -469,8 +469,11 @@ static bool s_raw_dynamic = false;
 static float s_raw_base_u = 0.0f;
 static float s_raw_base_v = 0.0f;
 // plant 真值独立于被测 ARM_RAW_K_* 初值；回归可单独扰动，不能由控制律反写。
-#define FAKE_RAW_PLANT_KPSI 4.66f
-#define FAKE_RAW_PLANT_KD   1.40f
+// 默认 plant = 原料区实测标定值（kψ 中位 7.49、kd 中位 2.19~2.40，见
+// temp/analysis3/calib.md），与 config/manip.h 的 ARM_RAW_K_* 同源：这样"控制模型=plant"
+// 的用例测的是收敛/交付逻辑，失配用例再由 fake_cam_material_dynamic_gains_set 单独扰动。
+#define FAKE_RAW_PLANT_KPSI 7.00f
+#define FAKE_RAW_PLANT_KD   2.40f
 static float s_raw_plant_kpsi = FAKE_RAW_PLANT_KPSI;
 static float s_raw_plant_kd = FAKE_RAW_PLANT_KD;
 static arm_cam_item_t s_raw_item;

@@ -83,11 +83,15 @@ static void test_action9_three_arbitrary_stops(void) {
         CHECK(arm_host_find_frame(0x29, result));
         CHECK(result[4] == 9 && result[5] == 0 && result[6] == 0);
         CHECK(Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
-        // 步表结构（2026-11-01 合并，原 22 步）：18 步；前缀不再单列"抬到 2.00mm 持料高度"，
-        // 抓取步因此前移一位；车载槽放料与回观测构型各用一条三轴协同步（type=6）。
-        CHECK(Serial.log.find("启动，18 步", log_start) != std::string::npos);
-        CHECK(Serial.log.find("步9/18 type=1 psi=0.000 pos=48.50mm", log_start) != std::string::npos);
-        CHECK(Serial.log.find("步18/18 type=6", log_start) != std::string::npos);
+        // 步表结构（2026-11-01 二次合并，原 22 步 → 18 步 → 16 步）：16 步；前缀不再单列
+        // "抬到 2.00mm 持料高度"；抓取接近由"转臂 → 伸缩 → 下降"三条串行并成一条三轴协同步
+        // （type=6，位姿运行时写入，升降目标 = 抓取深 48.50mm）；车载槽放料与回观测构型
+        // 各一条三轴协同步 ⇒ 全程 3 条 POSE。
+        CHECK(Serial.log.find("启动，16 步", log_start) != std::string::npos);
+        CHECK(Serial.log.find("步7/16 type=6", log_start) != std::string::npos);
+        CHECK(Serial.log.find("步7/16 type=6", log_start) != std::string::npos &&
+              Serial.log.find("pos=48.50mm", log_start) != std::string::npos);
+        CHECK(Serial.log.find("步16/16 type=6", log_start) != std::string::npos);
         bool saw_arbitrary_pose = false;
         const fake_cmd_record_t *log = fake_cmd_log();
         for (int i = 0; i < fake_cmd_log_count(); ++i) {
@@ -143,14 +147,19 @@ static void test_action10_locate_without_grasp(void) {
     CHECK(arm_host_last_ack() == 1);
     uint8_t result[HOST_REPORT_BYTES];
     CHECK(arm_host_find_frame(0x29, result));
+    if (!(result[4] == 10 && result[5] == 0 && result[6] == 0)) {
+        std::printf("[diag] action10 result=%u/%u/%u\n%s\n", result[4], result[5], result[6],
+                    Serial.log.c_str());
+    }
     CHECK(result[4] == 10 && result[5] == 0 && result[6] == 0);
     CHECK(Serial.log.find("pos=48.50mm", log_start) == std::string::npos);
     CHECK(fake_servo_cmd_count(ARM_SERVO_GRIPPER) == grip_before + 1); // 只开爪，无闭爪
     CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_GRIPPER) - SERVO_GRIPPER_OPEN_DEG) < 0.01f);
+    // 期望位姿用**模型常量**换算（不是字面量）：模型值改口径时这里自动跟随。
     const float expect_psi = ARM_RAW_OBSERVE_PSI_DEG -
-        (210.0f - ARM_VIS_CX_PX) / 4.66f;
+        (210.0f - ARM_VIS_CX_PX) / ARM_RAW_K_PSI;
     const float expect_d = ARM_RAW_OBSERVE_RETRACT_MM +
-        (95.0f - ARM_VIS_CY_PX) / 1.40f;
+        (95.0f - ARM_VIS_CY_PX) / ARM_RAW_K_D_PX_PER_MM;
     CHECK(std::fabs(fake_servo_target_deg(ARM_SERVO_ROTATE) - expect_psi) < 0.20f);
     const float actual_d = fake_axis_counts(ARM_ZDT_ADDR_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
     const float d_tol_mm = (ARM_SERVO_DEAD_COUNTS + ARM_SERVO_STOP_MARGIN_C2 + 1.0f) /
@@ -162,11 +171,15 @@ static void test_action10_locate_without_grasp(void) {
 }
 
 static void test_gain_mismatch_estimates_pose(void) {
+    // plant 增益取**原料区实测范围**（kψ 6.5~12.3 px/°、kd 1.76~4.49 px/mm，
+    // 见 temp/analysis3/calib.md）：独立 plant 与控制模型（7.0 / 2.4）必须有失配，
+    // 但失配程度要落在物理可能范围内——把 plant 摆到 2.15 那种量级，转臂会先撞
+    // ARM_ROT_SOFT_MAX_DEG（230°）而不是收敛，测的就不是控制律了。
     const struct { float u, v, kpsi, kd; } cases[] = {
         { 220.0f, 105.0f, 8.20f, 3.40f },   // 两个 plant 增益都高于控制初值
-        {  92.0f, 175.0f, 2.15f, 0.62f },   // 两个 plant 增益都低于控制初值
-        { 215.0f, 180.0f, 7.30f, 0.70f },   // 交叉失配，防止靠同向巧合收敛
-        { 100.0f, 100.0f, 2.60f, 3.10f }
+        {  92.0f, 175.0f, 4.40f, 1.80f },   // 两个 plant 增益都低于控制初值
+        { 215.0f, 180.0f, 7.30f, 4.20f },   // 交叉失配，防止靠同向巧合收敛
+        { 100.0f, 100.0f, 11.00f, 2.10f }
     };
     for (const auto &tc : cases) {
         CHECK(arm_host_boot()); CHECK(arm_host_calibrate()); CHECK(observe_pose());

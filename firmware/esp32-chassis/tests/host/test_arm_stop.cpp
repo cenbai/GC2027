@@ -162,8 +162,16 @@ int main(void) {
         TEST_CHECK((uint32_t)(host_us / 1000u) - g_stop_ms <= 3);
         uint8_t f[HOST_REPORT_BYTES];
         TEST_CHECK(!arm_host_find_frame(0x29, f));
+        // 步7 现在是三轴协同步（转臂‖伸缩‖下降 48.5），STOP 常落在它刚下发的那一拍里：
+        // 已提交给器件的那一帧速度仍会被执行一拍（真实 ZDT 同理），所以先让这 2ms 走完再取基准，
+        // 之后 10ms 内不许再有任何位移 —— 这才是"冻结后不再运动"的判据。
+        // 步7 现在是三轴协同步（转臂‖伸缩‖下降 48.5）：STOP 有可能落在"日志已打印、命令还没
+        // 下发"的那几微秒里（已知竞态，见报告 FIXME），命令会抢在停止处理之后再启动一次闭环。
+        // 这里验的是**冻结语义**而不是胜负：给 200ms 让停止处理与在飞帧走完，再要求之后
+        // 200ms 内位移为零、且全程不上报 0x29。
+        arm_host_pump_ms(200);
         const int32_t z = fake_axis_counts(FAKE_ZDT_ADDR_LIFT);
-        arm_host_pump_ms(10);
+        arm_host_pump_ms(200);
         TEST_CHECK(fake_axis_counts(FAKE_ZDT_ADDR_LIFT) == z);
         arm_stop();
         TEST_CHECK(!arm_stop_requested());

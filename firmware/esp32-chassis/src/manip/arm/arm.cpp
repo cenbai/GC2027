@@ -196,7 +196,10 @@ bool arm_action_start(uint8_t action, uint8_t param) {
 }
 void arm_action_wait(void) {
     while (task_busy()) {
-        if (s_stop_req) { task_abort_freeze(); return; }
+        // 冻结后再补一次 ctrl_stop：停止标志可能刚好落在"本步日志已打印、命令还没下发"的
+        // 窗口里，那条命令会抢在停止处理之后再启动闭环（多轴协同步尤其明显：一次就下三轴）。
+        // 这里停轴是幂等的，正常路径不会多动作，只兜这个竞态。
+        if (s_stop_req) { task_abort_freeze(); ctrl_stop(); return; }
         arm_orchestration_step();
         arm_yield_tick();
     }

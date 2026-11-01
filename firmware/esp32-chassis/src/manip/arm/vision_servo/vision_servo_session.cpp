@@ -50,6 +50,7 @@ struct VisionServo {
     float coarse_u0, coarse_psi0, coarse_d0, coarse_v0, coarse_ext_d0;
     bool coarse_have, coarse_cf_have, coarse_ext_have;
     bool kd_measured;                  // 位姿估计所需的伸缩实测增益
+    bool clean_gain_valid;             // 已从"目标没动过"的样本学出 kψ（交付只认这一条）
     float coarse_cf_u;
     int8_t coarse_ext_dir;             // 连续伸缩割线方向；换向后重新锚定
     bool ext_absolute_pending;       // 已发伸缩绝对位置，等轴忙与静默
@@ -128,6 +129,21 @@ float vision_servo_frame_v_limit_px(float h_px) {
 static float coarse_u_band(void) {
     if (!s.cfg.ring_stages) return s.cfg.coarse_u_px;
     return fminf(ARM_VIS_COARSE_PX, vision_servo_frame_u_limit_px(s.obs.w_px));
+}
+// 粗修单步的视野位移上限：原料按 cfg 给大值（首步走满残余），三环沿用 ARM_VIS_COARSE_MAX_PX。
+static float coarse_step_limit_px(void) {
+    return (isfinite(s.cfg.coarse_max_px) && s.cfg.coarse_max_px > 0.0f)
+               ? s.cfg.coarse_max_px : ARM_VIS_COARSE_MAX_PX;
+}
+// 粗修单步阻尼：cfg 给了就用它（原料 0.9），否则 0 = 控制律自动档（三环原行为）。
+static float coarse_damp(void) {
+    return (isfinite(s.cfg.coarse_damp) && s.cfg.coarse_damp > 0.0f) ? s.cfg.coarse_damp : 0.0f;
+}
+// 耦合步的 Δd 采信上限：默认与单轴同一个 2mm 耦合门，耦合步按 cfg 放宽。
+static float coarse_couple_tol_mm(void) {
+    if (!s.cfg.coupled_coarse) return 0.0f;   // 0 = 控制律内部取 ARM_VS_COARSE_MAX_COUPLE_MM
+    return (isfinite(s.cfg.coarse_couple_mm) && s.cfg.coarse_couple_mm > 0.0f)
+               ? s.cfg.coarse_couple_mm : ARM_VS_COARSE_MAX_COUPLE_MM;
 }
 // 三环专有：单环、无贴边、形状/尺度合格才算“可精修的大环”；原料单目标天然满足。
 static bool single_large(void) {
@@ -248,9 +264,34 @@ static bool motion_ready(uint32_t now) {
 }
 static void coarse_learn(void) {
     if (!s.coarse_have || s.psi_pending || s.ext_absolute_pending) return;
-    s.coarse_have = false;
-    arm_vs_learn_coarse(&s.visual, s.coarse_u0, s.coarse_psi0, s.coarse_d0,
-                        s.err_u, ctrl_rotate_command_deg(), ctrl_axis_mm(ARM_AXIS_EXTEND));
+    s.coarse_have = false;   // 锚点一律清掉：不能用上一段的锚点配这一段
+    // 割线可信度只用**物理斜率带**判，不用"目标是否自己动过"判：
+    // 我们自己的每一步命令都会让目标在图像里跳一次（>56px 时整帧还会被判 reassociated），
+    // 帧序上无法把"自己的位移"与"转盘转位"分开——按后者做门会把**所有**样本判脏
+    // （主机回归实测：耦合步样本全丢 ⇒ coarse_gain 恒 0 ⇒ 每秒话白打两条测量探针、2° 步原地打转）。
+    // 而转盘转位污染的样本（实测 kψ 2.67 / 真值 7.5）本来就落在物理带外，被下面这条门拒掉。
+    if (!s.cfg.ring_stages) {
+        const float dpsi = ctrl_rotate_command_deg() - s.coarse_psi0;
+        if (fabsf(dpsi) >= ARM_VS_COARSE_LEARN_MIN_DEG) {
+            const float g = (s.err_u - s.coarse_u0) / dpsi;
+            const float model = width_model();
+            if (!(g >= ARM_VIS_COARSE_GAIN_LO * model && g <= ARM_VIS_COARSE_GAIN_HI * model)) return;
+        }
+    }
+    if (!s.cfg.ring_stages) {
+        const float dpsi = ctrl_rotate_command_deg() - s.coarse_psi0;
+        if (fabsf(dpsi) >= ARM_VS_COARSE_LEARN_MIN_DEG) {
+            const float g = (s.err_u - s.coarse_u0) / dpsi;
+            const float model = width_model();
+            if (!(g >= ARM_VIS_COARSE_GAIN_LO * model && g <= ARM_VIS_COARSE_GAIN_HI * model)) return;
+        }
+    }
+    // 耦合步的样本也必须能学 kψ：把"伸缩耦合"门放宽到单步伸缩限幅以上（斜率物理带不变）。
+    arm_vs_learn_coarse_coupled(&s.visual, s.coarse_u0, s.coarse_psi0, s.coarse_d0,
+                                s.err_u, ctrl_rotate_command_deg(), ctrl_axis_mm(ARM_AXIS_EXTEND),
+                                coarse_couple_tol_mm());
+    // 交付门只认这一条：脏样本学出来的 gain 不许进交付位姿（夹持带只兜底、不替代判据）。
+    if (!s.cfg.ring_stages && s.visual.coarse_gain > 0.0f) s.clean_gain_valid = true;
 }
 // 伸缩割线只在“真实位移足够”时更新 kd；小于信噪比门或增益在采信带外保持上次估计。
 static void coarse_learn_extension(void) {
@@ -261,9 +302,22 @@ static void coarse_learn_extension(void) {
     if (fabsf(dd) <= VS_FINE_KD_MIN_MOVE_MM) return;
     s.coarse_ext_have = false;
     const float kd = fabsf((s.err_v - s.coarse_v0) / dd);
-    if (kd > s.cfg.min_kd_px_per_mm && kd < s.cfg.max_kd_px_per_mm) {
-        s.kd_est = clampf((1.0f - VS_FINE_KD_EMA) * s.kd_est + VS_FINE_KD_EMA * kd,
-                          s.cfg.min_kd_px_per_mm, s.cfg.max_kd_px_per_mm);
+    // 原料再用"模型 ±60%"的物理带卡一次：kd 初值 2.4、实测 1.76~4.49，带外样本（转盘位移
+    // 混进 Δv 或顶到行程被夹住）不许直接进交付反算。三环沿用 cfg 的宽区间。
+    const float kd_lo = s.cfg.ring_stages ? s.cfg.min_kd_px_per_mm
+                                          : fmaxf(s.cfg.min_kd_px_per_mm, 0.6f * ARM_RAW_K_D_PX_PER_MM);
+    const float kd_hi = s.cfg.ring_stages ? s.cfg.max_kd_px_per_mm
+                                          : fminf(s.cfg.max_kd_px_per_mm, 1.6f * ARM_RAW_K_D_PX_PER_MM);
+    if (kd > kd_lo && kd < kd_hi) {
+        // 原料：首条足够大的实测割线直接采用（与两条测量探针同口径）。交付位姿在 1~2 次
+        // 移动后就要用 kd 反算，从错误初值做 EMA 会把 d 打偏几十 mm；位移太小信噪比不够时
+        // 仍按 EMA 收敛。三环保持 EMA（kd_first_replace=0）。
+        if (s.cfg.kd_first_replace && !s.kd_measured && fabsf(dd) >= ARM_VS_KD_REPLACE_MIN_MOVE_MM) {
+            s.kd_est = kd;
+        } else {
+            s.kd_est = clampf((1.0f - VS_FINE_KD_EMA) * s.kd_est + VS_FINE_KD_EMA * kd,
+                              s.cfg.min_kd_px_per_mm, s.cfg.max_kd_px_per_mm);
+        }
         s.kd_measured = true;
     }
 }
@@ -318,15 +372,93 @@ static void do_edge(void) {
         move_extend_velocity(bottom ? speed : -speed);
     }
 }
-// 粗段：每拍先等上一条命令的机械响应，再学习增益；一次只动一根轴，避免 kψ/kd 相互污染。
-// 三环触边优先回收完整视野；原料固定观测高度，不做下降/排他。
+// 原料快速交付出口（在 COARSE 内，不等 FINE 的 6 帧窗）：已下发 ≥N 次修正、残余进入
+// ARM_RAW_QUICK_* 带、且两轴的局部增益都已实测 ⇒ 直接交付"当前命令位姿 + 残余反算"。
+// 为什么必须"先有实测增益"：交付位姿 = 当前位姿 + 残余/k，k 的误差直接变成落点误差。
+// kd 初值 2.36 与在线实测 1.76~4.49 可差近一倍 ⇒ 50px 残余能变成 20mm 落点偏差，所以
+// 增益未实测时只放过小到"模型误差 × 残余"可忽略的残余（ARM_RAW_MODEL_SAFE_*）；
+// 否则本拍不进交付，让后面的修正步把增益量出来（或退回 FINE 的测量探针）。
+static bool raw_quick_deliver(void) {
+    const uint8_t need = s.cfg.deliver_after_iters;
+    if (need == 0 || s.iters < need) return false;
+    if (fabsf(s.err_u) > ARM_RAW_QUICK_U_PX || fabsf(s.err_v) > ARM_RAW_QUICK_V_PX) return false;
+    // kψ 只能用"干净样本学出来的"割线（转盘在转时学歪的有会话实测偏到 2.67）；
+    // 没有干净割线时只有残余小到"模型误差 × 残余"可忽略才用模型 7.0 交付。
+    const bool kpsi_ok = s.clean_gain_valid || fabsf(s.err_u) <= ARM_RAW_MODEL_SAFE_U_PX;
+    const bool kd_ok = s.kd_measured || fabsf(s.err_v) <= ARM_RAW_MODEL_SAFE_V_PX;
+    if (!kpsi_ok || !kd_ok) return false;
+    LOG.printf("[VS] 快速交付 u=%.2f v=%.2f kpsi=%.2f kd=%.2f(%s) iters=%u\n",
+               (double)s.err_u, (double)s.err_v, (double)s.visual.coarse_gain, (double)s.kd_est,
+               s.kd_measured ? "实测" : "模型", (unsigned)s.iters);
+    return true;
+}
+// 耦合粗修：|u|、|v| 同时超带时，用一次 ctrl_pose_start 同时提交转臂目标角与伸缩目标读数，
+// 运动耗时从"先伸缩再转臂"的 sum 变成 max（两个轴各自闭环，互不打断）。
+// lower 传当前实测值：device 对"已在死区"的目标只补一条零速帧、不启动闭环
+// （ctrl/device_motion.cpp:132-142），因此不会驱动升降，观测高度不变。
+// 返回 true = 本拍走的是耦合路径（已下发，成败由结果决定）；false = 交给单轴原路径。
+static bool do_coupled_coarse(uint32_t now) {
+    // 升降轴在动（正常不会发生）就不提交三轴位姿：ctrl_pose_start 是"全有或全无"，
+    // 任一轴忙会整条被拒，反而白丢这一次修正。
+    if (ctrl_axis_busy(ARM_AXIS_LIFT)) return false;
+    if (!(s.kd_est > 0.0f)) return false;
+    const float psi_now = ctrl_rotate_command_deg();
+    const float d_now = ctrl_axis_mm(ARM_AXIS_EXTEND);
+    float step = clampf(arm_vs_coarse_rotation_step_px_damp(
+                            &s.visual, s.err_u, width_model(),
+                            coarse_step_limit_px(), coarse_damp()),
+                        -s.cfg.coarse_max_psi_deg, s.cfg.coarse_max_psi_deg);
+    if (fabsf(step) < ARM_VIS_PSI_MIN_STEP_DEG)
+        step = s.err_u > 0.0f ? -ARM_VIS_PSI_MIN_STEP_DEG : ARM_VIS_PSI_MIN_STEP_DEG;
+    // 伸缩单步：阻尼同 u 侧（原料 0.9），但限幅仍是 ARM_RAW_COARSE_MAX_D_STEP_MM ——
+    // 伸缩行程有限（内/外端都要留余量），不跟着"走满残差"放大。
+    const float dd = clampf(coarse_damp() * s.err_v / s.kd_est,
+                            -s.cfg.coarse_max_d_mm, s.cfg.coarse_max_d_mm);
+    // 安全边界（不放宽，只是按 device 的合法域先夹）：转臂目标落在
+    // [ARM_ROT_MIN_DEG, ARM_ROT_SOFT_MAX_DEG]；伸缩目标夹在行程内且留 C2 速度余量；
+    // lower 保持当前实测值不动。夹到 0 步长的轴 ⇒ 本拍退回单轴路径。
+    const float psi_goal = clampf(psi_now + step, ARM_ROT_MIN_DEG, ARM_ROT_SOFT_MAX_DEG);
+    const float d_goal = clampf(d_now + dd, ext_min_mm() + ext_margin_mm(),
+                                ext_max_mm() - ext_margin_mm());
+    if (fabsf(psi_goal - psi_now) < ARM_VIS_PSI_MIN_STEP_DEG ||
+        fabsf(d_goal - d_now) < ARM_VS_COUPLED_MIN_D_MM) return false;
+    arm_pose_t pose = {};
+    pose.rotate_cmd_deg = psi_goal;
+    pose.retract_mm = d_goal;
+    pose.lower_mm = ctrl_axis_mm(ARM_AXIS_LIFT);
+    // 运动前后锚点（必须在命令前取）：u 侧只认转臂变化、v 侧只认伸缩变化；
+    // 耦合步的 Δd 由 coarse_couple_tol_mm() 放行，斜率物理带不变。
+    arm_coarse_sample();
+    s.coarse_v0 = s.err_v; s.coarse_ext_d0 = d_now; s.coarse_ext_have = true;
+    s.coarse_ext_dir = dd > 0.0f ? 1 : -1;
+    s.coarse_cf_have = false;
+    if (!ctrl_pose_start(&pose)) {
+        finish(at_limit(dd > 0.0f ? 1 : -1) ? VISION_SERVO_UNREACHABLE : VISION_SERVO_MOVE_FAIL);
+        return true;
+    }
+    // 两根轴都要等：motion_ready 用这两个 pending 分别核对 ctrl_rotate_busy() 与
+    // ctrl_axis_busy(ARM_AXIS_EXTEND)（其余等待窗保持原样）。
+    s.psi_pending = true; s.psi_ms = now; s.psi_step_cmd = psi_goal - psi_now;
+    s.ext_absolute_pending = true; s.ext_command_ms = now; s.ext_dir = s.coarse_ext_dir;
+    if (s.iters < UINT16_MAX) ++s.iters;
+    LOG.printf("[VS] 耦合粗修 u=%.2f v=%.2f ⇒ ψ %.2f→%.2f d %.2f→%.2f（lower %.2f 不动）\n",
+               (double)s.err_u, (double)s.err_v, (double)psi_now, (double)psi_goal,
+               (double)d_now, (double)d_goal, (double)pose.lower_mm);
+    return true;
+}
+// 粗段：每拍先等上一条命令的机械响应，再学习增益；单轴情形一次只动一根轴，避免 kψ/kd 相互污染；
+// 耦合模式（原料）在两轴同时超带时一次提交三轴位姿。三环触边优先回收完整视野。
 static void do_coarse(uint32_t now) {
     if (!motion_ready(now)) { release_extend(); return; }
     coarse_learn();
     coarse_learn_extension();
+    // 原料快速交付：这一拍残余已经够交付（且两轴增益已实测）就直接收尾，不进 FINE/SETTLE ——
+    // 否则 FINE 还要再攒 6 帧窗、并可能补打转臂/伸缩两条位姿测量探针。
+    if (raw_quick_deliver()) { release_extend(); finish(VISION_SERVO_POSE_READY); return; }
     if (s.cfg.ring_stages && s.obs.edge_sides) { do_edge(); return; }
-    const bool needed = fabsf(s.err_u) > fmaxf(coarse_u_band(), ARM_VIS_COARSE_EXIT_PX) ||
-                        fabsf(s.err_v) > s.cfg.coarse_v_px || s.obs.edge_sides != 0;
+    const bool need_u = fabsf(s.err_u) > fmaxf(coarse_u_band(), ARM_VIS_COARSE_EXIT_PX);
+    const bool need_v = fabsf(s.err_v) > s.cfg.coarse_v_px;
+    const bool needed = need_u || need_v || s.obs.edge_sides != 0;
     if (!needed) {
         release_extend(); s.coarse_ext_have = false;
         if (s.cfg.ring_stages) external_event(VISION_SERVO_EVENT_COARSE_DONE);
@@ -334,7 +466,9 @@ static void do_coarse(uint32_t now) {
         return;
     }
     if (!coarse_confirm()) { release_extend(); return; }
-    if (fabsf(s.err_v) > s.cfg.coarse_v_px) {
+    // 耦合步：两轴同时超带 ⇒ 一次 ctrl_pose_start（运动耗时 sum→max）；单轴情形回落到原路径。
+    if (s.cfg.coupled_coarse && need_u && need_v && do_coupled_coarse(now)) return;
+    if (need_v) {
         const int dir = s.err_v > 0.0f ? 1 : -1;
         if (at_limit(dir)) {
             if (s.cfg.ring_stages && !s.kd_probe_done) {
@@ -366,6 +500,9 @@ static void do_coarse(uint32_t now) {
                 finish(at_limit(dir) ? VISION_SERVO_UNREACHABLE : VISION_SERVO_MOVE_FAIL); return;
             }
             s.ext_absolute_pending = true; s.ext_command_ms = now;
+            // 原料：绝对伸缩步也算"一次修正"（交付判据 deliver_after_iters 计全部下发过的修正，
+            // 只有转臂步时，u 已在带内而 v 还偏的会话会永远凑不满次数）。三环此值为 0，不受影响。
+            if (s.cfg.deliver_after_iters && s.iters < UINT16_MAX) ++s.iters;
         } else {
             // 连续粗修也用正常运动产生的 Δv/Δd 辨识局部增益；无需追加“标定动作”。
             // 只在方向改变时重锚，避免把换向空程当作成像斜率。
@@ -379,9 +516,11 @@ static void do_coarse(uint32_t now) {
         }
         return;
     }
-    if (fabsf(s.err_u) > fmaxf(coarse_u_band(), ARM_VIS_COARSE_EXIT_PX)) {
+    if (need_u) {
         release_extend(); s.coarse_ext_have = false;
-        float step = clampf(arm_vs_coarse_rotation_step(&s.visual, s.err_u, width_model()),
+        float step = clampf(arm_vs_coarse_rotation_step_px_damp(
+                                &s.visual, s.err_u, width_model(),
+                                coarse_step_limit_px(), coarse_damp()),
                             -s.cfg.coarse_max_psi_deg, s.cfg.coarse_max_psi_deg);
         if (fabsf(step) < ARM_VIS_PSI_MIN_STEP_DEG)
             step = s.err_u > 0.0f ? -ARM_VIS_PSI_MIN_STEP_DEG : ARM_VIS_PSI_MIN_STEP_DEG;
@@ -627,7 +766,11 @@ void vision_servo_tick(void) {
     s.have_frame = true; s.frame_id = frame; s.frame_age = age; s.stream_retry_ms = now;
     vision_servo_observation_t obs = {};
     if (age > ARM_CAM_FRAME_TTL_MS || !s.cfg.select(s.cfg.ctx, s_items, n_items, age, &obs)) {
-        release_extend(); clear_windows(); return;
+        // 关联跳变（select 返回 false）在我们自己刚摆过之后是常态：一步大位移会让目标在图像里
+        // 跳出 ARM_RAW_ASSOC_PX。此时不能把运动前锚点一起清掉——清了就学不到这一步的割线，
+        // 原料会掉进 FINE 白打两条测量探针（主机回归实测：耦合步样本全丢 ⇒ 每会话多两次动作）。
+        // 锚点留到下一帧，由控制律的物理斜率带判这段样本能不能用。
+        release_extend(); clear_windows(s.iters > 0); return;
     }
     if (!obs.ready) {
         // 已关联但还在等转盘停稳：精修/验收窗重采，运动测量锚点仍可对应同一目标。
@@ -671,8 +814,12 @@ void vision_servo_get_status(vision_servo_status_t *out) {
     memset(out, 0, sizeof(*out));
     out->phase = s.phase; out->result = s.result;
     out->err_u_px = s.err_u; out->err_v_px = s.err_v; out->kd_px_per_mm = s.kd_est;
-    // 控制步长可用模型带夹持；位姿估计必须交付未夹持的实测割线。
-    out->kpsi_px_per_deg = s.visual.coarse_gain > 0.0f ? s.visual.coarse_gain : width_model();
+    // 原料交付位姿只能拿"夹持带内的实测割线"或模型：脏样本（转盘在转时的配对）学出的
+    // 2.67 px/° 会直接变成 6° 的 ψ 偏差，所以这里一律经 arm_vs_coarse_kpsi 夹到
+    // [ARM_VIS_COARSE_GAIN_LO, HI]×模型。三环是静止目标、割线本来干净，保持原口径。
+    out->kpsi_px_per_deg = s.cfg.ring_stages
+        ? (s.visual.coarse_gain > 0.0f ? s.visual.coarse_gain : width_model())
+        : arm_vs_coarse_kpsi(&s.visual, width_model());
     out->u_px = s.obs.u_px; out->v_px = s.obs.v_px; out->w_px = s.obs.w_px; out->h_px = s.obs.h_px;
     out->frame_id = s.frame_id; out->frame_age_ms = s.frame_age; out->elapsed_ms = millis() - s.t0;
     out->iters = s.iters; out->hold = s.hold; out->target_valid = s.obs.u_px != 0.0f || s.obs.v_px != 0.0f;

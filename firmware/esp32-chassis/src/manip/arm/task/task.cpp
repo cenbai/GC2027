@@ -272,10 +272,15 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
     s_steps[n++] = (task_step_t)ST_RAW_LOCATE;
-    s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_RAW_OBSERVE_PSI_DEG); // 定位结果运行时写入
-    s_steps[n++] = (task_step_t)ST_EXTEND_MM(ARM_RAW_OBSERVE_RETRACT_MM);          // 定位结果运行时写入
+    // 抓取接近 = 一条三轴协同步（一次移动）：转臂角与伸缩读数由定位结果运行时写入，
+    // 升降直接给抓取深（纯定位给观测深度）。原"转臂 → 伸缩 → 下降"三条串行改为同拍：
+    // 转臂 375°/s（一个 ±10° 修正 ≈27ms）、伸缩 140mm/s 都在横向段几十 ms 完成，
+    // 下降 0.81→48.5 的 47.7mm（≈0.27s）才是耗时主导 ⇒ 机构次序仍是"先横向、后下压"，
+    // 联合路径与串行 L 形路径在物理上一致，省的是两条命令的固定开销（每条 0.36~0.44s）。
+    s_steps[n++] = locate_only
+        ? (task_step_t)ST_POSE(ARM_RAW_OBSERVE_LOWER_MM, ARM_RAW_OBSERVE_RETRACT_MM, ARM_RAW_OBSERVE_PSI_DEG)
+        : (task_step_t)ST_POSE(ARM_RAW_GRAB_LOWER_MM, ARM_RAW_OBSERVE_RETRACT_MM, ARM_RAW_OBSERVE_PSI_DEG);
     if (locate_only) return n;  // 纯定位：无下降、闭爪、提料、放料
-    s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_RAW_GRAB_LOWER_MM);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG);
     s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 先把料提出物料盘
@@ -505,7 +510,9 @@ static void issue_step(const task_step_t *st) {
         // busy=false，臂可能还在下行，张爪会落在运动中的机构上。
         if (s_action == TASK_ACTION_PICK_RAW && st->servo == ARM_SERVO_GRIPPER && s_idx > 0) {
             const task_step_t &prev = s_steps[s_idx - 1];
-            if (prev.type == TASK_STEP_LIFT && !lift_settled_at(prev.pos_mm)) {
+            // POSE 步也带升降目标（pos_mm 即下降深度）：三轴步收尾同样要被这条"张爪前必须停稳"覆盖。
+            if ((prev.type == TASK_STEP_LIFT || prev.type == TASK_STEP_POSE) &&
+                !lift_settled_at(prev.pos_mm)) {
                 s_step_fail = TASK_RES_ARM_ERR;
                 LOG.printf("[P!] 原料张爪前升降未停稳：目标 %.2fmm 当前 %.2fmm busy=%d\n",
                            (double)prev.pos_mm, (double)ctrl_axis_mm(ARM_AXIS_LIFT),
@@ -559,8 +566,7 @@ static void issue_step(const task_step_t *st) {
         }
         const float d_lo = (float)ARM_EXTEND_MIN_PULSES / ARM_EXTEND_COUNTS_PER_MM;
         const float d_hi = (float)ARM_EXTEND_MAX_PULSES / ARM_EXTEND_COUNTS_PER_MM;
-        if (s_idx + 2 >= s_count || s_steps[s_idx + 1].type != TASK_STEP_SERVO ||
-            s_steps[s_idx + 2].type != TASK_STEP_EXTEND ||
+        if (s_idx + 1 >= s_count || s_steps[s_idx + 1].type != TASK_STEP_POSE ||
             pose.rotate_cmd_deg < ARM_ROT_MIN_DEG || pose.rotate_cmd_deg > ARM_ROT_SOFT_MAX_DEG ||
             pose.retract_mm < d_lo || pose.retract_mm > d_hi) {
             s_step_fail = TASK_RES_ARM_ERR;
@@ -569,7 +575,7 @@ static void issue_step(const task_step_t *st) {
         }
         // 与链式取放消费环位姿相同：定位只交付目标，后续任务步负责实际接近。
         s_steps[s_idx + 1].angle_deg = pose.rotate_cmd_deg;
-        s_steps[s_idx + 2].pos_mm = pose.retract_mm;
+        s_steps[s_idx + 1].retract_mm = pose.retract_mm;
         if (s_action == TASK_ACTION_LOCATE_RAW) {
             LOG.printf("[P] 原料目标位姿已获取：psi=%.2f d=%.2f；只执行位姿接近，不下降/抓取\n",
                        (double)pose.rotate_cmd_deg, (double)pose.retract_mm);
