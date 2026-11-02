@@ -45,6 +45,11 @@ struct AlignContext {
     uint32_t verify_ms;
     uint8_t verify_frames;
     uint8_t verify_iter;
+    // 本次复核里 |u|/|v| 的最好值：追加修正只在"真的改善了"时才继续发。
+    // 转臂量化地板 0.17°≈2px，残差在 20px 附近本来就是量化抖动；盲目追到次数上限
+    // 只会把残余打回去（2026-11-01 实测环3：|u| 18.9→23.6→11.6→20.4，两次追加修正
+    // 全部白费，最后还是按 20px 交付，白付 0.7s）。
+    float verify_best_u, verify_best_v;
     float final_psi, final_d_mm;
 };
 

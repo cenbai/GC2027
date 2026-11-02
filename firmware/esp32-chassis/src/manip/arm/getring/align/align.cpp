@@ -37,7 +37,11 @@ static bool ring_select(void *, const arm_cam_item_t *items, uint8_t n_items,
 // 多环持续→回到 RANGE 继续下降。
 static void ring_event(void *, vision_servo_event_t event) {
     if (event == VISION_SERVO_EVENT_COARSE_DONE) align_enter(ALIGN_RANGE);
-    else if (event == VISION_SERVO_EVENT_SETTLED) align_begin_verify();
+    else if (event == VISION_SERVO_EVENT_SETTLED) {
+        // 首次进复核：清"最好残余"基准（追加修正内部会再调 begin_verify，不能重复清）
+        s.verify_best_u = 1e9f; s.verify_best_v = 1e9f;
+        align_begin_verify();
+    }
     else if (event == VISION_SERVO_EVENT_MULTI_RING) align_enter(ALIGN_RANGE);
 }
 
@@ -205,13 +209,25 @@ void align_do_verify(uint32_t now) {
     // 追加修正只在"能真正改善"的方向做：
     //  · 纵向：伸缩已钳在行程端时重发同一个 d 毫无收益，直接用反算记账，不再重发命令；
     //  · 横向：只追 1 次，且必须真的超带（伺服 0.17°≈2px 量化，多追反而放大抖动）。
-    const bool over_band = (fabsf(s.u) > ARM_VIS_DZ_PX) || (fabsf(s.v) > ARM_VIS_DZ_PX);
-    if (over_band && s.verify_iter < ALIGN_VERIFY_MAX_ITER) {
+    const float au = fabsf(s.u), av = fabsf(s.v);
+    const bool over_band = (au > ARM_VIS_DZ_PX) || (av > ARM_VIS_DZ_PX);
+    // 只在"真的改善了"时继续追加：转臂量化地板 0.17°≈2px，残差在量化量级上会来回抖，
+    // 盲目追到次数上限会把已经收敛的残余再打回去（实测环3 两次追加修正全白费）。
+    // 首次追加不设门槛（要至少试一次），之后必须比本次复核的最好值改善 ≥ 一个可判增量。
+    const bool improved = (au < s.verify_best_u - ARM_VIS_FINE_IMPROVE_PX) ||
+                          (av < s.verify_best_v - ARM_VIS_FINE_IMPROVE_PX);
+    if (au < s.verify_best_u) s.verify_best_u = au;
+    if (av < s.verify_best_v) s.verify_best_v = av;
+    if (over_band && s.verify_iter < ALIGN_VERIFY_MAX_ITER && (s.verify_iter == 0 || improved)) {
         ++s.verify_iter;
         LOG.printf("[AV] 到点复核残余超带（u=%.1f v=%.1f）⇒ 第 %u 次追加修正\n",
                       (double)s.u, (double)s.v, (unsigned)s.verify_iter);
         align_begin_verify();
         return;
+    }
+    if (over_band && s.verify_iter > 0 && !improved) {
+        LOG.printf("[AV] 到点复核停止追加：残余 u=%.1f v=%.1f 已到量化地板（最好 %.1f/%.1f）\n",
+                   (double)s.u, (double)s.v, (double)s.verify_best_u, (double)s.verify_best_v);
     }
     // 为什么不在这里做"半径验收"：绝对期望半径带是固定标定常量（随伸缩零点漂移变成假门），
     // 且"运动后判错 → 重新定位"等于在动作末尾加迭代配额（规范 §一.2 禁项）。
