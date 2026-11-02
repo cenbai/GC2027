@@ -56,7 +56,16 @@ static void ring_external(void *, uint32_t now) {
 static bool ring_session_start(void) {
     vision_servo_config_t cfg = {};
     cfg.tool_u_px = ARM_VIS_CX_PX; cfg.tool_v_px = ARM_VIS_CY_PX;
-    cfg.initial_kpsi_px_per_deg = ARM_VIS_K_PSI;
+    // kψ 的几何口径：环在半径 R 处，转臂 1° 让环在像面上移动 R·(π/180)，再除以像元尺度
+    // (OD/w) ⇒ kψ = R·(π/180)·w/OD。**它同时随 R 与 w 变**；公共会话的 width_model() 只
+    // 按 w 缩放，所以这里把"当前 R 的 kψ 折算到参考框宽"传进去，等价于把 R 因子带进会话。
+    // ARM_VIS_K_PSI(4.66 @ w=148) 反推的标定点是 R≈171mm；在本作业点 R≈205~250，
+    // 不折算会低估 20~45%（步长偏大 ⇒ 过冲、多迭代）。
+    const float r_now_mm = ring_radius_mm(ctrl_axis_mm(ARM_AXIS_EXTEND));
+    cfg.initial_kpsi_px_per_deg =
+        (r_now_mm > 0.0f)
+            ? r_now_mm * ARM_DEG2RAD * ARM_VIS_CAL_W_PX / ARM_RING_OD_MM
+            : ARM_VIS_K_PSI;
     cfg.initial_kd_px_per_mm = ARM_VIS_K_D_LOW_PX_PER_MM;
     cfg.min_kd_px_per_mm = ALIGN_KD_MIN_PX_PER_MM;
     cfg.max_kd_px_per_mm = ALIGN_KD_MAX_PX_PER_MM;
