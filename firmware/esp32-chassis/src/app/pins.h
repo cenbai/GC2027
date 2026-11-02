@@ -1,9 +1,9 @@
 #ifndef PINS_H
 #define PINS_H
 
-// ── 引脚表：GC2027PCB-v260921 原理图 ─────────────────────────────
+// ── 引脚表：GC2027PCB-v260921 原理图（CAN 已按新板改到 GPIO3/4）─────
 // 网络名以"对端模块的脚名"命名：TX-<对端> = 对端发、本机收。
-//   TX-CAN  = GPIO17 → CAN_TX_PIN       RX-CAN  = GPIO18 → CAN_RX_PIN
+//   TX-CAN  = GPIO4  → CAN_TX_PIN       RX-CAN  = GPIO5  → CAN_RX_PIN
 // 注意：CAN 收发器的 TXD 是输入脚，故 TX-CAN 直接由本机 TX 驱动（同常见
 // TJA1050/SN65HVD230 模块的 TXD 命名）。若实测仍无 ACK，先怀疑这一对反过来。
 //
@@ -24,8 +24,8 @@
 //           （UART0 原生脚位，Serial0 不需重映射）；驱动 src/link/arm_link.{h,cpp}
 //
 // 已实现（均已实机验证）：
-//   TX-CAN    GPIO17   CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps，TWAI 专用外设）
-//   RX-CAN    GPIO18   CAN_RX_PIN
+//   TX-CAN    GPIO4    CAN_TX_PIN      ZDT 电机 CAN 总线（500kbps，TWAI 专用外设）
+//   RX-CAN    GPIO5    CAN_RX_PIN      （2026-11-03 新板改线；方向由探针回环实测，见下）
 //   IMU RX    GPIO15   IWT603_RX_PIN   UART1（原 MaixCAM 备用链路让出，2026-09-30 bringup 实测）
 //   IMU TX    GPIO16   IWT603_TX_PIN
 //   雷达 RX   GPIO6    X3_RX_PIN       UART2（2026-10-06 边沿探针定案，09-30 定案实测反了）
@@ -40,23 +40,31 @@
 //   LCD SCL/SDA          原理图走线密集、读图不确定，待 LCD 插上实测
 //
 // 实机探测（2026-09-26，板上只插 IMU+CAN；内部上拉/下拉回读）：
-//   GPIO4/5 = 有外部上拉（当时 IMU 的 I2C 上拉；现已悬空可他用）
-//   GPIO17/18 = 有外部上拉（CAN 收发器）  → 确认 TX/RX-CAN
+//   GPIO4/5 = 有外部上拉（当时 IMU 的 I2C 上拉）；现 GPIO4 = CAN TX、GPIO5 = CAN RX
+//   GPIO17/18 = 有外部上拉（CAN 收发器）  → 当时确认 TX/RX-CAN（旧板网络）
 //   GPIO1/2/3/6~16/21 = 悬空（对应模块未插）；GPIO38~42、45~48 = 待查
+//
+// 2026-11-03 新板 CAN 引脚实测（探针固件，SN65HVD230 模块）：
+//   回环判据：把候选 TX 脚驱动低（显性），看候选 RX 脚是否跟随。
+//   GPIO4 → GPIO5：drive1=1 / drive0=0（跟随）  ⇒ GPIO4 = 收发器 TXD = 本机 TX
+//                                                  GPIO5 = 收发器 RXD = 本机 RX
+//   GPIO3 → GPIO4：drive0 时 GPIO4 恒为 1（不跟随）⇒ 3/4 那一组不是收发器所在
+//   电平参考：GPIO4/GPIO5 悬空与内部上下拉都读 1（外部上拉 + 收发器输出）。
 //
 // 构建注意：模组是 ESP32-S3-N16R8，flash/PSRAM 配置见 platformio.ini
 //   （Arduino 框架下按 4MB 构建会"上电即复位循环、串口无输出"）。
 
-#define CAN_TX_PIN   17
-#define CAN_RX_PIN   18
+#define CAN_TX_PIN   4
+#define CAN_RX_PIN   5
 
-// 臂端 MaixCAM（UART0）：对端 TX → 本机 RX=GPIO44，本机 TX=GPIO43 → 对端 RX。
-// UART0 原生脚位即 43/44（驱动显式传引脚，不依赖内核默认映射）。
+// 臂端 MaixCAM（UART0）：**新板实测对端 TX → 本机 RX=GPIO43，本机 TX=GPIO44 → 对端 RX**
+// （与旧板相比这一对是交叉的；依据：换板后 GPIO43 发得通、GPIO44 收不到，对调后双向都通）。
+// UART0 原生脚位就是 43/44（驱动显式传引脚，不依赖内核默认映射），只要引脚对象与本机方向对上即可。
 // ⚠ 43/44 同时是 ESP32-S3 的 U0TXD/U0RXD：ROM 上电日志也走这两脚，相机侧会先
 //   看到非协议文本 —— 不能用"收到乱码"判链路坏，判据是 arm_link 的 rx_frames。
 // ⚠ 相机侧的坑在对端：MaixCAM 的 UART0 默认被系统 maix comm protocol 占用
 //   （sys_conf.ini [comm] method=uart），必须置 none，否则整帧被它吞掉。
-#define ARM_CAM_RX_PIN 44
-#define ARM_CAM_TX_PIN 43
+#define ARM_CAM_RX_PIN 43
+#define ARM_CAM_TX_PIN 44
 
 #endif // PINS_H
