@@ -30,6 +30,7 @@
 #include "app/chassis_events.h"
 #include "app/zdt_events.h"
 #include "devices/servo/servo.h"
+#include "devices/tjc_hmi/tjc_hmi.h"
 #include "devices/x3_lidar/x3_lidar.h"
 #include "manip/arm/arm.h"
 #include "manip/arm/arm_cmd.h"
@@ -579,6 +580,9 @@ void setup() {
     const bool arm_cam_ok = arm_link_init();
     arm_cam_init();
     Serial.println(arm_cam_ok ? "[AC] ArmCam UART0 OK" : "[AC] ArmCam init FAIL");
+
+    // 8.5) 任务码显示装置（TJC 串口屏，GPIO18 位操作 TX；三个硬件 UART 已满）
+    if (!tjc_hmi_init()) Serial.println("[HMI] !! init FAIL");
 
     // 9) 两个独立任务：USB 收帧、状态帧（命令任务 = loop 本身）
     Serial.printf("[B9 任务已建] @%lums\n", (unsigned long)millis());

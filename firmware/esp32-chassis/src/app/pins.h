@@ -51,6 +51,15 @@
 //   GPIO3 → GPIO4：drive0 时 GPIO4 恒为 1（不跟随）⇒ 3/4 那一组不是收发器所在
 //   电平参考：GPIO4/GPIO5 悬空与内部上下拉都读 1（外部上拉 + 收发器输出）。
 //
+// 任务码显示装置（TJC8048X270_011N 串口屏，2026-11-03 定案）：
+//   TX-HMI    GPIO18    TJC_HMI_TX_PIN   宏在 devices/tjc_hmi/tjc_hmi.h（本机发 → 屏 RX）
+//   RX-HMI    GPIO17    TJC_HMI_SCREEN_TX_PIN  屏 TX；本模块只写不读，暂不接
+//            ⚠ 三个硬件 UART 已满（UART0=臂相机 / UART1=IMU / UART2=雷达），
+//              屏只写不读，故在 GPIO18 上**位操作**产生 UART 波形（9600 8N1，CPU 周期
+//              计数器定时 240MHz/9600=25000 周期/位），不占 UART。
+//   若要读屏回执，把 GPIO17 做成软件 RX（或腾出硬件 UART）。
+//   面板 R/B 通道相反（送 31 显红），模块内 TJC_HMI_RB_SWAP 统一交换。
+//
 // 构建注意：模组是 ESP32-S3-N16R8，flash/PSRAM 配置见 platformio.ini
 //   （Arduino 框架下按 4MB 构建会"上电即复位循环、串口无输出"）。
 
