@@ -39,7 +39,9 @@ bool Chassis_Correct_StationArrive(uint8_t station_id);
 // 摆 0x16 观测构型 → 0x16 像素伺服（有站点 latch 就重锚位置）→ 本站三环位姿。
 // 车会被 0x16 推动 ⇒ 本次停靠的"待离站纠正"作废（与 0x16 op0 同语义）。
 // true = 环表 3/3 就绪；false = 真实失败（未校准/摆位被拒/未进带/环2 或环3 实测失败）。
-bool Chassis_Correct_RingsEntry(void);
+// align_out = 0x16 那一步的结果（0x3B 的字段来源）；调用方负责上报，
+// 这样"位置纠正"在桥侧始终可见（原先只有 0x16 命令路径上报，入口内部调用不可见）。
+bool Chassis_Correct_RingsEntry(chassis_align_result_t *align_out);
 
 // 离站纠正（0x1B 入口调用）：两点定线纠航向 + 转身 + 落站点标称。
 // 没有待纠正的站点时直接返回 true。只纠一次，失败如实返回 false。

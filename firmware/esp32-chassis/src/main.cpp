@@ -418,7 +418,15 @@ static void handle_command(const cmd_item_t *cmd) {
         // （Chassis_Correct_RingsEntry）。arm 侧没有独立入口，也不接任何示教位姿参数。
         if (d[1] == 0x20 && len == 4 && d[2] == (uint8_t)TASK_ACTION_LOCATE_RINGS) {
             link_ack(1);   // ACK 先于阻塞动作
-            const bool ok = Chassis_Correct_RingsEntry();
+            chassis_align_result_t align_res;
+            const bool ok = Chassis_Correct_RingsEntry(&align_res);
+            // 位置纠正的结果照 0x3B 上报：入口内部调用与 0x16 命令同一条上报通路，
+            // 桥侧 /status.station_align 与 /align_history 因此对 action=8 也可见。
+            app_send_align_report(align_res.code, align_res.iters,
+                                  (int16_t)lroundf(align_res.du_px * 100.0f),
+                                  (int16_t)lroundf(align_res.dv_px * 100.0f),
+                                  (int16_t)lroundf(align_res.df0_mm * 10.0f),
+                                  (int16_t)lroundf(align_res.dr0_mm * 10.0f));
             if (!arm_stop_requested())
                 arm_cmd_send_action_result((uint8_t)TASK_ACTION_LOCATE_RINGS,
                                            ok ? (uint8_t)TASK_RES_OK : (uint8_t)TASK_RES_ARM_ERR);

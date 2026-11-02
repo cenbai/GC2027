@@ -44,7 +44,7 @@ void getring_update_elapsed(void);
 // 环表与递推（getring_plan.cpp）
 void  getring_ring_table_clear(void);
 bool  getring_ring_table_add(uint8_t ring_no, const arm_pose_t *pose, bool verified);
-void  getring_predict_ring1_from(const arm_ring_pose_result_t &r3res,
+bool  getring_predict_ring1_from(const arm_ring_pose_result_t &r3res,
                                  const arm_ring_pose_result_t &r2res);
 bool  getring_ring1_derive(void);
 float getring_norm_psi_deg(float deg);

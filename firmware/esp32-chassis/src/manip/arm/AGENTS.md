@@ -40,7 +40,7 @@
 | [ctrl/safe_geometry.h](ctrl/safe_geometry.h) / [.cpp](ctrl/safe_geometry.cpp) | **底盘安全地图（ctrl 私有）**：实测扫掠包络 + 72/170mm 深度上限 |
 | [getring/getring.h](getring/getring.h) / [.cpp](getring/getring.cpp) | 本站三环位姿：对外入口、状态、环表、`arm_station_rings_establish` 的落点 |
 | [getring/getring_flow.cpp](getring/getring_flow.cpp) | 流程状态机：环2 就地精定位（入口 = 0x16 观测构型）→ 环3（环2 实测推种子 → 扫描 → 对中）→ 环1 递推 |
-| [getring/getring_plan.cpp](getring/getring_plan.cpp) | 环表、环1 递推（P1=2·P2−P3） |
+| [getring/getring_plan.cpp](getring/getring_plan.cpp) | 环表、环1 递推（方向=环2/环3 实测连线，间距=物理 150mm） |
 | [getring/ring_geom.h](getring/ring_geom.h) | 半径 ↔ 收回读数换算的唯一落点（含环心距 150mm） |
 | [getring/scan/](getring/scan/) | 调用方给定入口姿态 + 一次开环粗定位（`select_outer` = 内外端倾向），不做观测/安全判定 |
 | [vision_servo/](vision_servo/) | 公共观测会话与位姿估计：已选目标的新帧观测 → 可测残余；统一在线增益、运动后观察与残余→目标位姿换算 |
@@ -137,7 +137,7 @@ r(mm): 40.93 36.09 42.99 60.37 82.15 99.77 116.68 121.39 126.09 120.54 114.96 10
 ## 三环批量作业（task/chain，0x20 action=7/11）
 
 - **三环精修的机械分辨率终止**：上一条转臂修正 ≤ `ARM_VIS_PSI_RES_DEG`(0.5°) 且本次观测无改善（<0.4px）、残余 |u| ≤ 20px ⇒ 判「转臂到机械极限」，按当前残余交付（`centered()` 同步放过 u 轴，否则 SETTLE 会踢回 FINE 形成死循环）。只对三环生效，原料不参与。依据：0.34° 的重复修正在 7 次到站里连续 3~4 次 u 不变、每次空转 ~650ms。见 [实测](../../../../../docs/实测/2026-11-01-三环位姿段机械分辨率终止.md)。
-- **位姿来源 = 本站环表**：由三环唯一入口（`Chassis_Correct_RingsEntry`：摆观测构型 → 0x16 → 环2 就地精定位 → 环3 精定位 → 环1 = P1=2·P2−P3 递推）一次建立，按物理环号写 getring 环表。chain 启动时按环号 1..3 读表，**缺任一环即如实拒绝启动**（ACK=0）；本模块不发起定位、不复测。
+- **位姿来源 = 本站环表**：由三环唯一入口（`Chassis_Correct_RingsEntry`：摆观测构型 → 0x16 → 环2 就地精定位 → 环3 精定位 → 环1 = P2+150·û 递推）一次建立，按物理环号写 getring 环表。chain 启动时按环号 1..3 读表，**缺任一环即如实拒绝启动**（ACK=0）；本模块不发起定位、不复测。
 - `action=7 CHAIN_PICK`：param 低2位=码垛层0..3、**bit7=末件动作内收臂**（其余位非法 ⇒ ACK=0）；收臂只在"本批之后要离开本站"时才需要——放料批次后面紧跟同站回取时桥给 0，省掉"回 HOME 再立刻伸回环上"的 4 条指令往返（实测 -1.07s/站）；车载槽→环，`build_ring_steps` **11步**：物料盘转槽角 → 安全高度45mm → 取料角 → 取料读数 → 夹爪50° → 抓取高62.00mm → 闭爪10° → **三轴协调步（提2mm + 该环读数 + 该环角同拍）** → 该环落点 → 张爪50° → 抬离。三轴协调步只许用在两端深度都 ≤72mm 的段（包络只在 >72mm 判）。第二层起落点按命题物料标称总高76mm上移。
 - `action=11 CHAIN_PICKBACK`：param 未用（一律末件收臂：回取批次总是本站最后一个臂动作）；环→车载槽，`build_pickback_steps` **13步**：安全抬升→环位→夹爪接近→降到环位→闭爪→安全抬升→物料盘槽角→槽取放角→槽半径→槽取放深→张爪→落稳→收拢。
 - 步间不盲等：每步带 `extra_deps` 轴掩码 + 可选 `settle_ms`，只等真正相关的器件收尾；settle 档位由 `ARM_SETTLE_*` 决定。

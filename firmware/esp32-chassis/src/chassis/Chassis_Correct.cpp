@@ -194,7 +194,8 @@ static bool correct_arm_observe(void) {
 // 底盘残差。因此"摆观测构型 → 0x16 → 三环"是不可分割的一段：三环没有位姿入口参数，
 // 也没有替代入口（示教位姿 / 累计平均）。0x1B 到站段与 0x20 action=8 走同一份实现。
 // 顺序（不得改序）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立。sid=0xFF 表示无站点。
-static bool correct_align_and_rings(uint8_t sid) {
+static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_out) {
+    if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 1; }
     // 事务进度打点（只读）：每一步进来打一行，卡在哪一步一眼可见。
     Bc_Note("TX  ", 0);   // 面包屑：事务步骤
     Serial.printf("[C] tx sid=%u step=observe @%lums\n",
@@ -208,7 +209,9 @@ static bool correct_align_and_rings(uint8_t sid) {
     Bc_Note("TX  ", 1);   // 面包屑：事务步骤
     Serial.printf("[C] tx sid=%u step=align16 @%lums\n", (unsigned)sid, (unsigned long)millis());
     chassis_align_result_t res;
-    if (!Chassis_Correct_AlignStation(&res)) {
+    const bool in_band = Chassis_Correct_AlignStation(&res);
+    if (align_out) *align_out = res;            // 成功/失败都交出去：桥侧要看到真实的 0x3B
+    if (!in_band) {
         Serial.printf("[M!] 三环入口：精定位未进带 code=%u\n", (unsigned)res.code);
         return false;                          // AlignStation 内部已清站号
     }
@@ -225,7 +228,7 @@ static bool correct_align_and_rings(uint8_t sid) {
 
 // 0x20 action=8（三环位姿建立）的入口：与到站段的 ①②③ 同一份实现，但**不是到站**
 // （不写站点 latch、不记"待离站纠正"）。0x16 会推动车 ⇒ 本次停靠的待离站纠正作废。
-bool Chassis_Correct_RingsEntry(void) {
+bool Chassis_Correct_RingsEntry(chassis_align_result_t *align_out) {
     if (!arm_is_calibrated()) {
         Serial.println("[A!] 三环入口：臂未校准，无法取真值");
         Map_ClearStationTarget();
@@ -233,7 +236,7 @@ bool Chassis_Correct_RingsEntry(void) {
     }
     Chassis_Correct_CancelDepart();
     const uint32_t t0 = millis();
-    if (!correct_align_and_rings(0xFFu)) return false;
+    if (!correct_align_and_rings(0xFFu, align_out)) return false;
     Serial.printf("[C] 三环入口 done(total=%lums)\n", (unsigned long)(millis() - t0));
     return true;
 }
@@ -255,7 +258,7 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         return false;
     }
     const uint32_t tx_t0 = millis();
-    if (!correct_align_and_rings(station_id)) {
+    if (!correct_align_and_rings(station_id, NULL)) {
         Map_ClearStationTarget();
         return false;
     }
