@@ -9,10 +9,15 @@
    替换成自定义序列再验一次）；
 2) 全程不发 0x07/0x08（MOVE_TO/TURN_TO）/0x01 MOVE/0x04 TURN；
    桥不再有 0x1A（GOTO_STATION）与 0x0C（PATH_LEG）两条通路；
-3) mode 缺省 = fallback；传 "race" 等其它值 → 400 且**未发任何帧**（0x1A 已废弃）；
+3) 原料整批契约（0x20 action=12，routine.py RAW_BATCH）：每批原料 = **一条**
+   0x20 action=12（param=0，批次规格 = palette），其前**紧邻**一条 0x3F
+   ARM_RAW_PALETTE，颜色顺序 == 该批任务码 A/C 的槽1/2/3；全程不出现 action=9
+   （旧的逐件取料）与旧参数编码 param=0x颜色<<4|槽；期望序列一律由
+   planner.mission_steps + task_code 派生，不硬编码；
+4) mode 缺省 = fallback；传 "race" 等其它值 → 400 且**未发任何帧**（0x1A 已废弃）；
    zone 缺失/非法 → 400 且未发任何帧；已有序列在跑时再 POST /run → 409
    （rejected_by=concurrency）且未发任何帧；
-4) 站点级 ARRIVED reason=2（固件如实上报"无法执行"）→ 序列如实中止，不发下一站。
+5) 站点级 ARRIVED reason=2（固件如实上报"无法执行"）→ 序列如实中止，不发下一站。
 
 运行：cd firmware/maixcam-chassis && python tests/test_run_fallback.py
 """
@@ -31,6 +36,14 @@ from app import httpd, params, planner, protocol  # noqa: E402
 from app.task_code import TaskCode  # noqa: E402
 
 TASK_CODE = "156+123+516+231"
+TASK = TaskCode.parse(TASK_CODE)     # 期望值从任务码派生（A=(1,5,6) C=(5,1,6)）
+
+# 站内物料步骤 → 0x20 动作码。接入契约（routine.py 的 fallback 分支）：
+#   RAW_BATCH      = 12 PICK_RAW_BATCH（一条指令抓完整批；批次规格 = 先发的 0x3F palette）
+#   ROUGH_PLACE    =  7 CHAIN_PICK（车载槽→环；后面紧跟同站回取 ⇒ param 不收臂）
+#   ROUGH_PICKBACK = 11 CHAIN_PICKBACK（环→车载槽；param 未用）
+#   TEMP_PLACE     =  7 CHAIN_PICK（暂存批次之后要跨区移动 ⇒ param 置 bit7 收臂）
+OP_ACTION = {"RAW_BATCH": 12, "ROUGH_PLACE": 7, "ROUGH_PICKBACK": 11, "TEMP_PLACE": 7}
 
 FORBIDDEN_CMDS = {
     "0x07 MOVE_TO": protocol.CMD_MOVE_TO,
@@ -179,20 +192,88 @@ def _actions(bridge):
     return [(p[2], p[3]) for _, p in bridge.sends if p[1] == protocol.CMD_MANIP_ACTION]
 
 
-def _check_stats(fails, tag, rt):
-    want = {"raw_pick": 6, "rough_place": 6, "rough_pick": 6,
-            "temp_place": 6, "actions": 24}
+def _raw_batches(zone, task=TASK):
+    """原料批次号 = planner.mission_steps 里的 RAW_BATCH 步（任务链唯一来源）。"""
+    return [int(s[1]) for s in planner.mission_steps(zone, task) if s[0] == "RAW_BATCH"]
+
+
+def _want_palettes(zone, task=TASK):
+    """每批 0x3F palette = 该批任务码颜色顺序（raw_picks 的槽1/2/3，即 A 批 / C 批）。"""
+    return [tuple(int(p["color"]) for p in task.raw_picks(b))
+            for b in _raw_batches(zone, task)]
+
+
+def _want_actions(zone, task=TASK):
+    """物料动作序列 = planner.mission_steps 的物料步按 OP_ACTION 契约映射。"""
+    return [OP_ACTION[s[0]] for s in planner.mission_steps(zone, task) if s[0] in OP_ACTION]
+
+
+def _want_params(zone, task=TASK):
+    """每个物料动作的 param（层数/收臂位由 task_code 的映射派生，不是硬编码）。"""
+    out = []
+    for step in planner.mission_steps(zone, task):
+        op = step[0]
+        if op == "RAW_BATCH":
+            out.append(0)                     # 整批：批次规格在 0x3F palette，param 未用
+        elif op == "ROUGH_PLACE":
+            # 放料后同站紧跟回取 ⇒ 不收臂（bit7=0），param = 码垛层
+            out.append(int(task.rough_place(int(step[1]))["level"]))
+        elif op == "ROUGH_PICKBACK":
+            out.append(0)                     # action=11 的 param 未用
+        elif op == "TEMP_PLACE":
+            # 暂存批次之后跨区移动 ⇒ 末件动作内收臂：param = 层 | bit7
+            out.append(int(task.temp_place(int(step[1]))["level"]) | 0x80)
+    return out
+
+
+def _check_stats(fails, tag, rt, zone, task=TASK):
+    pieces = sum(len(task.raw_picks(b)) for b in _raw_batches(zone, task))
+    want = {"raw_pick": pieces, "rough_place": pieces, "rough_pick": pieces,
+            "temp_place": pieces, "actions": 4 * pieces}
     got = rt.get("mission_stats") or {}
     if got != want:
         fails.append("%s 物料统计 %r != %r" % (tag, got, want))
 
 
-def _check_chain(fails, tag, bridge, zone):
+def _check_raw_batch(fails, tag, bridge, zone, task=TASK):
+    """原料整批契约（0x20 action=12）：palette 紧邻其后的整批动作，颜色 == 该批任务码。
+
+    固件侧依据：action=12 启动即读 0x3F palette（无 palette 直接拒绝启动），
+    件数 = palette 条数、第 i 件 → 车载槽 i+1；param 未用。
+    """
+    batches = _raw_batches(zone, task)
+    want_pal = _want_palettes(zone, task)
+    got_pal = [tuple(p[2:]) for _, p in bridge.sends if p[1] == protocol.CMD_RAW_PALETTE]
+    if got_pal != want_pal:
+        fails.append("%s 原料 palette 序列 %r != 任务码各批颜色 %r（批次 %r）"
+                     % (tag, got_pal, want_pal, batches))
+    sends = bridge.sends
+    n = 0
+    for i, (_, p) in enumerate(sends):
+        if p[1] != protocol.CMD_MANIP_ACTION or p[2] != 12:
+            continue
+        if p[3] != 0:
+            fails.append("%s action=12 的 param=%d（应为 0：批次规格在 palette）"
+                         % (tag, p[3]))
+        prev = sends[i - 1] if i else None
+        if prev is None or prev[1][1] != protocol.CMD_RAW_PALETTE:
+            fails.append("%s 第%d批 action=12 的前一条不是 0x3F palette（前一条=%s）"
+                         % (tag, n + 1, prev[0] if prev else "无"))
+        elif n < len(want_pal) and tuple(prev[1][2:]) != want_pal[n]:
+            fails.append("%s 第%d批 palette %r != 该批任务码颜色 %r"
+                         % (tag, n + 1, tuple(prev[1][2:]), want_pal[n]))
+        n += 1
+    if n != len(batches):
+        fails.append("%s 原料整批动作数 %d != 批次数 %d（批次 %r）"
+                     % (tag, n, len(batches), batches))
+
+
+def _check_chain(fails, tag, bridge, zone, task=TASK):
     got = _stations(bridge)
     want = list(planner.mission_station_sequence(zone))
     if got != want:
         fails.append("%s 站点序列 %r != planner.mission_station_sequence(%d)=%r"
-                     % (tag, got, want, zone))
+                     % (tag, got, zone, want))
     cmds = _cmds(bridge)
     allowed = {protocol.CMD_FALLBACK_GOTO_STATION, protocol.CMD_MANIP_ACTION,
                protocol.CMD_CHAIN_MAP, protocol.CMD_RAW_PALETTE,
@@ -207,17 +288,24 @@ def _check_chain(fails, tag, bridge, zone):
     hit = [(name, c) for (name, _), c in zip(bridge.sends, cmds) if c in FORBIDDEN_CMDS.values()]
     if hit:
         fails.append("%s 赛时路径发了调试/坐标命令：%r" % (tag, hit))
-    # 两批六件：每批原料3 + 粗加工放/回 + 暂存放；链式回取走独立 action=11。
-    want_actions = [9, 9, 9, 7, 11, 7, 9, 9, 9, 7, 11, 7]
+    # 站内物料动作：每条 0x20 一个动作；序列/参数/批次规格全部由任务链+任务码派生。
+    want_actions = _want_actions(zone, task)
     got_actions = [a for a, _ in _actions(bridge)]
     if got_actions != want_actions:
-        fails.append("%s 物料动作序列 %r != %r" % (tag, got_actions, want_actions))
-    params9 = [p for a, p in _actions(bridge) if a == 9]
-    if params9 != [0x11, 0x52, 0xE3, 0x51, 0x12, 0xE3]:
-        fails.append("%s 原料颜色/槽参数 %r 不符合任务码" % (tag, params9))
-    palettes = [tuple(p[2:]) for _, p in bridge.sends if p[1] == protocol.CMD_RAW_PALETTE]
-    if palettes != [(1, 5, 6), (5, 1, 6)]:
-        fails.append("%s 原料 palette %r 不符合任务码" % (tag, palettes))
+        fails.append("%s 物料动作序列 %r != 由 planner.mission_steps(%d)+任务码派生的 %r"
+                     % (tag, got_actions, zone, want_actions))
+    # 契约锚点（防派生表与实现一起漂）：每批原料 = 一条 action=12，不是旧 3×action=9。
+    if want_actions != [12, 7, 11, 7, 12, 7, 11, 7]:
+        fails.append("%s 派生动作序列 %r != 接入契约 [12,7,11,7,12,7,11,7]"
+                     % (tag, want_actions))
+    if 9 in got_actions:
+        fails.append("%s 仍出现 action=9 逐件取料（旧契约）：%r" % (tag, got_actions))
+    got_params = [p for _, p in _actions(bridge)]
+    want_params = _want_params(zone, task)
+    if got_params != want_params:
+        fails.append("%s 物料动作 param 序列 %r != 由任务码派生的 %r"
+                     % (tag, got_params, want_params))
+    _check_raw_batch(fails, tag, bridge, zone, task)
 
 
 def main():
@@ -250,7 +338,7 @@ def main():
                 fails.append("zone=%d routine 未正常完成：%r" % (zone, rt))
             if rt.get("step") != rt.get("total"):
                 fails.append("zone=%d 进度不完整：%r" % (zone, rt))
-            _check_stats(fails, "zone=%d" % zone, rt)
+            _check_stats(fails, "zone=%d" % zone, rt, zone)
             _check_chain(fails, "zone=%d" % zone, bridge, zone)
 
         # ── 2) mode 缺省 = fallback（唯一剩下的模式）──
@@ -322,7 +410,7 @@ def main():
             rt = _wait_routine(port2)
             if rt.get("error") or not rt.get("done"):
                 fails.append("并发用例 routine 未正常完成：%r" % (rt,))
-            _check_stats(fails, "并发用例", rt)
+            _check_stats(fails, "并发用例", rt, 1)
             _check_chain(fails, "并发用例", gate_bridge, 1)
         finally:
             gate_bridge.gate.set() if gate_bridge.gate else None
