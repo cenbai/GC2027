@@ -100,7 +100,10 @@
 #define TJC_HMI_HEAD_COLOR 0  // 黑：表头与 P1/P2 标签
 #endif
 #ifndef TJC_HMI_CODE_COLOR
-#define TJC_HMI_CODE_COLOR 0  // 黑：任务码与完成情况
+#define TJC_HMI_CODE_COLOR 0  // 黑：完成情况、区域值
+#endif
+#ifndef TJC_HMI_TASK_COLOR
+#define TJC_HMI_TASK_COLOR 63488  // 红：任务码（命题要求醒目；白底上最扎眼）
 #endif
 
 // ── RGB565 颜色 ──────────────────────────────────────────────────

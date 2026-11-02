@@ -193,7 +193,7 @@ void draw_row(int batch, const char *code, const char *state) {
   char lab[4];
   snprintf(lab, sizeof lab, "%c:", (batch == 1) ? 'A' : 'B');
   tjc_hmi_text_at(lab, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
-  tjc_hmi_text_at(code, TJC_HMI_X_CODE_PX, y_px, TJC_HMI_CODE_COLOR);
+  tjc_hmi_text_at(code, TJC_HMI_X_CODE_PX, y_px, TJC_HMI_TASK_COLOR);
 
   char st[TJC_HMI_STATE_MAX_CHARS + 1];
   strncpy(st, state, TJC_HMI_STATE_MAX_CHARS);
