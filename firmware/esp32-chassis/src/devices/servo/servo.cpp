@@ -23,6 +23,9 @@ typedef struct {
     // 声称"每路可标定"，实现却四路共用一套，属实现与设计不符）
     uint16_t min_us, max_us;
     float    min_deg, max_deg;
+    // 装配补偿（度）：只加在本路的"命令角 → 舵机角"这一步。舵机无位置反馈，
+    // 换臂/重新装配的偏差只能是这一处固定偏移；加在映射层，上层仍按真实角建模。
+    float    trim_deg;
     bool    active;    // 已出过至少一条命令
     float   cur_deg;   // 当前【命令】角（= 最近一次下发的角，无斜坡后即刻等于目标）
     float   tgt_deg;   // 目标角
@@ -32,14 +35,15 @@ typedef struct {
 
 static servo_chan_t s_ch[SERVO_COUNT] = {
     { SERVO_PIN_ARM_ROTATE, 0, "ARM_ROT",
-      ARM_ROT_MIN_US, ARM_ROT_MAX_US, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
+      ARM_ROT_MIN_US, ARM_ROT_MAX_US, ARM_ROT_MIN_DEG, ARM_ROT_MAX_DEG, ARM_ROT_TRIM_DEG,
+      false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_MAST,       1, "MAST",
-      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
+      SERVO_MIN_US, SERVO_MAX_US, SERVO_MIN_DEG, SERVO_MAX_DEG, 0.0f, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_TRAY,       2, "TRAY",
-      TRAY_MIN_US, TRAY_MAX_US, TRAY_MIN_DEG, TRAY_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
+      TRAY_MIN_US, TRAY_MAX_US, TRAY_MIN_DEG, TRAY_MAX_DEG, 0.0f, false, 0.0f, 0.0f, 0, 0 },
     { SERVO_PIN_GRIPPER,    3, "GRIP",
       // 夹爪独立量程（180°）：与转臂 270° 不同路，不能共用 SERVO_MIN/MAX_*
-      GRIPPER_MIN_US, GRIPPER_MAX_US, GRIPPER_MIN_DEG, GRIPPER_MAX_DEG, false, 0.0f, 0.0f, 0, 0 },
+      GRIPPER_MIN_US, GRIPPER_MAX_US, GRIPPER_MIN_DEG, GRIPPER_MAX_DEG, 0.0f, false, 0.0f, 0.0f, 0, 0 },
 };
 
 // 各路是否允许上电驱动（见 config/manip.h 的按路开关说明：转臂默认关）
@@ -51,21 +55,25 @@ static const bool s_boot_en[SERVO_COUNT] = {
     SERVO_BOOT_EN_TRAY, SERVO_BOOT_EN_GRIPPER,
 };
 
-// 角度 → 脉宽(us) → LEDC 占空比（按路参数）
+// 角度 → 脉宽(us) → LEDC 占空比（按路参数）。
+// **装配补偿的唯一生效点**：命令角 + 本路 trim 才是舵机角，之后按脉宽线性映射。
 static uint32_t deg_to_duty(const servo_chan_t *c, float deg) {
+    const float servo_deg = deg + c->trim_deg;
     const float span = c->max_deg - c->min_deg;
     const float us = (span == 0.0f)
                    ? (float)c->min_us
-                   : (float)c->min_us + (deg - c->min_deg) / span
+                   : (float)c->min_us + (servo_deg - c->min_deg) / span
                      * (float)(c->max_us - c->min_us);
     return (uint32_t)lroundf(us / SERVO_PERIOD_US * (float)SERVO_DUTY_MAX);
 }
 
+// deg_to_duty 的反函数（回到**命令角**口径：扣掉 trim）
 float servo_quantized_deg(servo_id_t id, float deg) {
     if(id<0 || id>=SERVO_COUNT)return deg;
     const servo_chan_t *c=&s_ch[id];
     const float us=(float)deg_to_duty(c,deg)*SERVO_PERIOD_US/(float)SERVO_DUTY_MAX;
-    return c->min_deg+(us-c->min_us)*(c->max_deg-c->min_deg)/(c->max_us-c->min_us);
+    return c->min_deg+(us-c->min_us)*(c->max_deg-c->min_deg)/(c->max_us-c->min_us)
+           - c->trim_deg;
 }
 
 static void write_deg(servo_chan_t *c, float deg) {
