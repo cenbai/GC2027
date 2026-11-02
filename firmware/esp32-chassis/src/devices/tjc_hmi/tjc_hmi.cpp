@@ -389,6 +389,10 @@ float tjc_hmi_glyph_height_mm(void) {
 void tjc_hmi_show_task(const char *code) {
   if (code == nullptr || *code == 0) return;
   split_task(code, g_code1, sizeof g_code1, g_code2, sizeof g_code2);
+  // 换任务码 = 整屏换内容：完成情况与区域一并归零，避免把上一单的状态带到新单上。
+  strncpy(g_state1, "WAIT", TJC_HMI_STATE_MAX_CHARS);
+  strncpy(g_state2, "WAIT", TJC_HMI_STATE_MAX_CHARS);
+  g_area_id = 0xFF;
 
   tjc_hmi_clear(TJC_HMI_BG_COLOR);
   draw_header();
@@ -397,19 +401,41 @@ void tjc_hmi_show_task(const char *code) {
   draw_area_row(area_label(g_area_id));
 }
 
+// 下面三个 setter 都是幂等的：内容没变就不重绘。整屏重绘在 9600 下约 2s，
+// 每步都重画会白占命令任务时间；按行重画一行约 1s。
 void tjc_hmi_set_state(int batch, const char *state) {
   if (state == nullptr || *state == 0) return;
   const int idx = (batch == 1) ? 0 : 1;
   char *buf = idx == 0 ? g_state1 : g_state2;
-  strncpy(buf, state, TJC_HMI_STATE_MAX_CHARS);
-  buf[TJC_HMI_STATE_MAX_CHARS] = 0;
+  char want[TJC_HMI_STATE_MAX_CHARS + 1];
+  strncpy(want, state, TJC_HMI_STATE_MAX_CHARS);
+  want[TJC_HMI_STATE_MAX_CHARS] = 0;
+  if (strcmp(buf, want) == 0) return;
+  strcpy(buf, want);
   draw_row(idx == 0 ? 1 : 2, idx == 0 ? g_code1 : g_code2, buf);
 }
 
 void tjc_hmi_set_area(route_station_id_t station_id) {
   if (station_id >= ROUTE_ST_COUNT) return;
-  g_area_id = static_cast<uint8_t>(station_id);
+  const uint8_t id = static_cast<uint8_t>(station_id);
+  if (id == g_area_id) return;
+  g_area_id = id;
   draw_area_row(area_label(g_area_id));
+}
+
+void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area) {
+  static const char *const kStateName[3] = {"WAIT", "RUN", "DONE"};
+  // 任务码只在变化（或首次）时整屏重绘
+  if (task_code != nullptr && *task_code != 0) {
+    char c1[16], c2[16];
+    split_task(task_code, c1, sizeof c1, c2, sizeof c2);
+    if (strcmp(c1, g_code1) != 0 || strcmp(c2, g_code2) != 0) {
+      tjc_hmi_show_task(task_code);
+    }
+  }
+  if (state_a < 3) tjc_hmi_set_state(1, kStateName[state_a]);
+  if (state_b < 3) tjc_hmi_set_state(2, kStateName[state_b]);
+  if (area < ROUTE_ST_COUNT) tjc_hmi_set_area(static_cast<route_station_id_t>(area));
 }
 
 const char *tjc_hmi_task_code(int batch) { return batch == 1 ? g_code1 : g_code2; }

@@ -357,6 +357,26 @@ def _chain_plan(bridge, ring_for_slot, ring_order):
           protocol.pack_chain_map(list(ring_for_slot), list(ring_order)))
 
 
+def display_at(steps, index):
+    """第 index 步开始时应该显示什么：区域 = 该步所在/要去的站，两批各自的进度。
+
+    完成情况口径：某批的 RAW_BATCH 开始 ⇒ RUN；该批 TEMP_PLACE 结束 ⇒ DONE。
+    这属于任务语义，只能在桥里算（固件只渲染，不做判断）。
+    """
+    area = protocol.DISPLAY_AREA_UNSET
+    states = [0, 0]
+    for i, step in enumerate(steps):
+        op = step[0]
+        if i < index:
+            if op == "RAW_BATCH":
+                states[int(step[1])] = protocol.DISPLAY_STATE["RUN"]
+            elif op == "TEMP_PLACE":
+                states[int(step[1])] = protocol.DISPLAY_STATE["DONE"]
+        if op == "GOTO" and i <= index:
+            area = int(step[1])
+    return area, states[0], states[1]
+
+
 def _arm_pos(bridge, axis, tries=4):
     """只读回读：单次超时/ACK=0 视为链路抖动而重发，不把"读一次没回"升级成序列失败。
     连续 tries 次读不到才报真故障（臂在动时命令排队、应答可能超时）。
@@ -723,6 +743,7 @@ class Routine:
         self._lock = threading.Lock()
         self._thread = None
         self._task_code = None
+        self._display_key = None   # 上次推给任务码显示装置的 (任务码,区域,A,B)，相同就不重发
         self._state = {"name": None, "zone": None, "running": False, "step": 0, "total": 0,
                        "done": False, "error": None, "observations": [],
                        "started_at": None, "finished_at": None,
@@ -796,8 +817,29 @@ class Routine:
         with self._lock:
             self._state.update(kw)
 
+    def _push_display(self, bridge, task, steps, index):
+        """0x41：把「任务码 + 区域 + 两批完成情况」推给任务码显示装置。
+
+        只在内容变化时发（_display_key 去重）：固件收到后也只重画变化的行，
+        避免每步都整屏重绘白占 9600 的带宽和命令任务时间。
+        """
+        area, sa, sb = display_at(steps, index)
+        text = task.text if task is not None else None
+        key = (text, area, sa, sb)
+        if key == self._display_key:
+            return
+        _send(bridge, "DISPLAY_STATE(%s A=%d B=%d)"
+              % (protocol.GOTO_STATIONS.get(area, "?"), sa, sb),
+              protocol.pack_display_state(task_code=text, area=area,
+                                          state_a=sa, state_b=sb))
+        self._display_key = key
+        bridge.log("[DISP] %s A=%d B=%d%s"
+                   % (protocol.GOTO_STATIONS.get(area, "?"), sa, sb,
+                      "" if text is None else " code=%s" % text))
+
     def _run(self, bridge, name, steps, task=None):
         zone = self.snapshot().get("zone")   # fallback 的区号由 start() 存入状态
+        self._display_key = None             # 新一单：强制重推一屏
         stats = _new_mission_stats()
         def bump(key):
             stats[key] = int(stats.get(key, 0)) + 1
@@ -840,6 +882,8 @@ class Routine:
                 else:
                     label = None
                 self._set(step=i + 1, step_op=op, step_label=label)
+                # 任务码显示装置：进入每一步前推一屏（区域 + 两批完成情况）
+                self._push_display(bridge, task, steps, i)
                 if op == "GOTO":
                     # 站间运动只有 0x1B（固定走廊路网）。桥只发站号，不参与选路/坐标/锚定。
                     sid = int(step[1])
@@ -1014,6 +1058,8 @@ class Routine:
                     time.sleep(float(step[1]))
                 else:
                     raise RoutineError("未知步骤 %r" % (step,))
+            # 最后一步做完再推一屏，否则尾部那批的 DONE 停在最后一步之前的状态
+            self._push_display(bridge, task, steps, len(steps))
             self._set(running=False, done=True, finished_at=time.time())
         except Exception as exc:      # 如实上报；不吞
             self._set(running=False, error="%s: %s" % (type(exc).__name__, exc),

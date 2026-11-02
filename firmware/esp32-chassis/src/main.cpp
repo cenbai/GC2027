@@ -414,6 +414,28 @@ static void handle_command(const cmd_item_t *cmd) {
         break;
     }
 
+    case 0x41: { // DISPLAY_STATE [flags][area][state_a][state_b][任务码 ascii...]
+        // 任务码显示装置：桥每步边界推一屏状态，固件只渲染、不做任何判断
+        // （谁在第几步、哪批做完由桥决定 —— 任务链唯一来源是桥的 planner/routine）。
+        // flags bit0 = 本次带任务码；area = route_station_id_t 站号，其它值不改区域。
+        if (len < 6) { link_ack(0); break; }
+        link_ack(1);
+        const uint8_t flags = d[2];
+        const uint8_t area = d[3];
+        const uint8_t st_a = d[4];
+        const uint8_t st_b = d[5];
+        char code[20];
+        code[0] = 0;
+        if ((flags & 0x01u) != 0 && len > 6) {
+            uint8_t n = static_cast<uint8_t>(len - 6);
+            if (n > sizeof code - 1) n = static_cast<uint8_t>(sizeof code - 1);
+            memcpy(code, &d[6], n);
+            code[n] = 0;
+        }
+        tjc_hmi_apply(code[0] != 0 ? code : nullptr, st_a, st_b, area);
+        break;
+    }
+
     default:
         // 0x20 action=8（三环位姿建立）走**唯一入口**：位置纠正与三环是同一个函数
         // （Chassis_Correct_RingsEntry）。arm 侧没有独立入口，也不接任何示教位姿参数。

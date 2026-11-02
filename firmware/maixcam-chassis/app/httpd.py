@@ -672,6 +672,28 @@ def make_server(bridge, panel, flash=None):
                                 "ESP32 拒绝环→槽映射（非法排列/旧固件）")
                 return
 
+            if self.path.startswith("/display_state"):
+                # POST /display_state {"task_code":"156+123+516+231","area":3,"state_a":1,"state_b":0}
+                # 0x41 任务码显示装置手动下发：**不动车**，只刷屏，用于台架验证/现场排障。
+                # 赛时由 /run 在每步边界自动推送，不需要本接口。
+                try:
+                    text = body.get("task_code")
+                    area = int(body.get("area", protocol.DISPLAY_AREA_UNSET))
+                    sa = int(body.get("state_a", 0))
+                    sb = int(body.get("state_b", 0))
+                    payload = protocol.pack_display_state(task_code=text, area=area,
+                                                          state_a=sa, state_b=sb)
+                except (TypeError, ValueError) as exc:
+                    self._json({"ok": False, "error": "参数非法：%s" % exc}, 400)
+                    return
+                written, acked, status = bridge.send(
+                    "DISPLAY_STATE(%s A=%d B=%d)" % (protocol.GOTO_STATIONS.get(area, "?"), sa, sb),
+                    payload)
+                self._reply_cmd("display_state", written, acked, status,
+                                {"task_code": text, "area": area, "state_a": sa, "state_b": sb},
+                                "ESP32 拒绝显示状态帧（旧固件/长度不符）")
+                return
+
             if self.path.startswith("/raw_palette"):
                 # POST /raw_palette {"colors":[c1,c2,c3]}：0x3F 本批三种任务码颜色（各 1..6，互不相同）。
                 # 只做调试/台架标定用：赛时由 /run 的 RAW_BATCH 在每批开头发同一条。

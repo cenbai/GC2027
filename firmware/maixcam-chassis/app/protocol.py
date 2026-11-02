@@ -112,6 +112,7 @@ CMD_TRAY_SET = 0x23       # 物料盘到槽位：[slot] 1..3
 CMD_MAST_SET = 0x24       # 雷达收放：[up|down] 0=放 1=收
 CMD_CHAIN_MAP = 0x3A      # 链式取放的环→槽映射 [环1槽][环2槽][环3槽]
 CMD_RAW_PALETTE = 0x3F    # 原料本批三色 palette [c1][c2][c3]（任务码颜色ID）
+CMD_DISPLAY_STATE = 0x41  # 任务码显示装置整屏状态 [flags][area][state_a][state_b][任务码 ascii]
 CMD_ARM_MOVE_MM_POS = 0x3C    # 位置模式到臂系绝对 mm；桥内链式 LIFT 步走此命令
 
 RPT_ARM_POS = 0x28     # 上行：0xFE 0x28 [axis][flags][pos_mm_x100_i32][pos_counts_i32][rsv]
@@ -585,6 +586,37 @@ def pack_chain_map(ring_for_slot, ring_order=None):
             or set(ring_order) != {1, 2, 3}:
         raise ValueError("任务环序必须是 1/2/3 的排列")
     return bytes((STREAM, CMD_CHAIN_MAP, *(list(ring_for_slot) + list(ring_order))))
+
+
+# 显示装置完成情况码（与固件 devices/tjc_hmi 同批维护）
+DISPLAY_STATE = {"WAIT": 0, "RUN": 1, "DONE": 2}
+DISPLAY_AREA_UNSET = 0xFF
+
+
+def pack_display_state(task_code=None, area=DISPLAY_AREA_UNSET, state_a=0, state_b=0):
+    """0x41 DISPLAY_STATE：任务码显示装置的一屏状态。
+
+    固件只渲染、不做判断——"谁在第几步、哪批做完"全部由桥决定（任务链唯一来源
+    是 planner/ routine）。task_code=None 表示本次不下发任务码（屏保留原值）；
+    area 是 GOTO_STATIONS 的站号（当前所在/要前往的区域），0xFF 表示不改。
+    """
+    if type(state_a) is not int or state_a not in (0, 1, 2):
+        raise ValueError("state_a 必须是 0=WAIT 1=RUN 2=DONE，得到 %r" % (state_a,))
+    if type(state_b) is not int or state_b not in (0, 1, 2):
+        raise ValueError("state_b 必须是 0=WAIT 1=RUN 2=DONE，得到 %r" % (state_b,))
+    if area != DISPLAY_AREA_UNSET and area not in GOTO_STATIONS:
+        raise ValueError("area 必须是站号 %s 或 0xFF，得到 %r"
+                         % (sorted(GOTO_STATIONS), area))
+    flags = 0
+    text = b""
+    if task_code is not None:
+        text = str(task_code).strip().encode("ascii", "ignore")
+        if not text or len(text) > 15:
+            raise ValueError("任务码需 1..15 字符（命题格式 A+B+C+D），得到 %r" % (task_code,))
+        if any(not (48 <= c <= 57 or c == 43) for c in text):  # 只允许数字与 '+'
+            raise ValueError("任务码只允许数字与 '+'：%r" % (task_code,))
+        flags |= 0x01
+    return bytes((STREAM, CMD_DISPLAY_STATE, flags, area, state_a, state_b)) + text
 
 
 def pack_arm_calibrate():
