@@ -33,6 +33,7 @@
 #include "devices/x3_lidar/x3_lidar.h"
 #include "manip/arm/arm.h"
 #include "manip/arm/arm_cmd.h"
+#include "manip/arm/task/task.h"   // 0x20 action 码与结果码（0x29 唯一口径）
 #include "manip/mast.h"
 #include "radar_obst.h"
 #include "chassis/Chassis_Avoid_Radar.h"  // 雷达唯一消费点（Avoid 适配层）
@@ -413,6 +414,16 @@ static void handle_command(const cmd_item_t *cmd) {
     }
 
     default:
+        // 0x20 action=8（三环位姿建立）走**唯一入口**：位置纠正与三环是同一个函数
+        // （Chassis_Correct_RingsEntry）。arm 侧没有独立入口，也不接任何示教位姿参数。
+        if (d[1] == 0x20 && len == 4 && d[2] == (uint8_t)TASK_ACTION_LOCATE_RINGS) {
+            link_ack(1);   // ACK 先于阻塞动作
+            const bool ok = Chassis_Correct_RingsEntry();
+            if (!arm_stop_requested())
+                arm_cmd_send_action_result((uint8_t)TASK_ACTION_LOCATE_RINGS,
+                                           ok ? (uint8_t)TASK_RES_OK : (uint8_t)TASK_RES_ARM_ERR);
+            break;
+        }
         // 机械臂/舵机命令（0x20/0x21/0x23/0x24/0x25/0x26/0x27/0x2A/0x2B/
         // 0x2E/0x2F/0x37/0x38/0x3A）：arm_cmd 内部回 ACK；其余未知命令回 0。
         if (!arm_cmd_handle(d, len)) link_ack(0);

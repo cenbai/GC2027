@@ -49,10 +49,6 @@ void  getring_predict_ring1_from(const arm_ring_pose_result_t &r3res,
 bool  getring_ring1_derive(void);
 float getring_norm_psi_deg(float deg);
 
-// 入口位姿累计平均（getring_plan.cpp；只作下一次定位的入口）
-void getring_entry_note(uint8_t ring_no, float psi_deg, float d_mm);
-void getring_entry_reset(void);   // 复位清零（开机/本模块 init 时）
-
 #ifdef __cplusplus
 }
 #endif

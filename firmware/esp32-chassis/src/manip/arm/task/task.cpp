@@ -445,31 +445,12 @@ bool task_start(uint8_t action, uint8_t param) {
                    task_action_name(action));
         return false;
     }
-    // 三环批量定位（action=8）：纯定位、不取放；结果留在 getring 环表，供底盘 0x17 航向
-    // 量测与标定链路读取。定位顺序与到站事务一致（环2 → 环3 → 环1 递推）。
+    // 三环位姿建立（action=8）不属于本层：入口 = 位置纠正 + 三环，由 Chassis_Correct 的
+    // 同一个函数（Chassis_Correct_RingsEntry）在 main 的命令分发里完成。这里如实拒绝，
+    // 保证"arm 侧没有独立定位入口"这条边界不被绕开。
     if (action == TASK_ACTION_LOCATE_RINGS) {
-        if (!ctrl_is_calibrated() || !ctrl_is_present()) {
-            LOG.println("[P!] LOCATE_RINGS 启动被拒：臂未校准/离线");
-            return false;
-        }
-        getring_station_request_t req;
-        memset(&req, 0, sizeof(req));
-        req.have_ring2_entry = 0u;     // 用累计平均；没有样本则默认扫描入口
-        req.have_ring3_entry = 0u;
-        req.line_ref_psi_deg = NAN;    // 无站点参考线角 ⇒ 由环2 实测方位推环3 入口
-        if (!getring_station_start(&req)) {
-            LOG.println("[P!] LOCATE_RINGS 定位启动被拒（定位链忙/构型非法）");
-            return false;
-        }
-        s_action = action;
-        s_running = true;
-        s_count = 0;
-        s_idx = 0;
-        s_issued = false;
-        s_step_frozen = false;
-        s_step_fail = TASK_RES_OK;
-        LOG.println("[P] LOCATE_RINGS 启动（本站三环位姿：环2/环3 实测 + 环1 递推）");
-        return true;
+        LOG.println("[P!] LOCATE_RINGS 不经 task：三环入口 = 位置纠正（Chassis_Correct_RingsEntry）");
+        return false;
     }
 
     // 原料参数：入口先解码，构建步表时直接用。
@@ -813,25 +794,6 @@ void task_tick(void) {
             if (s_cb) s_cb(chain_action, chain_result);
         }
     }
-    // 三环批量定位：定位链自己推进，本动作只等它收尾并核对环表 3/3。
-    if (s_running && s_action == TASK_ACTION_LOCATE_RINGS) {
-        getring_status_t gs = {};
-        getring_get_status(&gs);
-        if (gs.state == GETRING_DONE) {
-            const uint8_t n = getring_ring_count();
-            LOG.printf("[P] LOCATE_RINGS 完成：环表 %u/3\n", (unsigned)n);
-            finish(n >= 3u ? TASK_RES_OK : TASK_RES_ARM_ERR);
-            return;
-        }
-        if (gs.state == GETRING_FAILED) {
-            LOG.printf("[P!] LOCATE_RINGS 失败 reason=%u（环表 %u/3）\n",
-                       (unsigned)gs.reason, (unsigned)getring_ring_count());
-            finish(TASK_RES_ARM_ERR);
-            return;
-        }
-        return;   // 定位链推进中
-    }
-
     if (!s_running || s_idx >= s_count) return;
     task_step_t *st = &s_steps[s_idx];
 
@@ -932,8 +894,7 @@ void task_tick(void) {
             if (s_action == TASK_ACTION_PICK_RAW_BATCH && s_batch_total != 0u &&
                 (uint8_t)(s_batch_idx + 1u) < s_batch_total) {
                 ++s_batch_idx;
-                // 入口不可用时本函数不会收尾（A0-2）：它保持原位子继续走看色循环，
-                // 由循环里的"环境前提被打破"门槛决定是否上报（result=5）。
+                // 件间不回上位机：上一件收尾后直接重建下一件步表（入口固定示教位1）。
                 (void)raw_batch_begin_item();
                 return;
             }
@@ -943,12 +904,6 @@ void task_tick(void) {
 }
 
 void task_abort_freeze(void) {
-    if (s_running && s_action == TASK_ACTION_LOCATE_RINGS) {
-        getring_abort();
-        s_running = false;   // 冻结：不回报 0x29
-        LOG.println("[P] LOCATE_RINGS 被 STOP 冻结（无 0x29 回报）");
-        return;
-    }
     if (chain_busy()) {
         chain_freeze();   // 冻结：臂停轴、不再推进、不回报（0x02 STOP 语义）
         return;

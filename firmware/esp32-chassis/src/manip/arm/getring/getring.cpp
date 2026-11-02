@@ -41,7 +41,6 @@ bool getring_init(void) {
     s_gr_st_ring = 0;
     s_gr_pred_psi_deg = s_gr_pred_d_mm = s_gr_pred_z_mm = s_gr_pred_r_mm = 0.0f;
     getring_ring_table_clear();
-    getring_entry_reset();   // 入口位姿累计平均只在本次上电内累计
     return true;
 }
 

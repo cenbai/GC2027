@@ -1,6 +1,6 @@
-// ── getring 几何与环表：环表 / 环1 递推 / 入口位姿累计平均 ─────────────────
-// 职责：保存本站已获得的环位姿；由实测环3/环2 递推环1（P1 = 2·P2 − P3）；
-//       维护"入口位姿累计平均"——它**只作下一次定位的入口**，绝不参与结果。
+// ── getring 几何与环表：环表 / 环1 递推 ─────────────────────────────────
+// 职责：保存本站已获得的环位姿；由实测环3/环2 递推环1（P1 = 2·P2 − P3）。
+// 入口由 0x16 观测构型提供（见 getring_flow.cpp），本文件不参与入口决策。
 // 单位：mm / 度。平面坐标为臂系极坐标（原点=升降轴、x=转臂命令角 0°）。
 // 依赖：getring_internal.h、ring_geom.h（半径↔读数唯一换算）。
 // 禁止：不启动运动、不碰像素；不设任何"结果的验收门"（选环在观测阶段完成）。
@@ -78,40 +78,4 @@ bool getring_ring1_derive(void) {
     return true;
 }
 
-// ── 入口位姿累计平均（只作下一次定位的入口，不参与结果）──────────────────
-// 为什么平均：同站型下环2/环3 的臂系位姿近似固定（环2 由 0x16 位置矫正钉住、
-// 环3 = 环2 + 环心距），单次测量误差不该直接变成下一次的入口误差；按本次上电内
-// 的样本做向量平均（方位角按 sin/cos 平均，避免 ±180° 跳变），得到一个稳定入口。
-// 为什么只作入口：机械误差、环被碰移、换场地都不会被平均"修正"，所以它绝不当结果。
-static float    s_entry_sin[GETRING_RING_SLOTS + 1u];
-static float    s_entry_cos[GETRING_RING_SLOTS + 1u];
-static float    s_entry_d[GETRING_RING_SLOTS + 1u];
-static uint32_t s_entry_n[GETRING_RING_SLOTS + 1u];
 
-void getring_entry_reset(void) {
-    memset(s_entry_sin, 0, sizeof(s_entry_sin));
-    memset(s_entry_cos, 0, sizeof(s_entry_cos));
-    memset(s_entry_d, 0, sizeof(s_entry_d));
-    memset(s_entry_n, 0, sizeof(s_entry_n));
-}
-
-void getring_entry_note(uint8_t ring_no, float psi_deg, float d_mm) {
-    if (ring_no < 1u || ring_no > (uint8_t)GETRING_RING_SLOTS) return;
-    if (!isfinite(psi_deg) || !isfinite(d_mm)) return;
-    const float r = psi_deg * GR_DEG2RAD;
-    s_entry_sin[ring_no] += sinf(r);
-    s_entry_cos[ring_no] += cosf(r);
-    s_entry_d[ring_no] += d_mm;
-    ++s_entry_n[ring_no];
-}
-
-bool getring_entry_pose(uint8_t ring_no, float *psi_deg, float *d_mm) {
-    if (ring_no < 1u || ring_no > (uint8_t)GETRING_RING_SLOTS) return false;
-    if (s_entry_n[ring_no] == 0u) return false;
-    const float n = (float)s_entry_n[ring_no];
-    if (psi_deg) {
-        *psi_deg = getring_norm_psi_deg(atan2f(s_entry_sin[ring_no], s_entry_cos[ring_no]) * GR_RAD2DEG);
-    }
-    if (d_mm) *d_mm = s_entry_d[ring_no] / n;
-    return true;
-}

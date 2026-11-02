@@ -152,9 +152,9 @@ bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no
 }
 uint8_t arm_locate_ring_count(void) { return getring_ring_count(); }
 
-// 本站三环位姿建立：到站事务在 0x16 位置矫正之后调用一次。
-// 环2 入口 = 当前臂位姿（那一刻臂就在 0x16 观测构型上，环2 在参考像素附近 ⇒ 最小粗修）；
-// 环3 入口 = getring 内的累计平均（没有就用环2 + 环心距推）；环1 递推、不测。
+// 本站三环位姿建立：由 Chassis_Correct 的三环入口在 0x16 位置矫正之后调用一次。
+// 入口 = **0x16 观测构型**（唯一来源 Chassis_Config.h 的 ALIGN_OBS_*）：本函数不接位姿
+// 参数，环2 就地起对中、环3 由环2 实测 + 环心距推、环1 递推不测。
 // 阻塞到收尾；任何真实失败如实返回 false（不回退成重复定位、不重试）。
 bool arm_station_rings_establish(float line_ref_psi_deg) {
     if (!ctrl_is_calibrated() || !ctrl_is_present()) {
@@ -169,11 +169,6 @@ bool arm_station_rings_establish(float line_ref_psi_deg) {
     }
     getring_station_request_t req;
     memset(&req, 0, sizeof(req));
-    req.have_ring2_entry = 1u;
-    req.ring2_entry.rotate_start_deg = ctrl_rotate_command_deg();
-    req.ring2_entry.lower_mm        = ctrl_axis_mm(ARM_AXIS_LIFT);
-    req.ring2_entry.retract_mm      = ctrl_axis_mm(ARM_AXIS_EXTEND);
-    req.have_ring3_entry = 0u;                 // 用累计平均；没有则 getring 由环2 推
     req.line_ref_psi_deg = line_ref_psi_deg;   // 环线参考方向（站点标定常量）
     if (!getring_station_start(&req)) return false;
     while (getring_busy()) {

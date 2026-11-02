@@ -18,32 +18,14 @@
 static const float GR_DEG2RAD = 0.017453292519943295f;
 static const float GR_RAD2DEG = 57.29577951308232f;
 // 伸缩外端余量（mm）：伸缩读数 0 = 伸长端机械限位，顶死会持续堵转。
-// 入口种子只做"把目标拉进视野"，留 10mm 余量（依据 docs/实测/2026-10-22-臂测量锁死修复与验收.md）。
+// 只用于"由环2 推环3 入口"这一个种子，留 10mm 余量。
 static const float GR_EXT_OUT_MARGIN_MM = 10.0f;
 
-// ── 入口位姿的来源（按优先级）────────────────────────────────────────────
-// ① 调用方显式给（到站事务给 0x16 观测构型）② 累计平均 ③ 默认扫描入口
-static void entry_default(scan_config_t *cfg) {
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->rotate_start_deg = ARM_SCAN_ENTRY_PSI_DEG;
-    cfg->lower_mm   = (float)ARM_SCAN_ENTRY_LIFT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
-    cfg->retract_mm = (float)ARM_SCAN_ENTRY_RETRACT_COUNTS / ARM_EXTEND_COUNTS_PER_MM;
-}
-
-static bool entry_from_average(uint8_t ring_no, scan_config_t *cfg) {
-    float psi = 0.0f, d = 0.0f;
-    if (!getring_entry_pose(ring_no, &psi, &d)) return false;
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->rotate_start_deg = psi;
-    cfg->retract_mm = d;
-    // 入口高度：环在同一个工作平面上，平均样本来自精定位交付（工作深度）
-    cfg->lower_mm = (float)ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
-    return true;
-}
-
+// ── 环3 唯一的入口来源：环2 实测 + 环心距 + 环线参考角 ────────────────────
 // 由环2 实测位姿推环3 的入口：三环共线等距 ⇒ 环3 = 环2 − 环心距·单位方向。
 // 单位方向用"环线参考角"（车按站点摆正时环3→环1 的臂系方位，站点标定常量）；
 // 没有参考角时退化为"沿环2 自身方位推"——它只当种子，偏差由 scan 粗定位与 align 吸收。
+// 环2 没实测到就没有环3 入口：不存在示教位姿/累计平均兜底。
 static bool entry_ring3_from_ring2(scan_config_t *cfg) {
     getring_ring_t r2;
     if (!getring_ring_by_no(2u, &r2)) return false;
@@ -85,14 +67,14 @@ void getring_flow_start_ring(uint8_t ring_no) {
     }
     s_start_pending = 0;
 
-    // 环2 特例：0x16 刚把环2 驱到参考像素、臂就停在观测构型上 ⇒ **就地起对中**，
-    // 不做粗定位位移（scan 的开环增益与视觉模型不是同一份口径，多走一步只会把
-    // 残余推大）。只有调试路径（调用方没给观测构型）才走"入口位姿 + 粗定位"。
-    if (ring_no == 2u && s_gr_st_req.have_ring2_entry) {
+    // 环2：入口 = **0x16 观测构型**（常量 ALIGN_OBS_*），就地起对中、不做粗定位位移。
+    // 0x16 只动底盘不动臂 ⇒ 它收敛时环2 已在参考像素附近、臂也在该构型上；再摆一次
+    // "入口位姿"只会把残余推大（scan 的开环增益与视觉模型不是同一份口径）。
+    if (ring_no == 2u) {
         align_request_t ar;
         memset(&ar, 0, sizeof(ar));
-        ar.rotate_cmd_deg = s_gr_st_req.ring2_entry.rotate_start_deg;
-        ar.retract_mm = 0.0f;   // 保持当前半径（0x16 观测构型）
+        ar.rotate_cmd_deg = ALIGN_OBS_PSI_DEG;
+        ar.retract_mm = 0.0f;   // 保持当前读数（= 0x16 观测构型的伸缩读数）
         ar.track_id = 0;
         if (!align_start(&ar)) {
             LOG.println("[GR!] 环2 就地精定位启动被拒（构型/器件准入）");
@@ -107,23 +89,15 @@ void getring_flow_start_ring(uint8_t ring_no) {
         return;
     }
 
+    // 环3：入口只由环2 实测推；没有环2 就没有环3 入口。
     scan_config_t cfg;
-    bool have = false;
-    if (ring_no == 2u) {
-        if (entry_from_average(2u, &cfg)) { have = true; }
-        else { entry_default(&cfg); have = true; }
-    } else {
-        if (s_gr_st_req.have_ring3_entry) { cfg = s_gr_st_req.ring3_entry; have = true; }
-        else if (entry_from_average(3u, &cfg)) { have = true; }
-        else have = entry_ring3_from_ring2(&cfg);
-    }
-    if (!have) {
-        LOG.println("[GR!] 环入口位姿不可用（缺环2 实测且无参考线角）");
+    if (!entry_ring3_from_ring2(&cfg)) {
+        LOG.println("[GR!] 环3 入口不可用（环2 未入表）");
         getring_fail(3u);
         return;
     }
-    // 选框倾向由本轮目标环决定：环3 = 环列外端（取半径最大），环2 = 内侧邻环（取最小）。
-    cfg.select_outer = (ring_no == 3u) ? 1u : 0u;
+    // 选框倾向：环3 = 环列外端（取观测半径最大的可信框）。
+    cfg.select_outer = 1u;
     s_gr_st_ring = ring_no;
     s_gr_aligning = false;
     if (!scan_begin(&cfg)) {
@@ -197,7 +171,6 @@ void getring_flow_align_step(void) {
         getring_fail(3u);
         return;
     }
-    getring_entry_note(s_gr_st_ring, res.pose.rotate_cmd_deg, res.pose.retract_mm);
     LOG.printf("[GR] 环%u 精确位姿 ψ=%.2f° d=%.2fmm z=%.2fmm（%u/3） t=%lums\n",
                (unsigned)s_gr_st_ring, (double)res.pose.rotate_cmd_deg,
                (double)res.pose.retract_mm, (double)res.pose.lower_mm,

@@ -102,27 +102,31 @@ bool Chassis_Correct_MeasureHeading(float target_deg, float *e_deg, float *h_tru
 }
 
 // ── 0x16 op0 的核：像素伺服 + 成功后位置重播种 ─────────────────────────
+// 成功语义 = **像素伺服进带**（code==0）。位置重锚只是"有站点真值时的额外收尾"：
+// 没有站点 latch（台架/调试入口）时无处可锚，但那不改变"0x16 已收敛"这个事实。
 bool Chassis_Correct_AlignStation(chassis_align_result_t *res) {
     if (!res) return false;
     Chassis_AlignRing(res);
-    const int meas_sid = Map_StationTarget();
-    if (res->code == 0 && meas_sid >= 0) {
-        route_station_t meas_st;
-        if (Chassis_Station_Get((uint8_t)meas_sid, &meas_st)) {
-            Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
-            Serial.printf("[M] 站点重锚 sid=%d z=(%.1f,%.1f)\n",
-                          meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
-            return true;
-        }
-        Serial.printf("[M!] 站号 %d 无效（站点表查不到），不重锚\n", meas_sid);
-        return false;
-    }
     if (res->code != 0) {
         // 精定位失败不重锚；同时清站号，避免后续误用该站目标。
         Map_ClearStationTarget();
         Serial.printf("[M!] 精定位未成功 code=%u，不重锚（站号已清）\n", (unsigned)res->code);
+        return false;
     }
-    return false;
+    const int meas_sid = Map_StationTarget();
+    if (meas_sid < 0) {
+        Serial.println("[M] 精定位进带（无站点站号：只纠位置，不重锚）");
+        return true;
+    }
+    route_station_t meas_st;
+    if (!Chassis_Station_Get((uint8_t)meas_sid, &meas_st)) {
+        Serial.printf("[M!] 站号 %d 无效（站点表查不到），不重锚\n", meas_sid);
+        return false;
+    }
+    Map_Calibrate(meas_st.x_mm, meas_st.y_mm);
+    Serial.printf("[M] 站点重锚 sid=%d z=(%.1f,%.1f)\n",
+                  meas_sid, (double)meas_st.x_mm, (double)meas_st.y_mm);
+    return true;
 }
 
 // ── 摆 0x16 标定观测位姿 ─────────────────────────────────────────────
@@ -185,10 +189,59 @@ static bool correct_arm_observe(void) {
     return true;
 }
 
+// ── 位置纠正 + 本站三环位姿：三环的**唯一入口** ─────────────────────────
+// 三环测的是环在**臂系**里的位姿 ⇒ 必须先在 0x16 把车对到站点位，否则整份环位姿都带
+// 底盘残差。因此"摆观测构型 → 0x16 → 三环"是不可分割的一段：三环没有位姿入口参数，
+// 也没有替代入口（示教位姿 / 累计平均）。0x1B 到站段与 0x20 action=8 走同一份实现。
+// 顺序（不得改序）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立。sid=0xFF 表示无站点。
+static bool correct_align_and_rings(uint8_t sid) {
+    // 事务进度打点（只读）：每一步进来打一行，卡在哪一步一眼可见。
+    Bc_Note("TX  ", 0);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=observe @%lums\n",
+                  (unsigned)sid, (unsigned long)millis());
+    // ① 摆到 0x16 标定观测位姿（J/参考像素只在该位姿成立；漏了会"测不到环"）
+    if (!correct_arm_observe()) {
+        Serial.println("[A!] 三环入口：观测位姿摆位被拒");
+        return false;
+    }
+    // ② 0x16 像素伺服（位置纠偏）+ 有站点 latch 时按站点标称重播种位置/odom
+    Bc_Note("TX  ", 1);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=align16 @%lums\n", (unsigned)sid, (unsigned long)millis());
+    chassis_align_result_t res;
+    if (!Chassis_Correct_AlignStation(&res)) {
+        Serial.printf("[M!] 三环入口：精定位未进带 code=%u\n", (unsigned)res.code);
+        return false;                          // AlignStation 内部已清站号
+    }
+    // ③ 本站三环位姿：环2 就地精定位（入口 = 0x16 观测构型）→ 环3 精定位（入口 = 环2 实测
+    //    + 环心距 + 环线参考角）→ 环1 = P1=2·P2−P3 递推。结果写 getring 环表。
+    Bc_Note("TX  ", 2);   // 面包屑：事务步骤
+    Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)sid, (unsigned long)millis());
+    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg)) {
+        Serial.println("[A!] 三环入口：本站三环位姿建立失败（环2/环3 实测）");
+        return false;
+    }
+    return true;
+}
+
+// 0x20 action=8（三环位姿建立）的入口：与到站段的 ①②③ 同一份实现，但**不是到站**
+// （不写站点 latch、不记"待离站纠正"）。0x16 会推动车 ⇒ 本次停靠的待离站纠正作废。
+bool Chassis_Correct_RingsEntry(void) {
+    if (!arm_is_calibrated()) {
+        Serial.println("[A!] 三环入口：臂未校准，无法取真值");
+        Map_ClearStationTarget();
+        return false;
+    }
+    Chassis_Correct_CancelDepart();
+    const uint32_t t0 = millis();
+    if (!correct_align_and_rings(0xFFu)) return false;
+    Serial.printf("[C] 三环入口 done(total=%lums)\n", (unsigned long)(millis() - t0));
+    return true;
+}
+
 // ── 到站（0x1B 调用）：位置重锚 + 本站三环位姿 ──────────────────────────
 // 顺序（**不得改序**）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立 → 记录待离站纠正。
 // 为什么三环位姿在 0x16 之后：0x16 把车拉到站点精确位置，环位姿必须来自同一次停靠的
-// 车体位姿；而且那一刻臂就在 0x16 观测构型上，环2 在参考像素附近 ⇒ 环2 精定位的粗修最小。
+// 车体位姿；而且三环入口构型就是 0x16 的观测构型 ⇒ 环2 精定位的粗修最小。
 bool Chassis_Correct_StationArrive(uint8_t station_id) {
     route_station_t st;
     if (!Chassis_Station_Get(station_id, &st)) return false;
@@ -201,31 +254,8 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         Map_ClearStationTarget();
         return false;
     }
-    // 事务进度打点（只读）：每一步进来打一行，卡在哪一步一眼可见（2026-10-29 实机卡死取证）
     const uint32_t tx_t0 = millis();
-    Bc_Note("TX  ", 0);   // 面包屑：事务步骤
-    Serial.printf("[C] tx sid=%u step=observe @%lums\n",
-                  (unsigned)station_id, (unsigned long)millis());
-    // ① 摆到 0x16 标定观测位姿（J/参考像素只在该位姿成立；漏了会"测不到环"）
-    if (!correct_arm_observe()) {
-        Serial.println("[A!] 站点事务：观测位姿摆位被拒");
-        Map_ClearStationTarget();
-        return false;
-    }
-    // ② 0x16 像素伺服（位置纠偏）+ 成功后按站点标称重播种位置/odom
-    Bc_Note("TX  ", 1);   // 面包屑：事务步骤
-    Serial.printf("[C] tx sid=%u step=align16 @%lums\n", (unsigned)station_id, (unsigned long)millis());
-    chassis_align_result_t res;
-    if (!Chassis_Correct_AlignStation(&res)) {
-        Serial.printf("[M!] 站点事务：精定位未进带 code=%u\n", (unsigned)res.code);
-        return false;                          // AlignStation 内部已清站号
-    }
-    // ③ 本站三环位姿：环2 精定位（入口 = 当前臂位姿）→ 环3 精定位（入口 = 累计平均/由环2 推）
-    //    → 环1 = P1=2·P2−P3 递推。结果写 getring 环表，本站 action=7/11 与离站航向量测共用。
-    Bc_Note("TX  ", 2);   // 面包屑：事务步骤
-    Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)station_id, (unsigned long)millis());
-    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg)) {
-        Serial.println("[A!] 站点事务：本站三环位姿建立失败（环2/环3 实测）");
+    if (!correct_align_and_rings(station_id)) {
         Map_ClearStationTarget();
         return false;
     }

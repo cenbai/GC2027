@@ -61,7 +61,7 @@ static void send_arm_pos(uint8_t ax) {
 }
 
 // 0x29 ACTION_RESULT：[action][result]（结果码见 task/task.h；STOP 冻结时不发）
-static void send_action_result(uint8_t action, uint8_t result) {
+void arm_cmd_send_action_result(uint8_t action, uint8_t result) {
     uint8_t f[13] = {0xFE, 0x29, action, result, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     link_tx_usb(f, sizeof f);
 }
@@ -122,7 +122,7 @@ static void send_scan_status(void) {
 // ── 生命周期 ────────────────────────────────────────────────────────
 bool arm_cmd_init(void) {
     const bool ok = arm_init();
-    arm_set_action_result_cb(send_action_result);   // 0x29
+    arm_set_action_result_cb(arm_cmd_send_action_result);   // 0x29
     arm_set_calib_cb(send_calib_report);            // 0x30
     return ok;
 }

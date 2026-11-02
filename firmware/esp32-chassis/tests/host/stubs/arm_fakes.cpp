@@ -605,10 +605,25 @@ bool arm_cam_init(void) {
 void arm_cam_tick(void) {}
 
 bool arm_cam_set_expected_color(uint8_t color_id) { return color_id <= 6; }
+// 假相机"立即回执"：下发成功即记录回执时刻与回显（与真机同契约：回执到达时刻
+// ≥ since_ms 且回显与下发一致才算这次下发的回执）。
+static uint32_t s_palette_ack_ms = 0;
+static uint8_t  s_palette_ack[3] = {0, 0, 0};
 bool arm_cam_set_expected_palette(const uint8_t colors[3]) {
-    return colors && colors[0] >= 1 && colors[0] <= 6 &&
-           colors[1] >= 1 && colors[1] <= 6 && colors[2] >= 1 && colors[2] <= 6 &&
-           colors[0] != colors[1] && colors[0] != colors[2] && colors[1] != colors[2];
+    const bool ok = colors && colors[0] >= 1 && colors[0] <= 6 &&
+                    colors[1] >= 1 && colors[1] <= 6 && colors[2] >= 1 && colors[2] <= 6 &&
+                    colors[0] != colors[1] && colors[0] != colors[2] && colors[1] != colors[2];
+    if (ok) {
+        s_palette_ack_ms = (uint32_t)(host_us / 1000u);
+        s_palette_ack[0] = colors[0]; s_palette_ack[1] = colors[1]; s_palette_ack[2] = colors[2];
+    }
+    return ok;
+}
+bool arm_cam_expected_palette_acked(const uint8_t colors[3], uint32_t since_ms) {
+    if (!colors || s_palette_ack_ms == 0u) return false;
+    if ((int32_t)(s_palette_ack_ms - since_ms) < 0) return false;
+    return s_palette_ack[0] == colors[0] && s_palette_ack[1] == colors[1] &&
+           s_palette_ack[2] == colors[2];
 }
 
 bool arm_cam_set_capture_mode(uint8_t mode) {

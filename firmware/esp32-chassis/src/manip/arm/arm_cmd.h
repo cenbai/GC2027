@@ -22,6 +22,11 @@ bool arm_cmd_init(void);
 // 动作命令在本函数内阻塞到收尾（先 ACK 后阻塞）。
 bool arm_cmd_handle(const uint8_t *payload, uint8_t len);
 
+// 0x29 ACTION_RESULT 上报（臂域唯一出口）。正常路径由 task 收尾回调触发；main 的三环
+// 位姿建立入口（0x20 action=8，不经 task）也走这一个出口，不另立上报格式。
+// result 取值见 task.h 的 TASK_RES_*。STOP 冻结不应调用（冻结不回报）。
+void arm_cmd_send_action_result(uint8_t action, uint8_t result);
+
 #ifdef __cplusplus
 }
 #endif

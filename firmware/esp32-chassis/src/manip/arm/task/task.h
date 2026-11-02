@@ -2,8 +2,8 @@
 #define MANIP_ARM_TASK_H
 
 // ── task：原子动作编排（0x20 路径）与逐槽取料参数唯一来源 ─────────────────
-// 职责：把"取到料—搬过去—放下来"展开成固定步表并逐步下发/核对；维护三环批量
-//       定位的交付结果；给出逐槽取料参数（槽号 → 转臂命令角 / 伸缩收回读数）。
+// 职责：把"取到料—搬过去—放下来"展开成固定步表并逐步下发/核对；给出逐槽取料参数
+//       （槽号 → 转臂命令角 / 伸缩收回读数）。三环位姿建立不在此层（见 main 的 0x20 action=8）。
 // 单位：对外只用 mm 与度（arm_pose_t 口径）；config/manip.h 的计数宏只在展开步表时
 //       一次性换算成 mm，公共接口不再出现计数/脉冲。
 // 依赖：ctrl（唯一运动入口）、getring（定位结果）、effector（夹爪/物料盘）、
@@ -31,7 +31,7 @@ typedef enum {
     TASK_ACTION_HOME           = 5,  // 回零 + 收拢（机械序列同 STOW；零点不在此建立）
     TASK_ACTION_PICK_ONBOARD   = 6,  // 车载物料取放：param=0 任一环，1..3 指定环
     TASK_ACTION_CHAIN_PICK     = 7,  // 三环批量车载槽→环：param=码垛层0..3，环序由0x3A下发
-    TASK_ACTION_LOCATE_RINGS   = 8,  // 三环批量定位：纯定位不取放
+    TASK_ACTION_LOCATE_RINGS   = 8,  // 三环位姿建立（唯一入口在 main → Chassis_Correct_RingsEntry，不经 task）
     TASK_ACTION_PICK_RAW       = 9,  // 原料按颜色取一件装车：高4位颜色1..6/低4位槽1..3，bit7=末尾收臂
     TASK_ACTION_LOCATE_RAW     = 10, // 原料纯定位调试：param 高4位色0..6/低4位0；不抓取
     TASK_ACTION_CHAIN_PICKBACK = 11, // 三环回取：环→车载槽，任务环序由 0x3A 下发
