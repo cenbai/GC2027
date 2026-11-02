@@ -57,8 +57,9 @@ from . import routine as routine_mod
 
 # 固件 manip_action_t（见 firmware/esp32-chassis/src/manip/arm/task/task.h，含 10 纯原料定位）：
 #   6 = 车载取料 PICK_ONBOARD —— 一次扫描后**只消费第 1 个**已验证位姿，接着闭爪搬运放料。
-#   8 = 三环批量定位 LOCATE_RINGS —— **纯定位，不取放**：一次扫描内逐个对中，
-#       交付最多 3 个**互异候选**的已验证位姿（三环批量定位取证的唯一入口）。
+#   8 = 三环批量定位 LOCATE_RINGS —— **纯定位，不取放**：固件侧走"位置纠正 + 三环"的
+#       唯一入口（Chassis_Correct_RingsEntry：摆观测构型 → 0x16 → 环2/环3 实测 + 环1 递推），
+#       交付 3 条已验证环位姿（三环批量定位取证的唯一入口）。
 #       /locate_start 默认走它；显式 {"action":6,...} 仍可走原取放臂做 A/B 对照。
 MANIP_ACTION_PICK_ONBOARD = 6
 MANIP_ACTION_LOCATE_RINGS = 8
