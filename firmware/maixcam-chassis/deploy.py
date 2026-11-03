@@ -69,7 +69,8 @@ PRODUCTION_FILES = (
     "app/planner.py",     # 避障规划/任务链派生（行为以源码为准）
     "app/flash.py",
     "app/httpd.py",
-    "app/ui.py",
+    "app/ui.py",        # 屏幕面板：默认一键启动页 + 调试页
+    "app/ui_start.py",  # 一键启动页：45px 竖排标签位图 + 布局/命中
 )
 
 

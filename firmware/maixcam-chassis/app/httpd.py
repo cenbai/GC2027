@@ -71,9 +71,12 @@ MANIP_ACTION_LOCATE_RINGS = 8
 _SEQ_BUSY_EXEMPT_POST = ("/stop",)
 
 
-def make_server(bridge, panel, flash=None):
+def make_server(bridge, panel, flash=None, routine=None):
     # 场景序列执行器（站点精定位闭环验证）：桥本机跑预定义序列，一次触发、本地推进。
-    routine = routine_mod.Routine()
+    # 屏幕面板（一键启动）与本模块共用同一个实例：面板按的一键启动就是这里的 POST /run，
+    # 同一套 zone 校验、同一套并发拒绝，进度同样在 GET /routine 里可见。
+    if routine is None:
+        routine = routine_mod.Routine()
     class Handler(BaseHTTPRequestHandler):
         server_version = "ChassisBridge/2.0"
 

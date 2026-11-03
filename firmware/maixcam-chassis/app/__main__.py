@@ -12,6 +12,7 @@ import threading
 import time
 
 from . import params
+from . import routine as routine_mod
 from .bridge import Bridge
 from .flash import FlashManager
 from .httpd import make_server
@@ -28,12 +29,15 @@ def main():
 
     flash = FlashManager(bridge)
 
-    panel = Panel(bridge, flash)
+    # 序列执行器只建一次：屏幕面板（一键启动）与 HTTP（POST /run）共用同一个实例 ——
+    # 面板按钮走的就是赛时唯一执行链；「是否已有序列在跑」的判据对两条入口完全一致。
+    routine = routine_mod.Routine()
+    panel = Panel(bridge, flash, routine)
     panel.setup()
 
     srv = None
     try:
-        srv = make_server(bridge, panel, flash)
+        srv = make_server(bridge, panel, flash, routine)
     except Exception as exc:
         # 8080 被占（例如同机上另一个服务在跑）时不要把整个 app 拖死，界面照常显示并说明原因
         print("[app] HTTP 监听失败（%d 被占用？）：%r" % (params.HTTP_PORT, exc), flush=True)
@@ -71,7 +75,9 @@ def main():
         except Exception:
             pass
 
-    period = 1.0 / max(1, params.UI_FPS)
+    # 主循环节拍 = 触控采样率（UI_LOOP_S）：按钮要一碰就应，不能等 1/UI_FPS=0.5s 才读一次触控。
+    # 重绘频率仍由面板自己按页节流：启动页 START_MIN_PERIOD_MS / 调试页 UI_MIN_PERIOD_MS。
+    period = params.UI_LOOP_S
     try:
         while not exiting["flag"] and not panel.need_exit():
             t0 = time.time()

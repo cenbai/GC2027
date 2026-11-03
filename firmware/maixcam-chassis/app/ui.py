@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
-"""屏幕调试面板：左上角退出按钮 + 调试信息显示（布局常量见 params.py）。
+"""屏幕面板：两个页面 —— 默认页「一键启动页」+ 调试页（布局常量见 params.py）。
 
-布局红线：退出按钮只占顶栏左侧，标题在其右侧，调试信息从顶栏之下开始 ——
+页面口径（用户 2026-11-03 定案）：
+  · 默认页 = 一键启动页（app/ui_start.py）：右列三格正方形（启停区1/启停区2/debug）+ 左侧
+    整块红色"一键启动"，文字 45px 顺时针 90°；**本页不提供退出按钮** —— 车上只有"发车/进调试"
+    两个动作，误触退出会让赛时 app 消失。
+  · 调试页 = 本文件原有面板：顶栏左侧「返回」+「退出」两个按钮 + 标题 + 调试信息 + 事件 +
+    页脚。「返回」回一键启动页（不退 app）；「退出」优雅退出整个 app。两个按钮**只在调试页**
+    绘制与响应（规格："仅点击进入 debug 页后才显示其退出按钮"）。
+
+调试页布局红线：退出按钮只占顶栏左侧，标题在其右侧，调试信息从顶栏之下开始 ——
 三块区域互不相交（按钮底边 41 < 顶栏底边 47 < 信息区顶边 55）。
 
 界面图与屏幕同为 640x480（实测 display.Display() 尺寸），触控坐标按显示尺寸
@@ -13,7 +21,7 @@ import socket
 import threading
 import time
 
-from . import params, protocol
+from . import params, protocol, ui_start
 
 try:
     from maix import app as maix_app
@@ -50,9 +58,11 @@ def _fmt_age(seconds):
 
 
 class Panel:
-    def __init__(self, bridge, flash=None):
+    def __init__(self, bridge, flash=None, routine=None):
         self._bridge = bridge
         self._flash = flash
+        # 与 httpd 共享的序列执行器：一键启动走的就是 POST /run 那条链（同一个实例、同一套校验）
+        self._routine = routine
         self._disp = None
         self._ts = None
         self._W = self._H = 0
@@ -64,8 +74,14 @@ class Panel:
         self._event_hdr_y = 0
         self._event_y0 = 0
         self._footer_y = 0
-        self._btn_pressed = False
+        self._btn_pressed = None         # 调试页顶栏按住的按钮：'exit'/'back'/None
         self._exit = False
+        # ── 页面状态（默认页 = 一键启动页；退出按钮只在调试页）──
+        self._page = ui_start.PAGE_START
+        self._zone = 1                   # 当前选中的启停区（1|2）
+        self._pressed = None             # 启动页当前按住的按钮（'zone1'/'zone2'/'debug'/'start'）
+        self._msg = ""                   # 启动页状态行（最近一次操作结果）
+        self._rot_ok = False             # 启动页竖排文字是否可用（prepare() 自检结果）
         self._paused_for_task = False      # 任务执行期间暂停刷新的状态位
         self._shown_qr_code = None         # 本次任务已上屏的二维码任务码
         self._shot_lock = threading.Lock()
@@ -96,6 +112,14 @@ class Panel:
         self._shot_path = os.path.join(self._tmp_dir(), params.SHOT_FILE)
         self._lan_ip = _lan_ip()
         self._compute_layout()
+        self._rot_ok, rot_why = ui_start.prepare()
+        if self._rot_ok:
+            print("[ui] 启动页文字：顺时针 90° 可用（rotate(%d)）；三格 %dpx / 红块 %dpx 两行"
+                  % (ui_start._ROT_ANGLE[0], params.FONT_BIG_SIZE,
+                     params.FONT_HUGE_SIZE), flush=True)
+        else:
+            print("[ui] ⚠ 启动页文字旋转不可用（%s）：降级为水平标签，方块布局不变"
+                  % (rot_why,), flush=True)
         self.enabled = True
         print("[ui] 面板就绪 %dx%d 字体=%s" % (self._W, self._H, self._body_font or "default"),
               flush=True)
@@ -121,6 +145,11 @@ class Panel:
         try:
             image.load_font(params.FONT_BODY, path, params.FONT_BODY_SIZE)
             image.load_font(params.FONT_TITLE, path, params.FONT_TITLE_SIZE)
+            # 一键启动页的标签字体：不注册的话 draw_string(font="cjk45") 在板上直接抛
+            # RuntimeError: font not load（2026-11-03 首次实机部署实测）。
+            # 三格按钮 = 45px；红块「一键启动」两行 = 120px。
+            image.load_font(params.FONT_BIG, path, params.FONT_BIG_SIZE)
+            image.load_font(params.FONT_HUGE, path, params.FONT_HUGE_SIZE)
             image.set_default_font(params.FONT_BODY)
             self._body_font = params.FONT_BODY
             self._title_font = params.FONT_TITLE
@@ -208,8 +237,7 @@ class Panel:
         img.draw_string(x, y, text, color, font=font or "", wrap=False)
 
     # ── 渲染 ──────────────────────────────────────────────
-    @staticmethod
-    def _content_key(s):
+    def _content_key(self, s):
         """把"画面上会显示成什么"压成一个可比较的键（内容不变就不重绘）。
 
         ⚠ 2026-10-07 事故：本面板每帧全量重绘 640×480，且 _clip 逐字符求宽，在单核
@@ -222,6 +250,9 @@ class Panel:
         变化频繁的"年龄"类取 **5 秒桶**：画面跟得上，又不会每帧都变（否则等于没省）。
         页脚有"运行时长/时钟"，故保留 **1 秒粒度**时间桶：空闲约 1Hz 重绘，不像死机。
         """
+        # 启动页：内容 = 选中区 / 按下态 / 状态行，全是静态内容 ⇒ 不变就零重绘（把核留给串口）
+        if self._page == ui_start.PAGE_START:
+            return ("start", self._zone, self._pressed, tuple(self._status_lines()))
         link = s.get("serial") or {}
         cmds = s.get("cmds") or {}
         boot = s.get("boot") or {}
@@ -232,6 +263,7 @@ class Panel:
         last_raw = (raw_lines[-1].get("text") if raw_lines else "") or ""
         evs = s.get("events") or []
         return (
+            self._btn_pressed,               # 顶栏按钮按下态（按下/松手都要立刻重画）
             int(time.time()),                       # 1s 粒度：页脚时钟/运行时长要看得见在走
             s.get("x"), s.get("y"), round(s.get("heading_deg") or 0.0, 1),
             bool(s.get("moving")), bool(s.get("calibrated")), bool(s.get("radar_pose_ok")),
@@ -309,7 +341,7 @@ class Panel:
             pass
         # 下一帧最早何时可画：既不低于 UI_MIN_PERIOD_MS，也把本帧实际耗时算进去
         # （保证"重绘占用的时间 + 间隔"里始终有足够的空隙留给串口）。
-        gap = max(params.UI_MIN_PERIOD_MS / 1000.0, 0.0)
+        gap = max(self._min_period_ms() / 1000.0, 0.0)
         self._next_draw_at = time.monotonic() + gap
 
     def _maybe_show_qr(self):
@@ -327,11 +359,11 @@ class Panel:
             return
         try:
             img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
-            img.draw_rect(0, 0, self._W, self._H, image.Color(0, 0, 0), -1)
+            img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
             title = "二维码任务码"
             tw = self._text_w(title, self._title_font)
             img.draw_string((self._W - tw) // 2, 150, title,
-                            image.Color(0, 220, 80), font=self._title_font, wrap=False)
+                            ui_start.rgb(0, 220, 80), font=self._title_font, wrap=False)
             cw = self._text_w(qr, self._body_font)
             img.draw_string((self._W - cw) // 2, 230, qr,
                             image.COLOR_WHITE, font=self._body_font, wrap=False)
@@ -340,57 +372,76 @@ class Panel:
         except Exception as exc:
             print("[ui] 任务码上屏失败：%r" % (exc,), flush=True)
 
-    @staticmethod
-    def _task_running():
+    def _task_running(self):
         """是否有任务正在执行（/goto 调试序列 或 routine 异步执行器）。
 
-        /goto 用 sequence.SEQ_LOCK；赛时 /run 与 /routine 异步序列用 routine.is_running()。
-        两者任一为真都暂停屏幕重绘，把 CPU 让给串口/ESP 链路。
-        不猜、不看状态帧；import 失败（极旧部署）时按"没有任务"处理。
+        两个判据都**只取真实状态**：sequence.SEQ_LOCK（/goto 同步序列）与本机序列执行器
+        Routine（/run 赛时一键，实例由 __main__ 建好后共享进来）。
+        ⚠ 2026-11-03 修正：原实现写的是模块级 `routine.is_running()`，而 routine.py 只有
+        类方法 Routine.is_running() —— 那行一直抛 AttributeError 被 except 吞掉，等于
+        "/run 期间暂停屏幕刷新"从未生效；接一键启动时一并改正（否则一按启动，屏幕继续
+        以 0.57s/帧软光栅，串口 reader 收不到 ACK ⇒ 误判无应答）。
         """
         try:
-            from . import sequence, routine
-            return sequence.is_active() or routine.is_running()
+            from . import sequence
+            if sequence.is_active():
+                return True
         except Exception:
+            pass
+        r = self._routine
+        if r is not None:
             try:
-                from . import sequence
-                return sequence.is_active()
+                return bool(r.is_running())
             except Exception:
                 return False
+        return False
 
     def _compose(self, s):
         self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）
         img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
-        img.draw_rect(0, 0, self._W, self._H, image.Color(0, 0, 0), -1)
+        img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
+        if self._page == ui_start.PAGE_START:
+            # 一键启动页：只画矩形 + 预渲染标签位图（无 draw_string 主字体），且**不画退出按钮**
+            ui_start.draw(img, self._W, self._H, self._zone, self._pressed,
+                          self._status_lines())
+            return img
         self._draw_top_bar(img, s)
         self._draw_rows(img, s)
         self._draw_events(img, s)
         self._draw_footer(img, s)
         return img
 
-    def _draw_top_bar(self, img, s):
-        # 退出按钮：左上角，与标题/信息区都不重叠
-        x, y, w, h = params.BTN_X, params.BTN_Y, params.BTN_W, params.BTN_H
-        color = image.COLOR_YELLOW if self._btn_pressed else image.COLOR_RED
-        img.draw_rect(x, y, w, h, image.Color(70, 0, 0), -1)
+    def _draw_top_button(self, img, x, y, w, h, label, fill, border, pressed):
+        """顶栏按钮：按下变黄框（反馈），否则用各自语义色（退出红 / 返回绿）。"""
+        color = image.COLOR_YELLOW if pressed else border
+        img.draw_rect(x, y, w, h, ui_start.rgb(*fill), -1)
         img.draw_rect(x, y, w, h, color, params.BTN_BORDER)
-        label = "退出"
         tw = self._text_w(label, self._body_font)
         th = params.FONT_BODY_SIZE
         img.draw_string(x + (w - tw) // 2, y + (h - th) // 2, label, color,
                         font=self._body_font, wrap=False)
+
+    def _draw_top_bar(self, img, s):
+        # 退出（退 app）+ 返回（回一键启动页）：都只占顶栏左侧，与标题/信息区不重叠
+        self._draw_top_button(img, params.BTN_X, params.BTN_Y, params.BTN_W, params.BTN_H,
+                              "退出", (70, 0, 0), image.COLOR_RED,
+                              self._btn_pressed == "exit")
+        self._draw_top_button(img, params.BACK_BTN_X, params.BACK_BTN_Y,
+                              params.BACK_BTN_W, params.BACK_BTN_H,
+                              "返回", (0, 45, 20), ui_start.rgb(0, 200, 90),
+                              self._btn_pressed == "back")
         # 标题：按钮右侧
         title = "%s v%s" % (params.APP_NAME, params.APP_VERSION)
         max_w = self._W - params.TITLE_X - 8
         self._draw_text(img, params.TITLE_X, params.TITLE_Y, title,
                         image.COLOR_WHITE, self._title_font, max_w)
         img.draw_line(0, params.TOP_BAR_H, self._W - 1, params.TOP_BAR_H,
-                      image.Color(90, 90, 90))
+                      ui_start.rgb(90, 90, 90))
 
     def _flash_row(self, good, bad, warn, plain):
         """烧录状态行：烧录是高频操作，屏幕上必须一眼看到进度与结果。"""
         if self._flash is None:
-            return ("烧录", "未启用（FLASH_ENABLE=0）", image.Color(140, 140, 140))
+            return ("烧录", "未启用（FLASH_ENABLE=0）", ui_start.rgb(140, 140, 140))
         f = self._flash.snapshot()
         phase = f["phase"]
         if phase == "idle":
@@ -399,7 +450,7 @@ class Panel:
             if f["ok"] is True:
                 return ("烧录", "上次成功 · %s" % f["firmware_path"].split("/")[-1], good)
             return ("烧录", "空闲（POST /esp/firmware 上传后 /esp/flash）",
-                    image.Color(140, 140, 140))
+                    ui_start.rgb(140, 140, 140))
         if phase in ("holding", "running"):
             pct = f["progress"]
             return ("烧录", "%s  %s  %.0fs"
@@ -455,14 +506,14 @@ class Panel:
                             _fmt_age(time.time() - arr["at"])),
                          plain if arr["reason"] != 2 else warn))
         else:
-            rows.append(("最近到位", "无", image.Color(140, 140, 140)))
+            rows.append(("最近到位", "无", ui_start.rgb(140, 140, 140)))
         boot = s["boot"]
         if boot:
             rows.append(("BOOT", "reason=%d seq=%d  %s"
                          % (boot["reason"], boot["seq"],
                             _fmt_age(time.time() - boot["at"])), warn))
         else:
-            rows.append(("BOOT", "无", image.Color(140, 140, 140)))
+            rows.append(("BOOT", "无", ui_start.rgb(140, 140, 140)))
         rows.append(("命令", "发送 %d  执行 %d  超时 %d  拒绝 %d"
                      % (cmds["sent"], cmds["acked"], cmds["timeouts"], cmds["rejected"]),
                      bad if (cmds["timeouts"] or cmds["rejected"]) else plain))
@@ -470,25 +521,25 @@ class Panel:
         raw = s["raw"]["lines"]
         if raw:
             rows.append(("ESP32输出", "%s  %s" % (_fmt_age(raw[-1]["age_s"]), raw[-1]["text"]),
-                         image.Color(170, 170, 170)))
+                         ui_start.rgb(170, 170, 170)))
         else:
-            rows.append(("ESP32输出", "（无文字输出）", image.Color(120, 120, 120)))
+            rows.append(("ESP32输出", "（无文字输出）", ui_start.rgb(120, 120, 120)))
         return rows
 
     def _draw_rows(self, img, s):
         value_max = self._W - self._value_x - 8
         for (label, value, color), y in zip(self._rows(s), self._rows_y):
-            self._draw_text(img, params.LABEL_X, y, label, image.Color(150, 150, 150))
+            self._draw_text(img, params.LABEL_X, y, label, ui_start.rgb(150, 150, 150))
             self._draw_text(img, self._value_x, y, value, color, max_w=value_max)
-        img.draw_line(0, self._sep_y, self._W - 1, self._sep_y, image.Color(70, 70, 70))
+        img.draw_line(0, self._sep_y, self._W - 1, self._sep_y, ui_start.rgb(70, 70, 70))
 
     def _draw_events(self, img, s):
         self._draw_text(img, params.LABEL_X, self._event_hdr_y, "最近事件",
-                        image.Color(150, 150, 150))
+                        ui_start.rgb(150, 150, 150))
         events = s["events"][:params.EVENT_LINES]
         if not events:
             self._draw_text(img, params.LABEL_X, self._event_y0,
-                            "（暂无）", image.Color(140, 140, 140))
+                            "（暂无）", ui_start.rgb(140, 140, 140))
         for i, ev in enumerate(events):
             y = self._event_y0 + i * params.LINE_H
             text = "%s  %s" % (_fmt_age(ev["age_s"]), ev["text"])
@@ -501,7 +552,7 @@ class Panel:
             up // 3600, (up % 3600) // 60, up % 60,
             time.strftime("%H:%M:%S %Z"), params.UI_FPS)
         self._draw_text(img, params.LABEL_X, self._footer_y, text,
-                        image.Color(140, 140, 140), max_w=self._W - params.LABEL_X - 8)
+                        ui_start.rgb(140, 140, 140), max_w=self._W - params.LABEL_X - 8)
 
     # ── 触控 / 退出 ───────────────────────────────────────
     def _to_image(self, x, y):
@@ -512,36 +563,179 @@ class Panel:
             return x, y
         return int(x * self._W / dw), int(y * self._H / dh)
 
-    def _in_button(self, ix, iy):
-        return (params.BTN_X <= ix <= params.BTN_X + params.BTN_W
-                and params.BTN_Y <= iy <= params.BTN_Y + params.BTN_H)
+    @staticmethod
+    def _in_rect(ix, iy, rect):
+        x, y, w, h = rect
+        return x <= ix <= x + w and y <= iy <= y + h
+
+    def _top_button_at(self, ix, iy):
+        """调试页顶栏按钮命中：'exit'（退 app）/ 'back'（回一键启动页）/ None。"""
+        if self._in_rect(ix, iy, (params.BTN_X, params.BTN_Y, params.BTN_W, params.BTN_H)):
+            return "exit"
+        if self._in_rect(ix, iy, (params.BACK_BTN_X, params.BACK_BTN_Y,
+                                  params.BACK_BTN_W, params.BACK_BTN_H)):
+            return "back"
+        return None
 
     def _check_touch(self):
-        """按下点必须在按钮内才算"按钮被按"（高亮与退出都以此为准）。
+        """触控分派：调试页 = 顶栏「返回/退出」；启动页 = 四个按钮（启动页没有退出按钮）。
 
-        曾经的写法是"屏幕任何位置按下都置 _btn_pressed"，结果点屏幕别处按钮也变黄。
-        现在：按下点不在按钮内 → 不置位、不高亮；松开时还要求松开点仍在按钮内，
-        这样"按在别处拖到按钮上再松手"也不会误退出。
+        点击判定沿用原语义：**按下点与松开点都落在同一个按钮里**才算一次点击
+        （按在别处拖到按钮上再松手不触发，避免误触把 app 退掉）。
+        每拍最多消化 8 条事件：主循环节拍 UI_LOOP_S=50ms，正常一拍 0~1 条；
+        上限只是防"读不空"时把主循环卡死。
         """
         if self._ts is None:
             return
-        try:
-            if not self._ts.available(0):
+        for _ in range(8):
+            try:
+                if not self._ts.available(0):
+                    return
+                x, y, pressed = self._ts.read()
+            except Exception:
                 return
-            x, y, pressed = self._ts.read()
-        except Exception:
+            self._touch_event(*self._to_image(x, y), pressed)
+
+    def _touch_event(self, ix, iy, pressed):
+        if self._page == ui_start.PAGE_START:
+            action = ui_start.hit(ix, iy, self._W, self._H)
+            if pressed:
+                if action != self._pressed:
+                    self._pressed = action
+                    self._invalidate()          # 按下反馈：立刻出黄框，不等节流
+                return
+            was, self._pressed = self._pressed, None
+            if was is None:
+                return
+            self._invalidate()
+            if action == was:
+                print("[ui] 启动页点击 %s (%d,%d)" % (was, ix, iy), flush=True)
+                self._activate(was)
             return
-        ix, iy = self._to_image(x, y)
-        inside = self._in_button(ix, iy)
+        # 调试页顶栏：返回 / 退出（按下点与松开点都在同一按钮内才触发）
+        target = self._top_button_at(ix, iy)
         if pressed:
-            self._btn_pressed = inside
+            if target != self._btn_pressed:
+                self._btn_pressed = target
+                self._invalidate()          # 按下反馈：下一拍出黄框
             return
-        if not self._btn_pressed:
+        was, self._btn_pressed = self._btn_pressed, None
+        if was is None:
             return
-        self._btn_pressed = False
-        if inside:
+        self._invalidate()
+        if target != was:
+            return
+        if was == "exit":
             print("[ui] 退出按钮点击 (%d,%d)，优雅退出" % (ix, iy), flush=True)
             self.request_exit()
+        else:
+            print("[ui] 返回按钮点击 (%d,%d)，回一键启动页" % (ix, iy), flush=True)
+            self._page = ui_start.PAGE_START
+            self._msg = ""
+            self._draw_now()
+
+    # ── 一键启动页：动作 / 状态行 / 立即出图 ─────────────────
+    def _activate(self, action):
+        """启动页按钮被点中（按下点与松开点都在同一按钮内）后的动作。"""
+        if action in ("zone1", "zone2"):
+            self._zone = 1 if action == "zone1" else 2
+            self._msg = ""
+            self._invalidate()
+            self._draw_now()
+            return
+        if action == "debug":
+            self._page = ui_start.PAGE_DEBUG
+            self._msg = ""
+            print("[ui] 进入调试页（退出按钮只在调试页显示）", flush=True)
+            self._invalidate()
+            self._draw_now()
+            return
+        if action == "start":
+            self._start_mission()
+
+    def _start_mission(self):
+        """一键启动 = POST /run 的同一条执行链（同一个 Routine 实例、同一套 zone 校验）。
+
+        桥侧没有第二条赛时通路：routine.start(bridge, "fallback", zone) 就是 /run 干的事
+        （校验 zone → 起线程 → 站点序列 + 站内物料动作）。面板只负责"选哪个启停区"。
+        """
+        if self._routine is None:
+            self._msg = "一键启动不可用：面板未接序列执行器"
+            print("[ui] 一键启动不可用：Panel 没拿到 Routine 实例", flush=True)
+            self._draw_now()
+            return
+        try:
+            from . import sequence
+            if sequence.is_active():
+                self._msg = "调试序列执行中：等它结束后再启动"
+                print("[ui] 一键启动被拒：/goto 调试序列执行中", flush=True)
+                self._draw_now()
+                return
+        except Exception:
+            pass
+        try:
+            st = self._routine.start(self._bridge, "fallback", zone=self._zone)
+            self._msg = "已启动 启停区%d（共 %s 步）" % (self._zone, st.get("total"))
+            print("[ui] 一键启动：zone=%d routine=%s total=%s"
+                  % (self._zone, st.get("name"), st.get("total")), flush=True)
+        except Exception as exc:
+            self._msg = "启动被拒：%s" % (exc,)
+            print("[ui] 一键启动失败：%r" % (exc,), flush=True)
+        self._draw_now()
+
+    def _status_lines(self):
+        """启动页状态行：最近一次操作结果 + 序列执行器的真实状态（不猜、不缓存旧状态）。"""
+        lines = []
+        if self._msg:
+            lines.append(self._msg)
+        r = self._routine
+        if r is not None:
+            try:
+                st = r.snapshot()
+            except Exception:
+                st = None
+            if st:
+                if st.get("running"):
+                    lines.append("执行中 %s：%s/%s %s"
+                                 % (st.get("name"), st.get("step"), st.get("total"),
+                                    st.get("step_label") or ""))
+                elif st.get("error"):
+                    lines.append("上次失败：%s" % (st.get("error"),))
+                elif st.get("done"):
+                    lines.append("上次完成：%s（%s 步）"
+                                 % (st.get("name"), st.get("total")))
+        return lines[-params.START_MSG_LINES:]
+
+    def _min_period_ms(self):
+        """两帧最小间隔：启动页只有位图 blit（便宜）⇒ 0.15s；调试页 1.5s（软光栅会饿死串口）。"""
+        if self._page == ui_start.PAGE_START:
+            return params.START_MIN_PERIOD_MS
+        return params.UI_MIN_PERIOD_MS
+
+    def _invalidate(self):
+        """作废当前帧键，并让下一次 step 立即出图（不等最小间隔）。"""
+        self._last_key = None
+        self._next_draw_at = 0.0
+
+    def _draw_now(self):
+        """立即出一帧：点按反馈/启动结果不能等节流。
+
+        尤其 /run 一启动就进入"任务期暂停刷新"，若不在这里主动画一帧，
+        操作员按完一键启动屏幕上不会有任何变化，无法判断是否真的启动了。
+        """
+        if not self.enabled or self._disp is None:
+            return
+        if self._paused_for_task and params.UI_PAUSE_WHILE_RUNNING:
+            return          # 任务期整页停刷：点按不能把二维码任务码上屏覆盖掉
+        try:
+            snap = self._bridge.snapshot()
+            key = self._content_key(snap)
+            img = self._compose(snap)
+            self._disp.show(img)
+            self._last_key = key
+            self._next_draw_at = time.monotonic() + self._min_period_ms() / 1000.0
+        except Exception as exc:
+            print("[ui] 立即重绘失败：%r" % (exc,), flush=True)
 
     def request_exit(self):
         self._exit = True

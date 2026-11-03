@@ -6,7 +6,7 @@
 
 APP_ID = "chassis_bridge"
 APP_NAME = "底盘调试桥"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 # ── 链路参数 ───────────────────────────────────────────────
 HTTP_BIND = "0.0.0.0"
@@ -145,14 +145,21 @@ UI_MIN_PERIOD_MS = 1500
 # 不占这块屏）；屏幕只是本机调试面板，任务期间让位给串口/NAV 是最优选择。
 # 语义：/goto 序列执行期间零重绘（只保留廉价的触控轮询），任务结束后自动恢复并补画一帧。
 UI_PAUSE_WHILE_RUNNING = 1
+# 主循环节拍（触控采样率）：panel.step() 只在主循环里被调；旧口径 period = 1/UI_FPS = 0.5s，
+# 触控最快 0.5s 才读一次，快速点按会整段落在两次采样之间。一键启动页的按钮必须"一碰就应"，
+# 所以主循环按 UI_LOOP_S 起拍；重绘频率仍由 UI_MIN_PERIOD_MS（调试页）/ START_MIN_PERIOD_MS（启动页）把关。
+UI_LOOP_S = 0.05
 
 # ── 界面布局（屏幕像素）─────────────────────────────────────
 # 退出按钮固定在左上角；顶栏右侧才放标题，顶栏之下才是调试信息，
 # 三块区域互不相交（按钮底边 < 顶栏底边 < 信息区顶边）。
-BTN_X, BTN_Y, BTN_W, BTN_H = 6, 5, 88, 36
+BTN_X, BTN_Y, BTN_W, BTN_H = 6, 5, 88, 36        # 退出（退 app）
+# 返回（回一键启动页）：与退出并排，紧贴其右；两个按钮都只占顶栏高度内
+BACK_BTN_X = BTN_X + BTN_W + 8                   # 102
+BACK_BTN_Y, BACK_BTN_W, BACK_BTN_H = BTN_Y, BTN_W, BTN_H
 BTN_BORDER = 2
 TOP_BAR_H = 47                  # 顶栏高度：按钮只占顶栏左侧
-TITLE_X = BTN_X + BTN_W + 14    # 标题左边界 = 按钮右边界 + 14px
+TITLE_X = BACK_BTN_X + BACK_BTN_W + 14   # 标题左边界 = 最右按钮右边界 + 14px
 TITLE_Y = 12
 LABEL_X = 12                    # 调试信息左边界（在顶栏之下）
 LABEL_MIN_W = 116               # 标签列最小宽度（按实际文字测量后取大）
@@ -161,8 +168,40 @@ LINE_H = 21
 EVENT_LINES = 5
 FOOTER_MARGIN = 26
 
+# ── 一键启动页（桥的默认页）─────────────────────────────────
+# 规格：右侧三个正方形按钮自上而下 = 启停区1 / 启停区2 / 绿色 debug；剩余空间 = 红色"一键启动"；
+# 文字 45px、顺时针旋转 90°；本页**不提供退出按钮**（退出按钮只在调试页，见 app/ui.py）。
+# 几何唯一解：屏高 480 ÷ 3 = 160 ⇒ 正方形边长 160、右列宽 160（三格正好铺满屏高），
+# 剩余空间只可能是左侧 480×480 整块 —— 即红色启动键。
+# 45px 的"启停区1"实测约 158px，正好落在 160 内；万一某字体更宽，按 START_LABEL_FIT_PX
+# 等比缩小绘制（字体仍按 45px 加载，见 app/ui_start.py 的 _render_label）。
+START_BTN_SIDE = 160
+START_LABEL_FIT_PX = 150        # 方块内标签可用长度（旋转后长轴 = 该值 + 2×2px 留白 ≤ 160）
+                               # 板端实测 45px「启停区1」= 156×44 ⇒ 缩放 0.96，肉眼仍是 45px
+START_LABEL_FIT_WIDE = 420       # 红块标签可用长度（长轴 480，留边距）
+START_BTN_BORDER = 3
+START_COLOR_ZONE_IDLE = (150, 205, 255)   # 浅蓝底：未选中的启停区
+START_COLOR_ZONE_SEL = (0, 70, 210)       # 蓝底：选中的启停区
+START_COLOR_DEBUG = (0, 165, 70)          # 绿底：进入调试页
+START_COLOR_START = (198, 26, 26)         # 红底：一键启动（剩余空间整块）
+START_COLOR_PRESS = (255, 235, 0)         # 按下反馈：黄框
+START_TEXT_DARK = (0, 0, 0)               # 浅蓝底用黑字（白字对比度不够）
+START_TEXT_LIGHT = (255, 255, 255)
+START_LABEL_DEBUG = "debug"
+# 红块标签：120px、两行居中（实测 120px「一键」= 232×113px；两行块 242×240 旋转后仍远小于 480）
+START_LABEL_START_LINES = ("一键", "启动")
+START_LABEL_START_GAP = 8         # 两行之间间隙（像素）
+START_LABEL_START_MARGIN = 24     # 旋转后外框与红块边缘的留白
+START_ZONE_LABELS = {1: "启停区1", 2: "启停区2"}
+START_MSG_LINES = 2                       # 启动页状态行（仅在有话说时叠在红块上，不占布局）
+# 启动页一帧 ≈ 4 次位图 blit（无 draw_string）⇒ 反馈延迟压到 0.15s；
+# 调试页仍是 UI_MIN_PERIOD_MS（一帧 ≈570ms 的软光栅，压不住会把串口 reader 饿死）。
+START_MIN_PERIOD_MS = 150
+
 # ── 字体 ───────────────────────────────────────────────────
 FONT_PATH = "/maixapp/share/font/SourceHanSansCN-Regular.otf"
 FONT_BODY, FONT_BODY_SIZE = "cjk20", 20
 FONT_TITLE, FONT_TITLE_SIZE = "cjk26", 26
+FONT_BIG, FONT_BIG_SIZE = "cjk45", 45     # 一键启动页三格按钮标签（旋转 90° 后绘制）
+FONT_HUGE, FONT_HUGE_SIZE = "cjk120", 120  # 红块「一键启动」两行大标签（见 app/ui_start.py）
 SHOT_FILE = "bridge_ui.png"     # 落盘到 app.get_tmp_path()（/maixapp/tmp）

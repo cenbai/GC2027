@@ -275,9 +275,11 @@ def _check_chain(fails, tag, bridge, zone, task=TASK):
         fails.append("%s 站点序列 %r != planner.mission_station_sequence(%d)=%r"
                      % (tag, got, zone, want))
     cmds = _cmds(bridge)
+    # 0x41 DISPLAY_STATE：任务码显示装置整屏状态（routine._push_display，随任务码接入新增）——
+    # 白名单必须同批跟上，否则本用例会把正常帧误判成非任务帧。
     allowed = {protocol.CMD_FALLBACK_GOTO_STATION, protocol.CMD_MANIP_ACTION,
                protocol.CMD_CHAIN_MAP, protocol.CMD_RAW_PALETTE,
-               protocol.CMD_CALIBRATE}
+               protocol.CMD_CALIBRATE, protocol.CMD_DISPLAY_STATE}
     bad = [c for c in cmds if c not in allowed]
     if bad:
         fails.append("%s 出现非任务帧：%r" % (tag, bad))
