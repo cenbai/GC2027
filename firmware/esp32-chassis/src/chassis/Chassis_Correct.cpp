@@ -245,7 +245,8 @@ bool Chassis_Correct_RingsEntry(chassis_align_result_t *align_out) {
 // 顺序（**不得改序**）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立 → 记录待离站纠正。
 // 为什么三环位姿在 0x16 之后：0x16 把车拉到站点精确位置，环位姿必须来自同一次停靠的
 // 车体位姿；而且三环入口构型就是 0x16 的观测构型 ⇒ 环2 精定位的粗修最小。
-bool Chassis_Correct_StationArrive(uint8_t station_id) {
+bool Chassis_Correct_StationArrive(uint8_t station_id, chassis_align_result_t *align_out) {
+    if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 0xFF; }
     route_station_t st;
     if (!Chassis_Station_Get(station_id, &st)) return false;
     // 站号 latch：0x16 靠它查该站标称位姿（无真值的站也记，供调试命令使用）。
@@ -258,7 +259,7 @@ bool Chassis_Correct_StationArrive(uint8_t station_id) {
         return false;
     }
     const uint32_t tx_t0 = millis();
-    if (!correct_align_and_rings(station_id, NULL)) {
+    if (!correct_align_and_rings(station_id, align_out)) {
         Map_ClearStationTarget();
         return false;
     }

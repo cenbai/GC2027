@@ -275,7 +275,17 @@ static void handle_command(const cmd_item_t *cmd) {
         const int rc = Chassis_Fallback_Run(&fb);
         if (rc == 0) {
             // 到站 = 走到 + 一次到站纠偏（有真值才纠位置/航向）；纠完才 ARRIVED。
-            if (Chassis_Correct_StationArrive(sid)) {
+            chassis_align_result_t arr_align;
+            if (Chassis_Correct_StationArrive(sid, &arr_align)) {
+                // 到站段内部那次 0x16 的结果按 0x3B 上报（否则桥只能看见"到站了"，
+            // 看不到这一程走偏多少被纠回来；与 0x16 命令路径同一帧格式）。
+                if (arr_align.code != 0xFF) {
+                    app_send_align_report(arr_align.code, arr_align.iters,
+                                          (int16_t)lroundf(arr_align.du_px * 100.0f),
+                                          (int16_t)lroundf(arr_align.dv_px * 100.0f),
+                                          (int16_t)lroundf(arr_align.df0_mm * 10.0f),
+                                          (int16_t)lroundf(arr_align.dr0_mm * 10.0f));
+                }
                 send_arrived(0);
             } else {
                 Serial.printf("[F!] FALLBACK sid=%u 到站纠偏失败（未纠回正确位姿）\n",
@@ -283,6 +293,11 @@ static void handle_command(const cmd_item_t *cmd) {
                 send_arrived(2);
             }
         } else if (rc == 2) {
+            send_arrived(2);
+        } else {
+            // rc==1：STOP 或传感器停更中止了这一段。必须回事件：桥的 _wait_arrival
+            // 不设超时（站点级移动只等 ARRIVED/执行上下文失效），不发就会永久等待。
+            Serial.printf("[F!] FALLBACK sid=%u 执行中止（STOP/传感器无数据）\n", (unsigned)sid);
             send_arrived(2);
         }
         break;
