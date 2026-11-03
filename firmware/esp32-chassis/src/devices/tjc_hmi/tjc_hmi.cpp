@@ -51,8 +51,17 @@ const char *const kAreaLabel[ROUTE_ST_COUNT] = {
 uint8_t g_area_id = 0xFF;  // 0xFF = 尚未设置
 
 // 位操作发 UART。GPIO 寄存器直写，避开 digitalWrite 的查表开销吃掉 bit 预算。
-inline void tx_high() { GPIO.out_w1ts = (1u << TJC_HMI_TX_PIN); }
-inline void tx_low() { GPIO.out_w1tc = (1u << TJC_HMI_TX_PIN); }
+//
+// ⚠ ESP32-S3 的 out_w1ts/out_w1tc 只覆盖 GPIO0~31；GPIO32 及以上在 out1_w1ts/out1_w1tc。
+// 用错寄存器时 1u<<43 在 32 位上移位计数回绕成 43&31=11 ⇒ 电平写到 GPIO11（夹爪舵机脚）
+// 上，GPIO43 一个电平都出不去，屏自然一直停在出厂 demo。
+#if (TJC_HMI_TX_PIN) < 32
+inline void tx_high() { GPIO.out_w1ts = (1u << (TJC_HMI_TX_PIN)); }
+inline void tx_low() { GPIO.out_w1tc = (1u << (TJC_HMI_TX_PIN)); }
+#else
+inline void tx_high() { GPIO.out1_w1ts.val = (1u << ((TJC_HMI_TX_PIN) - 32)); }
+inline void tx_low() { GPIO.out1_w1tc.val = (1u << ((TJC_HMI_TX_PIN) - 32)); }
+#endif
 
 // 为什么不用 RMT（2026-11-03 实测，S3 + Arduino core 2.0.17）：
 //   实测 rmt_write_items(wait_tx_done=true) 与额外的 rmt_wait_tx_done() 都只等到
@@ -303,8 +312,13 @@ bool tjc_hmi_init(void) {
                 (g_tx_pin_state == 3) ? 1 : 0, static_cast<unsigned long>(g_cycles_per_bit),
                 kRowH, tjc_hmi_glyph_height_mm());
 
-  // 屏自带工程比 ESP 启动慢：上电后它会在约 1~2s 内铺自己的画面，此时我们的绘制
-  // 会被后到的原工程覆盖（表现为"版式正确但角落有 demo 残留"）。等它画完再画。
+  // 屏自带工程会在上电后铺一次自己的画面。它比 ESP 慢，且两边上电先后不固定，
+  // 后铺的那次会把我们先画的覆盖掉（表现为"版式正确但角落有 demo 残留"）。
+  // 处置：先 ref_stop 冻结屏的控件刷新——fill 是直接写帧缓冲，不受冻结影响，
+  // 于是屏的工程再也压不上来；再画我们的待机画面。
+#if TJC_HMI_REF_STOP
+  tjc_hmi_send("ref_stop");
+#endif
   delay(2500);
   draw_idle_screen();
   return true;

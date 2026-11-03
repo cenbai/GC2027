@@ -35,6 +35,11 @@
 #ifndef TJC_HMI_SCREEN_TX_PIN
 #define TJC_HMI_SCREEN_TX_PIN (-1)   // -1 = 未接（只写不读）
 #endif
+// 1 = 上电先发 ref_stop 冻结屏自带工程的控件刷新（防止它覆盖我们画的内容）。
+// fill 直接写帧缓冲，不受 ref_stop 影响；若某块屏上 ref_stop 连 fill 一起冻住，置 0。
+#ifndef TJC_HMI_REF_STOP
+#define TJC_HMI_REF_STOP 1
+#endif
 #ifndef TJC_HMI_BAUD
 #define TJC_HMI_BAUD 9600  // 屏出厂默认；屏侧可用 bauds=6 永久改 115200
 #endif
