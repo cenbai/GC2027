@@ -2,22 +2,26 @@
 
 #include <math.h>
 
+#include <Arduino.h>       // usb_tx.h 依赖 Arduino 的 Serial
 #include "config/manip.h"
 #include "link/arm_cam.h"
-#include <Arduino.h>       // usb_tx.h 依赖 Arduino 的 Serial
 #include "link/usb_tx.h"    // LOG（诊断行与全局日志同一条通路）
 
 // 窗口与稳定性口径（与 getRaws 停稳判据同源：样本数 + 离散度）
-#define ARM_PRESENCE_MIN_FRAMES 4     // 至少这么多同色样本才算"稳定检出"
+#define ARM_PRESENCE_MIN_FRAMES 4     // 至少这么多帧稳定框才算"稳定检出"
 #define ARM_PRESENCE_MAX_FRAMES 12    // 窗口容量（再多也不影响判定）
-#define ARM_PRESENCE_MAX_DPX    6.0f  // 框中心相对均值的离散上限（px）
-#define ARM_PRESENCE_MAX_DW     8.0f  // 框宽离散上限（px）
+// 离散上限与框尺寸成比例：黑色等低对比料边缘抖，绝对像素门会把"稳定但略抖"的框判死。
+// 取 max(绝对值, 比例·框宽)：小框仍严，大框（w≈120）放宽到 ~10px/~12px。
+#define ARM_PRESENCE_MAX_DPX    6.0f  // 框中心离散下限（px）
+#define ARM_PRESENCE_MAX_DW     8.0f  // 框宽离散下限（px）
+#define ARM_PRESENCE_DPX_FRAC   0.08f // 中心离散上限 = max(下限, 8% 框宽)
+#define ARM_PRESENCE_DW_FRAC    0.10f // 框宽离散上限 = max(下限, 10% 框宽)
 #define ARM_PRESENCE_HOLD_DPX   30.0f // "手里有料"：框中心距工具轴的上限（px）
                                       // 放置后件留在环里会偏离工具轴/离开视野 ⇒ 不算"手里有料"
 
 typedef struct {
     float cu, cv, w, h;
-    uint8_t color;
+    uint8_t color;    // YOLO 框的物料颜色 ID（LAB 配对结果）；0 = 未知，**不参与"有没有料"**
 } presence_sample_t;
 
 static presence_sample_t s_smp[ARM_PRESENCE_MAX_FRAMES];
@@ -29,18 +33,44 @@ static bool     s_holding;
 static uint16_t s_grasp_ok, s_grasp_all, s_place_ok, s_place_all;
 static uint16_t s_gen;
 
-// 物料项 = 有效 + 是物料球 + 颜色 ID 1..6（环项 target_slot 恒 0，天然排除）
-// 物料项 = 有效 + 物料球。**颜色 ID 允许 0（未知）**：单件抓取时相机还没做三色配对，
-// target_slot 会是 0；此时"手里有没有料"仍然可判，只是颜色无法核对（结算里区别对待）。
+// 物料项 = YOLO 检出为物料球（IS_BALL）且本帧有效。**颜色 ID 允许 0**：
+// "有没有料"只看框，不看颜色；颜色只用来核对"这颗是不是我要的那颗"。
 static bool presence_is_material(const arm_cam_item_t &it) {
-    return (it.flags & ARM_CAM_IF_VALID) != 0 && (it.flags & ARM_CAM_IF_IS_BALL) != 0 &&
-           it.target_slot <= 6u;
+    return (it.flags & ARM_CAM_IF_VALID) != 0 && (it.flags & ARM_CAM_IF_IS_BALL) != 0;
 }
 
-// 用当前样本判定"手里有料"：同色样本够、中心离散小、框宽稳定、且靠近工具轴。
+// 判据：窗口内的物料框是否**稳定存在**（不突变）且靠近工具轴。
+// 颜色不参与这个判定——黑色等低色度料的 LAB 配对可能失败（target_slot=0），但框照样稳定。
 static void presence_eval(void) {
     s_holding = false;
     if (s_n < ARM_PRESENCE_MIN_FRAMES) return;
+    float mu = 0.0f, mv = 0.0f, mw = 0.0f;
+    for (uint8_t i = 0; i < s_n; ++i) {
+        mu += s_smp[i].cu; mv += s_smp[i].cv; mw += s_smp[i].w;
+    }
+    mu /= (float)s_n; mv /= (float)s_n; mw /= (float)s_n;
+    // 必须靠近工具轴：手里握着时物料就在视野中央；放到环里/盘里之后会偏离或出画。
+    if (fabsf(mu - ARM_VIS_CX_PX) > ARM_PRESENCE_HOLD_DPX) return;
+    if (fabsf(mv - ARM_VIS_CY_PX) > ARM_PRESENCE_HOLD_DPX) return;
+    // 判据只用**框中心**：尺寸抖动主要来自边缘（黑色低对比料尤甚），中心点对
+    // 对称抖动不敏感，是更稳健的"框稳定"口径。尺寸只进日志、不作判据。
+    const float tol_px = fmaxf(ARM_PRESENCE_MAX_DPX, ARM_PRESENCE_DPX_FRAC * mw);
+    float dmax = 0.0f, wmax = 0.0f;
+    for (uint8_t i = 0; i < s_n; ++i) {
+        const float du = fabsf(s_smp[i].cu - mu), dv = fabsf(s_smp[i].cv - mv);
+        const float dw = fabsf(s_smp[i].w - mw);
+        if (du > dmax) dmax = du;
+        if (dv > dmax) dmax = dv;
+        if (dw > wmax) wmax = dw;
+    }
+    LOG.printf("[P] 稳定性：n=%u dmax=%.1f wmax=%.1f tol=%.1f\n",
+               (unsigned)s_n, (double)dmax, (double)wmax, (double)tol_px);
+    if (dmax > tol_px) return;
+    s_holding = true;
+}
+
+// 窗口里出现最多的颜色 ID（0 也算一类，用于报告"颜色未知"）。
+static uint8_t presence_dominant_color(void) {
     uint8_t cnt[7] = {0};
     for (uint8_t i = 0; i < s_n; ++i) {
         if (s_smp[i].color <= 6u) ++cnt[s_smp[i].color];
@@ -49,25 +79,7 @@ static void presence_eval(void) {
     for (uint8_t c = 1; c <= 6u; ++c) {
         if (cnt[c] > cnt[dom]) dom = c;
     }
-    if (dom == 0 || cnt[dom] < ARM_PRESENCE_MIN_FRAMES) return;
-    float mu = 0.0f, mv = 0.0f, mw = 0.0f;
-    uint16_t n = 0;
-    for (uint8_t i = 0; i < s_n; ++i) {
-        if (s_smp[i].color != dom) continue;
-        mu += s_smp[i].cu; mv += s_smp[i].cv; mw += s_smp[i].w; ++n;
-    }
-    if (n == 0) return;
-    mu /= (float)n; mv /= (float)n; mw /= (float)n;
-    // 必须靠近工具轴：手里握着时物料就在视野中央；放到环里之后会偏离或出画。
-    if (fabsf(mu - ARM_VIS_CX_PX) > ARM_PRESENCE_HOLD_DPX) return;
-    if (fabsf(mv - ARM_VIS_CY_PX) > ARM_PRESENCE_HOLD_DPX) return;
-    for (uint8_t i = 0; i < s_n; ++i) {
-        if (s_smp[i].color != dom) continue;
-        if (fabsf(s_smp[i].cu - mu) > ARM_PRESENCE_MAX_DPX) return;
-        if (fabsf(s_smp[i].cv - mv) > ARM_PRESENCE_MAX_DPX) return;
-        if (fabsf(s_smp[i].w - mw) > ARM_PRESENCE_MAX_DW) return;
-    }
-    s_holding = true;
+    return dom;
 }
 
 void arm_presence_grasp_begin(uint8_t expect_color) {
@@ -115,16 +127,7 @@ arm_presence_t arm_presence_tick(void) {
 
 arm_grasp_result_t arm_presence_grasp_end(uint8_t *color_out) {
     presence_eval();
-    uint8_t dom = 0;
-    if (s_holding) {
-        uint8_t cnt[7] = {0};
-        for (uint8_t i = 0; i < s_n; ++i) {
-            if (s_smp[i].color <= 6u) ++cnt[s_smp[i].color];
-        }
-        for (uint8_t c = 1; c <= 6u; ++c) {
-            if (cnt[c] > cnt[dom]) dom = c;
-        }
-    }
+    const uint8_t dom = s_holding ? presence_dominant_color() : 0u;
     if (color_out) *color_out = dom;
     arm_grasp_result_t res;
     if (!s_holding) {
@@ -132,7 +135,8 @@ arm_grasp_result_t arm_presence_grasp_end(uint8_t *color_out) {
     } else if (s_expect != 0u && dom != 0u && dom != s_expect) {
         res = ARM_GRASP_RESULT_WRONG;
     } else {
-        // dom=0（颜色未知，相机未配对）时按"抓到了"计正确：颜色核对留给配对后的批次。
+        // 框稳定 = 抓到了。颜色未知（dom=0，LAB 未配上）时按"抓到"计正确：
+        // 抓取正确性的主判据是"有没有料"，颜色核对只在配对成功时生效。
         res = ARM_GRASP_RESULT_OK;
     }
     LOG.printf("[P] 判据窗口：n=%u hold=%d exp=%u seen=%u\n",
