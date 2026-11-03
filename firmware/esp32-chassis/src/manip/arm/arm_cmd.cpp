@@ -60,9 +60,15 @@ static void send_arm_pos(uint8_t ax) {
     link_tx_usb(out, sizeof out);
 }
 
-// 0x29 ACTION_RESULT：[action][result]（结果码见 task/task.h；STOP 冻结时不发）
+// 0x29 ACTION_RESULT：[action][result][grasp_ok_u16][place_ok_u16]
+// 结果码见 task/task.h；STOP 冻结时不发。后 4 字节是命题要的**正确次数**（原来空着）：
+// 抓取正确次数 / 放置正确次数，口径唯一来源 = getRaws/presence（判据在任务域）。
 void arm_cmd_send_action_result(uint8_t action, uint8_t result) {
     uint8_t f[13] = {0xFE, 0x29, action, result, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    uint16_t g_ok = 0, g_all = 0, p_ok = 0, p_all = 0;
+    arm_grasp_counts(&g_ok, &g_all, &p_ok, &p_all);
+    f[4] = (uint8_t)(g_ok >> 8);  f[5] = (uint8_t)(g_ok & 0xFF);
+    f[6] = (uint8_t)(p_ok >> 8);  f[7] = (uint8_t)(p_ok & 0xFF);
     link_tx_usb(f, sizeof f);
 }
 

@@ -838,8 +838,14 @@ def parse_report(frame):
                 "dx_mm": dx_dmm / 10.0, "dy_mm": dy_dmm / 10.0,
                 "rmse_mm": rmse_dmm / 10.0}
     if cmd == RPT_ACTION_RESULT:
-        # payload(4) = FE 29 action result（见 app/chassis_events.cpp）
-        return {"kind": "action_result", "action": frame[4], "result": frame[5]}
+        # payload = FE 29 action result [grasp_ok_u16][place_ok_u16]
+        # 后 4 字节 = 命题要的"抓取正确次数 / 放置正确次数"（旧帧没有这两个字段，按 0 处理）。
+        out = {"kind": "action_result", "action": frame[4], "result": frame[5]}
+        if len(frame) >= 8:
+            out["grasp_ok"] = struct.unpack(">H", frame[6:8])[0]
+            if len(frame) >= 10:
+                out["place_ok"] = struct.unpack(">H", frame[8:10])[0]
+        return out
     if cmd == RPT_ARM_VIS:
         # payload(13) = FE 31 state reason n_rings iters u_i16 v_i16 w_u16 ring_no
         return {"kind": "arm_vis",

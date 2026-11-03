@@ -33,6 +33,7 @@
 #include "manip/arm/getring/getring.h"
 #include "manip/arm/task/effector.h"
 #include "manip/arm/task/task.h"    // 逐槽取料参数（唯一来源在 task.cpp）
+#include "manip/arm/getRaws/presence.h"  // 放置判据：稳定检出取反（件是否已脱离夹爪）
 
 // ── 步定义 ─────────────────────────────────────────────────────────
 typedef enum {
@@ -92,6 +93,10 @@ typedef enum {
 static chain_state_t s_state = CHAIN_ST_IDLE;
 static chain_step_t  s_steps[CHAIN_MAX_STEPS];
 static uint8_t  s_count = 0;
+// 放置正确性窗口：抬离步下发 → 该步收尾，判"件是否已脱离夹爪"（判据原语在 getRaws/presence）。
+static uint8_t  s_place_win_idx = 0xFF;
+static uint8_t  s_place_win_end = 0xFF;
+static bool     s_place_open = false;
 static uint8_t  s_idx = 0;           // 已下发的步数（更早的步可能还在路上）
 static uint8_t  s_done_idx = 0;      // 已收尾的步数：按序记账，全部收尾才算这环做完
 static uint8_t  s_settle_idx = 0xFF; // 正在跑落稳计时的步（0xFF=无）
@@ -283,9 +288,11 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
         if (lift_safe_mm < clear_mm) clear_mm = lift_safe_mm;
         const float lift_min_mm = (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM;
         if (clear_mm < lift_min_mm) clear_mm = lift_min_mm;   // 不能越过上端零点
+        s_place_win_idx = n;     // 抬离步：件若还在爪里，这一段仍会稳定检出
         out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f, clear_mm,
                      CHAIN_DEV_GRIP | CHAIN_DEV_ROT, ARM_GRIP_SETTLE_MS,
                      ARM_SETTLE_TRANSIT };
+        s_place_win_end = n;
     }
     if (stow_after) n = append_stow_tail(out, n);
     return n;
@@ -642,6 +649,14 @@ void chain_tick(void) {
             if (!step_done(&s_steps[s_done_idx])) break;
             if (s_fail != 0) { fail(s_fail); return; }
             ++s_done_idx;
+            // 放置判据：抬离步收尾 ⇒ 结算"件是否已脱离夹爪"（窗口在抬离步下发时开）。
+            if (s_place_open && s_done_idx >= s_place_win_end) {
+                s_place_open = false;
+                const bool placed_ok = arm_presence_place_end();
+                LOG.printf("[C] 放置判据：%s t=%lums\n",
+                           placed_ok ? "正确（件已脱离夹爪）" : "未脱离（仍在爪内）",
+                           (unsigned long)millis());
+            }
             // [T] 性能采集埋点：步收尾时刻（与 CS 配对给出该步耗时；不参与任何判据）
             LOG.printf("[T] CE %u/%u t=%lu\n", (unsigned)s_done_idx, (unsigned)s_count,
                        (unsigned long)millis());
@@ -651,6 +666,13 @@ void chain_tick(void) {
         //    同一拍就发下去（[0]||[1] 靠这一段实现）。只允许顺序下发（不许跳步）：
         //    一旦第 i 步还不能发就停在这里，后面的步不许越过它 —— 步表顺序本身就是
         //    取放动作的因果顺序。
+        // 放置正确性窗口：抬离步一发出就开窗采帧（件若没放下，抬离段仍稳定检出）。
+        if (!s_place_open && s_place_win_idx != 0xFF && s_idx > s_place_win_idx) {
+            s_place_open = true;
+            arm_presence_place_begin();
+        } else if (s_place_open) {
+            arm_presence_tick();
+        }
         while (s_idx < s_count) {
             chain_step_t *nx = &s_steps[s_idx];
             if (!step_ready(nx)) break;       // 器件还在动：等，不是失败
