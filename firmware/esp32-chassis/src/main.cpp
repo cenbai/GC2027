@@ -161,6 +161,11 @@ static void handle_command(const cmd_item_t *cmd) {
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             Chassis_Avoid_RadarClear(); // 同上：Avoid 只增不减点集也是旧基准下的数值，必须作废
             Imu_BiasRestart();          // 0x06 车静止：重采软件零偏长窗（唯一权威；不写模块寄存器）
+            // 校准 = 坐标系整体换了：上一停靠的"待离站纠正"与站号 latch 全部作废。
+            // 漏这一步会让下一次 0x1B 入口先按旧环表/旧站号改写刚建立的坐标系，
+            // 把"车在启停区2"算成"车在站4"，整段移动被规划成零位移（2026-11-04 实机）。
+            Chassis_Correct_CancelDepart();
+            Map_ClearStationTarget();
             link_ack(1);
         } else if (len == 14) {
             const float heading_deg = (float)link_read_i32(&d[10]) / 100.0f;
@@ -171,6 +176,9 @@ static void handle_command(const cmd_item_t *cmd) {
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
             Chassis_Avoid_RadarClear(); // 同上：Avoid 只增不减点集也是旧基准下的数值，必须作废
             Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
+            // 同两参数分支：校准后旧的待离站纠正/站号 latch 一律作废。
+            Chassis_Correct_CancelDepart();
+            Map_ClearStationTarget();
             link_ack(1);
         } else link_ack(0);
         break;
