@@ -44,7 +44,7 @@ static bool entry_ring3_from_ring2(scan_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->rotate_start_deg = getring_norm_psi_deg(atan2f(p3y, p3x) * GR_RAD2DEG);
     cfg->retract_mm = d3;
-    cfg->lower_mm = (float)ARM_LIFT_GROUND_CONTACT_COUNTS / ARM_LIFT_COUNTS_PER_MM;
+    cfg->lower_mm = ARM_ALIGN_OBS_LOWER_MM;   // 扫描入口 = 三环观测高度（与 align 预置同高，不再抽动）
     LOG.printf("[GR] 环3 入口（环2 + 环心距 %.0f + 参考线角 %.2f°）：ψ=%.2f° d=%.2fmm t=%lums\n",
                (double)ARM_RING_PITCH_MM, (double)dir,
                (double)cfg->rotate_start_deg, (double)cfg->retract_mm,

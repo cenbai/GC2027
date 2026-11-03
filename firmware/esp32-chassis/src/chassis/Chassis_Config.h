@@ -113,7 +113,7 @@
 // 与桥 app/routine.py 的 OBS_PSI_DEG/OBS_RETRACT_MM/OBS_LOWER_MM 同值（桥侧仅调试端点用）。
 #define ALIGN_OBS_PSI_DEG    180.0f   // 转臂命令角
 #define ALIGN_OBS_RETRACT_MM 80.0f    // 伸缩收回读数
-#define ALIGN_OBS_LOWER_MM   100.0f   // 升降下降深度
+#define ALIGN_OBS_LOWER_MM   ARM_OBS_LOWER_MM   // 观测高度唯一来源 = config/manip.h 的 ARM_OBS_LOWER_MM
 #define ALIGN_TOL_MM        8.0f     // 收手量（验收 1cm，留 2mm 余量）
 #define ALIGN_SPEED_MM_S    80       // 修正移动限速
 #define ALIGN_FRAME_MIN     30       // 每阶段最少有效帧（~59fps ⇒ 0.5s）

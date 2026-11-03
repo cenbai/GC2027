@@ -70,12 +70,13 @@ void align_do_preset(uint32_t now) {
             !align_command_psi_deg(s.psi_target_deg - s.psi_deg)) return;
         // 下降与转臂减角回示教角并行；伸缩若还没跑完也随它并行（三轴互不干涉）。
         // 过渡档：到工作深度后立即开相机进 ACQUIRE 视觉观测，升降终端位姿不参与接触。
-        if (!ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT)) { align_finish(ALIGN_R_MOVE_FAIL); return; }
+        // 直接落到**三环观测高度**（= 下降排他的目标高度），避免"降到观测高 → 再降 25mm 排他"的双段行程。
+        if (!ctrl_lower_to_mm(align_lift_mm(ARM_ALIGN_OBS_LOWER_COUNTS), ARM_SETTLE_TRANSIT)) { align_finish(ALIGN_R_MOVE_FAIL); return; }
         // 相机提前进入周期流：下降过程中就在收帧，到位那一刻就有可用帧，省掉接管延迟。
         arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
         s.command_ms = now; ++s.preset_step;
-        LOG.printf("[AV] 预置③ 工作高度 z=%d ∥ ψ=%.1f°\n",
-                      (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)s.psi_target_deg); break;
+        LOG.printf("[AV] 预置③ 观测高度 z=%d ∥ ψ=%.1f°\n",
+                      (int)ARM_ALIGN_OBS_LOWER_COUNTS,(double)s.psi_target_deg); break;
     }
     default:
         if (ctrl_axis_busy(ARM_AXIS_LIFT) || ctrl_axis_busy(ARM_AXIS_EXTEND)) return;
@@ -83,13 +84,13 @@ void align_do_preset(uint32_t now) {
         {
             const bool ext_out = s.d_preset > 0 &&
                 abs(ctrl_axis_counts(ARM_AXIS_EXTEND) - s.d_preset) > ARM_SERVO_DEAD_COUNTS;
-            const bool lift_out = abs(ctrl_axis_counts(ARM_AXIS_LIFT) - ARM_LIFT_GROUND_CONTACT_COUNTS) > ARM_SERVO_DEAD_COUNTS;
+            const bool lift_out = abs(ctrl_axis_counts(ARM_AXIS_LIFT) - ARM_ALIGN_OBS_LOWER_COUNTS) > ARM_SERVO_DEAD_COUNTS;
             if (ext_out || lift_out) {
                 if (s.preset_retries < UINT8_MAX) ++s.preset_retries; // 仅统计
                 LOG.printf("[AV] 预置停车复核超差，纠正原目标 #%u z=%ld d=%ld\n", s.preset_retries,
                               (long)ctrl_axis_counts(ARM_AXIS_LIFT), (long)ctrl_axis_counts(ARM_AXIS_EXTEND));
                 // 过渡档：纠正预置位后仍要进 ACQUIRE 视觉观测，两轴终端位姿都不参与接触。
-                if ((lift_out && !ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT)) ||
+                if ((lift_out && !ctrl_lower_to_mm(align_lift_mm(ARM_ALIGN_OBS_LOWER_COUNTS), ARM_SETTLE_TRANSIT)) ||
                     (ext_out && !ctrl_retract_to_mm(align_ext_mm(s.d_preset), ARM_SETTLE_TRANSIT))) {
                     align_finish(ALIGN_R_MOVE_FAIL); return;
                 }

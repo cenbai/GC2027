@@ -75,7 +75,7 @@ bool getring_predict_ring1_from(const arm_ring_pose_result_t &r3res,
                    (double)d1, (double)GR_EXT_OUT_MARGIN_MM);
         d1 = GR_EXT_OUT_MARGIN_MM;
     }
-    const float z1 = r2res.pose.lower_mm;    // 三环同一平面：沿用环2 的深度
+    const float z1 = ARM_ALIGN_OBS_LOWER_MM;   // 环1 扫描入口 = 三环观测高度（环表 lower_mm 是放置高度，不能当观测高度用）
     s_gr_pred_psi_deg = psi1; s_gr_pred_d_mm = d1; s_gr_pred_z_mm = z1; s_gr_pred_r_mm = R1;
     // 实测间距一并打印：它是"认对环/摆位正常"的体检量（物理恒 150），只诊断不判失败。
     LOG.printf("[GR] 环1 递推（方向=实测两点，间距=%.0fmm 物理真值；实测间距 %.2fmm）："

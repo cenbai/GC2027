@@ -211,6 +211,19 @@
 // 场地物料操作高度（未码垛释放/抓取通用）：150.00mm。
 #define ARM_LIFT_GROUND_CONTACT_MM 150.0f
 #define ARM_LIFT_GROUND_CONTACT_COUNTS ((int32_t)(ARM_LIFT_GROUND_CONTACT_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+// **观测高度**（唯一口径）：臂端相机做视觉观测时的升降深度，与 0x16 观测构型是同一个高度。
+// 三环定位（align）下降排他的目标就是这个值；**不是**上面的物料放置高度 150.00mm——
+// 两者混用会产生 50mm 视差：0x16 在观测高度把环拉到参考像素，align 却在放置高度测量环心，
+// 环心像素整体搬移，残余与"工具轴"就带一个常量偏置（2026-11-04 实机定位到的根因）。
+// 底盘侧的 ALIGN_OBS_LOWER_MM 引用本值（只引用不复制）。
+#define ARM_OBS_LOWER_MM 100.0f
+#define ARM_OBS_LOWER_COUNTS ((int32_t)(ARM_OBS_LOWER_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
+// 三环观测高度 = 环平面 − 25mm = 125mm。**这就是"下降排他"把框宽降到 ARM_VIS_TARGET_W_PX(220px)
+// 时的那个高度**（实测 125.6mm ↔ w=221px，150mm ↔ w=250px，100mm ↔ w=187px）；
+// 预置直接落到这里，下降排他只做 ≤1mm 微调，不再出现"降到 125 → 升回 100 → 再降回 125"的上下抽动。
+// 与 0x16 的 ARM_OBS_LOWER_MM(100mm) 是两个语义（0x16 自己的 J/参考像素按 100mm 标定）。
+#define ARM_ALIGN_OBS_LOWER_MM (ARM_LIFT_GROUND_CONTACT_MM - 25.0f)
+#define ARM_ALIGN_OBS_LOWER_COUNTS ((int32_t)(ARM_ALIGN_OBS_LOWER_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 #define ARM_LIFT_RING_BASE_PULSES ARM_LIFT_GROUND_CONTACT_COUNTS  // 未码垛释放高度，与抓取同源
 
 // 提料后的收拢高度：9.05mm 会打到物块，2mm 是极限（既避开其他物料又不压上端定位块）。
@@ -464,16 +477,17 @@
 #define TRAY_SLOT2_DEG 0.0f
 #define TRAY_SLOT3_DEG 170.0f
 
-// 逐槽取料位姿（现场示教，桥回读真值）：三槽共用同一运动序列，只差转臂角与伸缩读数。
-//   槽1：ψ=40°、伸缩 105.00mm；槽2：ψ=60°、伸缩 140.00mm；槽3：ψ=41°、伸缩 104.62mm。
-//   三槽物料盘角都是 0°（槽3 需转到 170°），区分只靠转臂角与伸缩读数。
+// 逐槽取料位姿（2026-11-04 现场重新示教；三槽共用同一运动序列，只差转臂角与伸缩读数）：
+//   槽1：伸缩 109mm、升降 62mm、转臂 40°；槽2：伸缩 144mm、升降 62mm、转臂 61°；
+//   槽3：与槽1 **同位姿**（109/62/40），"取 3 号料"靠物料盘转到 170° 把料送到该位姿。
+//   升降三槽相同 = ARM_LIFT_PICK_MM（62mm），取/放共用。
 #define ARM_ROT_TURNTABLE_SLOT1_DEG 40.0f
-#define ARM_ROT_TURNTABLE_SLOT2_DEG 60.0f
-#define ARM_ROT_TURNTABLE_SLOT3_DEG 41.0f
-// 槽3 沿用通用抓取位（只引用不复制）；槽1/槽2 各自示教（转盘 270° 行程不够把 2 号料转到 1 号位）。
-#define ARM_EXTEND_PICK_SLOT1_MM 105.0f
-#define ARM_EXTEND_PICK_SLOT2_MM 140.0f
-#define ARM_EXTEND_PICK_SLOT3_MM ARM_EXTEND_PICK_MM
+#define ARM_ROT_TURNTABLE_SLOT2_DEG 61.0f
+#define ARM_ROT_TURNTABLE_SLOT3_DEG ARM_ROT_TURNTABLE_SLOT1_DEG   // 槽3 与槽1 同位姿（只引用不复制）
+// 槽1/槽2 各自示教（转盘 270° 行程不够把 2 号料转到 1 号位）；槽3 引用槽1。
+#define ARM_EXTEND_PICK_SLOT1_MM 109.0f
+#define ARM_EXTEND_PICK_SLOT2_MM 144.0f
+#define ARM_EXTEND_PICK_SLOT3_MM ARM_EXTEND_PICK_SLOT1_MM
 #define ARM_EXTEND_PICK_SLOT1_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT1_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 #define ARM_EXTEND_PICK_SLOT2_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT2_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
 #define ARM_EXTEND_PICK_SLOT3_PULSES ((int32_t)(ARM_EXTEND_PICK_SLOT3_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
@@ -602,8 +616,10 @@
 // ⚠ 与 firmware/maixcam-detect/app/params.py 的 CAM_REQ_WIDTH/CAM_CROP 是同一口径，
 //   改裁切窗口必须同批改这里（裁切平移量会整体搬动本参考点）。
 // 相机/夹爪装配变化后须重标：抓取位姿下量原料圆心 vs 画面中心即可。
-#define ARM_VIS_CX_PX      164.38f
-#define ARM_VIS_CY_PX      156.48f
+// 2026-11-04 环框实测口径：观测位姿下臂端相机最近 50 帧环框中心均值
+// （cu=160.27±1.35px、cv=147.58±1.14px，框 w≈254/h≈257 已贴近 u8 上限）。
+#define ARM_VIS_CX_PX      160.27f
+#define ARM_VIS_CY_PX      147.58f
 
 // 实测增益（B01 实机，ψ=180°、z=5.1mm、d=0；三轴近解耦 ⇒ 三条独立比例律）。
 #define ARM_VIS_K_PSI      4.66f    // ∂cu/∂ψ = +4.66 px/°

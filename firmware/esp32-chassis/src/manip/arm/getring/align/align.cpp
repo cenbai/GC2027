@@ -164,7 +164,7 @@ bool align_start_at(float psi_target_deg, int32_t d_counts) {
                   (double)s.psi_target_deg,(double)s.psi_preset_deg,
                   (int)(s.d_preset > 0 ? s.d_preset : ctrl_axis_counts(ARM_AXIS_EXTEND)),
                   s.d_preset > 0 ? "" : "（保半径）",
-                  (int)ARM_LIFT_GROUND_CONTACT_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
+                  (int)ARM_ALIGN_OBS_LOWER_COUNTS,(double)ARM_VIS_FINE_SETTLE_PX);
     return true;
 }
 // 由"当前命令位姿 + 实测残余"反算环的真实位姿（交付与到点复核共用）。
@@ -198,9 +198,9 @@ void align_begin_verify(void) {
     align_corrected_pose(&psi_v, &d_v);
     align_stop_velocity();
     // 过渡档：到点复核的修正是为了随后 VERIFY 视觉复核（终端位姿不参与接触），两轴都短拍停稳。
-    const int32_t z_err = ARM_LIFT_GROUND_CONTACT_COUNTS - ctrl_axis_counts(ARM_AXIS_LIFT);
+    const int32_t z_err = ARM_ALIGN_OBS_LOWER_COUNTS - ctrl_axis_counts(ARM_AXIS_LIFT);
     if (z_err > ARM_SERVO_DEAD_COUNTS || z_err < -(int32_t)ARM_SERVO_DEAD_COUNTS)
-        ctrl_lower_to_mm(align_lift_mm(ARM_LIFT_GROUND_CONTACT_COUNTS), ARM_SETTLE_TRANSIT);
+        ctrl_lower_to_mm(align_lift_mm(ARM_ALIGN_OBS_LOWER_COUNTS), ARM_SETTLE_TRANSIT);
     const int32_t d_now = ctrl_axis_counts(ARM_AXIS_EXTEND);
     const int32_t d_want = (int32_t)lroundf(d_v * ARM_EXTEND_COUNTS_PER_MM);
     if (d_want - d_now > ARM_SERVO_DEAD_COUNTS || d_now - d_want > ARM_SERVO_DEAD_COUNTS)
@@ -291,7 +291,10 @@ bool align_take_result(arm_ring_pose_result_t *out) {
         float psi_out = 0.0f, d_out = 0.0f;
         if (s.verify_done) { psi_out = s.final_psi; d_out = s.final_d_mm; }
         else align_corrected_pose(&psi_out, &d_out);
-        out->pose.lower_mm       = align_lift_mm(s_pub.z_counts);
+        // 环位姿交付的升降深度 = **环平面（物料操作高度）**，不是观测构型高度：
+        // chain 的放料/回取直接用它（chain.cpp 的 place_lower_mm），
+        // 观测构型在 ARM_OBS_LOWER_MM 上（0x16 同高度），两者相差的那一段就是视差来源。
+        out->pose.lower_mm       = ARM_LIFT_GROUND_CONTACT_MM;
         out->pose.retract_mm     = d_out;
         out->pose.rotate_cmd_deg = psi_out;
         LOG.printf("[AV] 位姿反算 残余(u=%d,v=%d,w=%u) ψ %.2f→%.2f d %.2f→%.2f\n",
