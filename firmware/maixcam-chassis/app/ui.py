@@ -87,6 +87,8 @@ class Panel:
         self._pressed = None             # 启动页当前按住的按钮（'zone1'/'zone2'/'debug'/'start'）
         self._msg = ""                   # 启动页状态行（最近一次操作结果）
         self._rot_ok = False             # 启动页竖排文字是否可用（prepare() 自检结果）
+        self._arm_ready = False          # 机械臂是否已校准（决定动作格显示 debug / 一键校准）
+        self._arm_calib_busy = False     # 一键校准进行中（0x25 固件侧同步阻塞，放后台线程）
         self._paused_for_task = False      # 任务执行期间暂停刷新的状态位
         self._shown_qr_code = None         # 本次任务已上屏的二维码任务码
         self._shot_lock = threading.Lock()
@@ -128,6 +130,8 @@ class Panel:
             print("[ui] ⚠ 启动页文字旋转不可用（%s）：降级为水平标签，方块布局不变"
                   % (rot_why,), flush=True)
         self.enabled = True
+        # 臂校准态：0x05 状态帧不报，必须回读一次 0x28 才知道绿格该显示 debug 还是「一键校准」
+        self._refresh_arm_state()
         print("[ui] 面板就绪 %dx%d 字体=%s" % (self._W, self._H, self._body_font or "default"),
               flush=True)
         return True
@@ -261,7 +265,9 @@ class Panel:
         """
         # 启动页：内容 = 选中区 / 按下态 / 状态行，全是静态内容 ⇒ 不变就零重绘（把核留给串口）
         if self._page == ui_start.PAGE_START:
-            return ("start", self._zone, self._pressed, tuple(self._status_lines()))
+            self._arm_ready = self._arm_calibrated(s)
+            return ("start", self._zone, self._pressed, bool(self._arm_ready),
+                    bool(self._task_running()), tuple(self._status_lines()))
         link = s.get("serial") or {}
         cmds = s.get("cmds") or {}
         boot = s.get("boot") or {}
@@ -450,7 +456,8 @@ class Panel:
         if self._page == ui_start.PAGE_START:
             # 一键启动页：只画矩形 + 预渲染标签位图（无 draw_string 主字体），且**不画退出按钮**
             ui_start.draw(img, self._W, self._H, self._zone, self._pressed,
-                          self._status_lines())
+                          self._status_lines(), arm_ready=self._arm_ready,
+                          stop_mode=self._task_running())
             return img
         self._draw_top_bar(img, s)
         self._draw_rows(img, s)
@@ -694,6 +701,15 @@ class Panel:
             self._draw_now()
             return
         if action == "debug":
+            # 用实时快照判定，而不是上一帧缓存的 _arm_ready（首次点按可能还没出过帧）
+            try:
+                self._arm_ready = self._arm_calibrated(self._bridge.snapshot())
+            except Exception:
+                pass
+            if not self._arm_ready:
+                # 动作格此刻显示的是「一键校准」：未校准点它就是校准，而不是进调试页
+                self._start_arm_calibrate()
+                return
             self._page = ui_start.PAGE_DEBUG
             self._msg = ""
             print("[ui] 进入调试页（退出按钮只在调试页显示）", flush=True)
@@ -701,7 +717,143 @@ class Panel:
             self._draw_now()
             return
         if action == "start":
-            self._start_mission()
+            # 同一块红键两种语义：任务/序列在跑时它是「急停」，否则是「一键启动」
+            if self._task_running():
+                self._stop()
+            else:
+                self._start_mission()
+
+    @staticmethod
+    def _arm_calibrated(s):
+        """机械臂是否已校准：以固件 `arm_is_calibrated()` 为准。
+
+        两条来源（都是固件真值，不是猜）：
+          ① 0x28 ARM_POS 的 flags bit3 → snapshot.arm_pos.calibrated —— 回读轴状态时带出来，
+             优先级最高（实机：arm_calib=null 但臂其实已校准，只看 zeroed 会误判成未校准）；
+          ② 0x30 校准结果的 zeroed —— 跑完 0x25 才有，作为没有回读时的退路。
+        两者都缺（含 ESP32 复位后 bridge 主动置空）⇒ 未校准。
+        """
+        arm_pos = (s or {}).get("arm_pos") or {}
+        if "calibrated" in arm_pos:
+            return bool(arm_pos.get("calibrated"))
+        cal = (s or {}).get("arm_calib") or {}
+        return bool(cal.get("zeroed"))
+
+    def _refresh_arm_state(self):
+        """一次性回读臂状态（0x27 → 0x28），把固件真实的 arm_is_calibrated() 拿到手。
+
+        为什么必须主动问：0x05 状态帧里没有「臂已校准」位，0x30 只在本机跑过 0x25 之后才出现；
+        不问一次，面板会一直误以为未校准、把绿格显示成「一键校准」。
+        这是**事件驱动的一次读取**（启动 / 校准后），不是周期轮询，不增加串口常态负担。
+        """
+        def _run():
+            try:
+                self._bridge.query_arm_pos(0, timeout=params.CMD_TIMEOUT_S)
+            except Exception as exc:
+                print("[ui] 臂状态回读失败（不影响其它功能）：%r" % (exc,), flush=True)
+            try:
+                self._arm_ready = self._arm_calibrated(self._bridge.snapshot())
+            except Exception:
+                pass
+            self._invalidate()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _stop(self):
+        """红块此刻是「急停」：发 0x02 STOP（与 POST /stop 同一条命令）。
+
+        bridge.send() 见到 0x02 会自增 sequence_epoch ⇒ 正在跑的 routine / /goto 序列随上下文
+        失效中止；固件侧 USB RX 任务置中断标志 ≤2ms 停下阻塞动作。
+        ACK 只等 0.5s：帧在 send() 第一时间就写出去了，物理停车不等 ACK；
+        但**未确认就如实说未确认**，不编造"已停"。
+        """
+        self._msg = "急停：已下发，等待确认…"
+        print("[ui] 红块=急停：下发 0x02 STOP", flush=True)
+        self._invalidate()
+        self._draw_now(force=True)
+        try:
+            written, acked, status = self._bridge.send("STOP", protocol.pack_stop(),
+                                                      timeout=0.5)
+        except Exception as exc:
+            self._msg = "急停发送异常：%r" % (exc,)
+        else:
+            if not written:
+                self._msg = "急停失败：串口未连接（停止帧未发出！）"
+            elif not acked:
+                self._msg = "急停：停止帧已发，ESP32 未在 0.5s 内回 ACK"
+            elif status != 1:
+                self._msg = "急停：命令已受理但停止帧未全部投递"
+            else:
+                self._msg = "急停已确认（0x02 ACK）"
+        print("[ui] %s" % self._msg, flush=True)
+        self._invalidate()
+        self._draw_now(force=True)
+
+    def _start_arm_calibrate(self):
+        """未校准时的「一键校准」：发 0x25 完整校准（与 POST /arm_calibrate 同一条命令）。
+
+        ⚠ 固件侧同步阻塞（最长 ~90s，params.ARM_CALIB_TIMEOUT_S）⇒ 必须放后台线程：
+        在界面线程里等会把整屏卡死（连 ACK 都可能来不及收）。
+        """
+        if self._arm_calib_busy:
+            self._msg = "机械臂校准进行中…"
+            print("[ui] 一键校准：已有校准在跑，忽略重复点按", flush=True)
+            self._draw_now()
+            return
+        if self._routine is not None:
+            try:
+                if self._routine.is_running():
+                    self._msg = "任务执行中：校准被拒（等任务结束再校准）"
+                    print("[ui] 一键校准被拒：序列在跑", flush=True)
+                    self._draw_now()
+                    return
+            except Exception:
+                pass
+        self._arm_calib_busy = True
+        self._msg = "机械臂校准中…（最长约 90s）"
+        print("[ui] 未校准 → 一键校准：0x25 ARM_CALIBRATE", flush=True)
+        self._draw_now()
+        threading.Thread(target=self._arm_calibrate_worker, daemon=True).start()
+
+    def _arm_calibrate_worker(self):
+        """后台跑 0x25 并如实回报：结果只认 0x30 的 zeroed，不看"ACK 成功"就当校准好了。"""
+        msg = "校准结束"
+        try:
+            written, acked, status = self._bridge.send(
+                "ARM_CALIBRATE", protocol.pack_arm_calibrate(),
+                timeout=params.ARM_CALIB_TIMEOUT_S)
+            if status == "maintenance":
+                msg = "校准被拒：串口维护中（桥内烧录）"
+            elif not written:
+                msg = "校准失败：串口未连接"
+            elif not acked:
+                msg = "校准失败：ESP32 无应答（超时，动作可能仍在跑）"
+            elif status != 1:
+                msg = "校准被拒（轴离线/有轴在动/维护态）"
+            else:
+                try:
+                    cal = (self._bridge.snapshot() or {}).get("arm_calib") or {}
+                except Exception:
+                    cal = {}
+                if cal.get("zeroed"):
+                    msg = "机械臂校准完成"
+                else:
+                    msg = ("校准结束但未归零：lift_reason=%s ext_reason=%s"
+                           % (cal.get("lift_reason"), cal.get("ext_reason")))
+        except Exception as exc:
+            msg = "校准异常：%r" % (exc,)
+        finally:
+            self._arm_calib_busy = False
+            self._msg = msg
+            print("[ui] 一键校准：%s" % msg, flush=True)
+            # 校准结果既看 0x30(zeroed) 也看 0x28(calibrated)：回读一次把面板状态对齐固件
+            try:
+                self._bridge.query_arm_pos(0, timeout=params.CMD_TIMEOUT_S)
+                self._arm_ready = self._arm_calibrated(self._bridge.snapshot())
+            except Exception:
+                pass
+            self._invalidate()
+            self._draw_now()
 
     def _start_mission(self):
         """一键启动 = POST /run 的同一条执行链（同一个 Routine 实例、同一套 zone 校验）。
@@ -767,7 +919,7 @@ class Panel:
         self._last_key = None
         self._next_draw_at = 0.0
 
-    def _draw_now(self):
+    def _draw_now(self, force=False):
         """立即出一帧：点按反馈/启动结果不能等节流。
 
         尤其 /run 一启动就进入"任务期暂停刷新"，若不在这里主动画一帧，
@@ -775,7 +927,7 @@ class Panel:
         """
         if not self.enabled or self._disp is None:
             return
-        if self._paused_for_task and params.UI_PAUSE_WHILE_RUNNING:
+        if not force and self._paused_for_task and params.UI_PAUSE_WHILE_RUNNING:
             # 任务期整页停刷，但**屏幕上没有二维码任务码时**允许出一帧：启动页一帧只有
             # 4 次位图 blit（几十毫秒），且此时屏上冻的就是启动页本身，覆盖它没有副作用。
             # 否则操作员在任务执行中点「启停区1/2」会完全没反应（实机反馈：以为按钮坏了）。

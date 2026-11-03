@@ -176,7 +176,7 @@ FOOTER_MARGIN = 26
 # 45px 的"启停区1"实测约 158px，正好落在 160 内；万一某字体更宽，按 START_LABEL_FIT_PX
 # 等比缩小绘制（字体仍按 45px 加载，见 app/ui_start.py 的 _render_label）。
 START_BTN_SIDE = 240
-START_LABEL_FIT_PX = 150        # debug 格标签可用长度（旋转后长轴 = 该值 + 2×2px 留白）
+START_LABEL_FIT_PX = 200        # 右列动作格标签可用长度（「一键校准」4 字 45px ≈180px）
 START_LABEL_FIT_ZONE = 200      # 启停区切换格标签可用区（旋转后宽/高各 200 ≤ 240 方块）
 START_BTN_BORDER = 3
 START_COLOR_ZONE_IDLE = (150, 205, 255)   # 浅蓝底：启停区切换键（不再有选中/未选中两色）
@@ -187,6 +187,8 @@ START_COLOR_PRESS = (255, 235, 0)         # 按下反馈：黄框
 START_TEXT_DARK = (0, 0, 0)               # 浅蓝底用黑字（白字对比度不够）
 START_TEXT_LIGHT = (255, 255, 255)
 START_LABEL_DEBUG = "debug"
+# 机械臂未校准（arm_calib 缺失或 != zeroed）时，动作格改成「一键校准」：点它发 0x25 完整校准
+START_LABEL_ARM_CALIB = "一键校准"
 # 启停区切换键标签：两行居中 —— 第 1 行「启停区」35px，第 2 行当前启停区数字 90px 红色
 START_ZONE_PREFIX = "启停区"
 START_ZONE_LINE_GAP = 8         # 两行之间间隙（像素）
@@ -197,6 +199,8 @@ START_ZONE_DIGIT_BOLD = 2
 # 红块标签：120px、两行居中（实测 120px「一键」= 232×113px；两行块 242×240 旋转后仍远小于 480）
 START_LABEL_START_LINES = ("一键", "启动")
 START_LABEL_START_GAP = 8         # 两行之间间隙（像素）
+# 发车后（任务/调试序列在跑）红块变成「急停」：点它发 0x02 STOP（与 POST /stop 同一条命令）
+START_LABEL_STOP_LINES = ("急停",)
 START_LABEL_START_MARGIN = 24     # 旋转后外框与红块边缘的留白
 START_MSG_LINES = 2                       # 启动页状态行（仅在有话说时叠在红块上，不占布局）
 # 启动页一帧 ≈ 4 次位图 blit（无 draw_string）⇒ 反馈延迟压到 0.15s；

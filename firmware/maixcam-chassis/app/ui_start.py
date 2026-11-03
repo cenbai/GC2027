@@ -349,7 +349,15 @@ def _clip_text(text, max_w, font):
     return (text[:lo] + "…") if lo > 0 else "…"
 
 
-def draw(img, w, h, zone=1, pressed=None, msg_lines=()):
+def cell_label(arm_ready=True):
+    """右列动作格显示什么：机械臂已校准 = 「debug」（进调试页）；未校准 = 「一键校准」。
+
+    判据由调用方给（Panel 读 /status 的 arm_calib.zeroed）：本模块只负责显示，不猜硬件状态。
+    """
+    return params.START_LABEL_DEBUG if arm_ready else params.START_LABEL_ARM_CALIB
+
+
+def draw(img, w, h, zone=1, pressed=None, msg_lines=(), arm_ready=True, stop_mode=False):
     """画整页（只做矩形 + 位图 blit，不调用 draw_string 主字体以外的重活）。"""
     lay = layout(w, h)
     side = lay["side"]
@@ -360,8 +368,10 @@ def draw(img, w, h, zone=1, pressed=None, msg_lines=()):
     start_rect = lay["start"]
     _fill(img, start_rect, params.START_COLOR_START)
     margin = params.START_LABEL_START_MARGIN
+    # 任务/序列在跑 ⇒ 这一格是「急停」，否则是「一键启动」（同一个红块、同一个位置）
+    lines = params.START_LABEL_STOP_LINES if stop_mode else params.START_LABEL_START_LINES
     _blit_center(img, start_rect,
-                 label_lines(params.START_LABEL_START_LINES, params.START_TEXT_LIGHT,
+                 label_lines(lines, params.START_TEXT_LIGHT,
                              params.START_COLOR_START, params.FONT_HUGE,
                              start_rect[2] - 2 * margin, start_rect[3] - 2 * margin,
                              params.START_LABEL_START_GAP))
@@ -373,7 +383,7 @@ def draw(img, w, h, zone=1, pressed=None, msg_lines=()):
     _border(img, rect, (40, 40, 40))
     rect = lay["debug"]
     _fill(img, rect, params.START_COLOR_DEBUG)
-    _blit_center(img, rect, label(params.START_LABEL_DEBUG, params.START_TEXT_LIGHT,
+    _blit_center(img, rect, label(cell_label(arm_ready), params.START_TEXT_LIGHT,
                                   params.START_COLOR_DEBUG, fit))
     _border(img, rect, (0, 60, 20))
     img.draw_line(lay["col_x"], 0, lay["col_x"], h - 1, rgb(0, 0, 0))
