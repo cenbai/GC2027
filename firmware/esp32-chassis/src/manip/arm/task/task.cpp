@@ -248,6 +248,28 @@ static bool     s_regrab_req = false;     // 抓空 ⇒ 重新抓（仅原料域
 
 void task_set_result_cb(task_result_cb_t cb) { s_cb = cb; }
 
+// 原料域动作：位姿"够不着/被拒"按 arm AGENTS 的口径是**回看色重来**，不是 ARM_ERR。
+// 规范 §五.2 只允许"真实失败（入参非法/传感器无数据）"上报 ARM_ERR；器件离线/轴故障才是真实失败。
+static bool raw_action(uint8_t a) {
+    return a == TASK_ACTION_PICK_RAW || a == TASK_ACTION_PICK_RAW_BATCH ||
+           a == TASK_ACTION_LOCATE_RAW;
+}
+
+// 跳回本步表里的 RAW_LOCATE（重新看色定位）。步表里没有定位步 ⇒ 无从重来，如实 ARM_ERR。
+static void raw_restart_from_locate(const char *why) {
+    for (int i = (int)s_idx; i >= 0; --i) {
+        if (s_steps[i].type == TASK_STEP_RAW_LOCATE) {
+            LOG.printf("[P] 原料位姿被拒(%s) ⇒ 回看色重来（回到第 %d 步）\n", why, i + 1);
+            s_idx = (uint8_t)i;
+            s_issued = false;
+            s_step_start_ms = millis();
+            return;
+        }
+    }
+    LOG.println("[P!] 原料位姿被拒但步表无定位步 ⇒ ARM_ERR");
+    s_step_fail = TASK_RES_ARM_ERR;
+}
+
 bool task_init(void) {
     s_running = false;
     s_idx = 0;
@@ -654,10 +676,18 @@ static void issue_step(const task_step_t *st) {
                ? ctrl_lower_to_mm(st->pos_mm, settle)
                : ctrl_retract_to_mm(st->pos_mm, settle);
         }
-        if (!ctrl_is_present() || !ok) {
+        if (!ctrl_is_present()) {                 // 真实故障：器件离线
             s_step_fail = TASK_RES_ARM_ERR;
-            LOG.printf("[P!] %s 第 %u 步臂命令失败（offline/被拒）\n",
+            LOG.printf("[P!] %s 第 %u 步臂离线 ⇒ ARM_ERR\n",
                        task_action_name(s_action), (unsigned)s_idx + 1);
+        } else if (!ok) {                        // 命令被拒（越限等）
+            if (raw_action(s_action)) {
+                raw_restart_from_locate("lift/ext");   // 原料域：回看色重来
+            } else {
+                s_step_fail = TASK_RES_ARM_ERR;
+                LOG.printf("[P!] %s 第 %u 步臂命令被拒 ⇒ ARM_ERR\n",
+                           task_action_name(s_action), (unsigned)s_idx + 1);
+            }
         }
         break;
     }
@@ -667,10 +697,18 @@ static void issue_step(const task_step_t *st) {
         const bool ok = ARM_TASK_AXIS_POS_MODE
                       ? ctrl_pose_start_pos(&pose, 0, (arm_settle_t)st->settle)
                       : ctrl_pose_start(&pose);
-        if (!ctrl_is_present() || !ok) {
+        if (!ctrl_is_present()) {                 // 真实故障：器件离线
             s_step_fail = TASK_RES_ARM_ERR;
-            LOG.printf("[P!] %s 第 %u 步三轴位姿被拒（越限/杆件干涉/离线）\n",
+            LOG.printf("[P!] %s 第 %u 步臂离线 ⇒ ARM_ERR\n",
                        task_action_name(s_action), (unsigned)s_idx + 1);
+        } else if (!ok) {                        // 位姿不可执行（越限/杆间干涉）
+            if (raw_action(s_action)) {
+                raw_restart_from_locate("pose");       // 原料域：回看色重来
+            } else {
+                s_step_fail = TASK_RES_ARM_ERR;
+                LOG.printf("[P!] %s 第 %u 步三轴位姿被拒 ⇒ ARM_ERR\n",
+                           task_action_name(s_action), (unsigned)s_idx + 1);
+            }
         }
         break;
     }
