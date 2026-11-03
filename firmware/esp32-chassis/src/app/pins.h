@@ -52,12 +52,13 @@
 //   电平参考：GPIO4/GPIO5 悬空与内部上下拉都读 1（外部上拉 + 收发器输出）。
 //
 // 任务码显示装置（TJC8048X270_011N 串口屏，2026-11-03 定案）：
-//   TX-HMI    GPIO18    TJC_HMI_TX_PIN   宏在 devices/tjc_hmi/tjc_hmi.h（本机发 → 屏 RX）
-//   RX-HMI    GPIO17    TJC_HMI_SCREEN_TX_PIN  屏 TX；本模块只写不读，暂不接
+//   TX-HMI    GPIO43    TJC_HMI_TX_PIN   宏在 devices/tjc_hmi/tjc_hmi.h（本机发 → 屏 RX）
+//   RX-HMI    （未接）   TJC_HMI_SCREEN_TX_PIN  屏 TX；本模块只写不读
 //            ⚠ 三个硬件 UART 已满（UART0=臂相机 / UART1=IMU / UART2=雷达），
-//              屏只写不读，故在 GPIO18 上**位操作**产生 UART 波形（9600 8N1，CPU 周期
+//              屏只写不读，故在 GPIO43 上**位操作**产生 UART 波形（9600 8N1，CPU 周期
 //              计数器定时 240MHz/9600=25000 周期/位），不占 UART。
-//   若要读屏回执，把 GPIO17 做成软件 RX（或腾出硬件 UART）。
+//   引脚分配（2026-11-03 用户定案）：GPIO17/18 让给臂端相机（TX=17 / RX=18），
+//   屏 RX 挪到 GPIO43。屏要读回执时再把它的 TX 接到一个空闲脚。
 //   面板 R/B 通道相反（送 31 显红），模块内 TJC_HMI_RB_SWAP 统一交换。
 //
 // 构建注意：模组是 ESP32-S3-N16R8，flash/PSRAM 配置见 platformio.ini
@@ -66,14 +67,12 @@
 #define CAN_TX_PIN   4
 #define CAN_RX_PIN   5
 
-// 臂端 MaixCAM（UART0）：**新板实测对端 TX → 本机 RX=GPIO43，本机 TX=GPIO44 → 对端 RX**
-// （与旧板相比这一对是交叉的；依据：换板后 GPIO43 发得通、GPIO44 收不到，对调后双向都通）。
-// UART0 原生脚位就是 43/44（驱动显式传引脚，不依赖内核默认映射），只要引脚对象与本机方向对上即可。
-// ⚠ 43/44 同时是 ESP32-S3 的 U0TXD/U0RXD：ROM 上电日志也走这两脚，相机侧会先
-//   看到非协议文本 —— 不能用"收到乱码"判链路坏，判据是 arm_link 的 rx_frames。
+// 臂端 MaixCAM（UART0 重映射到 GPIO17/18）：**本机 TX=GPIO17 → 对端 RX，对端 TX → 本机 RX=GPIO18**。
+// 2026-11-03 用户定案：43/44 让给串口屏（屏 RX 在 43），相机挪到 17/18（原屏 TX/RX 那两个脚）。
+// UART0 通过 GPIO 矩阵重映射，引脚在 arm_link 的 Serial0.begin() 里显式传入。
 // ⚠ 相机侧的坑在对端：MaixCAM 的 UART0 默认被系统 maix comm protocol 占用
 //   （sys_conf.ini [comm] method=uart），必须置 none，否则整帧被它吞掉。
-#define ARM_CAM_RX_PIN 43
-#define ARM_CAM_TX_PIN 44
+#define ARM_CAM_RX_PIN 18
+#define ARM_CAM_TX_PIN 17
 
 #endif // PINS_H

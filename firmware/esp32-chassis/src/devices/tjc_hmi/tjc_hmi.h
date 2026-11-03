@@ -29,12 +29,11 @@
 
 // ── 配置（全部 #ifndef 保护，可用 -D 覆盖）────────────────────────
 #ifndef TJC_HMI_TX_PIN
-#define TJC_HMI_TX_PIN 18  // ESP TX → 屏 RX（2026-11-03 用户确认：GPIO17 接的是屏 TX）
+#define TJC_HMI_TX_PIN 43  // ESP TX → 屏 RX（2026-11-03 改线：17/18 让给臂端相机，屏 RX 挪到 43）
 #endif
-// 注：屏 TX 接在 GPIO17。本模块只写不读，GPIO17 不需要挂 RX；
-//     将来若要收回执，可把 GPIO17 做成软件 RX。
+// 注：本模块只写不读，屏的 TX 目前不接；将来若要收回执，接到一个空闲脚即可。
 #ifndef TJC_HMI_SCREEN_TX_PIN
-#define TJC_HMI_SCREEN_TX_PIN 17
+#define TJC_HMI_SCREEN_TX_PIN (-1)   // -1 = 未接（只写不读）
 #endif
 #ifndef TJC_HMI_BAUD
 #define TJC_HMI_BAUD 9600  // 屏出厂默认；屏侧可用 bauds=6 永久改 115200
