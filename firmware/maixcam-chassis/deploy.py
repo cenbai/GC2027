@@ -170,9 +170,12 @@ def app_pids(ssh):
 
 def remote_preflight(ssh):
     errors = []
-    if "MAIX_OK" not in _exec(ssh, "python -c 'import maix' >/dev/null 2>&1 && echo MAIX_OK", 12):
-        errors.append("设备上 python 无法 import maix")
-    if "SERIAL_OK" not in _exec(ssh, "python -c 'import serial' >/dev/null 2>&1 && echo SERIAL_OK", 12):
+    # 设备上的 maix/serial 只装在 python3 里（app 本身也是 python3 启动的）；
+    # 直接探 python 会在只装了 python3 的镜像上误报（2026-11-04 实测）。
+    py = "python3"
+    if "MAIX_OK" not in _exec(ssh, "%s -c 'import maix' >/dev/null 2>&1 && echo MAIX_OK" % py, 20):
+        errors.append("设备上 %s 无法 import maix" % py)
+    if "SERIAL_OK" not in _exec(ssh, "%s -c 'import serial' >/dev/null 2>&1 && echo SERIAL_OK" % py, 20):
         errors.append("设备上缺 pyserial（桥开不了串口）")
     if errors:
         log("[预检] 失败：")
