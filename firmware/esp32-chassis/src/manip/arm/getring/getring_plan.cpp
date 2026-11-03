@@ -213,11 +213,20 @@ bool getring_rings_refine(void) {
         np.retract_mm = d;
         const float dpsi = np.rotate_cmd_deg - tab[i]->pose.rotate_cmd_deg;
         const float dd = np.retract_mm - tab[i]->pose.retract_mm;
+#if ARM_RING_REFINE_APPLY
         tab[i]->pose = np;
         LOG.printf("[GR] 三环纠偏：环%u Δψ=%+.2f° Δd=%+.2fmm ⇒ ψ=%.2f° d=%.2fmm%s\n",
                    (unsigned)GR_REFINE_SEQ[i], (double)dpsi, (double)dd,
                    (double)np.rotate_cmd_deg, (double)np.retract_mm,
                    tab[i]->verified ? "" : "（递推点）");
+#else
+        // 只测不纠（ARM_RING_REFINE_APPLY=0）：量出纠偏会拉多少，但保留实测值。
+        LOG.printf("[GR] 三环纠偏[只测不纠]：环%u 将 Δψ=%+.2f° Δd=%+.2fmm ⇒ 目标 ψ=%.2f° d=%.2fmm%s\n",
+                   (unsigned)GR_REFINE_SEQ[i], (double)dpsi, (double)dd,
+                   (double)np.rotate_cmd_deg, (double)np.retract_mm,
+                   tab[i]->verified ? "" : "（递推点）");
+        (void)np;
+#endif
     }
     return true;
 }

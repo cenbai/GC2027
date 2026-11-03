@@ -509,6 +509,9 @@
 // 转臂每步 ≥ 11°，所以 0.5mm / 0.5° 不会跨过任何真实动作。
 #define ARM_CHAIN_STEP_SKIP_MM  0.5f
 #define ARM_CHAIN_STEP_SKIP_DEG 0.5f
+// 共线等距纠偏是否**写回**环表（1=纠偏，0=只打印自检与纠偏量、保留实测值）。
+// 0 是判据实验位：用来分辨"环1/环3 误差是测量带来的，还是纠偏摊出来的"。
+#define ARM_RING_REFINE_APPLY 0
 // 环↔槽默认映射（占位：1→1、2→2、3→3）；运行时用 0x3A 覆盖。
 #define ARM_CHAIN_SLOT_OF_RING1 1
 #define ARM_CHAIN_SLOT_OF_RING2 2
