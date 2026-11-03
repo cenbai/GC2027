@@ -86,7 +86,7 @@
 // 软件角度不等于夹持力，装配/物料变化后必须逐档试夹。
 #define SERVO_GRIPPER_OPEN_DEG 50.0f
 #define SERVO_GRIPPER_APPROACH_DEG SERVO_GRIPPER_OPEN_DEG
-#define SERVO_GRIPPER_CLOSE_DEG 10.0f
+#define SERVO_GRIPPER_CLOSE_DEG 6.0f    // 2026-11-04 现场：闭合角 10°→6°，抓得更紧、持料更稳
 
 // 物料盘：270° 量程。槽位角是业务语义（槽号 → 命令角）。
 #define TRAY_MIN_US 500
