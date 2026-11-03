@@ -4,6 +4,8 @@
 
 #include "config/manip.h"
 #include "link/arm_cam.h"
+#include <Arduino.h>       // usb_tx.h 依赖 Arduino 的 Serial
+#include "link/usb_tx.h"    // LOG（诊断行与全局日志同一条通路）
 
 // 窗口与稳定性口径（与 getRaws 停稳判据同源：样本数 + 离散度）
 #define ARM_PRESENCE_MIN_FRAMES 4     // 至少这么多同色样本才算"稳定检出"
@@ -28,9 +30,11 @@ static uint16_t s_grasp_ok, s_grasp_all, s_place_ok, s_place_all;
 static uint16_t s_gen;
 
 // 物料项 = 有效 + 是物料球 + 颜色 ID 1..6（环项 target_slot 恒 0，天然排除）
+// 物料项 = 有效 + 物料球。**颜色 ID 允许 0（未知）**：单件抓取时相机还没做三色配对，
+// target_slot 会是 0；此时"手里有没有料"仍然可判，只是颜色无法核对（结算里区别对待）。
 static bool presence_is_material(const arm_cam_item_t &it) {
     return (it.flags & ARM_CAM_IF_VALID) != 0 && (it.flags & ARM_CAM_IF_IS_BALL) != 0 &&
-           it.target_slot >= 1u && it.target_slot <= 6u;
+           it.target_slot <= 6u;
 }
 
 // 用当前样本判定"手里有料"：同色样本够、中心离散小、框宽稳定、且靠近工具轴。
@@ -71,6 +75,10 @@ void arm_presence_grasp_begin(uint8_t expect_color) {
     s_expect = expect_color;
     s_active = true;
     s_holding = false;
+    // 判据窗口必须自己把相机拉成周期流：动作间隙相机在 STANDBY，UART 不送帧，
+    // 窗口里一帧都收不到就会被判成"抓空"（2026-11-04 台架首测实测）。
+    arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
+    arm_cam_clear_queue();
     s_seen_vision = arm_cam_stats()->vision;
 }
 
@@ -121,15 +129,19 @@ arm_grasp_result_t arm_presence_grasp_end(uint8_t *color_out) {
     arm_grasp_result_t res;
     if (!s_holding) {
         res = ARM_GRASP_RESULT_EMPTY;
-    } else if (s_expect != 0u && dom != s_expect) {
+    } else if (s_expect != 0u && dom != 0u && dom != s_expect) {
         res = ARM_GRASP_RESULT_WRONG;
     } else {
+        // dom=0（颜色未知，相机未配对）时按"抓到了"计正确：颜色核对留给配对后的批次。
         res = ARM_GRASP_RESULT_OK;
     }
+    LOG.printf("[P] 判据窗口：n=%u hold=%d exp=%u seen=%u\n",
+               (unsigned)s_n, (int)s_holding, (unsigned)s_expect, (unsigned)dom);
     ++s_grasp_all;
     if (res == ARM_GRASP_RESULT_OK) ++s_grasp_ok;
     ++s_gen;
     s_active = false;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);   // A5：判定窗口结束即回 STANDBY
     return res;
 }
 
@@ -140,6 +152,7 @@ bool arm_presence_place_end(void) {
     if (placed) ++s_place_ok;
     ++s_gen;
     s_active = false;
+    arm_cam_set_capture_mode(ARM_CAP_STANDBY);
     return placed;
 }
 
