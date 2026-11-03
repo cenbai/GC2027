@@ -410,7 +410,10 @@ class Bridge:
                 # 原子动作结果（0x29）：action=MANIP_ACTION 段，result 见固件
                 # manip_result_t（0=OK 1=TIMEOUT 2=ARM_ERR 3=BAD_PARAM 4=INTERNAL）。
                 # 这是事件不是同步 ACK —— /manip 回 ok 只代表命令写进去了。
+                # 后两个字段 = 命题要的"抓取正确次数/放置正确次数"（固件 0x29 携带，旧固件没有 ⇒ 0）。
                 self.action_result = {"action": r["action"], "result": r["result"],
+                                      "grasp_ok": int(r.get("grasp_ok", 0)),
+                                      "place_ok": int(r.get("place_ok", 0)),
                                       "at": now}
             elif r["kind"] == "arm_pos":
                 # 臂轴回读（0x28）：位移 mm + 编码器计数 + 在线/运动/故障/已校准。

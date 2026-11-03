@@ -192,6 +192,10 @@ static uint8_t append_stow_tail(chain_step_t *out, uint8_t n) {
 // 只在深度 > 72mm 时适用），不是经验巧合。
 static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
                                 uint8_t stack_level, bool stow_after, chain_step_t *out) {
+    // 每次建表先清放置窗口（下一件/下一条链的索引在这里重设，不沿用上一件的）。
+    s_place_win_idx = 0xFF;
+    s_place_win_end = 0xFF;
+    s_place_open = false;
     float pick_psi_deg = 0.0f;
     float pick_retract_mm = 0.0f;
     if (!task_pick_slot_params(slot, &pick_psi_deg, &pick_retract_mm)) return 0;
@@ -302,6 +306,11 @@ static uint8_t build_ring_steps(uint8_t slot, const arm_ring_pose_result_t *ring
 // 物料盘角度/取放姿态送回槽内。反向链不重新定位，位姿来自同一轮三环点集。
 static uint8_t build_pickback_steps(uint8_t slot, const arm_ring_pose_result_t *ring,
                                     bool stow_after, chain_step_t *out) {
+    // 回取不是放置：把上一条链（放料）留下的放置窗口索引清掉，
+    // 否则窗口会在回取时按旧索引开窗并误加"放置正确"（2026-11-04 实机：place_ok 虚高到 19）。
+    s_place_win_idx = 0xFF;
+    s_place_win_end = 0xFF;
+    s_place_open = false;
     float slot_psi_deg = 0.0f;
     float slot_retract_mm = 0.0f;
     if (!task_pick_slot_params(slot, &slot_psi_deg, &slot_retract_mm)) return 0;
