@@ -152,8 +152,8 @@ void tjc_hmi_set_state(int batch, const char *state);  // 只重画那一行
 // state_a/state_b：0=WAIT 1=RUN 2=DONE；area：route_station_id_t，其它值表示不改。
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area);
 
-// 抓取/放置**正确性**计数（命题：显示装置上显示"抓取正确次数/放置正确次数"）。
-// 替换原 DOING 行的内容：GR<ok>/<all> PL<ok>/<all>。计数没变不重画。
+// 抓取/放置**正确次数**（命题：显示装置上显示"抓取正确次数/放置正确次数"）。
+// 替换原 DOING 行：GR<抓取正确次数> PL<放置正确次数>（不含尝试次数）。计数没变不重画。
 void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
                         uint16_t place_ok, uint16_t place_all);
 // 第四行：当前位于 / 要前往的区域，只重画这一行。

@@ -214,8 +214,8 @@ const char *area_label(uint8_t id) {
   return (id < ROUTE_ST_COUNT) ? kAreaLabel[id] : "--";
 }
 
-// 第四行：抓取/放置**正确性**计数（命题要求显示装置上可见"抓取正确次数/放置正确次数"）。
-// 这行原来显示 DOING: <区域>，现改为计数：GR<抓取正确>/<抓取尝试> PL<放置正确>/<放置尝试>。
+// 第四行：抓取/放置**正确次数**（命题口径：只要求这两个数，不含尝试次数）。
+// 这行原来显示 DOING: <区域>，现改为：GR<抓取正确次数> PL<放置正确次数>。
 static uint16_t s_gr_ok, s_gr_all, s_pl_ok, s_pl_all;
 
 static void draw_counts_row(void) {
@@ -225,9 +225,10 @@ static void draw_counts_row(void) {
            TJC_HMI_BG_COLOR);
   tjc_hmi_send(cmd);
 
+  // 命题只要求"抓取正确次数/放置正确次数"，不显示尝试次数（分母）。
   char buf[24];
-  snprintf(buf, sizeof buf, "GR%u/%u PL%u/%u",
-           (unsigned)s_gr_ok, (unsigned)s_gr_all, (unsigned)s_pl_ok, (unsigned)s_pl_all);
+  snprintf(buf, sizeof buf, "GR%u PL%u",
+           (unsigned)s_gr_ok, (unsigned)s_pl_ok);
   tjc_hmi_text_at(buf, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
 }
 
