@@ -125,16 +125,16 @@ def case_geometry():
     """三格正方形 + 铺满屏高 + 红块 = 剩余空间（640x480 唯一解）。"""
     lay = ui_start.layout(640, 480)
     check(lay["side"] == SIDE, "正方形边长应为 %d（480/3），实际 %r" % (SIDE, lay["side"]))
-    names = ("zone1", "zone2", "debug")
+    names = ("zone", "debug")
     rects = [lay[n] for n in names]
     for name, (x, y, w, h) in zip(names, rects):
         check(w == h, "%s 不是正方形：%dx%d" % (name, w, h))
         check(x + w <= 640 and y + h <= 480, "%s 出屏：%r" % (name, (x, y, w, h)))
         check(x == lay["col_x"], "%s 不在右列（x=%d，列 x=%d）" % (name, x, lay["col_x"]))
-    check(rects[0][1] == 0 and rects[1][1] == SIDE and rects[2][1] == 2 * SIDE,
-          "三格没有自上而下紧贴排列：%r" % ([r[1] for r in rects],))
-    check(rects[2][1] + rects[2][3] == 480, "三格未铺满屏高（底边 %d）"
-          % (rects[2][1] + rects[2][3]))
+    check(rects[0][1] == 0 and rects[1][1] == SIDE,
+          "两格没有自上而下紧贴排列：%r" % ([r[1] for r in rects],))
+    check(rects[1][1] + rects[1][3] == 480, "两格未铺满屏高（底边 %d）"
+          % (rects[1][1] + rects[1][3]))
     start = lay["start"]
     check(start == (0, 0, 640 - SIDE, 480),
           "红块应等于右侧之外整块剩余空间，实际 %r" % (start,))
@@ -145,41 +145,100 @@ def case_geometry():
             bx, by, bw, bh = rects[j]
             check(ax + aw <= bx or bx + bw <= ax or ay + ah <= by or by + bh <= ay,
                   "%s 与 %s 重叠" % (names[i], names[j]))
-    check(ui_start.hit(560, 80, 640, 480) == "zone1", "命中判定 zone1 错")
-    check(ui_start.hit(560, 240, 640, 480) == "zone2", "命中判定 zone2 错")
-    check(ui_start.hit(560, 400, 640, 480) == "debug", "命中判定 debug 错")
+    check(ui_start.hit(520, 120, 640, 480) == "zone", "命中判定启停区切换键错")
+    check(ui_start.hit(520, 360, 640, 480) == "debug", "命中判定 debug 错")
     check(ui_start.hit(240, 240, 640, 480) == "start", "命中判定红块错")
     check(ui_start.hit(50, 20, 640, 480) == "start",
           "启动页左上角必须落在红块（那里不能是退出按钮）")
 
 
 def case_rotation_math():
-    """顺时针 90°：3x2 → 2x3，左上角白点应落到右上角（板端 rotate 是逆时针，见 ui_start）。"""
-    src = image.Image(3, 2, image.Format.FMT_RGB888)
-    src.draw_rect(0, 0, 3, 2, image.COLOR_BLACK, -1)
-    src.draw_rect(0, 0, 1, 1, image.COLOR_WHITE, -1)
+    """顺时针 90°：左上白块应落到右上（板端 rotate 是逆时针；且极小图会整张变黑，故用 12x8）。"""
+    src = image.Image(12, 8, image.Format.FMT_RGB888)
+    src.draw_rect(0, 0, 12, 8, image.COLOR_BLACK, -1)
+    src.draw_rect(0, 0, 4, 4, image.COLOR_WHITE, -1)
     rot = ui_start.rotate_cw(src)
-    if not check(rot.width() == 2 and rot.height() == 3,
-                 "旋转后尺寸应为 2x3，实际 %dx%d" % (rot.width(), rot.height())):
+    if not check(rot.width() == 8 and rot.height() == 12,
+                 "旋转后尺寸应为 8x12，实际 %dx%d" % (rot.width(), rot.height())):
         return
-    hits = [(x, y) for y in range(rot.height()) for x in range(rot.width())
-            if px(rot, x, y) != (0, 0, 0)]
-    check(hits == [(1, 0)], "顺时针旋转后白点应在右上角，实际 %r" % (hits,))
+    pts = [(x, y) for y in range(rot.height()) for x in range(rot.width())
+           if px(rot, x, y) != (0, 0, 0)]
+    top_right = [p for p in pts if p[0] >= rot.width() // 2 and p[1] < rot.height() // 2]
+    bottom_left = [p for p in pts if p[0] < rot.width() // 2 and p[1] >= rot.height() // 2]
+    check(bool(top_right) and not bottom_left,
+          "白块应旋到右上象限：右上 %d 个、左下 %d 个" % (len(top_right), len(bottom_left)))
+
+
+def _ink(img, bg):
+    bg = tuple(bg)
+    return sum(1 for y in range(img.height()) for x in range(img.width())
+               if px(img, x, y) != bg)
+
+
+def case_rotate_edge_erased():
+    """rotate 后最外 1px 会被设备染黑（实机看像下划线）⇒ rotate_cw(img, bg) 必须擦掉。"""
+    src = image.Image(20, 12, image.Format.FMT_RGB888)
+    src.draw_rect(0, 0, 20, 12, image.COLOR_WHITE, -1)
+    raw = ui_start.rotate_cw(src)                   # 不传 bg：保留平台原始行为
+    dark_raw = sum(1 for x in range(raw.width()) if px(raw, x, 0) == (0, 0, 0))
+    check(dark_raw == raw.width(),
+          "桩应复刻设备黑边（顶行应全黑），实际 %d/%d" % (dark_raw, raw.width()))
+    fixed = ui_start.rotate_cw(src, (255, 255, 255))
+    dark = [(x, y) for y in range(fixed.height()) for x in range(fixed.width())
+            if px(fixed, x, y) == (0, 0, 0)]
+    check(not dark, "擦边后仍有黑像素：%r" % (dark[:6],))
+    # 真实标签的边框也不该有黑线（下划线回归）
+    fit = min(params.START_LABEL_FIT_ZONE, SIDE - 20)
+    lab = ui_start.zone_label(1, fit, fit)
+    edge_black = sum(1 for x in range(lab.width()) if px(lab, x, 0) == (0, 0, 0))
+    edge_black += sum(1 for x in range(lab.width())
+                      if px(lab, x, lab.height() - 1) == (0, 0, 0))
+    check(edge_black <= lab.width() // 4,
+          "切换键标签上下边缘仍有成片黑线：%d/%d" % (edge_black, lab.width()))
+
+
+def case_digit_weight():
+    """数字字重：板上只有 Regular ⇒ 多向错位叠加加粗，墨量必须明显变大。"""
+    fit = min(params.START_LABEL_FIT_ZONE, SIDE - 20)
+    base = ((params.START_ZONE_PREFIX, params.START_TEXT_DARK, params.FONT_ZONE_TEXT, 0),
+            ("1", params.START_COLOR_ZONE_DIGIT, params.FONT_ZONE_DIGIT, 0))
+    bold = ((params.START_ZONE_PREFIX, params.START_TEXT_DARK, params.FONT_ZONE_TEXT, 0),
+            ("1", params.START_COLOR_ZONE_DIGIT, params.FONT_ZONE_DIGIT,
+             params.START_ZONE_DIGIT_BOLD))
+    bg = params.START_COLOR_ZONE_IDLE
+    ink0 = _ink(ui_start.label_stack(base, bg, fit, fit, params.START_ZONE_LINE_GAP), bg)
+    inkb = _ink(ui_start.label_stack(bold, bg, fit, fit, params.START_ZONE_LINE_GAP), bg)
+    check(params.START_ZONE_DIGIT_BOLD >= 1, "数字加粗半径没配")
+    check(inkb > ink0 * 1.05,
+          "数字没有变粗：加粗前墨量 %d，加粗后 %d" % (ink0, inkb))
 
 
 def case_label_fits():
-    """45px「启停区1」顺转 90° 后必须落在 160×160 方块内（否则会压到相邻按钮）。"""
-    fit = min(params.START_LABEL_FIT_PX, SIDE - 6)
-    lab = ui_start.label(params.START_ZONE_LABELS[1], params.START_TEXT_DARK,
-                         params.START_COLOR_ZONE_IDLE, fit)
-    if not check(lab is not None, "标签位图未生成"):
+    """启停区切换键标签：两行 —— 「启停区」35px / 数字 90px 红色，顺转 90° 后落在 240 方块内。"""
+    fit = min(params.START_LABEL_FIT_ZONE, SIDE - 20)
+    lab = ui_start.zone_label(1, fit, fit)
+    if not check(lab is not None, "启停区切换键标签未生成"):
         return
     check(lab.width() <= SIDE and lab.height() <= SIDE,
-          "「启停区1」旋转后 %dx%d 超出 %dx%d 方块" % (lab.width(), lab.height(), SIDE, SIDE))
-    check(lab.height() >= 100,
-          "「启停区1」旋转后长轴只有 %dpx：字号没按 45px 生效？" % (lab.height(),))
+          "切换键标签旋转后 %dx%d 超出 %dx%d 方块" % (lab.width(), lab.height(), SIDE, SIDE))
+    # 两行竖排：旋转后宽 = 两行堆叠高（35px 行 + 间隙 + 90px 行），高 = 最长一行宽
+    w_pref = ui_start._measure(params.START_ZONE_PREFIX, params.FONT_ZONE_TEXT)
+    w_digit = ui_start._measure("1", params.FONT_ZONE_DIGIT)
+    want_w = w_pref[1] + params.START_ZONE_LINE_GAP + w_digit[1] + 4
+    want_h = max(w_pref[0], w_digit[0]) + 4
+    check(abs(lab.width() - want_w) <= 2 and abs(lab.height() - want_h) <= 2,
+          "两行标签外框 %dx%d ≠ 期望 %dx%d（35px 行 + %dpx 间隙 + 90px 行）"
+          % (lab.width(), lab.height(), want_w, want_h, params.START_ZONE_LINE_GAP))
+    check(w_digit[1] >= 80, "数字 90px 行高只有 %dpx：90px 字号没生效？" % (w_digit[1],))
+    # 数字必须是红色，且整体不能只有一种颜色
+    reds = sum(1 for y in range(lab.height()) for x in range(lab.width())
+               if px(lab, x, y) == tuple(params.START_COLOR_ZONE_DIGIT))
+    darks = sum(1 for y in range(lab.height()) for x in range(lab.width())
+                if px(lab, x, y) == tuple(params.START_TEXT_DARK))
+    check(reds > 0 and darks > 0, "切换键标签应有红色数字 + 深色「启停区」：红=%d 深=%d"
+          % (reds, darks))
     debug_lab = ui_start.label(params.START_LABEL_DEBUG, params.START_TEXT_LIGHT,
-                               params.START_COLOR_DEBUG, fit)
+                               params.START_COLOR_DEBUG, min(params.START_LABEL_FIT_PX, SIDE - 6))
     check(debug_lab.width() <= SIDE and debug_lab.height() <= SIDE,
           "「debug」旋转后 %dx%d 超出方块" % (debug_lab.width(), debug_lab.height()))
 
@@ -204,7 +263,9 @@ def case_big_label():
 
 
 def case_default_page_has_no_exit():
-    routine = FakeRoutine()
+    # 整块左侧都是「一键启动」，点左上角会触发启动 ⇒ 用必被拒的执行器，
+    # 这样既验证"不退出"，又不会把面板带进任务暂停态
+    routine = FakeRoutine(raise_exc=RuntimeError("未标定"))
     panel = new_panel(routine)
     check(panel._page == ui_start.PAGE_START, "默认页应是一键启动页，实际 %r" % (panel._page,))
     panel.step()
@@ -214,14 +275,12 @@ def case_default_page_has_no_exit():
         check(px(img, 20, 12) == tuple(params.START_COLOR_START)
               and px(img, 60, 30) == tuple(params.START_COLOR_START),
               "启动页左上角不是纯红块 —— 退出按钮被画到启动页上了")
-        # 右列三格底色：默认选中启停区1（蓝），启停区2 浅蓝，debug 绿。
-        # 取样点避开居中的标签位图（文字墨水会盖住底色）⇒ 取按钮左侧留白列 x=495。
-        check(px(img, 495, 80) == tuple(params.START_COLOR_ZONE_SEL),
-              "默认选中的 zone1 应为蓝底，实际 %r" % (px(img, 495, 80),))
-        check(px(img, 495, 240) == tuple(params.START_COLOR_ZONE_IDLE),
-              "未选中的 zone2 应为浅蓝，实际 %r" % (px(img, 495, 240),))
-        check(px(img, 495, 400) == tuple(params.START_COLOR_DEBUG),
-              "debug 应为绿底，实际 %r" % (px(img, 495, 400),))
+        # 右列两格底色：启停区切换键 = 浅蓝，debug = 绿。
+        # 取样点避开居中的标签位图（文字墨水会盖住底色）⇒ 取按钮左侧留白列 x=415。
+        check(px(img, 415, 60) == tuple(params.START_COLOR_ZONE_IDLE),
+              "启停区切换键应为浅蓝底，实际 %r" % (px(img, 415, 60),))
+        check(px(img, 415, 300) == tuple(params.START_COLOR_DEBUG),
+              "debug 应为绿底，实际 %r" % (px(img, 415, 300),))
         check(px(img, 5, 240) == tuple(params.START_COLOR_START),
               "红块左边缘不是红色：%r" % (px(img, 5, 240),))
     tap(panel, 50, 20)
@@ -229,42 +288,44 @@ def case_default_page_has_no_exit():
     check(panel._page == ui_start.PAGE_START, "启动页点左上角不该切页")
 
 
-def case_zone_select_and_press():
+def case_zone_toggle():
+    """启停区切换键：一个键点一下在 1 / 2 之间切换（不再是两个键）。"""
     panel = new_panel(FakeRoutine())
-    # 按下（不松开）→ 应有按下态；松手同按钮 → 选中
-    fake_maix.TouchScreen.queue.append((560, 240, True))
+    check(panel._zone == 1, "默认启停区应为 1")
+    # 按下（不松开）→ 应有按下态；松手同按钮 → 切换
+    fake_maix.TouchScreen.queue.append((520, 120, True))
     panel.step()
-    check(panel._pressed == "zone2", "按下启停区2 应置按下态，实际 %r" % (panel._pressed,))
-    fake_maix.TouchScreen.queue.append((560, 240, False))
+    check(panel._pressed == "zone", "按下切换键应置按下态，实际 %r" % (panel._pressed,))
+    fake_maix.TouchScreen.queue.append((520, 120, False))
     panel.step()
-    check(panel._zone == 2, "点启停区2 后 _zone 应为 2，实际 %r" % (panel._zone,))
+    check(panel._zone == 2, "点一下应切到 2，实际 %r" % (panel._zone,))
     check(panel._pressed is None, "松手后按下态应清空")
+    tap(panel, 520, 120)
+    check(panel._zone == 1, "再点一下应切回 1，实际 %r" % (panel._zone,))
+    # 底色始终是浅蓝（选中与否不再靠底色区分，靠数字）
     img = fake_maix.Display.last
-    check(px(img, 495, 240) == tuple(params.START_COLOR_ZONE_SEL),
-          "选中区应为蓝底，实际 %r" % (px(img, 495, 240),))
-    check(px(img, 495, 80) == tuple(params.START_COLOR_ZONE_IDLE),
-          "zone1 取消选中后应回浅蓝，实际 %r" % (px(img, 495, 80),))
-    tap(panel, 560, 80)
-    check(panel._zone == 1, "点启停区1 后 _zone 应为 1，实际 %r" % (panel._zone,))
+    check(px(img, 415, 60) == tuple(params.START_COLOR_ZONE_IDLE),
+          "切换键底色应恒为浅蓝，实际 %r" % (px(img, 415, 60),))
 
 
 def case_one_key_start():
     routine = FakeRoutine()
     panel = new_panel(routine)
-    tap(panel, 240, 240)                       # 红块 = 一键启动
+    tap(panel, 200, 240)                       # 红块 = 一键启动
     check(routine.calls == [("fallback", 1)],
           "一键启动应调 routine.start(bridge,'fallback',zone=1)，实际 %r" % (routine.calls,))
     check("启动" in panel._msg, "启动后应有状态行，实际 %r" % (panel._msg,))
-    tap(panel, 560, 240)                       # 选启停区2
-    tap(panel, 240, 240)
+    tap(panel, 520, 120)                       # 切换键 → 启停区2
+    check(panel._zone == 2, "切换键应切到 2")
+    tap(panel, 200, 240)
     check(routine.calls[-1] == ("fallback", 2),
-          "选启停区2 后一键启动应带 zone=2，实际 %r" % (routine.calls[-1],))
+          "切到启停区2 后一键启动应带 zone=2，实际 %r" % (routine.calls[-1],))
 
 
 def case_start_rejected():
     routine = FakeRoutine(raise_exc=RuntimeError("已有序列在跑：fallback"))
     panel = new_panel(routine)
-    tap(panel, 240, 240)
+    tap(panel, 200, 240)
     check(len(routine.calls) == 1, "启动被拒也应只调一次 routine.start")
     check("启动被拒" in panel._msg, "启动被拒必须上屏，实际 %r" % (panel._msg,))
     check(panel._page == ui_start.PAGE_START, "启动失败不该切页")
@@ -275,7 +336,7 @@ def case_start_rejected():
 
 def case_debug_page_exit():
     panel = new_panel(FakeRoutine())
-    tap(panel, 560, 400)                       # debug 格
+    tap(panel, 520, 360)                       # debug 格
     check(panel._page == ui_start.PAGE_DEBUG, "点 debug 应进调试页，实际 %r" % (panel._page,))
     img = fake_maix.Display.last
     if check(img is not None, "调试页没有出图"):
@@ -287,7 +348,7 @@ def case_debug_page_exit():
     check(panel._exit and panel.need_exit(), "调试页左上角退出按钮未生效")
     # 反向：按在别处拖到按钮上松手 → 不退出
     panel2 = new_panel(FakeRoutine())
-    tap(panel2, 560, 400)
+    tap(panel2, 520, 360)
     fake_maix.TouchScreen.queue.extend([(300, 300, True), (50, 20, False)])
     panel2.step()
     check(not panel2._exit, "按下点不在按钮内时松手不该退出")
@@ -303,7 +364,7 @@ def case_debug_back():
           < params.TOP_BAR_H, "顶栏按钮越出顶栏高度 %d" % (params.TOP_BAR_H,))
     panel = new_panel(FakeRoutine())
     fake_maix.set_exit_flag(False)             # 清掉上一个用例留下的 launcher 退出请求
-    tap(panel, 560, 400)                       # 进调试页
+    tap(panel, 520, 360)                       # 进调试页
     check(panel._page == ui_start.PAGE_DEBUG, '点 debug 应进调试页')
     tap(panel, params.BACK_BTN_X + params.BACK_BTN_W // 2,
              params.BACK_BTN_Y + params.BACK_BTN_H // 2)
@@ -312,9 +373,67 @@ def case_debug_back():
     check(not panel._exit and not panel.need_exit(), "返回不是退出 app")
     save_preview(fake_maix.Display.last, "ui_start_after_back.png")
     # 进调试页再退：两个按钮各管各的（返回不会退 app，退出才会）
-    tap(panel, 560, 400)
+    tap(panel, 520, 360)
     tap(panel, params.BTN_X + params.BTN_W // 2, params.BTN_Y + params.BTN_H // 2)
     check(panel._exit and panel.need_exit(), "调试页退出按钮未生效")
+
+
+def case_canvas_reuse():
+    """整帧画布必须复用：每帧新建 921KB 图会与显示推送抢 VB 块（实机 show 失败冻屏）。"""
+    panel = new_panel(FakeRoutine())
+    snap = panel._bridge.snapshot()
+    img1 = panel._compose(snap)
+    img2 = panel._compose(snap)
+    check(img1 is img2, "整帧画布没有复用（两次 compose 是不同的 image 对象）")
+    check(img1.width() == 640 and img1.height() == 480, "画布尺寸不对")
+
+
+def case_show_failure_retries():
+    """show() 失败必须重试：否则内容不变就永不重画，屏幕冻在旧帧（所有按钮都像失灵）。"""
+    panel = new_panel(FakeRoutine())
+    panel.step()                              # 先正常出一帧
+    calls = {"n": 0}
+    real_show = fake_maix.Display.show
+
+    def flaky(disp, img, fit=None):
+        calls["n"] += 1
+        if calls["n"] <= 2:                   # 前两次推帧失败（模拟 Err != 0）
+            return 5
+        return real_show(disp, img, fit)
+
+    fake_maix.Display.show = flaky
+    try:
+        tap(panel, 520, 120)                  # 切启停区 → _draw_now → 第 1 次失败
+        check(calls["n"] == 1, "点按应触发一次推帧，实际 %d" % calls["n"])
+        check(panel._last_key is None, "推帧失败后不能记成已显示（否则永不重画）")
+        panel._next_draw_at = 0.0
+        panel.step()                          # 第 2 次失败，仍要重试
+        check(calls["n"] == 2 and panel._last_key is None, "失败后没有继续重试")
+        panel._next_draw_at = 0.0
+        panel.step()                          # 第 3 次成功
+        check(calls["n"] == 3, "重试次数不对：%d" % calls["n"])
+        check(panel._last_key is not None, "推帧成功后应记录已显示")
+    finally:
+        fake_maix.Display.show = real_show
+
+
+def case_zone_switch_during_mission():
+    """任务执行中且屏上没有二维码页时，点启停区仍要出帧（否则操作员以为按钮坏了）。"""
+    routine = FakeRoutine()
+    routine.state.update({"name": "fallback", "running": True, "total": 5})
+    panel = new_panel(routine)
+    panel.step()                              # 进入暂停态
+    check(panel._paused_for_task, "任务执行中应处于暂停刷新态")
+    before = fake_maix.Display.last
+    tap(panel, 520, 120)                      # 任务中点一次切换键 → 2
+    check(panel._zone == 2, "任务中点切换键应切到 2，实际 %r" % (panel._zone,))
+    check(fake_maix.Display.last is not before, "任务中点按应出一帧（不能毫无反馈）")
+    # 一旦二维码页已上屏，就不能再覆盖它
+    panel._shown_qr_code = "156+123+516+231"
+    frame = fake_maix.Display.last
+    tap(panel, 520, 120)                      # 任务中再点一下 → 回 1
+    check(panel._zone == 1, "状态仍应更新")
+    check(fake_maix.Display.last is frame, "二维码页在屏上时不得被启动页覆盖")
 
 
 def case_rotation_degraded():
@@ -329,12 +448,12 @@ def case_rotation_degraded():
         check(not ok, "Image.rotate 不可用时自检应失败")
         check(bool(why), "降级原因必须如实记录，实际 %r" % (why,))
         panel = new_panel(FakeRoutine())
-        tap(panel, 240, 240)
+        tap(panel, 200, 240)
         check(fake_maix.Display.last is not None, "降级模式下启动页仍应出图")
-        lab = ui_start.label(params.START_ZONE_LABELS[1], params.START_TEXT_DARK,
-                             params.START_COLOR_ZONE_IDLE, SIDE - 6)
-        check(lab is not None and lab.width() <= SIDE,
-              "降级标签宽度 %r 超出方块" % (None if lab is None else lab.width(),))
+        lab = ui_start.zone_label(1, SIDE - 20, SIDE - 20)
+        check(lab is not None and lab.width() <= SIDE and lab.height() <= SIDE,
+              "降级后切换键标签 %r 超出方块"
+              % (None if lab is None else (lab.width(), lab.height()),))
         save_preview(fake_maix.Display.last, "ui_start_degraded.png")
     finally:
         image.Image.rotate = real_rotate
@@ -350,17 +469,24 @@ def main():
     image.load_font(params.FONT_BODY, "stub", params.FONT_BODY_SIZE)
     image.load_font(params.FONT_TITLE, "stub", params.FONT_TITLE_SIZE)
     image.load_font(params.FONT_HUGE, "stub", params.FONT_HUGE_SIZE)
+    image.load_font(params.FONT_ZONE_TEXT, "stub", params.FONT_ZONE_TEXT_SIZE)
+    image.load_font(params.FONT_ZONE_DIGIT, "stub", params.FONT_ZONE_DIGIT_SIZE)
 
     case_geometry()
     case_rotation_math()
+    case_rotate_edge_erased()
+    case_digit_weight()
     case_label_fits()
     case_big_label()
     case_default_page_has_no_exit()
-    case_zone_select_and_press()
+    case_zone_toggle()
     case_one_key_start()
     case_start_rejected()
     case_debug_page_exit()
     case_debug_back()
+    case_canvas_reuse()
+    case_show_failure_retries()
+    case_zone_switch_during_mission()
     case_rotation_degraded()
 
     if FAILS:

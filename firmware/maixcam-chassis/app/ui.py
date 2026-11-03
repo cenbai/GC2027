@@ -2,9 +2,9 @@
 """屏幕面板：两个页面 —— 默认页「一键启动页」+ 调试页（布局常量见 params.py）。
 
 页面口径（用户 2026-11-03 定案）：
-  · 默认页 = 一键启动页（app/ui_start.py）：右列三格正方形（启停区1/启停区2/debug）+ 左侧
-    整块红色"一键启动"，文字 45px 顺时针 90°；**本页不提供退出按钮** —— 车上只有"发车/进调试"
-    两个动作，误触退出会让赛时 app 消失。
+  · 默认页 = 一键启动页（app/ui_start.py）：右列两格正方形（启停区切换键 / debug）+ 左侧
+    整块红色"一键启动"，文字顺时针 90°（三格内 45px、红块 120px 两行）；**本页不提供退出
+    按钮** —— 车上只有"发车/进调试"两个动作，误触退出会让赛时 app 消失。
   · 调试页 = 本文件原有面板：顶栏左侧「返回」+「退出」两个按钮 + 标题 + 调试信息 + 事件 +
     页脚。「返回」回一键启动页（不退 app）；「退出」优雅退出整个 app。两个按钮**只在调试页**
     绘制与响应（规格："仅点击进入 debug 页后才显示其退出按钮"）。
@@ -30,6 +30,9 @@ try:
 except Exception:      # 桌面上无 maix：桥照跑，只是没有界面
     maix_app = display = image = touchscreen = None
     HAVE_MAIX = False
+
+# 推帧失败后的重试间隔（秒）：VO 拿不到 VB 块时不能就此永久停更（见 Panel._show）
+SHOW_RETRY_S = 0.2
 
 ROW_LABELS = ("串口", "烧录", "HTTP", "ESP32", "底盘", "坐标", "航向",
               "最近到位", "BOOT", "命令", "最近命令", "ESP32输出")
@@ -65,6 +68,8 @@ class Panel:
         self._routine = routine
         self._disp = None
         self._ts = None
+        self._canvas = None              # 复用的整帧画布（见 _canvas_image）
+        self._show_fail = 0              # 连续推帧失败次数（首帧/每 50 次打日志）
         self._W = self._H = 0
         self._body_font = ""
         self._title_font = ""
@@ -114,8 +119,10 @@ class Panel:
         self._compute_layout()
         self._rot_ok, rot_why = ui_start.prepare()
         if self._rot_ok:
-            print("[ui] 启动页文字：顺时针 90° 可用（rotate(%d)）；三格 %dpx / 红块 %dpx 两行"
-                  % (ui_start._ROT_ANGLE[0], params.FONT_BIG_SIZE,
+            print("[ui] 启动页文字：顺时针 90° 可用（rotate(%d)）；切换键 %d/%dpx、debug %dpx、"
+                  "红块 %dpx 两行"
+                  % (ui_start._ROT_ANGLE[0], params.FONT_ZONE_TEXT_SIZE,
+                     params.FONT_ZONE_DIGIT_SIZE, params.FONT_BIG_SIZE,
                      params.FONT_HUGE_SIZE), flush=True)
         else:
             print("[ui] ⚠ 启动页文字旋转不可用（%s）：降级为水平标签，方块布局不变"
@@ -150,6 +157,8 @@ class Panel:
             # 三格按钮 = 45px；红块「一键启动」两行 = 120px。
             image.load_font(params.FONT_BIG, path, params.FONT_BIG_SIZE)
             image.load_font(params.FONT_HUGE, path, params.FONT_HUGE_SIZE)
+            image.load_font(params.FONT_ZONE_TEXT, path, params.FONT_ZONE_TEXT_SIZE)
+            image.load_font(params.FONT_ZONE_DIGIT, path, params.FONT_ZONE_DIGIT_SIZE)
             image.set_default_font(params.FONT_BODY)
             self._body_font = params.FONT_BODY
             self._title_font = params.FONT_TITLE
@@ -331,18 +340,18 @@ class Panel:
         if (params.UI_REDRAW_ONLY_ON_CHANGE and not force
                 and key == getattr(self, "_last_key", None)):
             return
-        self._last_key = key
         t0 = time.monotonic()
         img = self._compose(snap)
         self._maybe_save_shot(img)
-        try:
-            self._disp.show(img)
-        except Exception:
-            pass
+        shown = self._show(img)
+        # 只有真的推上屏才算"已显示"：原来先记 key 再 show、失败还 pass，导致
+        # show 一旦失败（VO 取不到 VB 块，实测 Can't acquire vb block size:921600），
+        # 内容又不变就永远不会重画 ⇒ 屏幕永久冻在旧帧，点任何按钮都像失灵。
+        self._last_key = key if shown else None
         # 下一帧最早何时可画：既不低于 UI_MIN_PERIOD_MS，也把本帧实际耗时算进去
         # （保证"重绘占用的时间 + 间隔"里始终有足够的空隙留给串口）。
         gap = max(self._min_period_ms() / 1000.0, 0.0)
-        self._next_draw_at = time.monotonic() + gap
+        self._next_draw_at = time.monotonic() + (gap if shown else SHOW_RETRY_S)
 
     def _maybe_show_qr(self):
         """任务执行期间只上屏一次二维码任务码（命题要求显示）。
@@ -358,7 +367,7 @@ class Panel:
         if not qr or qr == self._shown_qr_code:
             return
         try:
-            img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
+            img = self._canvas_image()
             img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
             title = "二维码任务码"
             tw = self._text_w(title, self._title_font)
@@ -367,8 +376,8 @@ class Panel:
             cw = self._text_w(qr, self._body_font)
             img.draw_string((self._W - cw) // 2, 230, qr,
                             image.COLOR_WHITE, font=self._body_font, wrap=False)
-            self._disp.show(img)
-            self._shown_qr_code = qr
+            if self._show(img):
+                self._shown_qr_code = qr      # 没推上屏就不算已上屏，下拍再来
         except Exception as exc:
             print("[ui] 任务码上屏失败：%r" % (exc,), flush=True)
 
@@ -396,9 +405,47 @@ class Panel:
                 return False
         return False
 
+    def _canvas_image(self):
+        """复用的整帧画布（640×480 RGB888 ≈ 921KB）。
+
+        为什么复用：整帧图在板上从同一套 VB 池分配，而 QR 扫码时相机也在占 VB 块；
+        每帧新建一块会和显示推送抢池子（实测 `Can't acquire vb block size:921600` 后
+        show() 失败）。复用后本 app 常驻只占一块，二维码页与两页面共用同一块。
+        """
+        if (self._canvas is None or self._canvas.width() != self._W
+                or self._canvas.height() != self._H):
+            self._canvas = image.Image(self._W, self._H, image.Format.FMT_RGB888)
+        return self._canvas
+
+    def _show(self, img):
+        """把一帧推给屏幕，**返回是否成功**（原来 except: pass 把失败吞了）。
+
+        display.show() 返回 maix.err.Err：0=成功，非 0=没推上去（VO 拿不到 VB 块等）。
+        失败必须让调用方知道，否则 `_last_key` 会被误记成"已显示"，画面永久冻住。
+        """
+        if self._disp is None:
+            return False
+        try:
+            ret = self._disp.show(img)
+        except Exception as exc:
+            ret = exc
+        ok = True
+        try:
+            ok = (int(ret) == 0)
+        except Exception:
+            ok = False if isinstance(ret, Exception) else True
+        if ok:
+            self._show_fail = 0
+            return True
+        self._show_fail += 1
+        if self._show_fail == 1 or self._show_fail % 50 == 0:
+            print("[ui] ⚠ 显示推送失败第 %d 次（%r）：屏幕可能停在旧帧，%.1fs 后重试"
+                  % (self._show_fail, ret, SHOW_RETRY_S), flush=True)
+        return False
+
     def _compose(self, s):
         self._begin_frame()          # 文本宽度缓存按帧复位（见 _text_w 的性能说明）
-        img = image.Image(self._W, self._H, image.Format.FMT_RGB888)
+        img = self._canvas_image()
         img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
         if self._page == ui_start.PAGE_START:
             # 一键启动页：只画矩形 + 预渲染标签位图（无 draw_string 主字体），且**不画退出按钮**
@@ -637,9 +684,12 @@ class Panel:
     # ── 一键启动页：动作 / 状态行 / 立即出图 ─────────────────
     def _activate(self, action):
         """启动页按钮被点中（按下点与松开点都在同一按钮内）后的动作。"""
-        if action in ("zone1", "zone2"):
-            self._zone = 1 if action == "zone1" else 2
+        if action == "zone":
+            # 一个键一个启停区：点一下在 1 / 2 之间切换（面板上直接显示当前值）
+            self._zone = 2 if int(self._zone) == 1 else 1
             self._msg = ""
+            print("[ui] 启停区切到 %d%s" % (self._zone,
+                  "（任务执行中，跑完生效）" if self._paused_for_task else ""), flush=True)
             self._invalidate()
             self._draw_now()
             return
@@ -726,14 +776,19 @@ class Panel:
         if not self.enabled or self._disp is None:
             return
         if self._paused_for_task and params.UI_PAUSE_WHILE_RUNNING:
-            return          # 任务期整页停刷：点按不能把二维码任务码上屏覆盖掉
+            # 任务期整页停刷，但**屏幕上没有二维码任务码时**允许出一帧：启动页一帧只有
+            # 4 次位图 blit（几十毫秒），且此时屏上冻的就是启动页本身，覆盖它没有副作用。
+            # 否则操作员在任务执行中点「启停区1/2」会完全没反应（实机反馈：以为按钮坏了）。
+            if self._shown_qr_code is not None:
+                return
         try:
             snap = self._bridge.snapshot()
             key = self._content_key(snap)
             img = self._compose(snap)
-            self._disp.show(img)
-            self._last_key = key
-            self._next_draw_at = time.monotonic() + self._min_period_ms() / 1000.0
+            shown = self._show(img)
+            self._last_key = key if shown else None
+            self._next_draw_at = time.monotonic() + (
+                self._min_period_ms() / 1000.0 if shown else SHOW_RETRY_S)
         except Exception as exc:
             print("[ui] 立即重绘失败：%r" % (exc,), flush=True)
 

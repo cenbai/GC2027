@@ -196,12 +196,17 @@ class Image:
         return self._pil.tobytes()
 
     def rotate(self, angle, width=-1, height=-1, method=None):
-        """与 maix 同语义：angle 为**逆时针**角度，90/270 自动交换宽高（PIL expand）。"""
+        """与 maix 同语义：angle 为**逆时针**角度，90/270 自动交换宽高（PIL expand）。
+
+        另外**复刻设备实测行为**：板端 rotate 出来的图最外 1px 是黑的（纯色图上 (0,0)
+        读回 0）。复刻它，才能让 rotate_cw(img, bg) 的擦边修复在主机回归里被真正验证。
+        """
         ang = float(angle) % 360.0
         pil = self._pil.rotate(ang, expand=True)
         out = Image(pil.width, pil.height, self._fmt)
         out._pil = pil
         out._draw = _PILDraw.Draw(out._pil)
+        out._draw.rectangle([0, 0, out._w - 1, out._h - 1], outline=(0, 0, 0))
         return out
 
     def get_pixel(self, x, y):

@@ -70,22 +70,21 @@ def layout(w, h):
     按实际屏幕算（不写死 640×480）：三格始终是正方形且正好铺满屏高，红块拿剩下的全部。
     记录屏上别处被改尺寸时，本页自动跟着变，不会出现"红块压住按钮"的错位。
     """
-    side = int(min(params.START_BTN_SIDE, max(24, h // 3)))
+    side = int(min(params.START_BTN_SIDE, max(24, h // 2)))
     col_x = w - side
     return {
         "side": side,
         "col_x": col_x,
-        "zone1": (col_x, 0, side, side),
-        "zone2": (col_x, side, side, side),
-        "debug": (col_x, 2 * side, side, side),
+        "zone": (col_x, 0, side, side),
+        "debug": (col_x, side, side, side),
         "start": (0, 0, col_x, h),
     }
 
 
 def hit(ix, iy, w, h):
-    """触点 → 按钮名（'zone1'/'zone2'/'debug'/'start'）或 None。图像坐标系入参。"""
+    """触点 → 按钮名（'zone'/'debug'/'start'）或 None。图像坐标系入参。"""
     lay = layout(w, h)
-    for name in ("zone1", "zone2", "debug"):
+    for name in ("zone", "debug"):
         x, y, bw, bh = lay[name]
         if x <= ix < x + bw and y <= iy < y + bh:
             return name
@@ -129,16 +128,27 @@ def _measure_uncached(text, font, scale=1.0):
         return int(wsum * scale), int(size * 1.3 * scale)
 
 
-def rotate_cw(img):
-    """顺时针 90°（板上 rotate 是逆时针 ⇒ 用 _ROT_ANGLE）。不可用时原样返回 —— 调用方按横排布局。"""
+def rotate_cw(img, bg=None):
+    """顺时针 90°（板上 rotate 是逆时针 ⇒ 用 _ROT_ANGLE）。不可用时原样返回 —— 调用方按横排布局。
+
+    ⚠ 板上实测：`rotate()` 出来的图**外圈 1px 是黑的**（纯色图旋转后 (0,0) 读回 0），
+    贴出去就是一条黑边（实机上看像给「启停区」加了下划线）。所以传了 bg 就把最外 1px
+    按底色重画一遍 —— 标签位图四周本来有 _LABEL_PAD(2px) 留白，擦 1px 不会切到字形。
+    """
     if image is None or not _ROT_OK[0] or img is None:
         return img
     try:
-        return img.rotate(_ROT_ANGLE[0])
+        out = img.rotate(_ROT_ANGLE[0])
     except Exception as exc:
         _ROT_OK[0] = False
         _ROT_WHY[0] = repr(exc)
         return img
+    if bg is not None:
+        try:
+            out.draw_rect(0, 0, out.width(), out.height(), rgb(*bg), 1)
+        except Exception:
+            pass
+    return out
 
 
 def _render_label(text, fg, bg, fit_px):
@@ -163,7 +173,7 @@ def _render_label(text, fg, bg, fit_px):
     src.draw_rect(0, 0, iw, ih, rgb(*bg), -1)
     src.draw_string(_LABEL_PAD, _LABEL_PAD, text, rgb(*fg),
                     font=params.FONT_BIG, scale=scale, wrap=False)
-    return rotate_cw(src)
+    return rotate_cw(src, bg)
 
 
 def label(text, fg, bg, fit_px):
@@ -181,16 +191,17 @@ def label(text, fg, bg, fit_px):
     return img
 
 
-def _render_lines(lines, fg, bg, font, max_w, max_h, gap):
-    """多行文本块：逐行水平居中 → 整块顺时针旋转 90°（旋转后外框 ≤ max_w × max_h）。
+def _render_stack(items, bg, max_w, max_h, gap):
+    """多行文本块（**每行可不同字号/颜色**）：逐行水平居中 → 整块顺时针旋转 90°。
 
-    旋转后源宽变高、源高变宽，所以 max_w/max_h 说的是**旋转后**的可用空间；
-    不够大时按同一比例缩小绘制（字体仍按传入字号加载，不偷偷换字号）。
+    items = [(text, color, font), ...]；旋转后源宽变高、源高变宽，所以 max_w/max_h 说的是
+    **旋转后**的可用空间；不够大时按同一比例缩小绘制（字体仍按传入字号加载，不偷偷换）。
     """
-    sizes = [_measure(t, font) for t in lines]
-    line_h = max(h for _, h in sizes)
-    src_w = max(w for w, _ in sizes)
-    src_h = line_h * len(lines) + gap * (len(lines) - 1)
+    items = [(t, c, f, int(b)) for (t, c, f, b) in items]
+    sizes = [_measure(t, f) for t, _c, f, _b in items]
+    gap = max(0, int(gap))
+    src_w = max(w for w, _h in sizes)
+    src_h = sum(h for _w, h in sizes) + gap * (len(items) - 1)
     if _ROT_OK[0]:
         dest_w, dest_h = src_h + 2 * _LABEL_PAD, src_w + 2 * _LABEL_PAD
     else:
@@ -198,42 +209,64 @@ def _render_lines(lines, fg, bg, font, max_w, max_h, gap):
     scale = min(1.0, float(max(8, max_w)) / max(1, dest_w),
                 float(max(8, max_h)) / max(1, dest_h))
     if scale < 1.0:
-        sizes = [_measure(t, font, scale) for t in lines]
-        line_h = max(h for _, h in sizes)
-        src_w = max(w for w, _ in sizes)
-        src_h = line_h * len(lines) + int(gap * scale) * (len(lines) - 1)
+        sizes = [_measure(t, f, scale) for t, _c, f, _b in items]
+        gap = int(round(gap * scale))
+        src_w = max(w for w, _h in sizes)
+        src_h = sum(h for _w, h in sizes) + gap * (len(items) - 1)
     iw = max(8, int(src_w) + 2 * _LABEL_PAD)
     ih = max(8, int(src_h) + 2 * _LABEL_PAD)
     canvas = image.Image(iw, ih, image.Format.FMT_RGB888)
     canvas.draw_rect(0, 0, iw, ih, rgb(*bg), -1)
     y = _LABEL_PAD
-    for text, (tw, _th) in zip(lines, sizes):
-        canvas.draw_string(_LABEL_PAD + (int(src_w) - int(tw)) // 2, y, text, rgb(*fg),
-                           font=font, scale=scale, wrap=False)
-        y += int(line_h) + (int(gap * scale) if scale < 1.0 else int(gap))
-    return rotate_cw(canvas)
+    for (text, color, font, bold), (tw, th) in zip(items, sizes):
+        tx = _LABEL_PAD + (int(src_w) - int(tw)) // 2
+        # 伪粗体：板上只有 SourceHanSansCN-Regular 一个字重（实测 thickness=1/2/3 墨量完全
+        # 一致，改不了字重），所以用同一字形多向错位叠加加粗；该半径按「接近 600 的观感」
+        # 整定，将来换成真正的 SemiBold 字体文件时置 0 即可。
+        offsets = ((0, 0),) if bold <= 0 else (
+            (0, 0), (bold, 0), (-bold, 0), (0, bold), (0, -bold))
+        for dx, dy in offsets:
+            canvas.draw_string(tx + dx, y + dy, text, rgb(*color),
+                               font=font, scale=scale, wrap=False)
+        y += int(th) + gap
+    return rotate_cw(canvas, bg)
 
 
-def label_lines(lines, fg, bg, font, max_w, max_h, gap=None):
+def label_stack(items, bg, max_w, max_h, gap):
     """多行标签位图（带缓存）；渲染失败返回 None（页面照画，不因一个标签崩掉整页）。"""
-    lines = tuple(lines)
-    gap = params.START_LABEL_START_GAP if gap is None else int(gap)
-    key = ("L", lines, tuple(fg), tuple(bg), font, int(max_w), int(max_h), gap,
-           bool(_ROT_OK[0]))
+    items = tuple((t, tuple(c), f, int(b)) for t, c, f, b in items)
+    gap = int(gap)
+    key = ("S", items, tuple(bg), int(max_w), int(max_h), gap, bool(_ROT_OK[0]))
     got = _CACHE.get(key)
     if got is not None:
         return got
     if image is None:
         return None
     try:
-        img = _render_lines(lines, fg, bg, font, max_w, max_h, gap)
+        img = _render_stack(items, bg, max_w, max_h, gap)
     except Exception as exc:
-        print("[ui] 多行标签渲染失败（font=%s）：%r" % (font, exc), flush=True)
+        print("[ui] 多行标签渲染失败：%r" % (exc,), flush=True)
         img = None
     if len(_CACHE) >= _CACHE_MAX:
         _CACHE.clear()
     _CACHE[key] = img
     return img
+
+
+def zone_label(zone, max_w, max_h):
+    """启停区切换键标签：两行居中 —— 「启停区」35px（深色）/ 当前启停区数字 90px（红色）。"""
+    zone = 2 if int(zone) == 2 else 1
+    items = ((params.START_ZONE_PREFIX, params.START_TEXT_DARK, params.FONT_ZONE_TEXT, 0),
+             (str(zone), params.START_COLOR_ZONE_DIGIT, params.FONT_ZONE_DIGIT,
+              params.START_ZONE_DIGIT_BOLD))
+    return label_stack(items, params.START_COLOR_ZONE_IDLE, max_w, max_h,
+                       params.START_ZONE_LINE_GAP)
+
+
+def label_lines(lines, fg, bg, font, max_w, max_h, gap=None):
+    """同字号多行标签（红块「一键/启动」用）：等价于 label_stack 的等字号封装。"""
+    gap = params.START_LABEL_START_GAP if gap is None else int(gap)
+    return label_stack(tuple((t, fg, font, 0) for t in lines), bg, max_w, max_h, gap)
 
 
 def prepare():
@@ -321,7 +354,7 @@ def draw(img, w, h, zone=1, pressed=None, msg_lines=()):
     lay = layout(w, h)
     side = lay["side"]
     fit = min(params.START_LABEL_FIT_PX, side - 6)   # 旋转后长轴 = fit + 2*pad ≤ side - 2
-    zones = (("zone1", 1), ("zone2", 2))
+    fit_zone = min(params.START_LABEL_FIT_ZONE, side - 20)
 
     # 剩余空间 = 红色一键启动（整块，含标签居中）
     start_rect = lay["start"]
@@ -333,15 +366,11 @@ def draw(img, w, h, zone=1, pressed=None, msg_lines=()):
                              start_rect[2] - 2 * margin, start_rect[3] - 2 * margin,
                              params.START_LABEL_START_GAP))
 
-    # 右侧三格：启停区1 / 启停区2（选中变蓝）/ debug（绿）
-    for name, zone_no in zones:
-        rect = lay[name]
-        selected = int(zone) == zone_no
-        bg = params.START_COLOR_ZONE_SEL if selected else params.START_COLOR_ZONE_IDLE
-        fg = params.START_TEXT_LIGHT if selected else params.START_TEXT_DARK
-        _fill(img, rect, bg)
-        _blit_center(img, rect, label(params.START_ZONE_LABELS[zone_no], fg, bg, fit))
-        _border(img, rect, (255, 255, 255) if selected else (40, 40, 40))
+    # 右侧两格：启停区切换（浅蓝底，点一下在 1/2 之间切换）/ debug（绿）
+    rect = lay["zone"]
+    _fill(img, rect, params.START_COLOR_ZONE_IDLE)
+    _blit_center(img, rect, zone_label(zone, fit_zone, fit_zone))
+    _border(img, rect, (40, 40, 40))
     rect = lay["debug"]
     _fill(img, rect, params.START_COLOR_DEBUG)
     _blit_center(img, rect, label(params.START_LABEL_DEBUG, params.START_TEXT_LIGHT,

@@ -175,24 +175,29 @@ FOOTER_MARGIN = 26
 # 剩余空间只可能是左侧 480×480 整块 —— 即红色启动键。
 # 45px 的"启停区1"实测约 158px，正好落在 160 内；万一某字体更宽，按 START_LABEL_FIT_PX
 # 等比缩小绘制（字体仍按 45px 加载，见 app/ui_start.py 的 _render_label）。
-START_BTN_SIDE = 160
-START_LABEL_FIT_PX = 150        # 方块内标签可用长度（旋转后长轴 = 该值 + 2×2px 留白 ≤ 160）
-                               # 板端实测 45px「启停区1」= 156×44 ⇒ 缩放 0.96，肉眼仍是 45px
-START_LABEL_FIT_WIDE = 420       # 红块标签可用长度（长轴 480，留边距）
+START_BTN_SIDE = 240
+START_LABEL_FIT_PX = 150        # debug 格标签可用长度（旋转后长轴 = 该值 + 2×2px 留白）
+START_LABEL_FIT_ZONE = 200      # 启停区切换格标签可用区（旋转后宽/高各 200 ≤ 240 方块）
 START_BTN_BORDER = 3
-START_COLOR_ZONE_IDLE = (150, 205, 255)   # 浅蓝底：未选中的启停区
-START_COLOR_ZONE_SEL = (0, 70, 210)       # 蓝底：选中的启停区
+START_COLOR_ZONE_IDLE = (150, 205, 255)   # 浅蓝底：启停区切换键（不再有选中/未选中两色）
+START_COLOR_ZONE_DIGIT = (198, 26, 26)    # 切换键里的「1」「2」用红色（45px）
 START_COLOR_DEBUG = (0, 165, 70)          # 绿底：进入调试页
 START_COLOR_START = (198, 26, 26)         # 红底：一键启动（剩余空间整块）
 START_COLOR_PRESS = (255, 235, 0)         # 按下反馈：黄框
 START_TEXT_DARK = (0, 0, 0)               # 浅蓝底用黑字（白字对比度不够）
 START_TEXT_LIGHT = (255, 255, 255)
 START_LABEL_DEBUG = "debug"
+# 启停区切换键标签：两行居中 —— 第 1 行「启停区」35px，第 2 行当前启停区数字 90px 红色
+START_ZONE_PREFIX = "启停区"
+START_ZONE_LINE_GAP = 8         # 两行之间间隙（像素）
+# 数字字重 600：板上 /maixapp/share/font 只有 SourceHanSansCN-Regular 一个字重，
+# 而 draw_string 的 thickness 对字重无效（实测 1/2/3 墨量一致）⇒ 用同字形多向错位叠加模拟，
+# 半径单位是像素、只影响观感；将来放入 SemiBold 字体文件时把它置 0 并换 FONT_ZONE_DIGIT 的 path。
+START_ZONE_DIGIT_BOLD = 2
 # 红块标签：120px、两行居中（实测 120px「一键」= 232×113px；两行块 242×240 旋转后仍远小于 480）
 START_LABEL_START_LINES = ("一键", "启动")
 START_LABEL_START_GAP = 8         # 两行之间间隙（像素）
 START_LABEL_START_MARGIN = 24     # 旋转后外框与红块边缘的留白
-START_ZONE_LABELS = {1: "启停区1", 2: "启停区2"}
 START_MSG_LINES = 2                       # 启动页状态行（仅在有话说时叠在红块上，不占布局）
 # 启动页一帧 ≈ 4 次位图 blit（无 draw_string）⇒ 反馈延迟压到 0.15s；
 # 调试页仍是 UI_MIN_PERIOD_MS（一帧 ≈570ms 的软光栅，压不住会把串口 reader 饿死）。
@@ -204,4 +209,6 @@ FONT_BODY, FONT_BODY_SIZE = "cjk20", 20
 FONT_TITLE, FONT_TITLE_SIZE = "cjk26", 26
 FONT_BIG, FONT_BIG_SIZE = "cjk45", 45     # 一键启动页三格按钮标签（旋转 90° 后绘制）
 FONT_HUGE, FONT_HUGE_SIZE = "cjk120", 120  # 红块「一键启动」两行大标签（见 app/ui_start.py）
+FONT_ZONE_TEXT, FONT_ZONE_TEXT_SIZE = "cjk35", 35    # 启停区切换键第 1 行「启停区」
+FONT_ZONE_DIGIT, FONT_ZONE_DIGIT_SIZE = "cjk90", 90  # 启停区切换键第 2 行「1」/「2」
 SHOT_FILE = "bridge_ui.png"     # 落盘到 app.get_tmp_path()（/maixapp/tmp）
