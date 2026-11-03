@@ -13,6 +13,31 @@ import time
 from .task_code import TaskCode, TaskCodeError
 
 
+# 常驻相机：VI 与 VO 在 mmf 里互相影响 —— 实机 2026-11-03 实测，**先开显示、后开相机**时，
+# 扫码一开始的 48 行 ISP/VI 初始化就把 VO 顶掉，屏幕变黑而 show() 仍返回 ERR_NONE。
+# 所以改成：进程启动时先开相机（warmup），显示后初始化；扫码复用同一个相机，不再开关。
+_CAM = {"cam": None}
+
+
+def open_camera(width=640, height=480):
+    """打开（或复用）常驻相机。必须在 display 初始化**之前**调用一次。"""
+    if _CAM["cam"] is not None:
+        return _CAM["cam"]
+    from maix import camera
+    _CAM["cam"] = camera.Camera(width, height)
+    return _CAM["cam"]
+
+
+def close_camera():
+    cam = _CAM.get("cam")
+    _CAM["cam"] = None
+    if cam is not None:
+        try:
+            cam.close()
+        except Exception:
+            pass
+
+
 class QRScanStopped(Exception):
     pass
 
@@ -42,7 +67,6 @@ def scan_task_code(on_status=None, stop=None):
     except Exception as exc:
         raise QRUnavailable("MaixPy 没有 camera 模块：%r" % (exc,))
 
-    cam = None
     last_status = ""
     last_note = 0.0
 
@@ -61,23 +85,12 @@ def scan_task_code(on_status=None, stop=None):
         while True:
             if stop and stop():
                 raise QRScanStopped("二维码扫描被 STOP/退出中止")
-            if cam is None:
-                try:
-                    cam = camera.Camera(640, 480)
-                    note("二维码相机已打开，等待二维码")
-                except Exception as exc:
-                    note("二维码相机不可用，重试：%r" % (exc,))
-                    time.sleep(1.0)
-                    continue
             try:
+                cam = open_camera()          # 常驻相机：不再每次扫码开关（开关会顶掉显示）
                 img = cam.read()
             except Exception as exc:
                 note("二维码取帧失败，重开相机：%r" % (exc,))
-                try:
-                    cam.close()
-                except Exception:
-                    pass
-                cam = None
+                close_camera()
                 time.sleep(0.5)
                 continue
             try:
@@ -103,8 +116,6 @@ def scan_task_code(on_status=None, stop=None):
             note("等待二维码")
             time.sleep(0.01)
     finally:
-        if cam is not None:
-            try:
-                cam.close()
-            except Exception:
-                pass
+        # 故意不关相机：常驻到进程结束。关掉再开会重新走一遍 ISP/VI 初始化，
+        # 那一步正是把 VO 顶黑的动作（2026-11-03 实机）。
+        pass

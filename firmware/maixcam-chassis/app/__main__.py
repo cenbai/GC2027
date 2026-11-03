@@ -12,6 +12,7 @@ import threading
 import time
 
 from . import params
+from . import qr_scan
 from . import routine as routine_mod
 from .bridge import Bridge
 from .flash import FlashManager
@@ -32,6 +33,17 @@ def main():
     # 序列执行器只建一次：屏幕面板（一键启动）与 HTTP（POST /run）共用同一个实例 ——
     # 面板按钮走的就是赛时唯一执行链；「是否已有序列在跑」的判据对两条入口完全一致。
     routine = routine_mod.Routine()
+    # ⚠ 顺序有讲究（2026-11-03 实机定案）：**先开相机并常驻，再初始化显示**。
+    #   原因：SG2002 的 VI/ISP/VPSS/VO 是同一条 mmf 管线、共用 VB 池；
+    #   "先显示、后开相机"时，扫码那一刻的 ISP/VI 初始化会把 VO 顶掉（屏幕黑，
+    #   而 display.show() 仍返回 ERR_NONE，检测不到）。相机常驻后不再反复开关，
+    #   也就不会再有第二次重配。开不起来不阻塞启动（界面照常跑，扫码时再试）。
+    try:
+        qr_scan.open_camera()
+        print("[app] 二维码相机已常驻（先于显示初始化）", flush=True)
+    except Exception as exc:
+        print("[app] 二维码相机预开失败（界面照常启动，扫码时重试）：%r" % (exc,),
+              flush=True)
     panel = Panel(bridge, flash, routine)
     panel.setup()
 
@@ -57,6 +69,7 @@ def main():
                 srv.server_close()
             except Exception:
                 pass
+        qr_scan.close_camera()
         bridge.stop()
         print("[app] 已退出", flush=True)
 

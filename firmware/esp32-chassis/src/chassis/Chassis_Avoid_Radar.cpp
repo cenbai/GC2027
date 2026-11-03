@@ -83,6 +83,13 @@ uint8_t Chassis_Avoid_RadarBatchCount(void) { return s_last_batch; }
 
 void Chassis_Avoid_RadarClear(void) { s_n = 0; s_last_batch = 0; }
 
+bool Chassis_Avoid_RadarRebuildFromBatch(void) {
+    if (radar_obst_count() == 0) return false;   // 发布表空：没有可复议的画面
+    Chassis_Avoid_RadarClear();
+    Chassis_Avoid_RadarCapture();
+    return s_n > 0;
+}
+
 bool Chassis_Avoid_BuildChannelRadar(float sx_mm, float sy_mm, float gx_mm, float gy_mm,
                                      avoid_channel_t *out) {
     return Chassis_Avoid_BuildChannel(sx_mm, sy_mm, gx_mm, gy_mm, s_union, s_n, out);

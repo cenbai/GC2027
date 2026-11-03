@@ -263,6 +263,35 @@ def zone_label(zone, max_w, max_h):
                        params.START_ZONE_LINE_GAP)
 
 
+def small_label(text, fg, bg, font=None):
+    """单行小字（默认 16px）顺时针旋转 90°，带缓存；重绘失败返回 None。
+
+    用途：跑完全程后在「一键/启动」字形**上方**标本次用时（16px）。
+    """
+    font = font or params.FONT_SMALL
+    key = ("S16", text, tuple(fg), tuple(bg), font, bool(_ROT_OK[0]))
+    got = _CACHE.get(key)
+    if got is not None:
+        return got
+    if image is None:
+        return None
+    try:
+        tw, th = _measure(text, font)
+        iw = max(8, int(tw) + 2 * _LABEL_PAD)
+        ih = max(8, int(th) + 2 * _LABEL_PAD)
+        canvas = image.Image(iw, ih, image.Format.FMT_RGB888)
+        canvas.draw_rect(0, 0, iw, ih, rgb(*bg), -1)
+        canvas.draw_string(_LABEL_PAD, _LABEL_PAD, text, rgb(*fg), font=font, wrap=False)
+        img = rotate_cw(canvas, bg)
+    except Exception as exc:
+        print("[ui] 小字渲染失败：%r" % (exc,), flush=True)
+        img = None
+    if len(_CACHE) >= _CACHE_MAX:
+        _CACHE.clear()
+    _CACHE[key] = img
+    return img
+
+
 def label_lines(lines, fg, bg, font, max_w, max_h, gap=None):
     """同字号多行标签（红块「一键/启动」用）：等价于 label_stack 的等字号封装。"""
     gap = params.START_LABEL_START_GAP if gap is None else int(gap)
@@ -357,7 +386,8 @@ def cell_label(arm_ready=True):
     return params.START_LABEL_DEBUG if arm_ready else params.START_LABEL_ARM_CALIB
 
 
-def draw(img, w, h, zone=1, pressed=None, msg_lines=(), arm_ready=True, stop_mode=False):
+def draw(img, w, h, zone=1, pressed=None, msg_lines=(), arm_ready=True, stop_mode=False,
+         elapsed=""):
     """画整页（只做矩形 + 位图 blit，不调用 draw_string 主字体以外的重活）。"""
     lay = layout(w, h)
     side = lay["side"]
@@ -370,11 +400,23 @@ def draw(img, w, h, zone=1, pressed=None, msg_lines=(), arm_ready=True, stop_mod
     margin = params.START_LABEL_START_MARGIN
     # 任务/序列在跑 ⇒ 这一格是「急停」，否则是「一键启动」（同一个红块、同一个位置）
     lines = params.START_LABEL_STOP_LINES if stop_mode else params.START_LABEL_START_LINES
-    _blit_center(img, start_rect,
-                 label_lines(lines, params.START_TEXT_LIGHT,
-                             params.START_COLOR_START, params.FONT_HUGE,
-                             start_rect[2] - 2 * margin, start_rect[3] - 2 * margin,
-                             params.START_LABEL_START_GAP))
+    big = label_lines(lines, params.START_TEXT_LIGHT,
+                      params.START_COLOR_START, params.FONT_HUGE,
+                      start_rect[2] - 2 * margin, start_rect[3] - 2 * margin,
+                      params.START_LABEL_START_GAP)
+    _blit_center(img, start_rect, big)
+    # 跑完全程后：16px 用时标在字形**上方**。
+    # ⚠ 注意坐标系：整页文字顺时针转了 90°，所以"字形上方"= **屏幕的右侧**（屏幕的"上"在
+    #   操作员倾斜头部后是"左"，2026-11-03 用户实机反馈纠正过一次）。
+    if elapsed and big is not None:
+        tag = small_label(elapsed, params.START_ELAPSED_COLOR, params.START_COLOR_START)
+        if tag is not None:
+            big_x = start_rect[0] + (start_rect[2] - big.width()) // 2
+            big_y = start_rect[1] + (start_rect[3] - big.height()) // 2
+            x = big_x + big.width() + params.START_ELAPSED_GAP_PX      # 字形上方（屏幕右）
+            y = big_y + (big.height() - tag.height()) // 2            # 与字形同轴居中
+            img.draw_image(min(x, start_rect[0] + start_rect[2] - tag.width() - 4),
+                           max(start_rect[1] + 4, y), tag)
 
     # 右侧两格：启停区切换（浅蓝底，点一下在 1/2 之间切换）/ debug（绿）
     rect = lay["zone"]

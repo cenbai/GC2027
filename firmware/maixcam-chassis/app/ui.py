@@ -16,6 +16,7 @@
 等比映射一次，屏/图尺寸不等时也不会错位。
 """
 
+import gc
 import os
 import socket
 import threading
@@ -70,7 +71,10 @@ class Panel:
         self._ts = None
         self._canvas = None              # 复用的整帧画布（见 _canvas_image）
         self._show_fail = 0              # 连续推帧失败次数（首帧/每 50 次打日志）
-        self._display_dirty = False      # 任务期可能开相机扫码 ⇒ VO 缓冲可能被抢，需要重建显示
+        # 重绘计数诊断：静态页若出现持续重绘，单核会被吃掉（每 60s 打一行，成本可忽略）
+        self._win_n = 0
+        self._win_t0 = time.monotonic()
+        self._np_buf = None              # numpy 画布后备（不让画布占 VB 池，见 _canvas_image）
         self._W = self._H = 0
         self._body_font = ""
         self._title_font = ""
@@ -91,7 +95,6 @@ class Panel:
         self._arm_ready = False          # 机械臂是否已校准（决定动作格显示 debug / 一键校准）
         self._arm_calib_busy = False     # 一键校准进行中（0x25 固件侧同步阻塞，放后台线程）
         self._paused_for_task = False      # 任务执行期间暂停刷新的状态位
-        self._shown_qr_code = None         # 本次任务已上屏的二维码任务码
         self._shot_lock = threading.Lock()
         self._shot_req = False
         self._shot_done = None
@@ -164,6 +167,7 @@ class Panel:
             image.load_font(params.FONT_HUGE, path, params.FONT_HUGE_SIZE)
             image.load_font(params.FONT_ZONE_TEXT, path, params.FONT_ZONE_TEXT_SIZE)
             image.load_font(params.FONT_ZONE_DIGIT, path, params.FONT_ZONE_DIGIT_SIZE)
+            image.load_font(params.FONT_SMALL, path, params.FONT_SMALL_SIZE)
             image.set_default_font(params.FONT_BODY)
             self._body_font = params.FONT_BODY
             self._title_font = params.FONT_TITLE
@@ -268,7 +272,8 @@ class Panel:
         if self._page == ui_start.PAGE_START:
             self._arm_ready = self._arm_calibrated(s)
             return ("start", self._zone, self._pressed, bool(self._arm_ready),
-                    bool(self._task_running()), tuple(self._status_lines()))
+                    bool(self._task_running()), self._elapsed_text(),
+                    tuple(self._status_lines()))
         link = s.get("serial") or {}
         cmds = s.get("cmds") or {}
         boot = s.get("boot") or {}
@@ -304,6 +309,11 @@ class Panel:
 
         # 触控每拍都轮询：退出按钮不能被限流拖到失灵（它很便宜）。
         self._check_touch()
+        now0 = time.monotonic()
+        if now0 - self._win_t0 >= 60.0:
+            print("[ui] 近 %.0fs 重绘 %d 帧（内容不变不重绘）"
+                  % (now0 - self._win_t0, self._win_n), flush=True)
+            self._win_t0, self._win_n = now0, 0
 
         # ── 任务执行期间【完全停掉屏幕刷新】（用户 2026-10-07 定案，最彻底的一招）──
         # 依据：MaixCAM 单核；面板一帧 _compose 实测 ≈570ms（draw_string 是纯软件渲染，
@@ -316,18 +326,16 @@ class Panel:
         if params.UI_PAUSE_WHILE_RUNNING and self._task_running():
             if not self._paused_for_task:
                 self._paused_for_task = True
-                # 任务里会开相机扫二维码：VI/VO 共用 VB 池，扫完 VO 可能拿不到块 ⇒ 之后要重建显示
-                self._display_dirty = True
+                # 任务里会开相机扫二维码（画布已走 numpy，不与 VO 抢 VB 池）
                 print("[ui] 任务执行中：暂停屏幕刷新（把 CPU 让给串口/NAV）", flush=True)
-            self._maybe_show_qr()
+            # 任务期整页停刷：屏幕停在发车时那一帧（红块=急停），把单核让给串口/NAV。
+            # 这里**不再**画任务码页（2026-11-03 定案）：任务码的显示载体是车上 TJC 串口屏
+            # （固件 0x41 DISPLAY_STATE），桥屏幕没必要再画一遍，而原来那张黑底小字的页在
+            # 停刷窗口里就是操作员看到的“扫码后黑屏”。
             time.sleep(0.05)
             return
         if self._paused_for_task:
             self._paused_for_task = False
-            self._shown_qr_code = None
-            if self._display_dirty:
-                self._display_dirty = False
-                self._reinit_display("任务结束")
             self._last_key = None          # 恢复后强制重画一帧（补上任务期间的变化）
             self._next_draw_at = 0.0
             print("[ui] 任务结束：恢复屏幕刷新", flush=True)
@@ -354,6 +362,7 @@ class Panel:
             return
         t0 = time.monotonic()
         img = self._compose(snap)
+        self._win_n += 1
         self._maybe_save_shot(img)
         shown = self._show(img)
         # 只有真的推上屏才算"已显示"：原来先记 key 再 show、失败还 pass，导致
@@ -365,37 +374,6 @@ class Panel:
         gap = max(self._min_period_ms() / 1000.0, 0.0)
         self._next_draw_at = time.monotonic() + (gap if shown else SHOW_RETRY_S)
 
-    def _maybe_show_qr(self):
-        """任务执行期间只上屏一次二维码任务码（命题要求显示）。
-
-        任务期面板整体暂停以让出 CPU；这里只做一次最小画面，不重绘整块面板。
-        """
-        if not self.enabled or self._disp is None:
-            return
-        try:
-            qr = (self._bridge.snapshot().get("qr_task_code") or {}).get("text")
-        except Exception:
-            return
-        if not qr or qr == self._shown_qr_code:
-            return
-        if self._display_dirty:
-            # 相机已关（qr_scan 在 finally 里 close，任务码是关完才进快照的），现在重建最安全
-            self._display_dirty = False
-            self._reinit_display("二维码上屏前")
-        try:
-            img = self._canvas_image()
-            img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
-            title = "二维码任务码"
-            tw = self._text_w(title, self._title_font)
-            img.draw_string((self._W - tw) // 2, 150, title,
-                            ui_start.rgb(0, 220, 80), font=self._title_font, wrap=False)
-            cw = self._text_w(qr, self._body_font)
-            img.draw_string((self._W - cw) // 2, 230, qr,
-                            image.COLOR_WHITE, font=self._body_font, wrap=False)
-            if self._show(img):
-                self._shown_qr_code = qr      # 没推上屏就不算已上屏，下拍再来
-        except Exception as exc:
-            print("[ui] 任务码上屏失败：%r" % (exc,), flush=True)
 
     def _task_running(self):
         """是否有任务正在执行（/goto 调试序列 或 routine 异步执行器）。
@@ -422,46 +400,70 @@ class Panel:
         return False
 
     def _canvas_image(self):
-        """复用的整帧画布（640×480 RGB888 ≈ 921KB）。
+        """复用的整帧画布（640×480 RGB888）。
 
-        为什么复用：整帧图在板上从同一套 VB 池分配，而 QR 扫码时相机也在占 VB 块；
-        每帧新建一块会和显示推送抢池子（实测 `Can't acquire vb block size:921600` 后
-        show() 失败）。复用后本 app 常驻只占一块，二维码页与两页面共用同一块。
+        ⚠ 为什么不用 `image.Image()`：板上 640x480x3 的图从 **VB 池 2** 分配，而那个池总共只有
+        2 块（实测 `relese PoolId: 2, BlkSize: 921600, BlkCnt: 2`），刚好是显示 VO 双缓冲的份额。
+        我们自己再占一块 ⇒ VO 拿不到块 ⇒ `vb_ioctl_get_block NG`、`display.show()` 却仍返回
+        ERR_NONE（屏幕停在旧帧/黑屏，靠返回值发现不了）。
+        所以画布走 numpy 缓冲区 + `cv2image(copy=False)`（通用内存，不占 VB 池），把 2 块 VO
+        缓冲完整留给显示；numpy 不可用时才回落 image.Image。
         """
-        if (self._canvas is None or self._canvas.width() != self._W
-                or self._canvas.height() != self._H):
+        if (self._canvas is not None and self._canvas.width() == self._W
+                and self._canvas.height() == self._H):
+            return self._canvas
+        self._canvas = None
+        self._np_buf = None
+        try:
+            import numpy as np
+            self._np_buf = np.zeros((self._H, self._W, 3), dtype=np.uint8)
+            # copy=False：直接复用 numpy 缓冲区（必须自己持有 _np_buf，否则会被 GC 掉）
+            self._canvas = image.cv2image(self._np_buf, bgr=False, copy=False)
+            print("[ui] 画布走 numpy（不占 VB 池，把 VO 双缓冲留给显示）", flush=True)
+        except Exception as exc:
+            print("[ui] numpy 画布不可用（%r）：回落 image.Image（可能与 VO 抢 VB 块）"
+                  % (exc,), flush=True)
             self._canvas = image.Image(self._W, self._H, image.Format.FMT_RGB888)
         return self._canvas
 
-    def _reinit_display(self, why=""):
-        """重建 Display 对象，把 VO 的 VB 缓冲要回来。
+    def _rebuild_display(self, why=""):
+        """破坏性重建显示：**先释放旧 Display，再新建**。
 
-        实机现象：任务里扫完二维码后 `IOCTL_VB_CMD - vb_ioctl_get_block NG` 连续刷、屏幕黑掉，
-        而 `display.show()` 仍返回 ERR_NONE ⇒ 靠返回值根本发现不了（我们没法靠重试兜住）。
-        相机（VI）与显示（VO）共用 VB 池，扫码把池子占/搞乱后只有重建 VO 能恢复。
-        每个任务最多做一次（`_display_dirty` 控制），不引入任何周期动作。
+        为什么必须这个顺序（2026-11-03 实机实测两次）：旧对象还活着时 `display.Display()`
+        必然失败 —— `[mmf_add_vo_channel2] vi bind vpss failed` → `display open failed`，
+        而失败对象的析构会执行 `maix multi-media driver released`，屏幕直接黑死。
+        先用在这里：任务里开过相机扫码之后，`display.show()` 仍返回 ERR_NONE 但屏幕是黑的
+        （VO 被解绑），只有重建 VO 才能恢复。
         """
         if not HAVE_MAIX or display is None:
             return False
+        old = self._disp
+        self._disp = None
+        self._canvas = None
+        self._np_buf = None
+        try:
+            del old
+        except Exception:
+            pass
+        gc.collect()
+        time.sleep(0.3)
         try:
             self._disp = display.Display()
-            w, h = self._disp.width(), self._disp.height()
-            if (w, h) != (self._W, self._H):
-                self._W, self._H = w, h
-                self._canvas = None
-                self._compute_layout()
-            print("[ui] 显示重建完成%s（把 VO 缓冲要回来）"
-                  % (("：" + why) if why else ""), flush=True)
+            self._W, self._H = self._disp.width(), self._disp.height()
+            self._compute_layout()
+            print("[ui] 显示已破坏性重建%s（OK）" % (("：" + why) if why else ""),
+                  flush=True)
             return True
         except Exception as exc:
-            print("[ui] 显示重建失败：%r" % (exc,), flush=True)
+            print("[ui] 显示重建失败：%r（屏幕可能保持黑屏，需重启 app）" % (exc,),
+                  flush=True)
             return False
 
     def _show(self, img):
         """把一帧推给屏幕，**返回是否成功**（原来 except: pass 把失败吞了）。
 
         display.show() 返回 maix.err.Err：0=成功，非 0=没推上去（VO 拿不到 VB 块等）。
-        失败必须让调用方知道，否则 `_last_key` 会被误记成"已显示"，画面永久冻住。
+        失败必须让调用方知道，否则 `_last_key` 会被误记成已显示，画面永久冻住。
         """
         if self._disp is None:
             return False
@@ -478,6 +480,9 @@ class Panel:
             self._show_fail = 0
             return True
         self._show_fail += 1
+        # 只在**确有推帧失败**时做一次破坏性重建（是自愈，不是常规路径）
+        if self._show_fail == 3:
+            self._rebuild_display("推帧连续失败 3 次")
         if self._show_fail == 1 or self._show_fail % 50 == 0:
             print("[ui] ⚠ 显示推送失败第 %d 次（%r）：屏幕可能停在旧帧，%.1fs 后重试"
                   % (self._show_fail, ret, SHOW_RETRY_S), flush=True)
@@ -491,7 +496,7 @@ class Panel:
             # 一键启动页：只画矩形 + 预渲染标签位图（无 draw_string 主字体），且**不画退出按钮**
             ui_start.draw(img, self._W, self._H, self._zone, self._pressed,
                           self._status_lines(), arm_ready=self._arm_ready,
-                          stop_mode=self._task_running())
+                          stop_mode=self._task_running(), elapsed=self._elapsed_text())
             return img
         self._draw_top_bar(img, s)
         self._draw_rows(img, s)
@@ -976,6 +981,33 @@ class Panel:
             print("[ui] 一键启动失败：%r" % (exc,), flush=True)
         self._draw_now()
 
+    def _elapsed_text(self):
+        """本次全程用时（只在**完整跑完且无 error** 时给）："全程 3:42"。
+
+        数据来自序列执行器自己的 started_at/finished_at（/routine 同源），不另记时间：
+        面板启动与 HTTP /run 启动都能覆盖，且不依赖 UI 线程时钟。
+        """
+        r = self._routine
+        if r is None:
+            return ""
+        try:
+            st = r.snapshot()
+        except Exception:
+            return ""
+        if not st or not st.get("done") or st.get("error"):
+            return ""
+        t0, t1 = st.get("started_at"), st.get("finished_at")
+        try:
+            secs = float(t1) - float(t0)
+        except Exception:
+            return ""
+        if secs <= 0 or secs > 24 * 3600:
+            return ""
+        secs = int(round(secs))
+        if secs >= 3600:
+            return "%d:%02d:%02d" % (secs // 3600, (secs % 3600) // 60, secs % 60)
+        return "%d:%02d" % (secs // 60, secs % 60)
+
     def _status_lines(self):
         """启动页状态行：最近一次操作结果 + 序列执行器的真实状态（不猜、不缓存旧状态）。"""
         lines = []
@@ -1018,12 +1050,10 @@ class Panel:
         """
         if not self.enabled or self._disp is None:
             return
-        if not force and self._paused_for_task and params.UI_PAUSE_WHILE_RUNNING:
-            # 任务期整页停刷，但**屏幕上没有二维码任务码时**允许出一帧：启动页一帧只有
-            # 4 次位图 blit（几十毫秒），且此时屏上冻的就是启动页本身，覆盖它没有副作用。
-            # 否则操作员在任务执行中点「启停区1/2」会完全没反应（实机反馈：以为按钮坏了）。
-            if self._shown_qr_code is not None:
-                return
+        # 任务期整页停刷（把单核让给串口/NAV），但**点按仍允许出一帧**：启动页一帧只有 4 次
+        # 位图 blit（几十毫秒），屏上冻的本来也是启动页（红块=急停），覆盖它没有副作用；
+        # 否则操作员在任务执行中点「启停区」或「急停」会完全没反应（实机反馈：以为按钮坏了）。
+        # 任务码不再上桥屏（由车上 TJC 串口屏显示），所以这里没有"别盖住二维码页"的顾虑。
         try:
             snap = self._bridge.snapshot()
             key = self._content_key(snap)

@@ -27,8 +27,6 @@
 (cd firmware/esp32-chassis && pio run)
 (cd firmware/esp32-chassis && pio run -t upload --upload-port <port>)   # 直连 ESP 原生 USB；硬件变更，需授权
 
-# 主机回归（无硬件；g++ 编真实底盘源码 + Arduino/FreeRTOS 桩）
-(cd firmware/esp32-chassis && python tests/host/run.py)
 
 # MaixCAM 发现（IP 常变，脚本默认自动发现；要人工查看时用这条）
 python .agents/skills/maixcam-ssh/scripts/maixcam_ssh.py discover --check   # 设备名 / 当前 IP / 角色
@@ -136,7 +134,7 @@ curl --noproxy '*' -X POST -H 'Content-Type: application/json' \
 
 ## 提交与推送
 
-- 改固件后跑 `(cd firmware/esp32-chassis && pio run)` 与 `(cd firmware/esp32-chassis && python tests/host/run.py)`；只报告实际跑过的命令。
+- 改固件后跑 `(cd firmware/esp32-chassis && pio run)`；只报告实际跑过的命令（当前**无主机回归入口**：`tests/` 已删，别再引用该路径）。
 - 提交前 `git status` 干净、`git log --oneline origin/arm_next..HEAD` 确认待推送内容；**push 前与用户确认**。
 - commit message 用中文写「做了什么 + 为什么」，不复述代码。
 - 不提交 `temp/`、构建产物（`.pio/`）、凭据/token。

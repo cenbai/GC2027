@@ -222,12 +222,35 @@ static void handle_command(const cmd_item_t *cmd) {
         uint8_t n_start = 0, n_goal = 0;
         avoid_route_t seq;
         memset(&seq, 0, sizeof(seq));
-        if (!Chassis_Avoid_NearestNode(sx, sy, &n_start) ||
-            !Chassis_Avoid_NearestNode(st.x_mm, st.y_mm, &n_goal) ||
-            !Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq)) {
+        bool planned = false;
+        if (Chassis_Avoid_NearestNode(sx, sy, &n_start) &&
+            Chassis_Avoid_NearestNode(st.x_mm, st.y_mm, &n_goal)) {
+            planned = Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq);
+            if (!planned) {
+                // 复议一次：并集（含历史点）判不可行时，用当前雷达画面重算。
+                // 静态场地里当前画面才是真值；并集里的点可能来自别的视角或已不在视野内，
+                // 若只因它们把走廊判死就中止，整趟任务会白跑（2026-11-03 实机：回程被判
+                // reason=4，而当时雷达发布表是空的）。发布表为空则不复议（K6：不能用空表当
+                // "无障碍"）。
+                const uint8_t reason_mem = seq.reason;
+                if (Chassis_Avoid_RadarRebuildFromBatch()) {
+                    Serial.printf("[F] FALLBACK sid=%u 并集判不可行 reason=%u ⇒ 按当前雷达画面复议"
+                                  "（并集点已作废，batch=%u）\n",
+                                  (unsigned)sid, (unsigned)reason_mem,
+                                  (unsigned)Chassis_Avoid_RadarBatchCount());
+                    memset(&seq, 0, sizeof(seq));
+                    planned = Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq);
+                } else {
+                    seq.reason = reason_mem;
+                }
+            }
+        }
+        if (!planned) {
             Serial.printf("[F!] FALLBACK sid=%u 节点序列不可行 reason=%u start_n=%u goal_n=%u"
-                          "（起点 %.1f,%.1f,%.1f）\n",
+                          " obs=%u batch=%u（起点 %.1f,%.1f,%.1f）\n",
                           (unsigned)sid, (unsigned)seq.reason, (unsigned)n_start, (unsigned)n_goal,
+                          (unsigned)Chassis_Avoid_RadarCount(),
+                          (unsigned)Chassis_Avoid_RadarBatchCount(),
                           (double)sx, (double)sy, (double)sh);
             send_arrived(2);   // 两条以上走廊被封 = 真的不可行，如实上报
             break;
