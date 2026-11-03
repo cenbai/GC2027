@@ -214,16 +214,21 @@ const char *area_label(uint8_t id) {
   return (id < ROUTE_ST_COUNT) ? kAreaLabel[id] : "--";
 }
 
-// 第四行：DOING: <当前位于/要前往的区域>。整行铺底后重画，供实时更新。
-void draw_area_row(const char *area) {
+// 第四行：抓取/放置**正确性**计数（命题要求显示装置上可见"抓取正确次数/放置正确次数"）。
+// 这行原来显示 DOING: <区域>，现改为计数：GR<抓取正确>/<抓取尝试> PL<放置正确>/<放置尝试>。
+static uint16_t s_gr_ok, s_gr_all, s_pl_ok, s_pl_all;
+
+static void draw_counts_row(void) {
   const int y_px = TJC_HMI_Y_ROW3_PX;
   char cmd[48];
   snprintf(cmd, sizeof cmd, "fill 0,%d,%d,%d,%d", y_px - 8, kScreenW, kRowH + 16,
            TJC_HMI_BG_COLOR);
   tjc_hmi_send(cmd);
 
-  tjc_hmi_text_at("DOING:", TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
-  tjc_hmi_text_at(area, TJC_HMI_X_AREA_PX, y_px, TJC_HMI_CODE_COLOR);
+  char buf[24];
+  snprintf(buf, sizeof buf, "GR%u/%u PL%u/%u",
+           (unsigned)s_gr_ok, (unsigned)s_gr_all, (unsigned)s_pl_ok, (unsigned)s_pl_all);
+  tjc_hmi_text_at(buf, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
 }
 
 // 在正中间那个 '+' 处拆两批：156+123+516+231 → 156+123 | 516+231
@@ -268,10 +273,21 @@ void draw_idle_screen() {
   draw_header();
   draw_row(1, "--", "WAIT");
   draw_row(2, "--", "WAIT");
-  draw_area_row("--");
+  draw_counts_row();
 }
 
 }  // namespace
+
+// 对外接口放在匿名命名空间之外（内部 static 状态与绘制都在上面）。
+void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
+                        uint16_t place_ok, uint16_t place_all) {
+  if (grasp_ok == s_gr_ok && grasp_all == s_gr_all &&
+      place_ok == s_pl_ok && place_all == s_pl_all) {
+    return;
+  }
+  s_gr_ok = grasp_ok; s_gr_all = grasp_all; s_pl_ok = place_ok; s_pl_all = place_all;
+  draw_counts_row();
+}
 
 bool tjc_hmi_init(void) {
   // 50ms 长窗标定 CPU 周期/微秒：窗口越长单次抖动影响越小。
@@ -412,7 +428,7 @@ void tjc_hmi_show_task(const char *code) {
   draw_header();
   draw_row(1, g_code1, g_state1);
   draw_row(2, g_code2, g_state2);
-  draw_area_row(area_label(g_area_id));
+  draw_counts_row();
 }
 
 // 下面三个 setter 都是幂等的：内容没变就不重绘。整屏重绘在 9600 下约 2s，
@@ -434,7 +450,7 @@ void tjc_hmi_set_area(route_station_id_t station_id) {
   const uint8_t id = static_cast<uint8_t>(station_id);
   if (id == g_area_id) return;
   g_area_id = id;
-  draw_area_row(area_label(g_area_id));
+  draw_counts_row();
 }
 
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area) {

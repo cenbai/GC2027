@@ -1,0 +1,156 @@
+#include "manip/arm/getRaws/presence.h"
+
+#include <math.h>
+
+#include "config/manip.h"
+#include "link/arm_cam.h"
+
+// 窗口与稳定性口径（与 getRaws 停稳判据同源：样本数 + 离散度）
+#define ARM_PRESENCE_MIN_FRAMES 4     // 至少这么多同色样本才算"稳定检出"
+#define ARM_PRESENCE_MAX_FRAMES 12    // 窗口容量（再多也不影响判定）
+#define ARM_PRESENCE_MAX_DPX    6.0f  // 框中心相对均值的离散上限（px）
+#define ARM_PRESENCE_MAX_DW     8.0f  // 框宽离散上限（px）
+#define ARM_PRESENCE_HOLD_DPX   30.0f // "手里有料"：框中心距工具轴的上限（px）
+                                      // 放置后件留在环里会偏离工具轴/离开视野 ⇒ 不算"手里有料"
+
+typedef struct {
+    float cu, cv, w, h;
+    uint8_t color;
+} presence_sample_t;
+
+static presence_sample_t s_smp[ARM_PRESENCE_MAX_FRAMES];
+static uint8_t  s_n;
+static uint8_t  s_expect;
+static uint32_t s_seen_vision;
+static bool     s_active;
+static bool     s_holding;
+static uint16_t s_grasp_ok, s_grasp_all, s_place_ok, s_place_all;
+static uint16_t s_gen;
+
+// 物料项 = 有效 + 是物料球 + 颜色 ID 1..6（环项 target_slot 恒 0，天然排除）
+static bool presence_is_material(const arm_cam_item_t &it) {
+    return (it.flags & ARM_CAM_IF_VALID) != 0 && (it.flags & ARM_CAM_IF_IS_BALL) != 0 &&
+           it.target_slot >= 1u && it.target_slot <= 6u;
+}
+
+// 用当前样本判定"手里有料"：同色样本够、中心离散小、框宽稳定、且靠近工具轴。
+static void presence_eval(void) {
+    s_holding = false;
+    if (s_n < ARM_PRESENCE_MIN_FRAMES) return;
+    uint8_t cnt[7] = {0};
+    for (uint8_t i = 0; i < s_n; ++i) {
+        if (s_smp[i].color <= 6u) ++cnt[s_smp[i].color];
+    }
+    uint8_t dom = 0;
+    for (uint8_t c = 1; c <= 6u; ++c) {
+        if (cnt[c] > cnt[dom]) dom = c;
+    }
+    if (dom == 0 || cnt[dom] < ARM_PRESENCE_MIN_FRAMES) return;
+    float mu = 0.0f, mv = 0.0f, mw = 0.0f;
+    uint16_t n = 0;
+    for (uint8_t i = 0; i < s_n; ++i) {
+        if (s_smp[i].color != dom) continue;
+        mu += s_smp[i].cu; mv += s_smp[i].cv; mw += s_smp[i].w; ++n;
+    }
+    if (n == 0) return;
+    mu /= (float)n; mv /= (float)n; mw /= (float)n;
+    // 必须靠近工具轴：手里握着时物料就在视野中央；放到环里之后会偏离或出画。
+    if (fabsf(mu - ARM_VIS_CX_PX) > ARM_PRESENCE_HOLD_DPX) return;
+    if (fabsf(mv - ARM_VIS_CY_PX) > ARM_PRESENCE_HOLD_DPX) return;
+    for (uint8_t i = 0; i < s_n; ++i) {
+        if (s_smp[i].color != dom) continue;
+        if (fabsf(s_smp[i].cu - mu) > ARM_PRESENCE_MAX_DPX) return;
+        if (fabsf(s_smp[i].cv - mv) > ARM_PRESENCE_MAX_DPX) return;
+        if (fabsf(s_smp[i].w - mw) > ARM_PRESENCE_MAX_DW) return;
+    }
+    s_holding = true;
+}
+
+void arm_presence_grasp_begin(uint8_t expect_color) {
+    s_n = 0;
+    s_expect = expect_color;
+    s_active = true;
+    s_holding = false;
+    s_seen_vision = arm_cam_stats()->vision;
+}
+
+void arm_presence_place_begin(void) { arm_presence_grasp_begin(0u); }
+
+arm_presence_t arm_presence_tick(void) {
+    if (!s_active) return ARM_PRESENCE_PENDING;
+    const uint32_t v = arm_cam_stats()->vision;
+    if (v == s_seen_vision) return s_holding ? ARM_PRESENCE_HOLDING : ARM_PRESENCE_PENDING;
+    s_seen_vision = v;
+    arm_cam_item_t items[ARM_CAM_MAX_ITEMS];
+    uint8_t n_items = 0;
+    uint32_t age_ms = 0;
+    if (arm_cam_latest(items, &n_items, &age_ms)) {
+        int best = -1;
+        uint32_t best_area = 0;
+        for (uint8_t i = 0; i < n_items; ++i) {
+            if (!presence_is_material(items[i])) continue;
+            const uint32_t area = (uint32_t)items[i].w_px * (uint32_t)items[i].h_px;
+            if (area >= best_area) { best_area = area; best = (int)i; }
+        }
+        if (best >= 0 && s_n < ARM_PRESENCE_MAX_FRAMES) {
+            s_smp[s_n].cu = (float)items[best].cu_px;
+            s_smp[s_n].cv = (float)items[best].cv_px;
+            s_smp[s_n].w  = (float)items[best].w_px;
+            s_smp[s_n].h  = (float)items[best].h_px;
+            s_smp[s_n].color = items[best].target_slot;
+            ++s_n;
+            presence_eval();
+        }
+    }
+    return s_holding ? ARM_PRESENCE_HOLDING : ARM_PRESENCE_PENDING;
+}
+
+arm_grasp_result_t arm_presence_grasp_end(uint8_t *color_out) {
+    presence_eval();
+    uint8_t dom = 0;
+    if (s_holding) {
+        uint8_t cnt[7] = {0};
+        for (uint8_t i = 0; i < s_n; ++i) {
+            if (s_smp[i].color <= 6u) ++cnt[s_smp[i].color];
+        }
+        for (uint8_t c = 1; c <= 6u; ++c) {
+            if (cnt[c] > cnt[dom]) dom = c;
+        }
+    }
+    if (color_out) *color_out = dom;
+    arm_grasp_result_t res;
+    if (!s_holding) {
+        res = ARM_GRASP_RESULT_EMPTY;
+    } else if (s_expect != 0u && dom != s_expect) {
+        res = ARM_GRASP_RESULT_WRONG;
+    } else {
+        res = ARM_GRASP_RESULT_OK;
+    }
+    ++s_grasp_all;
+    if (res == ARM_GRASP_RESULT_OK) ++s_grasp_ok;
+    ++s_gen;
+    s_active = false;
+    return res;
+}
+
+bool arm_presence_place_end(void) {
+    presence_eval();
+    const bool placed = !s_holding;
+    ++s_place_all;
+    if (placed) ++s_place_ok;
+    ++s_gen;
+    s_active = false;
+    return placed;
+}
+
+uint16_t arm_presence_grasp_ok(void)    { return s_grasp_ok; }
+uint16_t arm_presence_grasp_all(void)   { return s_grasp_all; }
+uint16_t arm_presence_place_ok(void)    { return s_place_ok; }
+uint16_t arm_presence_place_all(void)   { return s_place_all; }
+
+bool arm_presence_counts_changed(uint16_t *gen) {
+    if (!gen) return false;
+    if (*gen == s_gen) return false;
+    *gen = s_gen;
+    return true;
+}

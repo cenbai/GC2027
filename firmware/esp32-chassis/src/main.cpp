@@ -555,6 +555,14 @@ static void status_task(void *) {
         if (++tick >= status_ticks) {
             tick = 0;
             app_send_status();          // 0x05 状态帧
+            // 抓取/放置**正确性**计数：变化时刷新串口屏（命题要求显示在显示装置上）。
+            // 计数来源 = 臂任务域的稳定检出判据（arm_grasp_counts 是唯一门面）。
+            static uint16_t hmi_counts_gen = 0;
+            if (arm_grasp_counts_changed(&hmi_counts_gen)) {
+                uint16_t g_ok = 0, g_all = 0, p_ok = 0, p_all = 0;
+                arm_grasp_counts(&g_ok, &g_all, &p_ok, &p_all);
+                tjc_hmi_set_counts(g_ok, g_all, p_ok, p_all);
+            }
         }
         if (millis() - last_gyro_ms >= 5000) {
             last_gyro_ms = millis();

@@ -22,6 +22,7 @@
 #include "manip/arm/getring/getring.h"
 #include "manip/arm/getring/scan/scan.h"
 #include "manip/arm/task/task.h"
+#include "manip/arm/getRaws/presence.h"
 #include "manip/arm/getRaws/getRaws.h" // 本批三色 palette 的固件侧副本
 #include "manip/arm/task/chain.h"      // 链式取放（环→槽映射入口）
 #include "manip/arm/task/effector.h"   // 末端与物料盘（任务动作，归 task 层）
@@ -313,3 +314,16 @@ bool    arm_axis_busy(uint8_t axis)    { return ctrl_axis_busy(axis); }
 bool    arm_axis_failed(uint8_t axis)  { return ctrl_axis_failed(axis); }
 float   arm_rotate_command_deg(void)   { return ctrl_rotate_command_deg(); }
 bool    arm_rotate_busy(void)          { return ctrl_rotate_busy(); }
+
+// ── 抓取/放置正确性计数（门面转发；判据在 getRaws/presence）─────────────
+void arm_grasp_counts(uint16_t *grasp_ok, uint16_t *grasp_all,
+                      uint16_t *place_ok, uint16_t *place_all) {
+    if (grasp_ok)   *grasp_ok   = arm_presence_grasp_ok();
+    if (grasp_all)  *grasp_all  = arm_presence_grasp_all();
+    if (place_ok)   *place_ok   = arm_presence_place_ok();
+    if (place_all)  *place_all  = arm_presence_place_all();
+}
+
+bool arm_grasp_counts_changed(uint16_t *gen) {
+    return arm_presence_counts_changed(gen);
+}

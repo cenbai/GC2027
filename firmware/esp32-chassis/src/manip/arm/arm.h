@@ -152,6 +152,13 @@ bool    arm_axis_failed(uint8_t axis);
 float   arm_rotate_command_deg(void);
 bool    arm_rotate_busy(void);
 
+// 抓取/放置**正确性**计数（命题：显示装置显示"抓取正确次数/放置正确次数"）。
+// 判据在任务域（抓取后/放置后的稳定检出窗口），这里只做门面转发。
+void arm_grasp_counts(uint16_t *grasp_ok, uint16_t *grasp_all,
+                      uint16_t *place_ok, uint16_t *place_all);
+// 计数是否变化（*gen 与内部代号比较并同步）；true = 需要刷新显示。
+bool arm_grasp_counts_changed(uint16_t *gen);
+
 #ifdef __cplusplus
 }
 #endif

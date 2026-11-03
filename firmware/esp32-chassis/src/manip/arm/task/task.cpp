@@ -11,6 +11,7 @@
 //   逐拍调用（一个动作 = 一次启动 + 一次阻塞等待；命令任务串行 ⇒ 天然互斥）。
 
 #include "manip/arm/task/task.h"
+#include "manip/arm/getRaws/presence.h"
 
 #include <Arduino.h>
 #include "link/usb_tx.h"
@@ -237,6 +238,13 @@ static uint32_t s_step_start_ms = 0;                 // 当前步下发时刻
 static uint32_t s_prev_issue_ms = 0;                 // 上一步下发时刻（WAIT 的起算点）
 static uint8_t  s_lift_hold = 0;                     // LIFT 步到位后的连续稳定拍数
 static task_result_cb_t s_cb = NULL;
+// 抓取正确性窗口（原料域）：提料完成 → 转去物料盘 这一段既有行程里采"稳定检出"。
+// 判据本体在 getRaws/presence；这里只负责开窗/采帧/结算，不新增行程。
+static uint8_t  s_grasp_win_idx = 0xFF;   // 窗口起始步（转盘 POSE 步）
+static uint8_t  s_grasp_win_end = 0xFF;   // 窗口结束步（放料进盘的那一步）
+static bool     s_grasp_win_open = false;
+static uint8_t  s_start_param = 0;        // 本次动作原始 param（重抓要原样重来）
+static bool     s_regrab_req = false;     // 抓空 ⇒ 重新抓（仅原料域）
 
 void task_set_result_cb(task_result_cb_t cb) { s_cb = cb; }
 
@@ -303,7 +311,10 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_CLOSE_DEG);
     s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 先把料提出物料盘
+    // 抓取正确性窗口 = 这一步（转去物料盘的横摆）里采帧：件在爪里就稳定检出。
+    s_grasp_win_idx = n;
     s_steps[n++] = (task_step_t)ST_POSE(ARM_LIFT_CARRY_MM, tray_retract_mm, tray_psi_deg);
+    s_grasp_win_end = n;
     s_steps[n++] = (task_step_t)ST_LIFT_MM(tray_lower_mm);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
     s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
@@ -452,6 +463,11 @@ bool task_start(uint8_t action, uint8_t param) {
         LOG.println("[P!] LOCATE_RINGS 不经 task：三环入口 = 位置纠正（Chassis_Correct_RingsEntry）");
         return false;
     }
+
+    s_start_param = param;
+    s_grasp_win_idx = 0xFF;
+    s_grasp_win_end = 0xFF;
+    s_grasp_win_open = false;
 
     // 原料参数：入口先解码，构建步表时直接用。
     if (action == TASK_ACTION_PICK_RAW || action == TASK_ACTION_LOCATE_RAW) {
@@ -802,8 +818,39 @@ void task_tick(void) {
             if (s_cb) s_cb(chain_action, chain_result);
         }
     }
+    // 抓空 ⇒ 序列结束后原样重来一轮（仅原料域；不在动作中途打断，避免命令叠发）。
+    if (s_regrab_req && (!s_running || s_idx >= s_count)) {
+        s_regrab_req = false;
+        const uint8_t act = s_action, pm = s_start_param;
+        LOG.println("[P] 抓空复核：序列已结束 ⇒ 重新抓一轮");
+        if (!task_start(act, pm)) LOG.println("[P!] 重新抓启动被拒");
+        return;
+    }
     if (!s_running || s_idx >= s_count) return;
     task_step_t *st = &s_steps[s_idx];
+
+    // 抓取正确性窗口（原料域）：提料完成 → 转去物料盘 的既有行程里采"稳定检出"。
+    if (s_grasp_win_idx != 0xFF) {
+        if (!s_grasp_win_open && s_idx == s_grasp_win_idx) {
+            s_grasp_win_open = true;
+            arm_presence_grasp_begin(s_raw_color);
+        } else if (s_grasp_win_open) {
+            if (s_idx >= s_grasp_win_end) {
+                s_grasp_win_open = false;
+                uint8_t seen = 0;
+                const arm_grasp_result_t gr = arm_presence_grasp_end(&seen);
+                LOG.printf("[P] 抓取判据：%s（目标色 %u、检出色 %u）\n",
+                           (gr == ARM_GRASP_RESULT_OK) ? "正确" :
+                           (gr == ARM_GRASP_RESULT_WRONG) ? "颜色不符" : "抓空",
+                           (unsigned)s_raw_color, (unsigned)seen);
+                if (gr == ARM_GRASP_RESULT_EMPTY && s_raw_color != 0) {
+                    s_regrab_req = true;
+                }
+            } else {
+                arm_presence_tick();
+            }
+        }
+    }
 
     if (!s_issued) {
         s_issued = true;
