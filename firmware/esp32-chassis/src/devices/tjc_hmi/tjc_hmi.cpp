@@ -227,7 +227,7 @@ static void draw_counts_row(void) {
 
   // 命题只要求"抓取正确次数/放置正确次数"，不显示尝试次数（分母）。
   char buf[24];
-  snprintf(buf, sizeof buf, "GR%u PL%u",
+  snprintf(buf, sizeof buf, "GR:%u PL:%u",
            (unsigned)s_gr_ok, (unsigned)s_pl_ok);
   tjc_hmi_text_at(buf, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
 }

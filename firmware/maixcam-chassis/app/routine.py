@@ -220,8 +220,10 @@ def _validate_zone(zone):
 
 
 def _new_mission_stats():
+    # grasp_ok/place_ok = 命题要的"抓取正确次数/放置正确次数"（固件判据，0x29 携带；
+    # 与上面几项"执行次数"不是一回事：那几项只说明动作发出去了）。
     return {"raw_pick": 0, "rough_place": 0, "rough_pick": 0,
-            "temp_place": 0, "actions": 0}
+            "temp_place": 0, "actions": 0, "grasp_ok": 0, "place_ok": 0}
 
 
 def mission_prefix_steps(zone):
@@ -859,6 +861,10 @@ class Routine:
         def bump(key):
             stats[key] = int(stats.get(key, 0)) + 1
             stats["actions"] = int(stats.get("actions", 0)) + 1
+            # 正确次数来自固件判据（0x29 的 grasp_ok/place_ok），每次动作后同步一次。
+            ar = bridge.snapshot().get("action_result") or {}
+            stats["grasp_ok"] = int(ar.get("grasp_ok", stats.get("grasp_ok", 0)))
+            stats["place_ok"] = int(ar.get("place_ok", stats.get("place_ok", 0)))
             self._set(mission_stats=dict(stats))
         try:
             # 前置：坐标系已建立（calibrated）**且航向与物理大致一致**。复位后的自动标定
