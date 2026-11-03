@@ -360,6 +360,11 @@ class Bridge:
                         or "assert failed" in line or "Task watchdog got triggered" in line
                         or "Interrupt wdt" in line or "stack overflow" in line):
                     self.log("[esp] %s" % line[:params.RAWLOG_LINE_MAX])
+                # 固件拒绝执行的现场（0x1B 走不通就打 "[F!]"）：必须同时上屏 + 落 stdout。
+                # 只在 raw_lines 内存环里的话，桥一重启/一部署就没了（2026-11-03 实测踩过：
+                # 扫码后"车不动"，重启取日志时 [F!] 已被冲掉，只能靠猜）。
+                elif line.startswith("[F!") or line.startswith("[AV!"):
+                    self.log("[esp] %s" % line[:params.RAWLOG_LINE_MAX])
                 # [T] 是定位计时埋点（getring）：单独留一份带**单调钟**时间戳的
                 # 副本。串口行只有固件 millis()（本地时基），跨机换算必须配桥的
                 # 到达时刻；用 time.monotonic 记账不受系统校时影响。

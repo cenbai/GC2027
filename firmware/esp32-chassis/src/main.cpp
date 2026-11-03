@@ -159,6 +159,7 @@ static void handle_command(const cmd_item_t *cmd) {
             Map_Calibrate((float)link_read_i32(&d[2]), (float)link_read_i32(&d[6]));
             Chassis_Stop();             // 校准不驱动：零速 + 停航向环（航向目标保留）
             radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
+            Chassis_Avoid_RadarClear(); // 同上：Avoid 只增不减点集也是旧基准下的数值，必须作废
             Imu_BiasRestart();          // 0x06 车静止：重采软件零偏长窗（唯一权威；不写模块寄存器）
             link_ack(1);
         } else if (len == 14) {
@@ -167,7 +168,8 @@ static void handle_command(const cmd_item_t *cmd) {
                                  heading_deg);
             Chassis_SetHeading(heading_deg);  // odom 重置事件：目标=命令值（不取实测）
             Chassis_Stop();                   // 校准不驱动：零速 + 停航向环（目标保留）
-            radar_obst_accum_clear();
+            radar_obst_accum_clear();   // 场地系基准变了：多圈累积栅格作废
+            Chassis_Avoid_RadarClear(); // 同上：Avoid 只增不减点集也是旧基准下的数值，必须作废
             Imu_BiasRestart();                // 0x06 车静止：重采软件零偏长窗（见 Imu.h）
             link_ack(1);
         } else link_ack(0);

@@ -70,6 +70,7 @@ class Panel:
         self._ts = None
         self._canvas = None              # 复用的整帧画布（见 _canvas_image）
         self._show_fail = 0              # 连续推帧失败次数（首帧/每 50 次打日志）
+        self._display_dirty = False      # 任务期可能开相机扫码 ⇒ VO 缓冲可能被抢，需要重建显示
         self._W = self._H = 0
         self._body_font = ""
         self._title_font = ""
@@ -315,6 +316,8 @@ class Panel:
         if params.UI_PAUSE_WHILE_RUNNING and self._task_running():
             if not self._paused_for_task:
                 self._paused_for_task = True
+                # 任务里会开相机扫二维码：VI/VO 共用 VB 池，扫完 VO 可能拿不到块 ⇒ 之后要重建显示
+                self._display_dirty = True
                 print("[ui] 任务执行中：暂停屏幕刷新（把 CPU 让给串口/NAV）", flush=True)
             self._maybe_show_qr()
             time.sleep(0.05)
@@ -322,6 +325,9 @@ class Panel:
         if self._paused_for_task:
             self._paused_for_task = False
             self._shown_qr_code = None
+            if self._display_dirty:
+                self._display_dirty = False
+                self._reinit_display("任务结束")
             self._last_key = None          # 恢复后强制重画一帧（补上任务期间的变化）
             self._next_draw_at = 0.0
             print("[ui] 任务结束：恢复屏幕刷新", flush=True)
@@ -372,6 +378,10 @@ class Panel:
             return
         if not qr or qr == self._shown_qr_code:
             return
+        if self._display_dirty:
+            # 相机已关（qr_scan 在 finally 里 close，任务码是关完才进快照的），现在重建最安全
+            self._display_dirty = False
+            self._reinit_display("二维码上屏前")
         try:
             img = self._canvas_image()
             img.draw_rect(0, 0, self._W, self._H, ui_start.rgb(0, 0, 0), -1)
@@ -422,6 +432,30 @@ class Panel:
                 or self._canvas.height() != self._H):
             self._canvas = image.Image(self._W, self._H, image.Format.FMT_RGB888)
         return self._canvas
+
+    def _reinit_display(self, why=""):
+        """重建 Display 对象，把 VO 的 VB 缓冲要回来。
+
+        实机现象：任务里扫完二维码后 `IOCTL_VB_CMD - vb_ioctl_get_block NG` 连续刷、屏幕黑掉，
+        而 `display.show()` 仍返回 ERR_NONE ⇒ 靠返回值根本发现不了（我们没法靠重试兜住）。
+        相机（VI）与显示（VO）共用 VB 池，扫码把池子占/搞乱后只有重建 VO 能恢复。
+        每个任务最多做一次（`_display_dirty` 控制），不引入任何周期动作。
+        """
+        if not HAVE_MAIX or display is None:
+            return False
+        try:
+            self._disp = display.Display()
+            w, h = self._disp.width(), self._disp.height()
+            if (w, h) != (self._W, self._H):
+                self._W, self._H = w, h
+                self._canvas = None
+                self._compute_layout()
+            print("[ui] 显示重建完成%s（把 VO 缓冲要回来）"
+                  % (("：" + why) if why else ""), flush=True)
+            return True
+        except Exception as exc:
+            print("[ui] 显示重建失败：%r" % (exc,), flush=True)
+            return False
 
     def _show(self, img):
         """把一帧推给屏幕，**返回是否成功**（原来 except: pass 把失败吞了）。
@@ -699,6 +733,7 @@ class Panel:
                   "（任务执行中，跑完生效）" if self._paused_for_task else ""), flush=True)
             self._invalidate()
             self._draw_now()
+            self._reseed_zone()        # 切区立刻重播种（见方法注释：这是走廊被污染的真根因）
             return
         if action == "debug":
             # 用实时快照判定，而不是上一帧缓存的 _arm_ready（首次点按可能还没出过帧）
@@ -756,6 +791,62 @@ class Panel:
             except Exception:
                 pass
             self._invalidate()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _reseed_zone(self):
+        """切换启停区时**立刻重播种**（0x06 带航向），不等一键启动。
+
+        为什么必须在这一刻做（用户 2026-11-03 定案，赛场可用性优先）：
+        ESP32 上电默认把车播种在启停区1/朝西；若实车其实停在启停区2，那么从开机到第一次
+        一键启动之间采集的雷达点，全部是以"启停区1"为基准算出来的。等一键启动才重锚到
+        启停区2，那些点的数值就指向了错误位置（场外的东西被当成场内障碍），而固件里
+        Avoid 的点集是只增不减的 ⇒ 走廊被永久污染 ⇒ AVOID_ERR_NO_PATH ⇒ 到站 reason=2
+        停车。切区即重播种，保证**任何一次采集之前**坐标系已经是对的。
+        """
+        if self._routine is not None:
+            try:
+                if self._routine.is_running():
+                    self._msg = "任务执行中：切区不重播种（跑完再切）"
+                    print("[ui] 切区未重播种：序列在跑", flush=True)
+                    self._draw_now()
+                    return
+            except Exception:
+                pass
+        try:
+            st = self._bridge.snapshot()
+        except Exception:
+            st = {}
+        if st.get("moving"):
+            self._msg = "车在动：切区未重播种（停稳后再切）"
+            print("[ui] 切区未重播种：车在动", flush=True)
+            self._draw_now()
+            return
+        if not st.get("connected"):
+            self._msg = "串口未连：切区未重播种"
+            print("[ui] 切区未重播种：串口未连", flush=True)
+            self._draw_now()
+            return
+        zone = params.ZONES.get(int(self._zone)) or {}
+        if not zone:
+            return
+        self._msg = "启停区%d：重播种中…" % int(self._zone)
+        self._draw_now()
+
+        def _run():
+            try:
+                from . import routine as routine_mod
+                routine_mod._calib(self._bridge, float(zone["x"]), float(zone["y"]),
+                                   float(params.RUN_DEFAULT_HEADING_DEG))
+                msg = "启停区%d：已重播种（%.0f,%.0f,%.0f°），旧障碍点已作废" % (
+                    int(self._zone), float(zone["x"]), float(zone["y"]),
+                    float(params.RUN_DEFAULT_HEADING_DEG))
+            except Exception as exc:
+                msg = "重播种失败：%s" % (exc,)
+            self._msg = msg
+            print("[ui] %s" % msg, flush=True)
+            self._invalidate()
+            self._draw_now()
 
         threading.Thread(target=_run, daemon=True).start()
 
