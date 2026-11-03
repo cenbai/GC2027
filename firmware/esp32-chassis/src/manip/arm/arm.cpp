@@ -183,7 +183,7 @@ bool arm_station_rings_establish(float line_ref_psi_deg) {
                    (unsigned)gs.state, (unsigned)gs.reason, (unsigned)getring_ring_count());
         return false;
     }
-    LOG.println("[A] 本站三环位姿就绪：环2/环3 实测 + 环1 递推");
+    LOG.println("[A] 本站三环位姿就绪：环2/环3/环1 全实测（环1 测不到时退回递推）");
     return true;
 }
 

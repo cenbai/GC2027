@@ -216,7 +216,7 @@ static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_o
         return false;                          // AlignStation 内部已清站号
     }
     // ③ 本站三环位姿：环2 就地精定位（入口 = 0x16 观测构型）→ 环3 精定位（入口 = 环2 实测
-    //    + 环心距 + 环线参考角）→ 环1 = P1=2·P2−P3 递推。结果写 getring 环表。
+    //    + 环心距 + 环线参考角）→ 环1 实测（递推种子 + scan + align）→ 三环共线等距自检/纠偏。结果写 getring 环表。
     Bc_Note("TX  ", 2);   // 面包屑：事务步骤
     Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)sid, (unsigned long)millis());
     if (!arm_station_rings_establish(s_station_heading.ref_psi_deg)) {

@@ -16,6 +16,13 @@
 #define ARM_CAM_VERBOSE 1   // 1Hz 统计行；排障后可在 platformio.ini 关掉
 #endif
 
+// 诊断用：把所有候选（含环心白盘 IS_BALL 项）逐项打出，1Hz。
+// 用途：核对"环框中心 cu/cv"与"环心白盘中心"的偏差 —— 残余测量误差的主要来源之一。
+// 默认 0（只打 item0、5s 一行）；排障时置 1 重新构建，排障完改回 0。
+#ifndef ARM_CAM_ITEM_DUMP
+#define ARM_CAM_ITEM_DUMP 0
+#endif
+
 static arm_cam_stats_t s_st;
 static bool s_have_vision_stamp = false;
 static uint32_t s_vision_stamp = 0;
@@ -180,6 +187,18 @@ void arm_cam_tick(void) {
                   (unsigned long)s_st.log);
     // item0 逐项明细降频到 5s：它只是"最新一帧观测长什么样"，1Hz 一行纯刷屏；
     // 链路是否在收帧由上面的统计行负责（1Hz，含 vis/age）。
+#if ARM_CAM_ITEM_DUMP
+    // 全候选逐项（环 + 环心白盘 + 物料）：同一帧的多个框中心可以直接对比。
+    if (s_st.n_items > 0 && now >= next_item_ms) {
+        next_item_ms = now + 1000;
+        for (uint8_t i = 0; i < s_st.n_items; ++i) {
+            const arm_cam_item_t *it = &s_st.items[i];
+            LOG.printf("[AC] item%u cu=%.1f cv=%.1f w=%u h=%u score=%u no=%u fl=0x%02X\n",
+                       (unsigned)i, (double)it->cu_px, (double)it->cv_px,
+                       it->w_px, it->h_px, it->score_pct, it->ring_no, it->flags);
+        }
+    }
+#else
     if (s_st.n_items > 0 && now >= next_item_ms) {
         next_item_ms = now + 5000;
         const arm_cam_item_t *it = &s_st.items[0];
@@ -187,6 +206,7 @@ void arm_cam_tick(void) {
                       (double)it->cu_px, (double)it->cv_px, it->w_px, it->h_px,
                       it->score_pct, it->ring_no, it->flags);
     }
+#endif
 #endif
 }
 

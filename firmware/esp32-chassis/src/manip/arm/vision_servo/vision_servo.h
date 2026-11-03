@@ -29,7 +29,11 @@ extern "C" {
 #define ARM_VS_KD_REPLACE_MIN_MOVE_MM    5.0f
 // 耦合步里有意义的伸缩分量下限（mm）：低于它就退回单轴路径，不为 0.1mm 走三轴位姿。
 #define ARM_VS_COUPLED_MIN_D_MM          0.5f
-#define ARM_VS_FINE_MIN_STEP_PWM         2.0f
+// 精修转臂最小步长（× ARM_VIS_PSI_MIN_STEP_DEG 0.17°）= 0.34° → 改 6.0f = **1.02°**。
+// 依据（2026-11-04 台架脉宽微步实测，观测构型 ψ=180°/d=80/z=100，0x2A 直控转臂脉宽）：
+//   +4µs(0.54°) → 环心 u 无变化；+8µs(1.08°) → 仅 0.2°；+16µs(2.16°) → 1.15°；
+//   同脉宽往返差 0.5~0.9°（回差）。⇒ 0.34° 步不产生位移，精修永远停在机械分辨率终止上。
+#define ARM_VS_FINE_MIN_STEP_PWM         6.0f
 #define ARM_VS_FINE_KD_MIN_MOVE_MM       0.5f
 #define ARM_VS_FINE_KD_EMA               0.3f
 #define ARM_VS_FINE_BUF_N                24

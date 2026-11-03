@@ -28,7 +28,7 @@ extern uint32_t                  s_gr_t0;
 extern getring_ring_t            s_gr_rings[GETRING_RING_SLOTS];
 extern uint8_t                   s_gr_ring_n;
 // 递推环1 时显式配对用（视觉环号会误读，不能按环号查表）
-extern arm_ring_pose_result_t    s_gr_ring2_res, s_gr_ring3_res;
+extern arm_ring_pose_result_t    s_gr_ring1_res, s_gr_ring2_res, s_gr_ring3_res;
 extern float                     s_gr_pred_psi_deg, s_gr_pred_d_mm, s_gr_pred_z_mm, s_gr_pred_r_mm;
 
 // ── 跨文件函数 ───────────────────────────────────────────────────────────
@@ -47,6 +47,7 @@ bool  getring_ring_table_add(uint8_t ring_no, const arm_pose_t *pose, bool verif
 bool  getring_predict_ring1_from(const arm_ring_pose_result_t &r3res,
                                  const arm_ring_pose_result_t &r2res);
 bool  getring_ring1_derive(void);
+bool  getring_rings_refine(void);   // 三环几何自检 + 共线等距约束纠偏
 float getring_norm_psi_deg(float deg);
 
 #ifdef __cplusplus

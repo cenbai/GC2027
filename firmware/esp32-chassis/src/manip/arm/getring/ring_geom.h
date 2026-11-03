@@ -30,6 +30,11 @@ static inline float ring_d_of_radius_mm(float radius_mm) {
     return (ARM_VIS_R0_MM - ARM_RING_D_OFFSET_MM - radius_mm) / ARM_RING_D_SCALE;
 }
 
+// 伸缩外端余量（mm）：伸缩读数 0 = 伸长端机械限位，顶死会持续堵转。
+// 任何"由半径反算收回读数"的结果都要留这个余量（环3 入口种子、环1 递推与三环纠偏共用）。
+static const float GR_EXT_OUT_MARGIN_MM = 10.0f;
+
+
 // px/mm 纵向增益：像素纵向残差 → 伸缩 mm。与 align 侧 align_radius_observed_mm()
 // 的兜底式 kd = 1/(ARM_RING_OD_MM/w) 同一条式子。w 非法时返回 0，调用方须自行判无效。
 static inline float ring_kd_px_per_mm(float w_px) {

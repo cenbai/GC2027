@@ -248,7 +248,7 @@
 - **首选**（现行口径）：`0x3E 三环点集误差` 复用为「三环量测结果（0x17 与 0x18 op=1 共用）」：
   **0x17** 恒有 `dpsi := e_deg`（0.01°）、`dx := 环心距`（0.1mm）、`dy/rmse := 0`、
   `flags bit0 = valid / bit1 = 来源 0x17`（两点定线只有环心距一条物理判据，没有共线残差量）；
-  **0x18 op=1** 仍是三点刚体拟合的 `dpsi/dx/dy/rmse`（三点含环1 递推点，只作标定真值通道）。
+  **0x18 op=1** 仍是三点刚体拟合的 `dpsi/dx/dy/rmse`（三点含环1：实测或递推点，只作标定真值通道）。
   理由：字段完全对得上，且是标定工具已在解析的通道；同批更新 §九 的 0x3E 行与
   [protocol.py](../firmware/maixcam-chassis/app/protocol.py)、AGENTS 协议表的 0x3E 描述。
 - **次选**：`0x09 ARRIVED` 的 `yaw` 字段对 0x17 专用地填**量测 h_true**（而非 Map 航向）。

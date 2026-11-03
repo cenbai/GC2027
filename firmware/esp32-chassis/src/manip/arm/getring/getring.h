@@ -9,7 +9,8 @@
 //     构型成立），环2 就在参考像素附近 ⇒ 就地起对中，最小粗修位移；
 //   · 环3 是本站唯一"额外"的一环：入口只由环2 实测 + 环心距 + 环线参考角推，
 //     把大部分粗修位移省掉，直接进精修；
-//   · 环1 由 P1 = 2·P2 − P3 递推，**不测**（三环共线等距；精度按用户裁决接受）。
+//   · 环1 入口 = P2 + 150·û 递推种子，随后 scan → align **实测**（测不到退回递推、标 verified=false）；
+//   · 三环齐全后做共线等距自检 + 约束纠偏（写回环表）。
 // 入口只有一个来源：0x16 观测构型（ALIGN_OBS_*，唯一来源 Chassis_Config.h）。
 // 本模块不接位姿参数，也没有"累计平均/默认示教位"这类替代入口。
 // 单位：请求/状态只用 mm / 度 / px / ms；像素与方位角→位姿只在 align 换算一次。
@@ -45,7 +46,7 @@ typedef enum {
     GETRING_IDLE = 0,
     GETRING_SCANNING,        // 正在去入口位姿/取帧/一次开环粗定位
     GETRING_ALIGNING,        // 已把观测交给 align 精对齐
-    GETRING_DONE,            // 环表 3/3（环2/环3 实测 + 环1 递推）
+    GETRING_DONE,            // 环表 3/3（环1/环2/环3 实测；环1 测不到则为递推）
     GETRING_FAILED,          // 真实故障/被中止
 } getring_state_t;
 
@@ -61,7 +62,7 @@ typedef struct {
 typedef struct {
     uint8_t    ring_no;   // 物理环号 1..3
     arm_pose_t pose;      // 可执行位姿（定位完成瞬间的绝对位姿快照）
-    bool       verified;  // true = 视觉实测；false = 递推值（环1）
+    bool       verified;  // true = 视觉实测；false = 递推值（仅环1 实测失败时）
 } getring_ring_t;
 
 bool getring_init(void);

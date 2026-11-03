@@ -637,6 +637,17 @@
 #define ARM_VIS_BOX_ASPECT_MAX   1.15f // 完整圆环长宽比上限（半环约 2 被拒）
 #define ARM_VIS_BOX_MIN_FRAC     0.90f // 锁高度后两边仍 ≥ 目标尺度的 90%，防小残框
 #define ARM_VIS_DZ_V_PX          50.0f // 纵向停准带；纵向残余由结果位姿反算补掉
+
+// ── 三环路径停准带（唯一来源这里；只被 align.cpp 的 ring 会话消费）──────────────
+// 历史口径：2026-10-17 的验收带是 2px（b5ccebb，"终止判据对齐±2px验收"）；2026-10-18
+// 为省时放宽成 6/50px（29752af），代价是交付位姿更多依赖"残余反算"：v≤50px ≈ 21mm 外推，
+// kd 误差 20% 即 ~4mm 级系统偏差（2026-11-04 台架三环间距/共线残差 5mm 量级与之同阶）。
+// 恢复紧带 ⇒ 外推量回到 ~1mm。横向受转臂量化地板限制（0.17°≈2~4px @ R≈205~250）取 4px；
+// 纵向伸缩分辨率 ≈0.25mm（0.6px）取 3px。原料路径（getRaws）保持自己的宽带宽交付不动。
+#define ARM_VIS_RING_DZ_U_PX        4.0f   // 横向停准带（px）
+#define ARM_VIS_RING_DZ_V_PX        3.0f   // 纵向停准带（px；残余反算量 ≈ v/kd）
+#define ARM_VIS_RING_FINE_SETTLE_PX 4.0f   // 交 SETTLE 前窗口均值上限
+#define ARM_VIS_RING_FINE_V_ACT_PX  3.0f   // 纵向动作门（与停准带对齐）
 #define ARM_VIS_IMAGE_W_PX       320
 #define ARM_VIS_IMAGE_H_PX       320
 #define ARM_VIS_EDGE_MARGIN_PX   8.0f // 近边预警/下降保视，不直接判截断
@@ -685,7 +696,9 @@
 // ⇒ 判"转臂已到机械可分辨极限"，按当前残余交付（只对三环生效，原料不参与）。
 // 依据（2026-11-01 实机 7 次到站）：修正序列收敛到 0.34° 后连续 3~4 次 u 一模一样、每次 ~650ms
 // 空转；0.34° × 375°/s = 0.9ms 的舵机动作低于机械可分辨量，机构根本没有位移。
-#define ARM_VIS_PSI_RES_DEG        0.5f
+// 与精修最小步长（1.02°，见 vision_servo.h 的 ARM_VS_FINE_MIN_STEP_PWM）一致：
+// 2026-11-04 脉宽微步实测转臂死区 0.5~1.0°、同脉宽往返回差 0.5~0.9°，0.34° 步无位移。
+#define ARM_VIS_PSI_RES_DEG        1.1f
 // 到机械分辨率时允许"按当前残余交付"的最大 |u|（px）。超过它说明不是到极限、而是真的还偏，
 // 不许借此放过（防止把一次真偏判成"机械极限"）。
 #define ARM_VIS_PSI_RES_MAX_PX    20.0f

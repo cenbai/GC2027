@@ -23,7 +23,7 @@ bool                      s_gr_active = false;
 uint32_t                  s_gr_t0 = 0;
 getring_ring_t            s_gr_rings[GETRING_RING_SLOTS];
 uint8_t                   s_gr_ring_n = 0;
-arm_ring_pose_result_t    s_gr_ring2_res, s_gr_ring3_res;
+arm_ring_pose_result_t    s_gr_ring1_res, s_gr_ring2_res, s_gr_ring3_res;
 float                     s_gr_pred_psi_deg = 0.0f, s_gr_pred_d_mm = 0.0f;
 float                     s_gr_pred_z_mm = 0.0f, s_gr_pred_r_mm = 0.0f;
 
@@ -33,6 +33,7 @@ static const uint8_t GR_ORDER[GETRING_RING_SLOTS] = {3u, 2u, 1u};
 bool getring_init(void) {
     memset(&s_gr, 0, sizeof(s_gr));
     memset(&s_gr_st_req, 0, sizeof(s_gr_st_req));
+    memset(&s_gr_ring1_res, 0, sizeof(s_gr_ring1_res));
     memset(&s_gr_ring2_res, 0, sizeof(s_gr_ring2_res));
     memset(&s_gr_ring3_res, 0, sizeof(s_gr_ring3_res));
     s_gr.state = GETRING_IDLE;
@@ -70,6 +71,7 @@ bool getring_station_start(const getring_station_request_t *req) {
 
     s_gr_st_req = *req;
     getring_ring_table_clear();
+    memset(&s_gr_ring1_res, 0, sizeof(s_gr_ring1_res));
     memset(&s_gr_ring2_res, 0, sizeof(s_gr_ring2_res));
     memset(&s_gr_ring3_res, 0, sizeof(s_gr_ring3_res));
     s_gr_pred_psi_deg = s_gr_pred_d_mm = s_gr_pred_z_mm = s_gr_pred_r_mm = 0.0f;
@@ -81,7 +83,7 @@ bool getring_station_start(const getring_station_request_t *req) {
     s_gr_active = true;
     s_gr_aligning = false;
 
-    LOG.println("[GR] 本站三环位姿获取启动：环2 → 环3 → 环1 递推");
+    LOG.println("[GR] 本站三环位姿获取启动：环2 → 环3 → 环1（三环全实测）");
     getring_flow_start_ring(2u);
     if (s_gr.state == GETRING_FAILED) {
         s_gr_active = false;

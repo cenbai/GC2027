@@ -1,8 +1,9 @@
-// ── getring 流程推进：环2 → 环3 → 环1 递推 ───────────────────────────────
+// ── getring 流程推进：环2 → 环3 → 环1（三环全实测）──────────────────────
 // 职责：把"入口位姿 → scan（去位姿 + 一次开环粗定位）→ align 精对齐 → 入表"这段
-//       状态机跑完；环2 完成接环3，环3 完成递推环1 并结束。
-// 为什么入口位姿由调用方/累计平均给：这是"位姿复用"的唯一合法形态——复用只决定
-//       粗修起点，精度永远由 align 的最终视觉确认给（不拿历史位姿当结果）。
+//       状态机跑完；环2 完成接环3，环3 完成接环1（入口 = 环2/环3 实测的递推点）。
+//       三环都取视觉实测值；环1 实测未成时退回递推值并如实标注 verified=false。
+// 为什么入口位姿只当种子：复用只决定粗修起点，精度永远由 align 的最终视觉确认给
+//       （不拿历史位姿/递推值当结果）。
 // 单位：mm / 度 / px / ms；运动只下发 mm 与度，像素只在"交给 align"时透传观测。
 // 依赖：getring_internal.h、scan.h、align.h、link/arm_cam.h。
 // 禁止：不做像素→位姿换算；不做安全判定；不设累计时间/次数放弃判据。
@@ -17,9 +18,7 @@
 
 static const float GR_DEG2RAD = 0.017453292519943295f;
 static const float GR_RAD2DEG = 57.29577951308232f;
-// 伸缩外端余量（mm）：伸缩读数 0 = 伸长端机械限位，顶死会持续堵转。
-// 只用于"由环2 推环3 入口"这一个种子，留 10mm 余量。
-static const float GR_EXT_OUT_MARGIN_MM = 10.0f;
+// 伸缩外端余量 GR_EXT_OUT_MARGIN_MM 的唯一口径在 ring_geom.h（环3 与环1 的入口共用）。
 
 // ── 环3 唯一的入口来源：环2 实测 + 环心距 + 环线参考角 ────────────────────
 // 由环2 实测位姿推环3 的入口：三环共线等距 ⇒ 环3 = 环2 − 环心距·单位方向。
@@ -51,6 +50,73 @@ static bool entry_ring3_from_ring2(scan_config_t *cfg) {
                (double)cfg->rotate_start_deg, (double)cfg->retract_mm,
                (unsigned long)millis());
     return true;
+}
+
+// ── 环1 唯一的入口来源：环2/环3 实测的递推点 ─────────────────────────────
+// 三环严格共线等距 ⇒ 环1 = 环2 沿"环3→环2"方向再推一个环心距。递推只当**入口种子**，
+// 结果由 align 的最终视觉确认给（环1 现在也实测，不再是"只递推不测"）。
+// 没有环2/环3 实测就没有环1 入口：不存在示教位姿/累计平均兜底。
+static bool entry_ring1_from_rings23(scan_config_t *cfg) {
+    if (!s_gr_ring2_res.pose_valid || !s_gr_ring3_res.pose_valid) {
+        LOG.println("[GR!] 环1 入口：缺环2/环3 实测结果");
+        return false;
+    }
+    if (!getring_predict_ring1_from(s_gr_ring3_res, s_gr_ring2_res)) return false;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->rotate_start_deg = s_gr_pred_psi_deg;
+    float d1 = s_gr_pred_d_mm;
+    if (d1 < GR_EXT_OUT_MARGIN_MM) d1 = GR_EXT_OUT_MARGIN_MM;
+    cfg->retract_mm = d1;
+    cfg->lower_mm = s_gr_pred_z_mm;
+    // 选框倾向：环1 与环3 同属"大半径端"（实测 R≈250mm），环2 在内侧（R≈205mm）⇒ 取观测半径最大。
+    cfg->select_outer = 1u;
+    LOG.printf("[GR] 环1 入口（递推 ψ=%.2f° d=%.2fmm）：scan 粗定位后对中 t=%lums\n",
+               (double)cfg->rotate_start_deg, (double)cfg->retract_mm,
+               (unsigned long)millis());
+    return true;
+}
+
+// ── "认对环"不变量：新测到的点必须离已实测的环足够远 ─────────────────────
+// 三环物理间距 = 150mm（硬约束）⇒ 任何"离已实测环不到半间距（75mm）"的结果都是锁到了
+// 同一个环/相邻环，不是本轮目标（实测：环1 那一步曾锁到环2，Δψ −36.7°、Δd +53mm）。
+// 判据只用物理间距，不用环号识别（视觉环号会误读，见 align 的核对只是打印）。
+static bool ring_pose_xy_of(const arm_pose_t &p, float *x_mm, float *y_mm) {
+    const float R = ring_radius_mm(p.retract_mm);
+    if (!(R > 0.0f) || !isfinite(p.rotate_cmd_deg)) return false;
+    const float a = p.rotate_cmd_deg * GR_DEG2RAD;
+    *x_mm = R * cosf(a);
+    *y_mm = R * sinf(a);
+    return true;
+}
+
+static bool ring_distinct_from_measured(const arm_ring_pose_result_t &res) {
+    float nx = 0.0f, ny = 0.0f;
+    if (!ring_pose_xy_of(res.pose, &nx, &ny)) return true;   // 口径异常留给后续判定
+    for (uint8_t no = 1u; no <= 3u; ++no) {
+        if (no == s_gr_st_ring) continue;
+        getring_ring_t r;
+        if (!getring_ring_by_no(no, &r) || !r.verified) continue;
+        float px = 0.0f, py = 0.0f;
+        if (!ring_pose_xy_of(r.pose, &px, &py)) continue;
+        if (hypotf(nx - px, ny - py) < ARM_RING_PITCH_MM * 0.5f) return false;
+    }
+    return true;
+}
+
+// ── 环1 实测未成 ⇒ 退回递推值 ─────────────────────────────────────────────
+// 环1 实测是**增强项**：入口本身就来自递推，测不到不改变事务结果，退回递推并如实标注
+// verified=false（大声打印）。环2/环3 是必需量，仍按原语义（观测类失败原地重发现）处理。
+// 这不是"重试配额"：只做一次退回，不循环、不按次数/时长判失败。
+static void ring1_fallback(const char *why) {
+    LOG.printf("[GR!] 环1 实测未成（%s）⇒ 退回递推值（verified=false） t=%lums\n",
+               why, (unsigned long)millis());
+    if (!getring_ring1_derive()) { getring_fail(3u); return; }
+    (void)getring_rings_refine();
+    s_gr.state = GETRING_DONE;
+    s_gr_active = false;
+    s_gr_aligning = false;
+    s_gr.poses_verified = s_gr_ring_n;
+    LOG.println("[GR] 本站三环位姿完成：环2/环3 实测 + 环1 递推（3/3，环1 未实测）");
 }
 
 // ── 起某一环的发现流程 ───────────────────────────────────────────────────
@@ -86,6 +152,26 @@ void getring_flow_start_ring(uint8_t ring_no) {
         s_gr.state = GETRING_ALIGNING;
         LOG.printf("[GR] 环2 就地精定位（0x16 观测构型 ψ=%.1f°） t=%lums\n",
                    (double)ar.rotate_cmd_deg, (unsigned long)millis());
+        return;
+    }
+
+    // 环1：入口 = 环2/环3 实测的递推点（三环共线等距）→ scan 粗定位 → align 实测。
+    if (ring_no == 1u) {
+        scan_config_t cfg1;
+        if (!entry_ring1_from_rings23(&cfg1)) {
+            ring1_fallback("入口不可用");
+            return;
+        }
+        s_gr_st_ring = ring_no;
+        s_gr_aligning = false;
+        if (!scan_begin(&cfg1)) {
+            ring1_fallback("扫描启动被拒");
+            return;
+        }
+        s_gr.state = GETRING_SCANNING;
+        LOG.printf("[GR] 环1 发现：入口 ψ=%.1f° d=%.1fmm z=%.1fmm\n",
+                   (double)cfg1.rotate_start_deg, (double)cfg1.retract_mm,
+                   (double)cfg1.lower_mm);
         return;
     }
 
@@ -147,9 +233,12 @@ void getring_flow_align_step(void) {
         }
         // 观测类失败（没框/多环/未通过最终确认）：丢弃观测、重新发现同一环。
         // 这不是"重试配额"：推进判据始终是观测本身；放弃由操作员 0x02 决定。
-        LOG.printf("[GR] 环%u 观测未成（state=%u reason=%u）⇒ 丢弃观测重新发现\n",
-                   (unsigned)s_gr_st_ring, (unsigned)as->state, (unsigned)as->reason);
+        // 环1 例外：它是增强项（入口来自递推），测不到就退回递推值，不原地打转。
+        LOG.printf("[GR] 环%u 观测未成（state=%u reason=%u）⇒ %s\n",
+                   (unsigned)s_gr_st_ring, (unsigned)as->state, (unsigned)as->reason,
+                   (s_gr_st_ring == 1u) ? "退回递推值" : "丢弃观测重新发现");
         s_gr_aligning = false;
+        if (s_gr_st_ring == 1u) { ring1_fallback("对中观测未成"); return; }
         getring_flow_start_ring(s_gr_st_ring);
         return;
     }
@@ -157,6 +246,10 @@ void getring_flow_align_step(void) {
     arm_ring_pose_result_t res;
     memset(&res, 0, sizeof(res));
     if (!align_take_result(&res) || !res.pose_valid || !res.verified) {
+        if (s_gr_st_ring == 1u) {
+            ring1_fallback("结果未通过最终确认");
+            return;
+        }
         LOG.println("[GR] 精对齐结果未通过最终确认 ⇒ 丢弃观测重新发现");
         s_gr_aligning = false;
         getring_flow_start_ring(s_gr_st_ring);
@@ -166,6 +259,16 @@ void getring_flow_align_step(void) {
         LOG.printf("[GR!] 视觉环号=%u 与本轮目标环%u 不一致（按流程环号入表；"
                    "反复出现需核对视野/环号识别）\n",
                    (unsigned)res.ring_no, (unsigned)s_gr_st_ring);
+    }
+    // 物理"认对环"不变量：新点离已实测环不足半间距 ⇒ 锁到相邻/同一个环
+    if (!ring_distinct_from_measured(res)) {
+        LOG.printf("[GR!] 环%u 测到的点距已实测环 < %.0fmm（锁到相邻/同一个环）⇒ %s\n",
+                   (unsigned)s_gr_st_ring, (double)(ARM_RING_PITCH_MM * 0.5f),
+                   (s_gr_st_ring == 1u) ? "退回递推值" : "丢弃观测重新发现");
+        s_gr_aligning = false;
+        if (s_gr_st_ring == 1u) { ring1_fallback("锁到相邻环"); return; }
+        getring_flow_start_ring(s_gr_st_ring);
+        return;
     }
     if (!getring_ring_table_add(s_gr_st_ring, &res.pose, true)) {
         getring_fail(3u);
@@ -183,12 +286,30 @@ void getring_flow_align_step(void) {
         if (s_gr.state == GETRING_FAILED) s_gr_active = false;
         return;
     }
-    s_gr_ring3_res = res;
-    if (!getring_ring1_derive()) { getring_fail(3u); return; }
+    if (s_gr_st_ring == 3u) {
+        s_gr_ring3_res = res;
+        s_gr_aligning = false;
+        // 环3 完成 ⇒ 环1 实测（入口 = 环2/环3 实测递推点）
+        getring_flow_start_ring(1u);
+        if (s_gr.state == GETRING_FAILED) s_gr_active = false;
+        return;
+    }
+
+    // 环1 实测完成：与递推入口做对照（Δψ/Δd 就是"三环全测"相对"只递推"的收益量）
+    s_gr_ring1_res = res;
+    if (s_gr_pred_psi_deg != 0.0f) {
+        LOG.printf("[GR] 环1 实测 vs 递推：ψ %.2f→%.2f°（Δ%+.2f°） d %.2f→%.2fmm（Δ%+.2fmm）\n",
+                   (double)s_gr_pred_psi_deg, (double)res.pose.rotate_cmd_deg,
+                   (double)(res.pose.rotate_cmd_deg - s_gr_pred_psi_deg),
+                   (double)s_gr_pred_d_mm, (double)res.pose.retract_mm,
+                   (double)(res.pose.retract_mm - s_gr_pred_d_mm));
+    }
+    (void)getring_rings_refine();
     s_gr.state = GETRING_DONE;
     s_gr_active = false;
+    s_gr_aligning = false;
     s_gr.poses_verified = s_gr_ring_n;
-    LOG.println("[GR] 本站三环位姿完成：环2/环3 实测 + 环1 递推（3/3）");
+    LOG.println("[GR] 本站三环位姿完成：环2/环3/环1 全实测（3/3）");
 }
 
 // ── 状态机推进 ───────────────────────────────────────────────────────────
@@ -212,6 +333,11 @@ void getring_tick(void) {
         if (st.state == SCAN_FAIL) {
             LOG.printf("[GR!] 环%u 扫描失败 reason=%u\n",
                        (unsigned)s_gr_st_ring, (unsigned)st.reason);
+            // 环1：增强项，扫描不成退回递推值（STOP/中止仍按真实中止上报）
+            if (s_gr_st_ring == 1u && st.reason != SCAN_R_ABORTED) {
+                ring1_fallback("扫描失败");
+                return;
+            }
             getring_fail(st.reason == SCAN_R_ABORTED ? 2u : 3u);
             return;
         }

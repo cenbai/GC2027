@@ -70,8 +70,10 @@ static bool ring_session_start(void) {
     cfg.min_kd_px_per_mm = ALIGN_KD_MIN_PX_PER_MM;
     cfg.max_kd_px_per_mm = ALIGN_KD_MAX_PX_PER_MM;
     cfg.coarse_u_px = ARM_VIS_COARSE_PX; cfg.coarse_v_px = ARM_VIS_COARSE_V_PX;
-    cfg.fine_u_px = ARM_VIS_FINE_SETTLE_PX; cfg.fine_v_act_px = ARM_VIS_FINE_V_ACT_PX;
-    cfg.final_u_px = ARM_VIS_DZ_PX; cfg.final_v_px = ARM_VIS_DZ_V_PX;
+    // 三环路径用**历史紧带**（见 config/manip.h 的 ARM_VIS_RING_*）：交付位姿=命令位姿+残余反算，
+    // 带越宽外推越多、模型误差进得越多。原料路径在 getRaws 用公共带，互不影响。
+    cfg.fine_u_px = ARM_VIS_RING_FINE_SETTLE_PX; cfg.fine_v_act_px = ARM_VIS_RING_FINE_V_ACT_PX;
+    cfg.final_u_px = ARM_VIS_RING_DZ_U_PX; cfg.final_v_px = ARM_VIS_RING_DZ_V_PX;
     cfg.final_euclidean_px = 0.0f;
     cfg.coarse_max_psi_deg = ARM_VIS_PSI_COARSE_MAX_DEG;
     cfg.coarse_max_d_mm = 0.0f;             // 三环粗修走连续速度，不用原料绝对步进
@@ -219,7 +221,7 @@ void align_do_verify(uint32_t now) {
     //  · 纵向：伸缩已钳在行程端时重发同一个 d 毫无收益，直接用反算记账，不再重发命令；
     //  · 横向：只追 1 次，且必须真的超带（伺服 0.17°≈2px 量化，多追反而放大抖动）。
     const float au = fabsf(s.u), av = fabsf(s.v);
-    const bool over_band = (au > ARM_VIS_DZ_PX) || (av > ARM_VIS_DZ_PX);
+    const bool over_band = (au > ARM_VIS_RING_DZ_U_PX) || (av > ARM_VIS_RING_DZ_V_PX);
     // 只在"真的改善了"时继续追加：转臂量化地板 0.17°≈2px，残差在量化量级上会来回抖，
     // 盲目追到次数上限会把已经收敛的残余再打回去（实测环3 两次追加修正全白费）。
     // 首次追加不设门槛（要至少试一次），之后必须比本次复核的最好值改善 ≥ 一个可判增量。
