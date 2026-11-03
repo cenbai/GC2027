@@ -474,6 +474,14 @@ bool task_start(uint8_t action, uint8_t param) {
     // 三环批量作业走自己的状态机（步表按每环位姿运行时构建）。
     // action=7 param：低 2 位=码垛层 0..3，bit7=动作内收臂；action=11 param 未用（一律收臂）。
     if (action == TASK_ACTION_PICK_RAW_BATCH) {
+        if (!ctrl_is_calibrated()) {
+            LOG.println("[P!] PICK_RAW_BATCH 启动被拒：臂未校准");
+            return false;
+        }
+        if (!ctrl_is_present()) {
+            LOG.println("[P!] PICK_RAW_BATCH 启动被拒：臂轴离线");
+            return false;
+        }
         uint8_t pal[ARM_RAW_PALETTE_MAX];
         uint8_t pal_n = 0;
         if (!arm_raws_get_palette(pal, &pal_n) || pal_n == 0u) {

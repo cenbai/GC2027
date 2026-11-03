@@ -564,6 +564,32 @@ class Bridge:
         with self._lock:
             return dict(self.arrived) if self.arrived else None
 
+    def query_arm_pos(self, axis, timeout=None):
+        """请求单轴 0x28，并只返回本次请求之后收到的匹配轴状态。"""
+        axis = int(axis)
+        if axis not in (0, 1):
+            raise ValueError("axis 只能是 0(升降) 或 1(伸缩)")
+        if timeout is None:
+            timeout = params.ARM_POS_MATCH_S
+
+        since = time.time()
+        written, acked, status = self.send(
+            "ARM_POS(%d)" % axis, protocol.pack_arm_pos(axis))
+        if (not written or status in ("maintenance", "cancelled")
+                or (acked and status != 1)):
+            return None
+
+        deadline = time.time() + timeout
+        while True:
+            with self._lock:
+                ap = dict(self.arm_pos) if self.arm_pos else None
+            if (ap is not None and ap.get("axis") == axis
+                    and float(ap.get("at", 0.0)) > since):
+                return ap
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.005)
+
     def wait_arm_pos(self, axis, timeout=None):
         """等一条**与请求轴匹配**的 0x28 轴回读，返回该条或 None。
 

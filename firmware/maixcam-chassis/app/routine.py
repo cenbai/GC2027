@@ -377,6 +377,21 @@ def display_at(steps, index):
     return area, states[0], states[1]
 
 
+def _require_fallback_arm_ready(bridge):
+    """发车前用本次 0x28 回读确认升降、伸缩轴均已校准且静止。"""
+    statuses = [(axis, label, bridge.query_arm_pos(axis))
+                for axis, label in ((0, "升降"), (1, "伸缩"))]
+    for axis, label, ap in statuses:
+        if not ap:
+            raise RoutineError("发车前%s轴未收到新鲜 0x28 回读" % label)
+        if (not ap.get("present") or not ap.get("calibrated")
+                or ap.get("busy") or ap.get("failed")):
+            raise RoutineError(
+                "发车前%s轴状态不允许：present=%s calibrated=%s busy=%s failed=%s"
+                % (label, ap.get("present"), ap.get("calibrated"),
+                   ap.get("busy"), ap.get("failed")))
+
+
 def _arm_pos(bridge, axis, tries=4):
     """只读回读：单次超时/ACK=0 视为链路抖动而重发，不把"读一次没回"升级成序列失败。
     连续 tries 次读不到才报真故障（臂在动时命令排队、应答可能超时）。
@@ -860,6 +875,7 @@ class Routine:
             # 若发车区是2（或车被搬过），直接跑会把整条路线按错误起点规划、跑出地图。
             # 这里用带航向的 0x06 把地图锚到 dock 位姿，并回读 /status 核对后才发运动。
             if name == "fallback" and zone is not None:
+                _require_fallback_arm_ready(bridge)
                 dz = params.ZONES[int(zone)]
                 hd = float(params.RUN_DEFAULT_HEADING_DEG)
                 _calib(bridge, float(dz["x"]), float(dz["y"]), hd)
