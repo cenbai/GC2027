@@ -103,6 +103,16 @@ bool align_velocity(uint8_t axis, float mm_s) {
     align_finish(ALIGN_R_MOVE_FAIL);
     return false;
 }
+float align_target_w_px(void) {
+    return s_target_is_material ? ARM_MATERIAL_TARGET_W_PX : ARM_VIS_TARGET_W_PX;
+}
+// 目标外径（mm）：物料替代时用**等效外径**（= 实测框宽 × 环 OD / 环目标宽），
+// 保证 mm/px 与环标定同一口径；否则用环外径。
+float align_target_od_mm(void) {
+    return s_target_is_material
+               ? (ARM_MATERIAL_TARGET_W_PX * (ARM_RING_OD_MM / ARM_VIS_TARGET_W_PX))
+               : ARM_RING_OD_MM;
+}
 bool align_lift_can_descend(void) {
     return ctrl_axis_counts(ARM_AXIS_LIFT) < ARM_LIFT_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2;
 }
@@ -170,6 +180,18 @@ bool align_read_target(void) {
     const arm_cam_item_t *items=s_frame_items;const uint8_t n=s_frame_n;
     if(s_frame_age>ARM_CAM_FRAME_TTL_MS)return false;
     s.n_rings = 0;
+    // 暂存区替代：只有"允许 + 本帧没有环类候选"时物料框才作为候选（环优先，绝不抢环）。
+    bool use_mat = false;
+    if (s_allow_material) {
+        uint8_t nr = 0;
+        for (uint8_t i = 0; i < n; ++i) { if (align_is_ring(items[i])) ++nr; }
+        use_mat = (nr == 0);
+    }
+    auto is_cand = [&](const arm_cam_item_t &it) -> bool {
+        if (align_is_ring(it)) return true;
+        return use_mat && (it.flags & ARM_CAM_IF_VALID) != 0 &&
+               (it.flags & ARM_CAM_IF_IS_BALL) != 0;
+    };
     // ── 低位剔除小环 ─────────────────────────────────────────────────
     // 三个圆环同尺寸同一平面，正常情况下框尺寸差不应大。取本帧最大框作参照：
     // 另一个检出的宽和高**都**比它小 ARM_VIS_DROP_SMALL_PX 以上 ⇒ 不是同一个环
@@ -180,19 +202,19 @@ bool align_read_target(void) {
     uint8_t n_ringish = 0;   // 本帧环类候选个数：判断"是不是只剩它一个"
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
-        if (!align_is_ring(it)) continue;
+        if (!is_cand(it)) continue;
         ++n_ringish;
         if (it.w_px > maxw) maxw = it.w_px;
         if (it.h_px > maxh) maxh = it.h_px;
     }
-    const bool drop_small = maxw >= (uint16_t)(ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX);
+    const bool drop_small = maxw >= (uint16_t)(align_target_w_px() - ARM_VIS_RANGE_TOL_PX);
     uint8_t dropped = 0;
     int best = -1; float best_dist = 1.0e9f;
     uint32_t area_max = 0; bool full_found = false;
     bool lock_ready = false;   // 本帧已选出"可直接锁定"的候选（完整框，或交接模式的单候选贴边兜底）
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
-        if (!align_is_ring(it)) continue;
+        if (!is_cand(it)) continue;
         if (drop_small && (int)maxw - (int)it.w_px > (int)ARM_VIS_DROP_SMALL_PX &&
                           (int)maxh - (int)it.h_px > (int)ARM_VIS_DROP_SMALL_PX) { ++dropped; continue; }
         ++s.n_rings;
@@ -258,6 +280,16 @@ bool align_read_target(void) {
         // 非截断的异常大框不能改写可信跟踪锚；否则原目标恢复后被尺寸门拒绝。
         return false; // 丢失窗口统一停轴/限时，不逐帧打印
     }
+    {
+        const bool was_mat = s_target_is_material;
+        s_target_is_material = (t.flags & ARM_CAM_IF_IS_BALL) != 0;
+        if (s_target_is_material != was_mat) {
+            vision_servo_target_w_px_set(align_target_w_px());
+            LOG.printf("[AV] 目标类型切换：%s（目标宽 %.0fpx，等效外径 %.1fmm）\n",
+                       s_target_is_material ? "物料框替代环（暂存区）" : "环",
+                       (double)align_target_w_px(), (double)align_target_od_mm());
+        }
+    }
     s.have_target = true; s.cu = t.cu_px; s.cv = t.cv_px;
     s.u = (float)t.cu_px - ARM_VIS_CX_PX; s.v = (float)t.cv_px - ARM_VIS_CY_PX;
     s.w_px = t.w_px; s.h_px = t.h_px; s.ring_no = t.ring_no;
@@ -267,7 +299,7 @@ bool align_read_target(void) {
 }
 // 粗段的水平带：下降前按预期大框预留左右余量；参考点偏左，不能照搬对称 40px 窗口。
 float align_coarse_u_band_px(void) {
-    const float half = fmaxf((float)s.w_px, ARM_VIS_TARGET_W_PX) * 0.5f;
+    const float half = fmaxf((float)s.w_px, align_target_w_px()) * 0.5f;
     return fmaxf(ALIGN_COARSE_U_BAND_MIN_PX, fminf(ARM_VIS_COARSE_PX,
         fminf(ARM_VIS_CX_PX - half - ARM_VIS_EDGE_MARGIN_PX,
               ARM_VIS_IMAGE_W_PX - ARM_VIS_CX_PX - half - ARM_VIS_EDGE_MARGIN_PX)));
@@ -286,13 +318,13 @@ bool align_coarse_needed(void) {
     return s.target_edge || fabsf(s.u) > band || fabsf(s.v) > ARM_VIS_COARSE_V_PX;
 }
 bool align_single_large(void) {
-    const float min_side = ARM_VIS_TARGET_W_PX * ARM_VIS_BOX_MIN_FRAC;
+    const float min_side = align_target_w_px() * ARM_VIS_BOX_MIN_FRAC;
     // ⚠ 这里**不判半径带**：半径属于验收判据，不属于行进/入口准入。
     // 判在这里会让"看到的不是想要的环"变成"不许动"，而对中本身要靠移动才能收敛到
     // 目标环（成功轮次在环2 半径与环3 半径之间来回穿越）。半径是否对只在
     // 到点复核的最终验收判一次。
     return s.n_rings == 1 && !s.target_edge && align_shape_ok(s.w_px, s.h_px) &&
-           (s.scale_ready || s.w_px >= ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX) &&
+           (s.scale_ready || s.w_px >= align_target_w_px() - ARM_VIS_RANGE_TOL_PX) &&
            s.w_px >= min_side && s.h_px >= min_side &&
            s.w_px <= ARM_VIS_BOX_MAX_PX && s.h_px <= ARM_VIS_BOX_MAX_PX;
 }

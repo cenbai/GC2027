@@ -115,6 +115,9 @@ typedef struct {
 
 // 启动一轮会话。false=参数非法/已忙/未校准/器件离线；不阻塞。
 bool vision_servo_start(const vision_servo_config_t *config);
+// 目标宽运行时切换：暂存区用物料框替代环时，下降/尺度门的目标宽要换成物料框实测宽度
+// （ARM_MATERIAL_TARGET_W_PX），否则会按环的目标宽继续下压。0/非法 ⇒ 回默认。
+void vision_servo_target_w_px_set(float w_px);
 // 10ms 自节流推进；无新帧只等，不按累计时长失败；STOP 检查不参与节流。
 void vision_servo_tick(void);
 // 外部显式中止：映射 STOPPED，停轴并回 STANDBY。

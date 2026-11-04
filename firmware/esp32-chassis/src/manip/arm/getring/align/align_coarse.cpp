@@ -167,7 +167,7 @@ void align_do_descend(uint32_t now) {
         align_finish(ALIGN_R_MOVE_FAIL);
         return;
     }
-    const float remain = ARM_VIS_TARGET_W_PX - (float)s.w_px;
+    const float remain = align_target_w_px() - (float)s.w_px;
     const float vz = remain > ARM_VIS_RANGE_TOL_PX ?
         clampf(remain * ARM_VIS_V_Z_PER_PX, ARM_VIS_V_Z_EXCL_MM_S, ARM_VIS_V_Z_MAX) :
         ARM_VIS_V_Z_EXCL_MM_S;

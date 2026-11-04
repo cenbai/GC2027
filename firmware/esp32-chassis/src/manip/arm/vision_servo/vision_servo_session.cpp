@@ -126,11 +126,18 @@ static float frame_limit(float tool_px, float size_px, float span_px) {
     const float lim = fminf(tool_px - half - margin, span_px - tool_px - half - margin);
     return fmaxf(VS_COARSE_U_BAND_MIN_PX, lim);
 }
+// 目标宽（下降/尺度门的参照）：默认环目标宽，暂存区替代时由 align 切到物料框实测宽。
+static float s_target_w_px = ARM_VIS_TARGET_W_PX;
+void vision_servo_target_w_px_set(float w_px) {
+    s_target_w_px = (isfinite(w_px) && w_px > 1.0f) ? w_px : ARM_VIS_TARGET_W_PX;
+}
+static float vs_target_w(void) { return s_target_w_px; }
+
 float vision_servo_frame_u_limit_px(float w_px) {
-    return frame_limit(s.cfg.tool_u_px, fmaxf(w_px, ARM_VIS_TARGET_W_PX), (float)ARM_VIS_IMAGE_W_PX);
+    return frame_limit(s.cfg.tool_u_px, fmaxf(w_px, vs_target_w()), (float)ARM_VIS_IMAGE_W_PX);
 }
 float vision_servo_frame_v_limit_px(float h_px) {
-    return frame_limit(s.cfg.tool_v_px, fmaxf(h_px, ARM_VIS_TARGET_W_PX), (float)ARM_VIS_IMAGE_H_PX);
+    return frame_limit(s.cfg.tool_v_px, fmaxf(h_px, vs_target_w()), (float)ARM_VIS_IMAGE_H_PX);
 }
 // 粗修退出带 = min("够用"上限（策略）, 画内余量（几何）)。几何项在这里、折回判据在
 // align 的下降段，两处**同一个函数**：折回必然让粗修判"需要动"，死区在构造上不存在。
@@ -156,9 +163,9 @@ static float coarse_couple_tol_mm(void) {
 // 三环专有：单环、无贴边、形状/尺度合格才算“可精修的大环”；原料单目标天然满足。
 static bool single_large(void) {
     if (!s.cfg.ring_stages) return true;
-    const float min_side = ARM_VIS_TARGET_W_PX * ARM_VIS_BOX_MIN_FRAC;
+    const float min_side = vs_target_w() * ARM_VIS_BOX_MIN_FRAC;
     return s.obs.target_count == 1 && s.obs.edge_sides == 0 && s.obs.shape_ok &&
-        (s.scale_ready || s.obs.w_px >= ARM_VIS_TARGET_W_PX - ARM_VIS_RANGE_TOL_PX) &&
+        (s.scale_ready || s.obs.w_px >= vs_target_w() - ARM_VIS_RANGE_TOL_PX) &&
         s.obs.w_px >= min_side && s.obs.h_px >= min_side &&
         s.obs.w_px <= ARM_VIS_BOX_MAX_PX && s.obs.h_px <= ARM_VIS_BOX_MAX_PX;
 }

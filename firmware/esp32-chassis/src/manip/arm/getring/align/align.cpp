@@ -133,6 +133,8 @@ bool s_target_is_material = false;
 void align_allow_material(bool on) {
     s_allow_material = on;
     s_target_is_material = false;
+    // 每次换站/换轮都回到环口径；真正切到物料框时由 align_read_target 再切过去。
+    vision_servo_target_w_px_set(ARM_VIS_TARGET_W_PX);
 }
 
 bool align_start(const align_request_t *req) {
@@ -186,7 +188,7 @@ void align_corrected_pose(float *psi_out, float *d_mm_out) {
     float d_v = d_mm;
     const float w = (float)s_pub.w_px;
     if (w > 1.0f) {
-        const float s_mm = ARM_RING_OD_MM / w;
+        const float s_mm = align_target_od_mm() / w;   // 物料替代时用等效外径（见 align_core）
         const float kpsi = (ARM_VIS_R0_MM - d_mm) * ARM_DEG2RAD / s_mm;
         const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : (1.0f / s_mm);
         if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && kd > ALIGN_KD_MIN_PX_PER_MM_CALC) {
