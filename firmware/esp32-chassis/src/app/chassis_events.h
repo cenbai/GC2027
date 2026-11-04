@@ -34,6 +34,8 @@ void app_send_gyro_scale_report(void);
 // [yaw_imu_mrad_i32][yaw_enc_mrad_i32][rate_cdps_i16][flags]（11B 用满）
 // flags bit0 = Chassis_IsMoving。两条航向通道独立上报，不在固件里做任何换算。
 void app_send_attitude_report(void);
+// 0x44 SHAKE：IMU 加速度口径的晃动统计（窗口去直流 RMS / 峰峰值，单位 mg）。
+void app_send_shake_report(void);
 
 // 0x3E 三环点集误差（0x18 op=1 的结果）：
 // [dpsi_cdeg_i16][dx_dmm_i16][dy_dmm_i16][rmse_dmm_i16][flags][2×0]

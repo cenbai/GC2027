@@ -82,6 +82,7 @@ class Bridge:
         self.align_history = []
         self.ALIGN_HISTORY_MAX = 400
         self.attitude = None     # 姿态原始观测（固件 0x3D：IMU/轮速两条航向 + 角速率）
+        self.shake = None        # 晃动统计（固件 0x44：IMU 加速度窗口 RMS/峰峰值）
         self.turnmeas = None     # 三环点集误差（固件 0x3E；0x18 op=1 后即得）
         # 转向误差样本历史（0x3E 逐条追加，有界）：KF_* 离线标定的样本源。
         # 为什么存在桥里：一次实验 15 个样本、每个 ~60s，外部脚本轮询会漏；且
@@ -399,6 +400,9 @@ class Bridge:
                 # 姿态原始观测（0x3D）：每条都留最新；这是"静止是否还在爬"这类
                 # 零偏问题的唯一时间序列来源，桥只存不算。
                 self.attitude = dict(r); self.attitude["at"] = now
+            elif r["kind"] == "shake":
+                # 晃动统计（0x44）：IMU 加速度口径，作为 ZDT PID 调参的反馈源。
+                self.shake = dict(r); self.shake["at"] = now
             elif r["kind"] == "turnmeas":
                 # 转向误差样本（0x3E）：dpsi/dx/dy/rmse（0x18 op=1 的刚体拟合结果）。
                 # valid=False 照样入历史：那是固件如实上报的拟合失败，不能伪装成成功。
@@ -696,6 +700,7 @@ class Bridge:
         snap["qr_task_code"] = qr_task_code    # 二维码站最近一次合法任务码
         snap["station_align"] = dict(self.station_align) if self.station_align else None
         snap["attitude"] = dict(self.attitude) if self.attitude else None
+        snap["shake"] = dict(self.shake) if self.shake else None
         snap["turnmeas"] = dict(self.turnmeas) if self.turnmeas else None
         snap["turn_history"] = list(self.turn_history)
         #   站点精定位闭环结果（/align_station；0x16 启动后由 0x3B 事件写入）

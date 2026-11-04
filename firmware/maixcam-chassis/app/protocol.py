@@ -121,6 +121,7 @@ RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应�
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
 RPT_ATTITUDE = 0x3D    # 姿态原始观测：yaw_imu_mrad_i32 / yaw_enc_mrad_i32 / rate_cdps_i16 / flags
+RPT_SHAKE = 0x44       # 晃动统计（IMU 加速度口径）：ah_rms_mg / ah_p2p_mg / az_rms_mg / ah_mean_mg / n / flags
 RPT_TURNMEAS = 0x3E    # 三环点集误差（0x18 op=1）：dpsi_cdeg / dx_dmm / dy_dmm / rmse_dmm / flags
 
 ARRIVED_REASON = {0: "平移到位", 1: "转向到位", 2: "无法执行（几何退化/传感器无数据）"}
@@ -139,7 +140,7 @@ STATION_ALIGN_CODE = {
 REPORT_CMDS = (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                RPT_OBST, RPT_RADAR, RPT_ARM_POS, RPT_ARM_CALIB, RPT_ARM_VIS,
                RPT_ACTION_RESULT, RPT_ARM_SCAN, RPT_STATION_ALIGN,
-               RPT_ATTITUDE, RPT_TURNMEAS)
+               RPT_ATTITUDE, RPT_TURNMEAS, RPT_SHAKE)
 
 # 链路计数（帧完整性/字节归类）：只统计，不参与任何决策。
 # bridge 每轮读差值做降频日志；/status.serial.integrity 读同一份（排障不用猜）。
@@ -823,6 +824,16 @@ def parse_report(frame):
                 "yaw_imu_deg": yaw_imu_mrad / 1000.0 * RAD2DEG,
                 "yaw_enc_deg": yaw_enc_mrad / 1000.0 * RAD2DEG,
                 "rate_dps": rate_cdps / 100.0}
+    if cmd == RPT_SHAKE:
+        # 只报统计量：mg → g 的换算在这里一次做完（口径单一来源）。
+        ah_rms_mg = struct.unpack(">h", frame[4:6])[0]
+        ah_p2p_mg = struct.unpack(">h", frame[6:8])[0]
+        az_rms_mg = struct.unpack(">h", frame[8:10])[0]
+        ah_mean_mg = struct.unpack(">h", frame[10:12])[0]
+        return {"kind": "shake",
+                "ah_rms_g": ah_rms_mg / 1000.0, "ah_p2p_g": ah_p2p_mg / 1000.0,
+                "az_rms_g": az_rms_mg / 1000.0, "ah_mean_g": ah_mean_mg / 1000.0,
+                "n": frame[12], "valid": bool(frame[13] & 1)}
     if cmd == RPT_TURNMEAS:
         # payload(13) = FE 3E dpsi_cdeg_i16 dx_dmm_i16 dy_dmm_i16 rmse_dmm_i16 flags
         dpsi_cdeg = struct.unpack(">h", frame[4:6])[0]

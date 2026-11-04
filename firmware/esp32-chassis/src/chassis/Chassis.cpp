@@ -8,6 +8,7 @@
 // 禁止：本文件不做串口/CAN 发送（控制任务禁止 Serial）；不设状态机/命令队列/
 //       运行时安全兜底/迭代配额——动作的正确性由剖面公式与接口契约保证。
 #include "Chassis.h"
+#include "Chassis_Shake.h"
 
 #include <Arduino.h>
 #include <math.h>
@@ -57,6 +58,8 @@ static void chassis_ctrl_task(void *arg) {
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(CTRL_PERIOD_MS));
+        Chassis_Shake_Tick();   // 晃动统计：不驱动、不判据，静止/动作期间一视同仁
+        Chassis_Shake_Tick();   // 晃动统计：不驱动、不判据，静止/动作期间一视同仁
 
         // STOP：本拍不跑航向环、不下发速度（0x02 的 ≤2ms 停车在控制拍上生效）。
         if (s_stop_req) {
@@ -92,6 +95,7 @@ static void chassis_ctrl_task(void *arg) {
 
 bool Chassis_Init(void) {
     Chassis_PID_Init(&s_yaw_pid, YAW_KP, YAW_KI, YAW_KD, YAW_DEADBAND_DEG, YAW_MAX_DPS);
+    Chassis_Shake_Init();
     s_vx_field_mm_s = 0.0f;
     s_vy_field_mm_s = 0.0f;
     s_heading_hold_deg = Chassis_Wrap180(Map_HeadingDeg());  // 开机唯一建立点（=播种航向）

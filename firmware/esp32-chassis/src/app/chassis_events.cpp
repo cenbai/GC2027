@@ -7,6 +7,7 @@
 #include "esp_system.h"
 
 #include "chassis/Chassis.h"   // Chassis_IsMoving
+#include "chassis/Chassis_Shake.h" // Chassis_Shake_Get（0x44 晃动统计）
 #include "chassis/Imu.h"       // Imu_GetScale / Imu_YawRad / Imu_RateDps
 #include "chassis/Mecanum.h"   // Mecanum_EncYawRad（轮速航向通道）
 #include "chassis/Map.h"       // Map_Pose / Map_Calibrated
@@ -98,6 +99,22 @@ void app_send_attitude_report(void) {
     put_i32(&f[6], (int32_t)lroundf(Mecanum_EncYawRad() * 1000.0f)); // mrad（同上，轮速口径）
     put_i16(&f[10], (int16_t)lroundf(Imu_RateDps() * 100.0f));       // 0.01 dps
     f[12] = Chassis_IsMoving() ? 0x01u : 0x00u;
+    link_tx_usb(f, sizeof f);
+}
+
+// ── 0x44 晃动统计（IMU 加速度口径）──────────────────────────────────
+// 只报统计量：ah_rms/ah_p2p/az_rms（mg）+ 样本数 + 均值（静态倾角证据）。
+void app_send_shake_report(void) {
+    const chassis_shake_t *sh = Chassis_Shake_Get();
+    uint8_t f[13] = {0xFE, 0x44};
+    const float k = 1000.0f;   // g → mg
+    put_i16(&f[2], (int16_t)lroundf(sh->ah_rms_g * k));
+    put_i16(&f[4], (int16_t)lroundf(sh->ah_p2p_g * k));
+    put_i16(&f[6], (int16_t)lroundf(sh->az_rms_g * k));
+    put_i16(&f[8], (int16_t)lroundf(sh->ah_mean_g * k));
+    f[10] = sh->n;
+    f[11] = sh->valid ? 0x01u : 0x00u;
+    f[12] = 0;
     link_tx_usb(f, sizeof f);
 }
 

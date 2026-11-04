@@ -583,6 +583,9 @@ static void status_task(void *) {
             }
         }
         app_send_attitude_report();   // 0x3D 姿态原始观测：与状态帧同拍（姿态通道要有时间序列）
+        // 0x44 晃动统计：1Hz 足够（窗口 ~1.9s），调 PID 时看这条。
+        static uint32_t shake_ms = 0;
+        if (millis() - shake_ms >= 1000u) { shake_ms = millis(); app_send_shake_report(); }
         arm_cam_tick();   // 臂端相机链路统计（内部 1Hz 限流）：放本任务，命令任务阻塞时也跑
         vTaskDelay(pdMS_TO_TICKS(20));
     }
