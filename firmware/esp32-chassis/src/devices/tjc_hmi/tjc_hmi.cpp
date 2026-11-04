@@ -50,6 +50,22 @@ const char *const kAreaLabel[ROUTE_ST_COUNT] = {
 };
 uint8_t g_area_id = 0xFF;  // 0xFF = 尚未设置
 
+// ── 非阻塞：命令侧写「目标状态」，显示任务写「已渲染状态」──────────────
+// 绘制是 9600 下的位操作，整屏约 2s。放在命令任务里会卡住整条指令流水，
+// 所以命令侧只更新目标状态并置脏位就返回，绘制交给 tjc_hmi_task（core0 后台域）。
+enum { DIRTY_ALL = 0x1u };   // 只用"有事要处理"一个语义，具体重画什么由显示任务比较得出
+
+portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t s_dirty = 0;
+char s_want_code[20] = "";        // 目标任务码原文（空 = 不下发）
+uint8_t s_want_st[2] = {0, 0};    // 目标完成情况 0=WAIT 1=RUN 2=DONE
+uint16_t s_want_cnt[2] = {0, 0};  // 目标 GR/PL 正确次数
+
+char s_show_code[20] = "";        // 已渲染的任务码原文
+char s_show_st[2][TJC_HMI_STATE_MAX_CHARS + 1] = {"WAIT", "WAIT"};
+uint16_t s_show_cnt[2] = {0, 0};
+bool s_task_up = false;
+
 // 位操作发 UART。GPIO 寄存器直写，避开 digitalWrite 的查表开销吃掉 bit 预算。
 //
 // ⚠ ESP32-S3 的 out_w1ts/out_w1tc 只覆盖 GPIO0~31；GPIO32 及以上在 out1_w1ts/out1_w1tc。
@@ -215,20 +231,15 @@ const char *area_label(uint8_t id) {
 }
 
 // 第四行：抓取/放置**正确次数**（命题口径：只要求这两个数，不含尝试次数）。
-// 这行原来显示 DOING: <区域>，现改为：GR<抓取正确次数> PL<放置正确次数>。
-static uint16_t s_gr_ok, s_gr_all, s_pl_ok, s_pl_all;
-
-static void draw_counts_row(void) {
+void draw_counts_row_values(uint16_t gr_ok, uint16_t pl_ok) {
   const int y_px = TJC_HMI_Y_ROW3_PX;
   char cmd[48];
   snprintf(cmd, sizeof cmd, "fill 0,%d,%d,%d,%d", y_px - 8, kScreenW, kRowH + 16,
            TJC_HMI_BG_COLOR);
   tjc_hmi_send(cmd);
 
-  // 命题只要求"抓取正确次数/放置正确次数"，不显示尝试次数（分母）。
   char buf[24];
-  snprintf(buf, sizeof buf, "GR:%u PL:%u",
-           (unsigned)s_gr_ok, (unsigned)s_pl_ok);
+  snprintf(buf, sizeof buf, "GR:%u PL:%u", (unsigned)gr_ok, (unsigned)pl_ok);
   tjc_hmi_text_at(buf, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
 }
 
@@ -267,85 +278,16 @@ uint8_t probe_pin_state(int pin) {
   return static_cast<uint8_t>((pd << 1) | pu);
 }
 
-// 上电待机画面：表头 + P1/P2 两行占位。任务码由任务层随后用
-// tjc_hmi_show_task() 覆盖；屏幕上任何时刻都不会出现假的任务码。
-void draw_idle_screen() {
-  tjc_hmi_clear(TJC_HMI_BG_COLOR);  // 必须整屏铺底：否则屏上原工程像素会残留在未绘制区域
-  draw_header();
-  draw_row(1, "--", "WAIT");
-  draw_row(2, "--", "WAIT");
-  draw_counts_row();
-}
-
 }  // namespace
 
-// 对外接口放在匿名命名空间之外（内部 static 状态与绘制都在上面）。
-void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
-                        uint16_t place_ok, uint16_t place_all) {
-  if (grasp_ok == s_gr_ok && grasp_all == s_gr_all &&
-      place_ok == s_pl_ok && place_all == s_pl_all) {
-    return;
-  }
-  s_gr_ok = grasp_ok; s_gr_all = grasp_all; s_pl_ok = place_ok; s_pl_all = place_all;
-  draw_counts_row();
-}
-
-bool tjc_hmi_init(void) {
-  // 50ms 长窗标定 CPU 周期/微秒：窗口越长单次抖动影响越小。
-  // 1e6/9600 = 1250/12 微秒/位 ⇒ 周期/位 = cycles_per_us * 1250 / 12。
-  {
-    const int64_t t0 = esp_timer_get_time();
-    const uint32_t c0 = xthal_get_ccount();
-    delay(50);
-    const uint32_t c1 = xthal_get_ccount();
-    const int64_t t1 = esp_timer_get_time();
-    const int64_t us = t1 - t0;
-    g_calib_us = static_cast<uint32_t>(us);
-    if (us > 1000) {
-      const uint32_t cpu = static_cast<uint32_t>((c1 - c0) / static_cast<uint32_t>(us));
-      if (cpu >= 40 && cpu <= 1000) {
-        g_cycles_per_us = cpu;
-        g_cycles_per_bit = static_cast<uint32_t>(
-            (static_cast<uint64_t>(cpu) * 1250ull + 6ull) / 12ull);
-      }
-    }
-  }
-
-  // 探针必须在 pinMode(OUTPUT) 之前做，且之后绝不能再把这个脚设成 INPUT，
-  // 否则输出驱动被关掉、位操作写的电平根本到不了引脚。
-  g_tx_pin_state = probe_pin_state(TJC_HMI_TX_PIN);
-
-  pinMode(TJC_HMI_TX_PIN, OUTPUT);
-  // UART 空闲电平是高。不顶高的话屏会把低电平当连续起始位、每 bit 吃一个 0x00，
-  // 后续指令全被污染（表现为屏一直停在出厂 demo）。
-  tx_high();
-  g_sink = bb_sink;
-  g_ready = true;
-
-  // 开机一行诊断：wired=1 表示 TX 脚上有外部驱动（屏 RX 接上了）；
-  // cyc/bit 用于核对波特率（9600 ⇒ 104.17us/bit）。
-  Serial.printf("[HMI] TJC8048X270 TX=GPIO%d %ubps wired=%d cyc/bit=%lu glyph=%dpx(~%.1fmm)\n",
-                TJC_HMI_TX_PIN, static_cast<unsigned>(TJC_HMI_BAUD),
-                (g_tx_pin_state == 3) ? 1 : 0, static_cast<unsigned long>(g_cycles_per_bit),
-                kRowH, tjc_hmi_glyph_height_mm());
-
-  // 屏自带工程会在上电后铺一次自己的画面。它比 ESP 慢，且两边上电先后不固定，
-  // 后铺的那次会把我们先画的覆盖掉（表现为"版式正确但角落有 demo 残留"）。
-  // 处置：先 ref_stop 冻结屏的控件刷新——fill 是直接写帧缓冲，不受冻结影响，
-  // 于是屏的工程再也压不上来；再画我们的待机画面。
-#if TJC_HMI_REF_STOP
-  tjc_hmi_send("ref_stop");
+// ── 基础图元（这些是"立即发"的同步接口，只给显示任务/调试用）─────────
+// 面板 R/B 通道可能相反：只在"真正发给屏"的这一处做一次变换，上层一律用标准 RGB565。
+uint16_t screen_color(uint16_t c) {
+#if TJC_HMI_RB_SWAP
+  return static_cast<uint16_t>(((c & 0xF800u) >> 11) | (c & 0x07E0u) | ((c & 0x001Fu) << 11));
+#else
+  return c;
 #endif
-  delay(2500);
-  draw_idle_screen();
-  return true;
-}
-
-bool tjc_hmi_init_sink(tjc_hmi_sink_t sink) {
-  if (sink == nullptr) return false;
-  g_sink = sink;
-  g_ready = true;
-  return true;
 }
 
 void tjc_hmi_send(const char *cmd) {
@@ -358,16 +300,12 @@ void tjc_hmi_send(const char *cmd) {
   buf[n + 1] = 0xFF;
   buf[n + 2] = 0xFF;
   g_sink(buf, static_cast<uint16_t>(n + 3));
-}
 
-// 面板 R/B 通道可能相反：只在「真正发给屏」的这一处做一次变换，
-// 上层一律用标准 RGB565 常量，避免颜色口径散落。
-uint16_t screen_color(uint16_t c) {
-#if TJC_HMI_RB_SWAP
-  return static_cast<uint16_t>(((c & 0xF800u) >> 11) | (c & 0x07E0u) | ((c & 0x001Fu) << 11));
-#else
-  return c;
-#endif
+  // 位操作是"关中断忙等"：一条指令 ~22ms 基本不放手。整屏上百条 ⇒ 连续几秒饿死
+  // core0 的 IDLE0，task WDT（默认盯 IDLE0，超时 5s）会直接 abort。
+  // 每 8 条让出 1 tick：字节间的空隙对 UART 完全无害，代价约 4%。
+  static uint32_t s_send_cnt = 0;
+  if ((++s_send_cnt & 0x07u) == 0u) vTaskDelay(1);
 }
 
 void tjc_hmi_fill_rect(int x_px, int y_px, int w_px, int h_px, uint16_t color) {
@@ -377,8 +315,7 @@ void tjc_hmi_fill_rect(int x_px, int y_px, int w_px, int h_px, uint16_t color) {
   tjc_hmi_send(cmd);
 }
 
-// 整屏铺色用 fill 而不是 cls：实机（2026-11-03）cls 在这块屏上不生效，
-// 而 fill 正常。fill 0,0,W,H 与 cls 等价（TJC 官方 fill 文档明确如此）。
+// 整屏铺色用 fill 而不是 cls：实机 cls 在这块屏上不生效，fill 正常。
 void tjc_hmi_clear(uint16_t color) {
   tjc_hmi_fill_rect(0, 0, kScreenW, TJC_HMI_HEIGHT_PX, color);
 }
@@ -417,56 +354,211 @@ float tjc_hmi_glyph_height_mm(void) {
   return static_cast<float>(kRowH) * TJC_HMI_VISIBLE_MM_Y / static_cast<float>(TJC_HMI_HEIGHT_PX);
 }
 
+// ══ 对外接口：全部非阻塞 ══════════════════════════════════════════════
+
+static const char *const kStateName[3] = {"WAIT", "RUN", "DONE"};
+
+static inline int state_id_of(const char *s) {
+  if (s == nullptr) return 0;
+  if (strcasecmp(s, "RUN") == 0 || strcasecmp(s, "RUNNING") == 0 ||
+      strcasecmp(s, "DOING") == 0) {
+    return 1;
+  }
+  if (strcasecmp(s, "DONE") == 0 || strcasecmp(s, "OK") == 0 ||
+      strcasecmp(s, "PASS") == 0) {
+    return 2;
+  }
+  return 0;
+}
+
+static void mark_dirty(void) {
+  portENTER_CRITICAL(&s_mux);
+  s_dirty |= DIRTY_ALL;
+  portEXIT_CRITICAL(&s_mux);
+}
+
 void tjc_hmi_show_task(const char *code) {
   if (code == nullptr || *code == 0) return;
-  split_task(code, g_code1, sizeof g_code1, g_code2, sizeof g_code2);
-  // 换任务码 = 整屏换内容：完成情况与区域一并归零，避免把上一单的状态带到新单上。
-  strncpy(g_state1, "WAIT", TJC_HMI_STATE_MAX_CHARS);
-  strncpy(g_state2, "WAIT", TJC_HMI_STATE_MAX_CHARS);
-  g_area_id = 0xFF;
-
-  tjc_hmi_clear(TJC_HMI_BG_COLOR);
-  draw_header();
-  draw_row(1, g_code1, g_state1);
-  draw_row(2, g_code2, g_state2);
-  draw_counts_row();
+  portENTER_CRITICAL(&s_mux);
+  strncpy(s_want_code, code, sizeof s_want_code - 1);
+  s_want_code[sizeof s_want_code - 1] = 0;
+  // 换任务码 = 整屏换内容：完成情况归零，避免把上一单的状态带到新单上
+  s_want_st[0] = 0;
+  s_want_st[1] = 0;
+  s_dirty |= DIRTY_ALL;
+  portEXIT_CRITICAL(&s_mux);
 }
 
-// 下面三个 setter 都是幂等的：内容没变就不重绘。整屏重绘在 9600 下约 2s，
-// 每步都重画会白占命令任务时间；按行重画一行约 1s。
 void tjc_hmi_set_state(int batch, const char *state) {
   if (state == nullptr || *state == 0) return;
-  const int idx = (batch == 1) ? 0 : 1;
-  char *buf = idx == 0 ? g_state1 : g_state2;
-  char want[TJC_HMI_STATE_MAX_CHARS + 1];
-  strncpy(want, state, TJC_HMI_STATE_MAX_CHARS);
-  want[TJC_HMI_STATE_MAX_CHARS] = 0;
-  if (strcmp(buf, want) == 0) return;
-  strcpy(buf, want);
-  draw_row(idx == 0 ? 1 : 2, idx == 0 ? g_code1 : g_code2, buf);
+  portENTER_CRITICAL(&s_mux);
+  s_want_st[(batch == 1) ? 0 : 1] = static_cast<uint8_t>(state_id_of(state));
+  s_dirty |= DIRTY_ALL;
+  portEXIT_CRITICAL(&s_mux);
 }
 
-void tjc_hmi_set_area(route_station_id_t station_id) {
-  if (station_id >= ROUTE_ST_COUNT) return;
-  const uint8_t id = static_cast<uint8_t>(station_id);
-  if (id == g_area_id) return;
-  g_area_id = id;
-  draw_counts_row();
+void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
+                        uint16_t place_ok, uint16_t place_all) {
+  (void)grasp_all;
+  (void)place_all;
+  portENTER_CRITICAL(&s_mux);
+  s_want_cnt[0] = grasp_ok;
+  s_want_cnt[1] = place_ok;
+  s_dirty |= DIRTY_ALL;
+  portEXIT_CRITICAL(&s_mux);
 }
 
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area) {
-  static const char *const kStateName[3] = {"WAIT", "RUN", "DONE"};
-  // 任务码只在变化（或首次）时整屏重绘
+  (void)area;  // 第四行已改为 GR/PL 正确次数，不再显示区域
+  portENTER_CRITICAL(&s_mux);
   if (task_code != nullptr && *task_code != 0) {
-    char c1[16], c2[16];
-    split_task(task_code, c1, sizeof c1, c2, sizeof c2);
-    if (strcmp(c1, g_code1) != 0 || strcmp(c2, g_code2) != 0) {
-      tjc_hmi_show_task(task_code);
-    }
+    strncpy(s_want_code, task_code, sizeof s_want_code - 1);
+    s_want_code[sizeof s_want_code - 1] = 0;
   }
-  if (state_a < 3) tjc_hmi_set_state(1, kStateName[state_a]);
-  if (state_b < 3) tjc_hmi_set_state(2, kStateName[state_b]);
-  if (area < ROUTE_ST_COUNT) tjc_hmi_set_area(static_cast<route_station_id_t>(area));
+  if (state_a < 3) s_want_st[0] = state_a;
+  if (state_b < 3) s_want_st[1] = state_b;
+  s_dirty |= DIRTY_ALL;
+  portEXIT_CRITICAL(&s_mux);
 }
 
-const char *tjc_hmi_task_code(int batch) { return batch == 1 ? g_code1 : g_code2; }
+const char *tjc_hmi_task_code(int batch) {
+  return (batch == 1) ? g_code1 : g_code2;
+}
+
+// ── 显示任务侧：把目标状态与已渲染状态做差，只重画变化的那一块 ──────────
+static const int kStateCellW = 6 * TJC_HMI_STATE_MAX_CHARS * kDot + 8;
+static const int kStateCellX = TJC_HMI_X_RIGHT_PX - kStateCellW;
+
+// 只刷完成情况那一格（约 1 条底色 + 十来个字形块），不碰任务码
+static void draw_state_cell(int batch) {
+  const int idx = (batch == 1) ? 0 : 1;
+  const int y_px = (batch == 1) ? TJC_HMI_Y_ROW1_PX : TJC_HMI_Y_ROW2_PX;
+  char cmd[64];
+  snprintf(cmd, sizeof cmd, "fill %d,%d,%d,%d,%u", kStateCellX, y_px - 8, kStateCellW,
+           kRowH + 16, static_cast<unsigned>(screen_color(TJC_HMI_BG_COLOR)));
+  tjc_hmi_send(cmd);
+  tjc_hmi_text_right(s_show_st[idx], TJC_HMI_X_RIGHT_PX, y_px, state_color(s_show_st[idx]));
+}
+
+static void render_full(void) {
+  split_task(s_show_code[0] ? s_show_code : "--",
+             g_code1, sizeof g_code1, g_code2, sizeof g_code2);
+  tjc_hmi_clear(TJC_HMI_BG_COLOR);
+  draw_header();
+  draw_row(1, g_code1, s_show_st[0]);
+  draw_row(2, g_code2, s_show_st[1]);
+  draw_counts_row_values(s_show_cnt[0], s_show_cnt[1]);
+}
+
+// 显示任务主体：上电后先把屏自带工程压住，再画待机画面，之后按脏位增量绘制。
+void tjc_hmi_task(void *arg) {
+  (void)arg;
+#if TJC_HMI_REF_STOP
+  // 屏自带工程会在上电后铺一次自己的画面（它比 ESP 慢），用 ref_stop 冻结它的
+  // 控件刷新；fill 直接写帧缓冲不受影响，于是它再也压不上来。
+  tjc_hmi_send("ref_stop");
+#endif
+  vTaskDelay(pdMS_TO_TICKS(2500));   // 等屏自己的工程画完（不占用 setup 的时间）
+  render_full();
+
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint32_t d;
+    char want_code[20];
+    uint8_t want_st[2];
+    uint16_t want_cnt[2];
+    portENTER_CRITICAL(&s_mux);
+    d = s_dirty;
+    s_dirty = 0;
+    memcpy(want_code, s_want_code, sizeof want_code);
+    want_st[0] = s_want_st[0];
+    want_st[1] = s_want_st[1];
+    want_cnt[0] = s_want_cnt[0];
+    want_cnt[1] = s_want_cnt[1];
+    portEXIT_CRITICAL(&s_mux);
+    if (!d) continue;
+
+    // 1) 任务码变了 ⇒ 整屏重画（两行内容 + 表头），罕见
+    bool code_changed = false;
+    if (want_code[0] != 0 && strcmp(want_code, s_show_code) != 0) {
+      strncpy(s_show_code, want_code, sizeof s_show_code - 1);
+      s_show_code[sizeof s_show_code - 1] = 0;
+      code_changed = true;
+    }
+    // 2) 完成情况变了 ⇒ 只刷那一格
+    bool st_changed[2] = {false, false};
+    for (int i = 0; i < 2; i++) {
+      const char *want = kStateName[want_st[i] < 3 ? want_st[i] : 0];
+      if (strcmp(s_show_st[i], want) != 0) {
+        strncpy(s_show_st[i], want, TJC_HMI_STATE_MAX_CHARS);
+        s_show_st[i][TJC_HMI_STATE_MAX_CHARS] = 0;
+        st_changed[i] = true;
+      }
+    }
+    // 3) GR/PL 变了 ⇒ 只刷第四行
+    bool cnt_changed = (s_show_cnt[0] != want_cnt[0]) || (s_show_cnt[1] != want_cnt[1]);
+    if (cnt_changed) {
+      s_show_cnt[0] = want_cnt[0];
+      s_show_cnt[1] = want_cnt[1];
+    }
+
+    if (code_changed) {
+      render_full();
+      // render_full 已用当前 s_show_st / s_show_cnt 重画，后面的格子增量就不用了
+    } else {
+      if (st_changed[0]) draw_state_cell(1);
+      if (st_changed[1]) draw_state_cell(2);
+      if (cnt_changed) draw_counts_row_values(s_show_cnt[0], s_show_cnt[1]);
+    }
+  }
+}
+
+bool tjc_hmi_init(void) {
+  // 50ms 长窗标定 CPU 周期/微秒：窗口越长单次抖动影响越小。
+  // 1e6/9600 = 1250/12 微秒/位 ⇒ 周期/位 = cycles_per_us * 1250 / 12。
+  {
+    const int64_t t0 = esp_timer_get_time();
+    const uint32_t c0 = xthal_get_ccount();
+    delay(50);
+    const uint32_t c1 = xthal_get_ccount();
+    const int64_t t1 = esp_timer_get_time();
+    const int64_t us = t1 - t0;
+    g_calib_us = static_cast<uint32_t>(us);
+    if (us > 1000) {
+      const uint32_t cpu = static_cast<uint32_t>((c1 - c0) / static_cast<uint32_t>(us));
+      if (cpu >= 40 && cpu <= 1000) {
+        g_cycles_per_us = cpu;
+        g_cycles_per_bit = static_cast<uint32_t>(
+            (static_cast<uint64_t>(cpu) * 1250ull + 6ull) / 12ull);
+      }
+    }
+  }
+
+  // 探针必须在 pinMode(OUTPUT) 之前做，且之后绝不能再把这个脚设成 INPUT，
+  // 否则输出驱动被关掉、位操作写的电平根本到不了引脚。
+  g_tx_pin_state = probe_pin_state(TJC_HMI_TX_PIN);
+
+  pinMode(TJC_HMI_TX_PIN, OUTPUT);
+  // UART 空闲电平是高。不顶高的话屏会把低电平当连续起始位、每 bit 吃一个 0x00。
+  tx_high();
+  g_sink = bb_sink;
+  g_ready = true;
+
+  Serial.printf("[HMI] TJC8048X270 TX=GPIO%d %ubps wired=%d cyc/bit=%lu glyph=%dpx(~%.1fmm)\n",
+                TJC_HMI_TX_PIN, static_cast<unsigned>(TJC_HMI_BAUD),
+                (g_tx_pin_state == 3) ? 1 : 0, static_cast<unsigned long>(g_cycles_per_bit),
+                kRowH, tjc_hmi_glyph_height_mm());
+
+  // 绘制全部交给后台任务（core0，与雷达解析同一个后台域）：setup 立即返回，
+  // 命令任务此后也只在 setter 里置脏位，不会被 9600 的位操作卡住。
+  s_task_up = (xTaskCreatePinnedToCore(tjc_hmi_task, "tjc_hmi", 4096, nullptr, 1, nullptr, 0) == pdPASS);
+  if (!s_task_up) Serial.println("[HMI] !! display task create FAIL");
+  return true;
+}
+
+bool tjc_hmi_init_sink(tjc_hmi_sink_t sink) {
+  if (sink == nullptr) return false;
+  g_sink = sink;
+  g_ready = true;
+  return true;
+}

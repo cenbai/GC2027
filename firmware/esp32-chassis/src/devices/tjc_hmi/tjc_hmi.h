@@ -145,20 +145,21 @@ void tjc_hmi_text_center(const char *s, int x_left_px, int x_right_px, int y_px,
 int tjc_hmi_glyph_height_px(void);
 float tjc_hmi_glyph_height_mm(void);
 
-// ── 任务码版式（命题样例 156+123+516+231：前两组=P1，后两组=P2）──────
-void tjc_hmi_show_task(const char *code);
-void tjc_hmi_set_state(int batch, const char *state);  // 只重画那一行
-// 一次性套用整屏状态（桥每步边界推一帧）：只重画变化的部分，内容没变就不发指令。
-// state_a/state_b：0=WAIT 1=RUN 2=DONE；area：route_station_id_t，其它值表示不改。
+// ── 任务码版式（命题样例 156+123+516+231：前两组=A，后两组=B）──────
+//
+// ⚠ 下面这些 setter 全部**非阻塞**：只更新目标状态并置脏位就返回（微秒级）。
+// 真正的绘制由 tjc_hmi_init 起的后台任务在 core0 完成，命令任务（loop / 0x1B /
+// 0x20 流水）不会被 9600 的位操作卡住。绘制中状态又变了则下一拍按最新值重画。
+void tjc_hmi_show_task(const char *code);              // 换任务码（整屏重绘）
+void tjc_hmi_set_state(int batch, const char *state);  // 只改该批完成情况
+// 一次性套用整屏状态（桥每步边界推一帧）。state_a/state_b：0=WAIT 1=RUN 2=DONE。
+// area 已废弃（第四行改为 GR/PL 正确次数），传什么都忽略。
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area);
 
 // 抓取/放置**正确次数**（命题：显示装置上显示"抓取正确次数/放置正确次数"）。
-// 替换原 DOING 行：GR<抓取正确次数> PL<放置正确次数>（不含尝试次数）。计数没变不重画。
+// 只显示正确次数，不含尝试次数。非阻塞。
 void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
                         uint16_t place_ok, uint16_t place_all);
-// 第四行：当前位于 / 要前往的区域，只重画这一行。
-// 入参用站点枚举（ROUTE_ST_DOCK1/DOCK2/QR/RAW/ROUGH/TEMP），不传裸字符串。
-void tjc_hmi_set_area(route_station_id_t station_id);
 const char *tjc_hmi_task_code(int batch);
 
 #endif  // TJC_HMI_H
