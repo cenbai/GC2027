@@ -153,6 +153,18 @@ bool scan_pop_hint(arm_ring_hint_t *out) { (void)out; return false; }
 //       scan 里写"带外不选/不选就走/拒绝"会让搜索失去恢复路径。
 static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8_t n) {
     const bool outer = (sc.select_outer != 0u);   // 1=外端（环3）；0=内侧邻环（环2）
+    // 暂存区替代：只有"允许 + 本帧没有环类可信候选"时，物料框才参与扫描（环优先，绝不抢环）。
+    bool use_mat = false;
+    if (s_allow_material) {
+        uint8_t n_ring = 0;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t &it = items[i];
+            if (!(it.flags & ARM_CAM_IF_VALID) || (it.flags & ARM_CAM_IF_IS_BALL)) continue;
+            if (it.w_px == 0 || it.h_px == 0) continue;
+            ++n_ring;
+        }
+        use_mat = (n_ring == 0);
+    }
     // 当前伸缩读数：把"框的纵向残差"折算成半径要用它（与 align 侧同一口径）。
     const float d_now_mm = (float)ctrl_axis_counts(ARM_AXIS_EXTEND) / ARM_EXTEND_COUNTS_PER_MM;
     uint8_t dropped = 0;   // 有环号但形状/裁切不可信的框（沿用原有逐框日志）
@@ -166,7 +178,7 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
     for (uint8_t i = 0; i < n; ++i) {
         const arm_cam_item_t &it = items[i];
         if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
-        if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
+        if ((it.flags & ARM_CAM_IF_IS_BALL) && !use_mat) continue;   // 物料不是环（暂存区替代除外）
         if (it.ring_no == 0) continue;                 // 无环号 ⇒ 留到退路里再考虑
         if (!getring_box_trustworthy(it)) {
             // 日志节流：整帧若只有不可信框，调用方会逐帧重试，逐帧打印会刷屏。
@@ -201,7 +213,7 @@ static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8
         for (uint8_t i = 0; i < n; ++i) {
             const arm_cam_item_t &it = items[i];
             if (!(it.flags & ARM_CAM_IF_VALID) || it.w_px == 0 || it.h_px == 0) continue;
-            if (it.flags & ARM_CAM_IF_IS_BALL) continue;   // 物料不是环
+            if ((it.flags & ARM_CAM_IF_IS_BALL) && !use_mat) continue;   // 物料不是环（暂存区替代除外）
             if (it.ring_no != 0) continue;
             if (!getring_box_trustworthy(it)) continue;   // 判据与有环号候选完全相同，不放宽
             ++unnum;

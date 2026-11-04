@@ -299,6 +299,10 @@ bool Chassis_TurnBy(float delta_deg) {
 // "一步走完再测"能收敛的程度。
 // 帧内只取面积最大项：同帧还有误检小框与环内物料球（IS_BALL 已排除），真环在
 // 观测位姿下面积大一个数量级。
+// 暂存区适配开关（默认关；环优先由上层保证——只在"环被盖住"的站打开）。
+static bool s_align_allow_material = false;
+void Chassis_AlignAllowMaterial(bool on) { s_align_allow_material = on; }
+
 static bool align_measure_px(float *u_mean_px, float *v_mean_px) {
     uint32_t last_valid_ms = millis();
     uint32_t seen_frames = arm_cam_stats()->vision;
@@ -316,7 +320,8 @@ static bool align_measure_px(float *u_mean_px, float *v_mean_px) {
                 uint32_t best_area = 0;
                 for (int i = 0; i < (int)n_items; ++i) {
                     if (!(items[i].flags & ARM_CAM_IF_VALID)) continue;
-                    if (items[i].flags & ARM_CAM_IF_IS_BALL) continue;
+                    // 暂存区：环被料盖住时没有环类项，允许用物料框当对齐目标。
+                    if ((items[i].flags & ARM_CAM_IF_IS_BALL) && !s_align_allow_material) continue;
                     const uint32_t area = (uint32_t)items[i].w_px * (uint32_t)items[i].h_px;
                     if (area >= best_area) { best_area = area; best = i; }
                 }

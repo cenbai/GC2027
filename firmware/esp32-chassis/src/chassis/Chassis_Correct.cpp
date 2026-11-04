@@ -106,7 +106,10 @@ bool Chassis_Correct_MeasureHeading(float target_deg, float *e_deg, float *h_tru
 // 没有站点 latch（台架/调试入口）时无处可锚，但那不改变"0x16 已收敛"这个事实。
 bool Chassis_Correct_AlignStation(chassis_align_result_t *res) {
     if (!res) return false;
+    // 暂存区(5)：上一批物料会盖住环 ⇒ 该站的像素伺服允许拿物料框当对齐目标；其余站严格认环。
+    Chassis_AlignAllowMaterial(Map_StationTarget() == (int)ROUTE_ST_TEMP);
     Chassis_AlignRing(res);
+    Chassis_AlignAllowMaterial(false);
     if (res->code != 0) {
         // 精定位失败不重锚；同时清站号，避免后续误用该站目标。
         Map_ClearStationTarget();

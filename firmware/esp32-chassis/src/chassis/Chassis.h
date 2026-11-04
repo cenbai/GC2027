@@ -75,6 +75,9 @@ bool Chassis_TurnBy(float delta_deg);
 //（不设整段累计时长门/迭代上限：不收敛不是固件放弃的理由）。
 // 结果写 out（可为 NULL）。返回 true=code 0（进带）；false=code 1（未完成，残余如实写在 out）。
 bool Chassis_AlignRing(chassis_align_result_t *out);
+// 暂存区适配：1 = 本帧没有环类项时允许用**物料框**作为对齐目标（环被上一批料盖住）。
+// 默认 0；由到站事务按站号（仅暂存区）设置，每轮事务开始前显式设定。
+void Chassis_AlignAllowMaterial(bool on);
 
 // ── STOP 请求（USB RX 任务调用；阻塞动作每拍检查）──────────────
 void Chassis_RequestStop(void);
