@@ -94,8 +94,7 @@ bool align_lift_can_descend(void);
 // 目标宽（px）：认环时 = ARM_VIS_TARGET_W_PX；物料替代时按 OD 比例缩到 ARM_MATERIAL_OD_MM 对应值
 // （220 × 50/95 ≈ 116px）。下降排他与"尺度就绪"都用它，否则会用环的目标宽把臂继续往下压（撞料）。
 float align_target_w_px(void);
-// 目标等效外径（mm）：认环 = ARM_RING_OD_MM；物料替代 = 实测框宽折算的等效外径。
-float align_target_od_mm(void);
+
 // 暂存区替代开关与"本轮目标是不是物料框"（定义在 align.cpp）。
 extern bool s_allow_material;
 extern bool s_target_is_material;

@@ -108,6 +108,19 @@ static void ring_session_tick(uint32_t now) {
         else if (vs.phase == VISION_SERVO_SETTLE) mapped = ALIGN_SETTLE;
         if (mapped != s.state) align_enter(mapped);
     }
+    if (vs.phase == VISION_SERVO_FINE) {
+        // 精修迟迟不交付时，把"闭环看到的残差 / 目标宽 / 实际轴位"打出来（2s 限流）。
+        static uint32_t hold_ms = 0;
+        const uint32_t now_ms = millis();
+        if (now_ms - hold_ms > 2000u) {
+            hold_ms = now_ms;
+            LOG.printf("[AV] hold u=%.1f v=%.1f w=%.0f tgt=%.0f mat=%d d=%.2f psi=%.1f\n",
+                       (double)vs.err_u_px, (double)vs.err_v_px, (double)vs.w_px,
+                       (double)align_target_w_px(), (int)s_target_is_material,
+                       (double)ctrl_axis_mm(ARM_AXIS_EXTEND),
+                       (double)ctrl_rotate_command_deg());
+        }
+    }
     if (!vision_servo_busy()) {
         // 三环可能已在 EXTERNAL 回调里按 WRONG_TARGET/OFFLINE 收尾；那次 reason 更具体，
         // 不能被公共会话的 MOVE_FAIL 再覆盖（否则半径错环恢复路径被吞掉）。
@@ -138,6 +151,9 @@ void align_allow_material(bool on) {
 }
 
 bool align_start(const align_request_t *req) {
+    // 每轮起步都按环口径；目标真正锁成物料框时由 align_read_target 再切过去。
+    s_target_is_material = false;
+    vision_servo_target_w_px_set(ARM_VIS_TARGET_W_PX);
     if (!req) return false;
     // 编码器计数只留在 align 内部的旧控制律；对外始终是 mm。
     if (!isfinite(req->retract_mm) || req->retract_mm < 0.0f ||
@@ -188,7 +204,8 @@ void align_corrected_pose(float *psi_out, float *d_mm_out) {
     float d_v = d_mm;
     const float w = (float)s_pub.w_px;
     if (w > 1.0f) {
-        const float s_mm = align_target_od_mm() / w;   // 物料替代时用等效外径（见 align_core）
+        // 物料压在环上 ⇒ 同一位置、同一相机高度 ⇒ 同一 mm/px，尺度只用环口径。
+        const float s_mm = ARM_RING_OD_MM / w;
         const float kpsi = (ARM_VIS_R0_MM - d_mm) * ARM_DEG2RAD / s_mm;
         const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : (1.0f / s_mm);
         if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && kd > ALIGN_KD_MIN_PX_PER_MM_CALC) {

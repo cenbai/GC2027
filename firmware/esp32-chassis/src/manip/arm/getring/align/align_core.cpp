@@ -106,13 +106,7 @@ bool align_velocity(uint8_t axis, float mm_s) {
 float align_target_w_px(void) {
     return s_target_is_material ? ARM_MATERIAL_TARGET_W_PX : ARM_VIS_TARGET_W_PX;
 }
-// 目标外径（mm）：物料替代时用**等效外径**（= 实测框宽 × 环 OD / 环目标宽），
-// 保证 mm/px 与环标定同一口径；否则用环外径。
-float align_target_od_mm(void) {
-    return s_target_is_material
-               ? (ARM_MATERIAL_TARGET_W_PX * (ARM_RING_OD_MM / ARM_VIS_TARGET_W_PX))
-               : ARM_RING_OD_MM;
-}
+
 bool align_lift_can_descend(void) {
     return ctrl_axis_counts(ARM_AXIS_LIFT) < ARM_LIFT_MAX_PULSES - ARM_SERVO_VEL_MARGIN_C2;
 }
@@ -285,9 +279,9 @@ bool align_read_target(void) {
         s_target_is_material = (t.flags & ARM_CAM_IF_IS_BALL) != 0;
         if (s_target_is_material != was_mat) {
             vision_servo_target_w_px_set(align_target_w_px());
-            LOG.printf("[AV] 目标类型切换：%s（目标宽 %.0fpx，等效外径 %.1fmm）\n",
+            LOG.printf("[AV] 目标类型切换：%s（目标宽 %.0fpx）\n",
                        s_target_is_material ? "物料框替代环（暂存区）" : "环",
-                       (double)align_target_w_px(), (double)align_target_od_mm());
+                       (double)align_target_w_px());
         }
     }
     s.have_target = true; s.cu = t.cu_px; s.cv = t.cv_px;
