@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include "link/usb_tx.h"
 
+#include "app/chassis_events.h" // 0x45 四轮 PID 上报（统一读取接口）
 #include "chassis/StepMotor.h"  // 0x36 位置应答 → 四轮绝对位置缓存
 #include "manip/arm/arm.h"      // arm_handle_zdt_event（臂域事件入口）
 
@@ -85,6 +86,9 @@ void app_zdt_event(const zdt_event_t *event) {
                    (unsigned long)event->value.pid.kp,
                    (unsigned long)event->value.pid.ki,
                    (unsigned long)event->value.pid.kd);
+        // 统一读取接口：同一份值再走 0x45 上报两帧，桥聚合成 /status.motor_pid。
+        app_send_motor_pid_report(event->addr, event->value.pid.kp,
+                                  event->value.pid.ki, event->value.pid.kd);
         break;
     }
     case ZDT_EVENT_MOTOR_STATUS: {

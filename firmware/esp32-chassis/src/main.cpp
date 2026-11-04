@@ -333,6 +333,19 @@ static void handle_command(const cmd_item_t *cmd) {
             link_ack(1);
             for (uint8_t a = 1; a <= 4; ++a) zdt_read_pid((zdt_addr_t)a);
             Serial.println("[Z] PID 读回已请求（四轮，0x21）");
+        } else if (len == 15 && d[2] == 0) {
+            // op=0 四轮统一写并**落盘**（驱动器自存：save=true，断电保持）：
+            // [kp u32][ki u32][kd u32]（大端）
+            const uint32_t kp = ((uint32_t)d[3] << 24) | ((uint32_t)d[4] << 16) | ((uint32_t)d[5] << 8) | d[6];
+            const uint32_t ki = ((uint32_t)d[7] << 24) | ((uint32_t)d[8] << 16) | ((uint32_t)d[9] << 8) | d[10];
+            const uint32_t kd = ((uint32_t)d[11] << 24) | ((uint32_t)d[12] << 16) | ((uint32_t)d[13] << 8) | d[14];
+            const zdt_emm_pid_t pid = {kp, ki, kd};
+            link_ack(1);
+            for (uint8_t a = 1; a <= 4; ++a) zdt_write_pid((zdt_addr_t)a, &pid, true);
+            Serial.printf("[Z] PID write-all+save kp=%lu ki=%lu kd=%lu (readback follows)\n",
+                          (unsigned long)kp, (unsigned long)ki, (unsigned long)kd);
+            delay(80);
+            for (uint8_t a = 1; a <= 4; ++a) zdt_read_pid((zdt_addr_t)a);
         } else if (len == 16 && d[2] == 2) {
             // op=2 写单轮：[addr][kp u32][ki u32][kd u32]（大端，原样下发）
             const uint8_t a = d[3];

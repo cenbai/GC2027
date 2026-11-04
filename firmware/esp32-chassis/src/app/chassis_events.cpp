@@ -118,6 +118,22 @@ void app_send_shake_report(void) {
     link_tx_usb(f, sizeof f);
 }
 
+// ── 0x45 四轮 ZDT 内部 PID（统一读取接口）────────────────────────────
+// 一台电机三个 u32 装不进 13B 定长 payload ⇒ 拆两帧（sub 0: kp+ki，sub 1: kd）。
+void app_send_motor_pid_report(uint8_t idx, uint32_t kp, uint32_t ki, uint32_t kd) {
+    uint8_t f[13] = {0xFE, 0x45};
+    f[2] = 0;                       // sub=0
+    f[3] = idx;
+    f[4] = (uint8_t)(kp >> 24); f[5] = (uint8_t)(kp >> 16); f[6] = (uint8_t)(kp >> 8); f[7] = (uint8_t)kp;
+    f[8] = (uint8_t)(ki >> 24); f[9] = (uint8_t)(ki >> 16); f[10] = (uint8_t)(ki >> 8); f[11] = (uint8_t)ki;
+    link_tx_usb(f, sizeof f);
+    uint8_t g[13] = {0xFE, 0x45};
+    g[2] = 1;                       // sub=1
+    g[3] = idx;
+    g[4] = (uint8_t)(kd >> 24); g[5] = (uint8_t)(kd >> 16); g[6] = (uint8_t)(kd >> 8); g[7] = (uint8_t)kd;
+    link_tx_usb(g, sizeof g);
+}
+
 // ── 0x3E 三环点集误差（0x18 op=1）──────────────────────────────────
 void app_send_turnmeas_report(int16_t dpsi_cdeg, int16_t dx_dmm, int16_t dy_dmm,
                                      int16_t rmse_dmm, uint8_t flags) {

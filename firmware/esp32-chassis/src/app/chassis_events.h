@@ -36,6 +36,10 @@ void app_send_gyro_scale_report(void);
 void app_send_attitude_report(void);
 // 0x44 SHAKE：IMU 加速度口径的晃动统计（窗口去直流 RMS / 峰峰值，单位 mg）。
 void app_send_shake_report(void);
+// 0x45 MOTOR_PID：四轮 ZDT 内部 PID（13B 定长约定装不下 3×u32 ⇒ 每台分两帧）：
+//   sub=0: [idx][kp u32][ki u32]
+//   sub=1: [idx][kd u32]
+void app_send_motor_pid_report(uint8_t idx, uint32_t kp, uint32_t ki, uint32_t kd);
 
 // 0x3E 三环点集误差（0x18 op=1 的结果）：
 // [dpsi_cdeg_i16][dx_dmm_i16][dy_dmm_i16][rmse_dmm_i16][flags][2×0]

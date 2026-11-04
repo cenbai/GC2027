@@ -122,6 +122,7 @@ RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lif
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
 RPT_ATTITUDE = 0x3D    # 姿态原始观测：yaw_imu_mrad_i32 / yaw_enc_mrad_i32 / rate_cdps_i16 / flags
 CMD_CHASSIS_MOTOR_PID = 0x42   # 下行：ZDT 驱动内部速度环 PID（op=1 读四轮；写待实现）
+RPT_MOTOR_PID = 0x45  # 四轮 ZDT 内部 PID（sub=0: idx+kp+ki；sub=1: idx+kd）
 RPT_SHAKE = 0x44       # 晃动统计（IMU 加速度口径）：ah_rms_mg / ah_p2p_mg / az_rms_mg / ah_mean_mg / n / flags
 RPT_TURNMEAS = 0x3E    # 三环点集误差（0x18 op=1）：dpsi_cdeg / dx_dmm / dy_dmm / rmse_dmm / flags
 
@@ -141,7 +142,7 @@ STATION_ALIGN_CODE = {
 REPORT_CMDS = (RPT_STATUS, RPT_ARRIVED, RPT_BOOT, RPT_GYRO_SCALE,
                RPT_OBST, RPT_RADAR, RPT_ARM_POS, RPT_ARM_CALIB, RPT_ARM_VIS,
                RPT_ACTION_RESULT, RPT_ARM_SCAN, RPT_STATION_ALIGN,
-               RPT_ATTITUDE, RPT_TURNMEAS, RPT_SHAKE)
+               RPT_ATTITUDE, RPT_TURNMEAS, RPT_SHAKE, RPT_MOTOR_PID)
 
 # 链路计数（帧完整性/字节归类）：只统计，不参与任何决策。
 # bridge 每轮读差值做降频日志；/status.serial.integrity 读同一份（排障不用猜）。
@@ -449,6 +450,10 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
 
 def pack_motor_pid(op, addr=0, kp=0, ki=0, kd=0):
     """0x42 CHASSIS_MOTOR_PID [op]：ZDT 驱动内部速度环 PID（op=1 读四轮）。"""
+    if int(op) == 0:
+        # op=0 四轮统一写并落盘（驱动器自存）
+        return struct.pack(">BBBIII", STREAM, CMD_CHASSIS_MOTOR_PID, 0,
+                           int(kp) & 0xFFFFFFFF, int(ki) & 0xFFFFFFFF, int(kd) & 0xFFFFFFFF)
     if int(op) == 2:
         # op=2 写单轮：[addr][kp u32][ki u32][kd u32]（大端，原样下发，不改标度）
         return struct.pack(">BBBBIII", STREAM, CMD_CHASSIS_MOTOR_PID, 2,
@@ -835,6 +840,16 @@ def parse_report(frame):
                 "yaw_imu_deg": yaw_imu_mrad / 1000.0 * RAD2DEG,
                 "yaw_enc_deg": yaw_enc_mrad / 1000.0 * RAD2DEG,
                 "rate_dps": rate_cdps / 100.0}
+    if cmd == RPT_MOTOR_PID:
+        # 每台电机分两帧：sub=0 带 kp/ki，sub=1 带 kd（13B 定长 payload 装不下三个 u32）
+        sub = frame[4]
+        idx = frame[5]
+        if sub == 0:
+            return {"kind": "motor_pid", "sub": 0, "idx": idx,
+                    "kp": struct.unpack(">I", frame[6:10])[0],
+                    "ki": struct.unpack(">I", frame[10:14])[0]}
+        return {"kind": "motor_pid", "sub": 1, "idx": idx,
+                "kd": struct.unpack(">I", frame[6:10])[0]}
     if cmd == RPT_SHAKE:
         # 只报统计量：mg → g 的换算在这里一次做完（口径单一来源）。
         ah_rms_mg = struct.unpack(">h", frame[4:6])[0]
