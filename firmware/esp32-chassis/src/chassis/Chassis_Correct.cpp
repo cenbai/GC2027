@@ -219,7 +219,9 @@ static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_o
     //    + 环心距 + 环线参考角）→ 环1 实测（递推种子 + scan + align）→ 三环共线等距自检/纠偏。结果写 getring 环表。
     Bc_Note("TX  ", 2);   // 面包屑：事务步骤
     Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)sid, (unsigned long)millis());
-    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg)) {
+    // 暂存区(5) 第二批时上一批物料会盖住环 ⇒ 允许用物料框替代环检出；其余站严格认环。
+    const uint8_t allow_material = (sid == (uint8_t)ROUTE_ST_TEMP) ? 1u : 0u;
+    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material)) {
         Serial.println("[A!] 三环入口：本站三环位姿建立失败（环2/环3 实测）");
         return false;
     }

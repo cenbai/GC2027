@@ -39,6 +39,9 @@ typedef struct {
     // 环线方向（臂系，车按站点摆正时"环3→环1"的方位，度）。
     // 只用于由环2 实测推环3 入口；非有限值 ⇒ 退化为"沿环2 自身方位推"。
     float line_ref_psi_deg;
+    // 1 = 允许用**物料检出框**替代环检出（暂存区专用：上一批物料盖在环上时环检不出）。
+    // 只在"本帧没有环类候选"时启用；尺度按 ARM_MATERIAL_OD_MM 换算。
+    uint8_t allow_material;
 } getring_station_request_t;
 
 // 本模块内部状态（只经 getring_status_t 读出，不进协议帧；值不得重排）。

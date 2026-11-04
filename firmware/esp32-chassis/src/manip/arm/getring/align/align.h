@@ -91,6 +91,8 @@ void align_tick(void);   // 10ms 自节流的闭环推进；无运行态立即�
 
 // 非阻塞启动。false = 参数非法 / 已在运行 / 未校准 / 轴忙 / 目标角越量程。
 bool align_start(const align_request_t *request);
+// 暂存区适配：1 = 本帧没有环类候选时，允许用物料框替代环目标（尺度按物料外径）。
+void align_allow_material(bool on);
 void align_abort(void);                 // 中止：停轴、状态置 FAIL/ABORTED
 bool align_busy(void);
 const align_status_t *align_get_status(void);

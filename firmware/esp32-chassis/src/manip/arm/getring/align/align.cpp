@@ -125,6 +125,16 @@ static void ring_session_tick(uint32_t now) {
 // 主入口：带上扫描给的观测条件（方位角、观测半径、轨迹号）。
 // 就地从观测构型起对中是"环不丢"的前提：扫描是在某个半径上看见它的，
 // 半径不带过来，环可能直接不在视野里。
+// 暂存区适配开关（由 getring 按站点请求置位；默认关闭 ⇒ 所有站仍严格认环）。
+bool s_allow_material = false;
+// 本轮锁定的目标是否为"物料框替代"：尺度换算用物料外径而不是环外径。
+bool s_target_is_material = false;
+
+void align_allow_material(bool on) {
+    s_allow_material = on;
+    s_target_is_material = false;
+}
+
 bool align_start(const align_request_t *req) {
     if (!req) return false;
     // 编码器计数只留在 align 内部的旧控制律；对外始终是 mm。

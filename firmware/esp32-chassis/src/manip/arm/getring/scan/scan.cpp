@@ -119,6 +119,11 @@ void scan_abort(void) {
     publish(millis());
 }
 
+// 暂存区适配开关（默认关闭）。
+static bool s_allow_material = false;
+
+void scan_allow_material(bool on) { s_allow_material = on; }
+
 bool scan_busy(void) {
     return sc.state == SCAN_POSITION;
 }

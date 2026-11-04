@@ -70,6 +70,9 @@ bool getring_station_start(const getring_station_request_t *req) {
     }
 
     s_gr_st_req = *req;
+    // 暂存区替代通道：只有本请求带 allow_material 时才放开（默认所有站关闭）。
+    align_allow_material(req->allow_material != 0u);
+    scan_allow_material(req->allow_material != 0u);
     getring_ring_table_clear();
     memset(&s_gr_ring1_res, 0, sizeof(s_gr_ring1_res));
     memset(&s_gr_ring2_res, 0, sizeof(s_gr_ring2_res));
