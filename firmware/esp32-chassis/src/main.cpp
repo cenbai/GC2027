@@ -328,11 +328,26 @@ static void handle_command(const cmd_item_t *cmd) {
         } else link_ack(0);
         break;
 
-    case 0x42: // CHASSIS_MOTOR_PID [op] —— ZDT 驱动内部速度环 PID（op=1 读四轮；写入待实现）
+    case 0x42: // CHASSIS_MOTOR_PID [op][...] —— ZDT 驱动内部速度环 PID
         if (len == 3 && d[2] == 1) {
             link_ack(1);
             for (uint8_t a = 1; a <= 4; ++a) zdt_read_pid((zdt_addr_t)a);
             Serial.println("[Z] PID 读回已请求（四轮，0x21）");
+        } else if (len == 16 && d[2] == 2) {
+            // op=2 写单轮：[addr][kp u32][ki u32][kd u32]（大端，原样下发）
+            const uint8_t a = d[3];
+            const uint32_t kp = ((uint32_t)d[4] << 24) | ((uint32_t)d[5] << 16) | ((uint32_t)d[6] << 8) | d[7];
+            const uint32_t ki = ((uint32_t)d[8] << 24) | ((uint32_t)d[9] << 16) | ((uint32_t)d[10] << 8) | d[11];
+            const uint32_t kd = ((uint32_t)d[12] << 24) | ((uint32_t)d[13] << 16) | ((uint32_t)d[14] << 8) | d[15];
+            if (a >= 1 && a <= 4) {
+                link_ack(1);
+                const zdt_emm_pid_t pid = {kp, ki, kd};
+                zdt_write_pid((zdt_addr_t)a, &pid, false);   // save=false：先只改 RAM，验证编码后再决定落盘
+                Serial.printf("[Z] PID write addr=%u kp=%lu ki=%lu kd=%lu (readback follows)\n",
+                              (unsigned)a, (unsigned long)kp, (unsigned long)ki, (unsigned long)kd);
+                delay(60);
+                zdt_read_pid((zdt_addr_t)a);
+            } else link_ack(0);
         } else link_ack(0);
         break;
 

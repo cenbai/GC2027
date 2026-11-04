@@ -447,8 +447,13 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
     return struct.pack(">BBB", STREAM, CMD_ARM_SCAN, sub)
 
 
-def pack_motor_pid(op):
+def pack_motor_pid(op, addr=0, kp=0, ki=0, kd=0):
     """0x42 CHASSIS_MOTOR_PID [op]：ZDT 驱动内部速度环 PID（op=1 读四轮）。"""
+    if int(op) == 2:
+        # op=2 写单轮：[addr][kp u32][ki u32][kd u32]（大端，原样下发，不改标度）
+        return struct.pack(">BBBBIII", STREAM, CMD_CHASSIS_MOTOR_PID, 2,
+                           int(addr) & 0xFF, int(kp) & 0xFFFFFFFF,
+                           int(ki) & 0xFFFFFFFF, int(kd) & 0xFFFFFFFF)
     return struct.pack(">BBB", STREAM, CMD_CHASSIS_MOTOR_PID, int(op) & 0xFF)
 
 

@@ -247,6 +247,7 @@ bool zdt_read_combined_status(zdt_addr_t addr);
 bool zdt_read_io_state(zdt_addr_t addr);
 bool zdt_read_options(zdt_addr_t addr);
 bool zdt_read_pid(zdt_addr_t addr);
+
 bool zdt_read_dmx_config(zdt_addr_t addr);
 bool zdt_read_position_window(zdt_addr_t addr);
 bool zdt_read_protection_thresholds(zdt_addr_t addr);

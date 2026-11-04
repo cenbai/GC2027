@@ -145,6 +145,7 @@ static bool write_save_u32(zdt_addr_t addr, uint8_t function, uint8_t auxiliary,
 }
 
 bool zdt_calibrate_encoder(zdt_addr_t addr) { return command1(addr, 0x06, 0x45); }
+
 bool zdt_restart(zdt_addr_t addr) { return command1(addr, 0x08, 0x97); }
 bool zdt_zero_current_position(zdt_addr_t addr) { return command1(addr, 0x0A, 0x6D); }
 bool zdt_clear_fault(zdt_addr_t addr) { return command1(addr, 0x0E, 0x52); }

@@ -509,7 +509,9 @@ def make_server(bridge, panel, flash=None, routine=None):
                 # 0x42 CHASSIS_MOTOR_PID：ZDT 驱动内部速度环 PID（当前支持 op=1 读四轮）。
                 try:
                     op = int(body.get("op", 1))
-                    payload = protocol.pack_motor_pid(op)
+                    payload = protocol.pack_motor_pid(
+                        op, int(body.get("addr", 0)), int(body.get("kp", 0)),
+                        int(body.get("ki", 0)), int(body.get("kd", 0)))
                 except Exception as exc:
                     self._json({"ok": False, "error": "bad body: %s" % exc}, 400)
                     return
