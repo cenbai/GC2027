@@ -121,6 +121,7 @@ RPT_ARM_VIS = 0x31     # 上行：视觉伺服对中状态（0x2E sub=2 的应�
 RPT_ARM_CALIB = 0x30   # 上行：0xFE 0x30 [flags][lift_reason][ext_reason][lift_pos_i32][ext_pos_i32]
 RPT_STATION_ALIGN = 0x3B  # 站点精定位闭环结果：[code][iters][du][dv][df0_0p1mm][dr0_0p1mm]
 RPT_ATTITUDE = 0x3D    # 姿态原始观测：yaw_imu_mrad_i32 / yaw_enc_mrad_i32 / rate_cdps_i16 / flags
+CMD_CHASSIS_MOTOR_PID = 0x42   # 下行：ZDT 驱动内部速度环 PID（op=1 读四轮；写待实现）
 RPT_SHAKE = 0x44       # 晃动统计（IMU 加速度口径）：ah_rms_mg / ah_p2p_mg / az_rms_mg / ah_mean_mg / n / flags
 RPT_TURNMEAS = 0x3E    # 三环点集误差（0x18 op=1）：dpsi_cdeg / dx_dmm / dy_dmm / rmse_dmm / flags
 
@@ -444,6 +445,11 @@ def pack_arm_scan(sub, psi_lo_cdeg=None, psi_hi_cdeg=None, step_ddeg=None, direc
     if sub not in (1, 2):
         raise ValueError("sub 只能是 0/1/2")
     return struct.pack(">BBB", STREAM, CMD_ARM_SCAN, sub)
+
+
+def pack_motor_pid(op):
+    """0x42 CHASSIS_MOTOR_PID [op]：ZDT 驱动内部速度环 PID（op=1 读四轮）。"""
+    return struct.pack(">BBB", STREAM, CMD_CHASSIS_MOTOR_PID, int(op) & 0xFF)
 
 
 def pack_arm_move_mm(dir_id, mm):

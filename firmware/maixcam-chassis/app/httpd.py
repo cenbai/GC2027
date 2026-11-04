@@ -505,6 +505,19 @@ def make_server(bridge, panel, flash=None, routine=None):
                                 "ESP32 拒绝设置标度（旧固件不支持 0x12？）")
                 return
 
+            if self.path.startswith("/motor_pid"):
+                # 0x42 CHASSIS_MOTOR_PID：ZDT 驱动内部速度环 PID（当前支持 op=1 读四轮）。
+                try:
+                    op = int(body.get("op", 1))
+                    payload = protocol.pack_motor_pid(op)
+                except Exception as exc:
+                    self._json({"ok": False, "error": "bad body: %s" % exc}, 400)
+                    return
+                written, acked, status = bridge.send("CHASSIS_MOTOR_PID(op=%d)" % op, payload)
+                self._reply_cmd("motor_pid", written, acked, status, {"op": op},
+                                "ESP32 拒绝 PID 命令（op 非法/旧固件不支持 0x42？）")
+                return
+
             if self.path.startswith("/servo_us"):
                 # 0x2A SERVO_US：脉宽直控（舵机量程标定）。
                 # ⚠ 立即生效、无斜坡；本接口用于探"刚动/刚停"的脉宽端点。

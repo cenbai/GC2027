@@ -328,6 +328,14 @@ static void handle_command(const cmd_item_t *cmd) {
         } else link_ack(0);
         break;
 
+    case 0x42: // CHASSIS_MOTOR_PID [op] —— ZDT 驱动内部速度环 PID（op=1 读四轮；写入待实现）
+        if (len == 3 && d[2] == 1) {
+            link_ack(1);
+            for (uint8_t a = 1; a <= 4; ++a) zdt_read_pid((zdt_addr_t)a);
+            Serial.println("[Z] PID 读回已请求（四轮，0x21）");
+        } else link_ack(0);
+        break;
+
     case 0x13: // SET_RADAR_DUTY [pct 0..100] —— 雷达 M_CTR 占空比（RAM）
         if (len == 3 && d[2] <= 100) {
             x3_lidar_set_duty(d[2]);

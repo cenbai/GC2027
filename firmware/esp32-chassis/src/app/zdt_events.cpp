@@ -78,6 +78,15 @@ void app_zdt_event(const zdt_event_t *event) {
                           (unsigned)event->addr, (unsigned long)event->value.u32);
         }
         break;
+    case ZDT_EVENT_PID: {
+        // 0x21 读回：把四轮当前 PID 打到日志（ASCII，便于桥/脚本读取）。
+        LOG.printf("[Z] PID addr=%u kp=%lu ki=%lu kd=%lu\n",
+                   (unsigned)event->addr,
+                   (unsigned long)event->value.pid.kp,
+                   (unsigned long)event->value.pid.ki,
+                   (unsigned long)event->value.pid.kd);
+        break;
+    }
     case ZDT_EVENT_MOTOR_STATUS: {
         // 状态位只在变化时打印：本事件是周期轮询应答，恒定值刷屏会挤掉真正要看的信息。
         static uint8_t s_last[32];
