@@ -58,11 +58,9 @@ enum { DIRTY_ALL = 0x1u };   // 只用"有事要处理"一个语义，具体重�
 portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t s_dirty = 0;
 char s_want_code[20] = "";        // 目标任务码原文（空 = 不下发）
-uint8_t s_want_st[2] = {0, 0};    // 目标完成情况 0=WAIT 1=RUN 2=DONE
 uint16_t s_want_cnt[2] = {0, 0};  // 目标 GR/PL 正确次数
 
 char s_show_code[20] = "";        // 已渲染的任务码原文
-char s_show_st[2][TJC_HMI_STATE_MAX_CHARS + 1] = {"WAIT", "WAIT"};
 uint16_t s_show_cnt[2] = {0, 0};
 bool s_task_up = false;
 
@@ -131,13 +129,6 @@ void bb_write_bytes(const uint8_t *data, uint16_t len) {
 
 void bb_sink(const uint8_t *data, uint16_t len) { bb_write_bytes(data, len); }
 
-// 完成情况配色。白底黑字下彩色（绿/黄）对比度差，统一用正文色；
-// 若将来改回深底，把这里换回 GREEN/YELLOW/GRAY 即可。
-uint16_t state_color(const char *s) {
-  (void)s;
-  return TJC_HMI_CODE_COLOR;
-}
-
 void hline(int y_px) {
   char cmd[48];
   snprintf(cmd, sizeof cmd, "fill 0,%d,%d,3,%d", y_px, kScreenW, TJC_HMI_HEAD_COLOR);
@@ -198,15 +189,14 @@ void draw_header(void) {
            TJC_HMI_BG_COLOR);
   tjc_hmi_send(cmd);
 
-  // TASK 左对齐到任务码列起点（= 分号右邻），与下面 A;/B; 的行首对齐；
-  // 居中会让它比任务码整体右移约 90px，看起来是错位的。
+  // TASK 左对齐到任务码列起点，与下面 A:/B: 的行首对齐。
+  // 原 STATE 列已取消：完成情况改由第四行 GR/PL 正确次数表达，那一列空着更清爽。
   tjc_hmi_text_at("TASK", TJC_HMI_X_CODE_PX, TJC_HMI_Y_HEAD_PX, TJC_HMI_HEAD_COLOR);
-  tjc_hmi_text_right("STATE", TJC_HMI_X_RIGHT_PX, TJC_HMI_Y_HEAD_PX, TJC_HMI_HEAD_COLOR);
 
   hline(TJC_HMI_Y_HEAD_PX + kRowH + 12);
 }
 
-void draw_row(int batch, const char *code, const char *state) {
+void draw_row(int batch, const char *code) {
   const int y_px = (batch == 1) ? TJC_HMI_Y_ROW1_PX : TJC_HMI_Y_ROW2_PX;
 
   char cmd[48];
@@ -214,16 +204,11 @@ void draw_row(int batch, const char *code, const char *state) {
            TJC_HMI_BG_COLOR);
   tjc_hmi_send(cmd);
 
-  // 批次标签 A: / B:（冒号与任务码分隔）；两个字宽与原来的 P1/P2 相同，列位不用改
+  // 批次标签 A: / B:（冒号与任务码分隔）
   char lab[4];
   snprintf(lab, sizeof lab, "%c:", (batch == 1) ? 'A' : 'B');
   tjc_hmi_text_at(lab, TJC_HMI_X_LAB_PX, y_px, TJC_HMI_HEAD_COLOR);
   tjc_hmi_text_at(code, TJC_HMI_X_CODE_PX, y_px, TJC_HMI_TASK_COLOR);
-
-  char st[TJC_HMI_STATE_MAX_CHARS + 1];
-  strncpy(st, state, TJC_HMI_STATE_MAX_CHARS);
-  st[TJC_HMI_STATE_MAX_CHARS] = 0;
-  tjc_hmi_text_right(st, TJC_HMI_X_RIGHT_PX, y_px, state_color(st));
 }
 
 const char *area_label(uint8_t id) {
@@ -356,21 +341,6 @@ float tjc_hmi_glyph_height_mm(void) {
 
 // ══ 对外接口：全部非阻塞 ══════════════════════════════════════════════
 
-static const char *const kStateName[3] = {"WAIT", "RUN", "DONE"};
-
-static inline int state_id_of(const char *s) {
-  if (s == nullptr) return 0;
-  if (strcasecmp(s, "RUN") == 0 || strcasecmp(s, "RUNNING") == 0 ||
-      strcasecmp(s, "DOING") == 0) {
-    return 1;
-  }
-  if (strcasecmp(s, "DONE") == 0 || strcasecmp(s, "OK") == 0 ||
-      strcasecmp(s, "PASS") == 0) {
-    return 2;
-  }
-  return 0;
-}
-
 static void mark_dirty(void) {
   portENTER_CRITICAL(&s_mux);
   s_dirty |= DIRTY_ALL;
@@ -382,17 +352,6 @@ void tjc_hmi_show_task(const char *code) {
   portENTER_CRITICAL(&s_mux);
   strncpy(s_want_code, code, sizeof s_want_code - 1);
   s_want_code[sizeof s_want_code - 1] = 0;
-  // 换任务码 = 整屏换内容：完成情况归零，避免把上一单的状态带到新单上
-  s_want_st[0] = 0;
-  s_want_st[1] = 0;
-  s_dirty |= DIRTY_ALL;
-  portEXIT_CRITICAL(&s_mux);
-}
-
-void tjc_hmi_set_state(int batch, const char *state) {
-  if (state == nullptr || *state == 0) return;
-  portENTER_CRITICAL(&s_mux);
-  s_want_st[(batch == 1) ? 0 : 1] = static_cast<uint8_t>(state_id_of(state));
   s_dirty |= DIRTY_ALL;
   portEXIT_CRITICAL(&s_mux);
 }
@@ -409,14 +368,16 @@ void tjc_hmi_set_counts(uint16_t grasp_ok, uint16_t grasp_all,
 }
 
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area) {
-  (void)area;  // 第四行已改为 GR/PL 正确次数，不再显示区域
+  // state_a/state_b/area 都已不显示（STATE 列取消、第四行改 GR/PL 计数），
+  // 保留参数只为不动 0x41 的线上格式。
+  (void)state_a;
+  (void)state_b;
+  (void)area;
   portENTER_CRITICAL(&s_mux);
   if (task_code != nullptr && *task_code != 0) {
     strncpy(s_want_code, task_code, sizeof s_want_code - 1);
     s_want_code[sizeof s_want_code - 1] = 0;
   }
-  if (state_a < 3) s_want_st[0] = state_a;
-  if (state_b < 3) s_want_st[1] = state_b;
   s_dirty |= DIRTY_ALL;
   portEXIT_CRITICAL(&s_mux);
 }
@@ -426,27 +387,13 @@ const char *tjc_hmi_task_code(int batch) {
 }
 
 // ── 显示任务侧：把目标状态与已渲染状态做差，只重画变化的那一块 ──────────
-static const int kStateCellW = 6 * TJC_HMI_STATE_MAX_CHARS * kDot + 8;
-static const int kStateCellX = TJC_HMI_X_RIGHT_PX - kStateCellW;
-
-// 只刷完成情况那一格（约 1 条底色 + 十来个字形块），不碰任务码
-static void draw_state_cell(int batch) {
-  const int idx = (batch == 1) ? 0 : 1;
-  const int y_px = (batch == 1) ? TJC_HMI_Y_ROW1_PX : TJC_HMI_Y_ROW2_PX;
-  char cmd[64];
-  snprintf(cmd, sizeof cmd, "fill %d,%d,%d,%d,%u", kStateCellX, y_px - 8, kStateCellW,
-           kRowH + 16, static_cast<unsigned>(screen_color(TJC_HMI_BG_COLOR)));
-  tjc_hmi_send(cmd);
-  tjc_hmi_text_right(s_show_st[idx], TJC_HMI_X_RIGHT_PX, y_px, state_color(s_show_st[idx]));
-}
-
 static void render_full(void) {
   split_task(s_show_code[0] ? s_show_code : "--",
              g_code1, sizeof g_code1, g_code2, sizeof g_code2);
   tjc_hmi_clear(TJC_HMI_BG_COLOR);
   draw_header();
-  draw_row(1, g_code1, s_show_st[0]);
-  draw_row(2, g_code2, s_show_st[1]);
+  draw_row(1, g_code1);
+  draw_row(2, g_code2);
   draw_counts_row_values(s_show_cnt[0], s_show_cnt[1]);
 }
 
@@ -465,14 +412,11 @@ void tjc_hmi_task(void *arg) {
     vTaskDelay(pdMS_TO_TICKS(20));
     uint32_t d;
     char want_code[20];
-    uint8_t want_st[2];
     uint16_t want_cnt[2];
     portENTER_CRITICAL(&s_mux);
     d = s_dirty;
     s_dirty = 0;
     memcpy(want_code, s_want_code, sizeof want_code);
-    want_st[0] = s_want_st[0];
-    want_st[1] = s_want_st[1];
     want_cnt[0] = s_want_cnt[0];
     want_cnt[1] = s_want_cnt[1];
     portEXIT_CRITICAL(&s_mux);
@@ -485,17 +429,7 @@ void tjc_hmi_task(void *arg) {
       s_show_code[sizeof s_show_code - 1] = 0;
       code_changed = true;
     }
-    // 2) 完成情况变了 ⇒ 只刷那一格
-    bool st_changed[2] = {false, false};
-    for (int i = 0; i < 2; i++) {
-      const char *want = kStateName[want_st[i] < 3 ? want_st[i] : 0];
-      if (strcmp(s_show_st[i], want) != 0) {
-        strncpy(s_show_st[i], want, TJC_HMI_STATE_MAX_CHARS);
-        s_show_st[i][TJC_HMI_STATE_MAX_CHARS] = 0;
-        st_changed[i] = true;
-      }
-    }
-    // 3) GR/PL 变了 ⇒ 只刷第四行
+    // 2) GR/PL 变了 ⇒ 只刷第四行
     bool cnt_changed = (s_show_cnt[0] != want_cnt[0]) || (s_show_cnt[1] != want_cnt[1]);
     if (cnt_changed) {
       s_show_cnt[0] = want_cnt[0];
@@ -503,12 +437,9 @@ void tjc_hmi_task(void *arg) {
     }
 
     if (code_changed) {
-      render_full();
-      // render_full 已用当前 s_show_st / s_show_cnt 重画，后面的格子增量就不用了
-    } else {
-      if (st_changed[0]) draw_state_cell(1);
-      if (st_changed[1]) draw_state_cell(2);
-      if (cnt_changed) draw_counts_row_values(s_show_cnt[0], s_show_cnt[1]);
+      render_full();   // render_full 会连第四行一起按当前计数重画
+    } else if (cnt_changed) {
+      draw_counts_row_values(s_show_cnt[0], s_show_cnt[1]);
     }
   }
 }

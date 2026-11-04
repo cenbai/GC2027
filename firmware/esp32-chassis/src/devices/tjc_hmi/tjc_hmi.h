@@ -151,9 +151,9 @@ float tjc_hmi_glyph_height_mm(void);
 // 真正的绘制由 tjc_hmi_init 起的后台任务在 core0 完成，命令任务（loop / 0x1B /
 // 0x20 流水）不会被 9600 的位操作卡住。绘制中状态又变了则下一拍按最新值重画。
 void tjc_hmi_show_task(const char *code);              // 换任务码（整屏重绘）
-void tjc_hmi_set_state(int batch, const char *state);  // 只改该批完成情况
-// 一次性套用整屏状态（桥每步边界推一帧）。state_a/state_b：0=WAIT 1=RUN 2=DONE。
-// area 已废弃（第四行改为 GR/PL 正确次数），传什么都忽略。
+// 一次性套用整屏状态（桥每步边界推一帧）。
+// state_a/state_b/area 都已不显示（STATE 列取消、第四行改为 GR/PL 计数），
+// 保留参数只为不动 0x41 的线上格式，传什么都忽略。
 void tjc_hmi_apply(const char *task_code, uint8_t state_a, uint8_t state_b, uint8_t area);
 
 // 抓取/放置**正确次数**（命题：显示装置上显示"抓取正确次数/放置正确次数"）。
