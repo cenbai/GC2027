@@ -109,7 +109,7 @@ MaixCAM Pro ↔ ESP32 底盘的调试/遥控入口（正式链路见 `docs/跑�
 | GET | `/ping` | 存活探测 |
 | GET | `/` | 接口清单 |
 | GET | `/screenshot` | 让界面线程把当前帧落盘，返回路径（deploy.py 拉图用） |
-| POST | `/run` | **赛时一键启动（唯一赛时执行入口）**：`{"zone":1\|2[,"mode":"fallback"]}` → 先到二维码站用底盘相机扫码，合法任务码后动态派生原料/三环步骤；逐站发 **0x1B FALLBACK_GOTO_STATION** 并等 ARRIVED，站内执行 `0x20/0x3A/0x3F`；站间固定走廊路网（轴对齐 MOVE_TO + 到站 TURN_TO）与站点事务**全在 ESP32**。桥**不规划路径、不读计划、不生成 `plan_id`、不发 0x07/0x08**。`mode` 只接受 `fallback`（缺省即 fallback），传 `race` 按参数非法 400 拒绝（0x1A 已废弃）。立即返回 `{"ok":true,"started":true,"mode":"fallback","zone":N,"routine":{...}}`，进度轮询 `GET /routine`，中止用 `POST /stop`；zone/mode 非法 400、已有序列在跑 409（均未发任何帧） |
+| POST | `/run` | **赛时一键启动（唯一赛时执行入口）**：`{"zone":1\|2[,"mode":"fallback"]}` → 先到二维码站用底盘相机扫码，合法任务码后动态派生原料/三环步骤；逐站发 **0x1B FALLBACK_GOTO_STATION** 并等 ARRIVED，站内执行 `0x20/0x3A/0x3F`；站间固定走廊路网（节点转向 + 沿车头轴正/倒直行；到站航向由最后一段给出）与站点事务**全在 ESP32**。桥**不规划路径、不读计划、不生成 `plan_id`、不发 0x07/0x08**。`mode` 只接受 `fallback`（缺省即 fallback），传 `race` 按参数非法 400 拒绝（0x1A 已废弃）。立即返回 `{"ok":true,"started":true,"mode":"fallback","zone":N,"routine":{...}}`，进度轮询 `GET /routine`，中止用 `POST /stop`；zone/mode 非法 400、已有序列在跑 409（均未发任何帧） |
 | GET/POST | `/task_code` | 只读/手动调试任务码；赛时由二维码站相机识别，不依赖此接口 |
 | POST | `/goto` | **调试执行（仅调试，不是赛时通路）**：`{"zone":1\|2,"steps":[{"turn":deg}\|{"move":[tx,ty][,"speed"]}],"heading_deg"?:deg,"reset"?:true}`。语义：入口先发一次**带航向 0x06 重置【航向 + odom】**；steps 逐条原样执行（`0x07 MOVE_TO`/`0x08 TURN_TO`，每条等 ARRIVED）；`reset:false` 从当前已标定位姿续跑。连续路径（0x0C PATH_LEG）与 `legs`/`plan_id` 通路已随 0x1A 一并撤除。 |
 | GET | `/routine` | 桥本机序列状态（只读）：`name/zone/running/step/total/step_op/step_label/done/error/observations/started_at/finished_at`；观测只取协议帧（0x3B），不解析文本日志。`POST /run` 赛时运行期间网页按 500ms 轮询它（`step_label` 形如"去原料区"，来自 `protocol.GOTO_STATIONS`） |
@@ -146,7 +146,7 @@ MaixCAM Pro ↔ ESP32 底盘的调试/遥控入口（正式链路见 `docs/跑�
 - 侧栏「赛时一键运行」面板：`发车区`自动判定、`一键运行`（`POST /run {zone,mode:"fallback"}`，
   赛时唯一入口）、`急停`（`POST /stop`）。运行期按 500ms 轮询 `GET /routine` 显示步进。
 - **站间通路 = `0x1B FALLBACK_GOTO_STATION`（唯一）**：桥只发站点 ID；固件按站点表的固定走廊路网
-  展开成"轴对齐 MOVE_TO + 到站 TURN_TO"（不选路、不建通道、不消费雷达点）。
+  展开成"起点/终点支路 + 逐段【节点转向 + 沿车头轴正/倒直行】"（不选路、不建通道、不消费雷达点）。
   到粗加工/暂存后由固件执行「到站事务」（观测位姿→0x16→0x20→0x17→0x06），完成才回 ARRIVED(0)，
   真实失败如实回 ARRIVED(2)。**0x1A（Avoid→Route→Path 三层规划 + 0x0C 连续曲线）已废弃**，
   `/run` 收到 `mode:"race"` 按参数非法 400 拒绝。
@@ -245,11 +245,11 @@ POST /run
 {"ok": true, "started": true, "mode": "fallback", "zone": 1,
  "routine": {"name":"fallback", "zone":1, "running":true, "step":0, "total":2,
               "step_op":null, "step_label":null, "done":false, "error":null, ...},
- "note": "赛时一键：逐站 0x1B（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO），站内 0x20/0x3A/0x3F..."}
+ "note": "赛时一键：逐站 0x1B（固件固定走廊路网→节点转向 + 轴向直行/倒车），站内 0x20/0x3A/0x3F..."}
 ```
 
 - 桥**不规划路径、不读计划、不生成** `plan_id`、**不发** `0x07`/`0x08`；站间运动全部由 ESP32 执行
-  （0x1B：固定走廊路网 → 轴对齐 MOVE_TO + 到站 TURN_TO）。
+  （0x1B：固定走廊路网 → 节点转向 + 沿车头轴正/倒直行）。
 - 前置：ESP32 已标定（`/status.calibrated=true`），否则序列在入口报错、不发任何帧。
 - `GET /routine` 字段（只读）：`name/zone/running/step/total/step_op/step_label/done/error/observations/started_at/finished_at`；
   `step_label` 形如"保底去原料区"。失败时 `error` = `"RoutineError: ..."`（全程只中止、不重试、不设超时配额）。

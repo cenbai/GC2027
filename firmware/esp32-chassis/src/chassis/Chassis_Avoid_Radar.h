@@ -41,7 +41,7 @@ bool Chassis_Avoid_RadarRebuildFromBatch(void);
 bool Chassis_Avoid_BuildChannelRadar(float sx_mm, float sy_mm, float gx_mm, float gy_mm,
                                      avoid_channel_t *out);
 
-// 站点行驶序列（选路）：用当前快照的点调纯核。
-bool Chassis_Avoid_PlanRouteRadar(uint8_t start_node, uint8_t goal_node, avoid_route_t *out);
+// 站点行驶序列（选路）：用当前快照的点调纯核（轴向/禁转约束见 avoid_route_req_t）。
+bool Chassis_Avoid_PlanRouteRadar(const avoid_route_req_t *req, avoid_route_t *out);
 
 #endif // CHASSIS_CHASSIS_AVOID_RADAR_H

@@ -39,6 +39,25 @@
 #include "radar_obst.h"
 #include "chassis/Chassis_Avoid_Radar.h"  // 雷达唯一消费点（Avoid 适配层）
 
+// ── 站间直行选路的两个入参换算（口径见 Chassis_Avoid.h / Chassis_Stations.h）──
+// 航向 → 车头轴：|cos| >= |sin| ⇒ 轴 x（0/180），否则轴 y（90/270）。
+static uint8_t axis_of_heading(float deg) {
+    const float r = deg * 0.017453292519943295f;
+    return (fabsf(cosf(r)) >= fabsf(sinf(r))) ? AVOID_AXIS_X : AVOID_AXIS_Y;
+}
+
+// 站点表 no_spin 的站 → 其所在 3×3 节点禁止换轴（原料/暂存：站上不得原地转）。
+static uint16_t station_no_turn_mask(void) {
+    uint16_t mask = 0;
+    for (uint8_t i = 0; i < (uint8_t)ROUTE_ST_COUNT; ++i) {
+        route_station_t s;
+        if (!Chassis_Station_Get(i, &s) || !s.no_spin) continue;
+        uint8_t node = 0;
+        if (Chassis_Avoid_NearestNode(s.x_mm, s.y_mm, &node)) mask |= (uint16_t)(1u << node);
+    }
+    return mask;
+}
+
 // ══ 组合根：初始化 + 命令队列/分发 + 阻塞动作调用 ══════════════════════════
 // 不含任何控制逻辑：控制拍在 chassis/、驱动刷新在 StepMotor/、位姿积分在 Map。
 //
@@ -205,9 +224,9 @@ static void handle_command(const cmd_item_t *cmd) {
         break;
     }
 
-    case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：固定走廊路网 → 轴对齐动作
+    case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：固定走廊路网 → 节点转向 + 轴向直行/倒车
         // 本层不做几何、不选路：走哪条路只由 Avoid 的节点序列决定（雷达点的唯一消费者也是 Avoid），
-        // 这里只把站点表里的到站位姿/航向翻成轴对齐 MOVE_TO + TURN_TO，几何见 Chassis_Fallback.h。
+        // 这里只把站点表里的到站位姿/航向翻成「节点转向 + 沿车头轴正/倒直行」，几何见 Chassis_Fallback.h。
         if (len != 5) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
@@ -222,6 +241,30 @@ static void handle_command(const cmd_item_t *cmd) {
 
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
         Map_Pose(&sx, &sy, &sh);
+        // 站内到位位移 + 位置重锚（用户 2026-11-06 裁决）：起点不在节点上（启停区出入口 283mm 斜行、
+        // 原料区工作位 100mm 横移）⇒ 先按固定位移走到首节点，再把位置/odom 硬重锚到该节点
+        // （等价 0x06 两参数：只锚位置、重置 odom，航向基准不动），把这段位移攒下的里程计偏差一次抵掉。
+        // 不需要标定值：物理偏差可接受（实测 5mm 级），偏大的是里程计，重锚直接丢弃它。
+        {
+            uint8_t n0 = 0;
+            if (Chassis_Avoid_NearestNode(sx, sy, &n0)) {
+                float ex = 0.0f, ey = 0.0f;
+                Chassis_Avoid_NodeXY(n0, &ex, &ey);
+                if (hypotf(ex - sx, ey - sy) > CHASSIS_FB_NODE_SNAP_MM) {
+                    Serial.printf("[F] sid=%u 站内到位位移 → (%.0f,%.0f)（保持航向 %.1f）\n",
+                                  (unsigned)sid, (double)ex, (double)ey, (double)sh);
+                    if (!Chassis_MoveTo((int32_t)lroundf(ex), (int32_t)lroundf(ey), spd)) {
+                        Serial.printf("[F!] FALLBACK sid=%u 站内到位位移被中止\n", (unsigned)sid);
+                        send_arrived(2);
+                        break;
+                    }
+                    Map_Calibrate(ex, ey);   // 出站后重锚：只锚位置 + 重置 odom（航向基准不动）
+                    Map_Pose(&sx, &sy, &sh);
+                    Serial.printf("[F] sid=%u 出站重锚 → (%.1f,%.1f) 航向 %.1f\n",
+                                  (unsigned)sid, (double)sx, (double)sy, (double)sh);
+                }
+            }
+        }
         chassis_fb_plan_t fb;
         memset(&fb, 0, sizeof(fb));
         // 走哪条路由 Avoid 决定（雷达点也只有 Avoid 消费）：先拍一次点快照，再要一条节点序列。
@@ -231,9 +274,24 @@ static void handle_command(const cmd_item_t *cmd) {
         avoid_route_t seq;
         memset(&seq, 0, sizeof(seq));
         bool planned = false;
+        avoid_route_req_t req;
+        memset(&req, 0, sizeof(req));
         if (Chassis_Avoid_NearestNode(sx, sy, &n_start) &&
             Chassis_Avoid_NearestNode(st.x_mm, st.y_mm, &n_goal)) {
-            planned = Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq);
+            // 站间"全量直行"：车头必须沿行进轴（正/倒都算直行）⇒ 选路带起点车头轴、到站航向轴；
+            // 原料/暂存站（站点表 no_spin）所在节点禁止换轴（站上不得原地转）。
+            // 停靠位不在节点上的站（启停区出入口要先走一段站内支路）允许在末节点转向：
+            // 最后一段不必沿站定航向轴进入，展开端在末节点转到站定航向后才走支路。
+            float gnx = 0.0f, gny = 0.0f;
+            const bool goal_on_node = Chassis_Avoid_NodeXY(n_goal, &gnx, &gny) &&
+                                      hypotf(st.x_mm - gnx, st.y_mm - gny) <= CHASSIS_FB_NODE_SNAP_MM;
+            req.start_node   = n_start;
+            req.start_axis   = axis_of_heading(sh);
+            req.goal_node    = n_goal;
+            req.goal_axis    = axis_of_heading(st.heading_deg);
+            req.goal_axis_free = goal_on_node ? 0u : 1u;
+            req.no_turn_mask = station_no_turn_mask();
+            planned = Chassis_Avoid_PlanRouteRadar(&req, &seq);
             if (!planned) {
                 // 复议一次：并集（含历史点）判不可行时，用当前雷达画面重算。
                 // 静态场地里当前画面才是真值；并集里的点可能来自别的视角或已不在视野内，
@@ -247,7 +305,7 @@ static void handle_command(const cmd_item_t *cmd) {
                                   (unsigned)sid, (unsigned)reason_mem,
                                   (unsigned)Chassis_Avoid_RadarBatchCount());
                     memset(&seq, 0, sizeof(seq));
-                    planned = Chassis_Avoid_PlanRouteRadar(n_start, n_goal, &seq);
+                    planned = Chassis_Avoid_PlanRouteRadar(&req, &seq);
                 } else {
                     seq.reason = reason_mem;
                 }
@@ -271,14 +329,32 @@ static void handle_command(const cmd_item_t *cmd) {
         }
         // obs = 进入 Avoid 的规划集点数（只增不减并集）；batch = 本次雷达发布表原始点数。
         // 两者不同说明去重/并集在起作用；obs=0 说明规划时"没有障碍信息"（验收必须能一眼看出）。
-        Serial.printf("[F] FALLBACK sid=%u acts=%u nodes=%u obs=%u batch=%u start=(%.1f,%.1f,%.1f)"
-                      " goal=(%.1f,%.1f,%.1f) seq=",
-                      (unsigned)sid, (unsigned)fb.n_action, (unsigned)seq.n,
+        // ax= 起点车头轴/到站航向轴（0=x, 1=y）；turns= 本段计划里的节点转向次数。
+        uint8_t turns = 0;
+        for (uint8_t i = 0; i < fb.n_action; ++i) {
+            if (fb.action[i].type == CHASSIS_FB_TURN) ++turns;
+        }
+        Serial.printf("[F] FALLBACK sid=%u acts=%u turns=%u nodes=%u obs=%u batch=%u"
+                      " start=(%.1f,%.1f,%.1f) ax=%u goal=(%.1f,%.1f,%.1f) ax=%u seq=",
+                      (unsigned)sid, (unsigned)fb.n_action, (unsigned)turns, (unsigned)seq.n,
                       (unsigned)Chassis_Avoid_RadarCount(), (unsigned)Chassis_Avoid_RadarBatchCount(),
-                      (double)sx, (double)sy, (double)sh,
-                      (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg);
+                      (double)sx, (double)sy, (double)sh, (unsigned)req.start_axis,
+                      (double)st.x_mm, (double)st.y_mm, (double)st.heading_deg,
+                      (unsigned)req.goal_axis);
+        if (req.goal_axis_free) Serial.printf("[F] sid=%u 停靠位不在节点上：末节点允许转向\n", (unsigned)sid);
         for (uint8_t i = 0; i < seq.n; ++i) Serial.printf("%u%s", (unsigned)seq.node[i],
                                                           (i + 1u < seq.n) ? "->" : "\n");
+        // 动作表回显：T=原地转向(绝对航向) / M=轴向直行(正或倒由车头与目标的方向决定)。
+        Serial.printf("[F] plan sid=%u:", (unsigned)sid);
+        for (uint8_t i = 0; i < fb.n_action; ++i) {
+            const chassis_fb_action_t *a = &fb.action[i];
+            if (a->type == CHASSIS_FB_TURN) {
+                Serial.printf(" T%.0f", (double)a->heading_deg);
+            } else {
+                Serial.printf(" M(%ld,%ld)", (long)lroundf(a->x_mm), (long)lroundf(a->y_mm));
+            }
+        }
+        Serial.println();
 
         const int rc = Chassis_Fallback_Run(&fb);
         if (rc == 0) {
@@ -294,7 +370,7 @@ static void handle_command(const cmd_item_t *cmd) {
                                           (int16_t)lroundf(arr_align.df0_mm * 10.0f),
                                           (int16_t)lroundf(arr_align.dr0_mm * 10.0f));
                 }
-                // 站内工作位（原料区）：到站位姿**不变**，到站事务做完后再走一段轴对齐直线。
+                // 站内工作位（原料区）：到站位姿**不变**，到站事务做完后再走一段站内到位位移（不受站间直行口径约束）。
                 // 与"启停区出入"同一实现口径 —— 离站不额外发动作，Fallback 的起点吸附支路
                 // 会从工作位自动走回首节点（本站点就在节点上）。工作位只允许与站点同 x 或同 y。
                 if (st.has_work) {
