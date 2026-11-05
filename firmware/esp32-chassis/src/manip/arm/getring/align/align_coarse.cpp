@@ -124,7 +124,14 @@ void align_do_descend(uint32_t now) {
     const bool far_out = fabsf(s.u) > vision_servo_frame_u_limit_px((float)s.w_px) ||
                          (!v_stuck && fabsf(s.v) > vision_servo_frame_v_limit_px((float)s.h_px));
     if (s.target_edge || far_out) { align_stop_velocity(); align_enter(ALIGN_COARSE); vision_servo_resume_coarse(); return; }
-    if (align_single_large()) { s.scale_ready = true; s.bad_rings_ms=0; align_stop_velocity(); align_enter(ALIGN_FINE); vision_servo_resume_fine(); return; }
+    // 精修只处理**带内**小残差：尺度就绪 ≠ 可以进精修。大残差（>ARM_VIS_COARSE_PX）进 FINE
+    // 会永久卡住——2026-11-05 台架实测 u=70.7px 在 FINE 里 d/psi 不动、命令任务被占死。
+    const bool fine_band_ok = fabsf(s.u) <= ARM_VIS_COARSE_PX && fabsf(s.v) <= ARM_VIS_COARSE_PX;
+    if (align_single_large() && fine_band_ok) { s.scale_ready = true; s.bad_rings_ms=0; align_stop_velocity(); align_enter(ALIGN_FINE); vision_servo_resume_fine(); return; }
+    if (align_single_large() && !fine_band_ok) {
+        // 尺度到位但残余还在带外 ⇒ 回粗修把它拉回带内（不新增状态、不设配额）。
+        align_stop_velocity(); align_enter(ALIGN_COARSE); vision_servo_resume_coarse(); return;
+    }
     // 还能继续下降时就直接降（排他本来就是靠下降缩小视场），不必先等闪烁确认；
     // 只有"已经降到不能再降"时才需要区分"多环是真的"还是"边缘伪框闪了一下"。
     const bool can_desc = align_lift_can_descend() && s.w_px < ARM_VIS_MAX_W_PX && s.h_px < ARM_VIS_MAX_W_PX;
