@@ -305,7 +305,9 @@ bool task_busy(void) { return s_running || chain_busy(); }
 // （arm_reach.h，含伺服速度余量），去得成就去，去不成退到带边，不硬顶软限位。
 #define RAW_SLOT_COUNT 3
 static const float k_raw_slot_psi_deg[RAW_SLOT_COUNT]     = { 180.0f, 200.0f, 160.0f };
-static const float k_raw_slot_retract_mm[RAW_SLOT_COUNT]  = { 125.0f,   5.0f,   5.0f };
+// 示教位1 的伸缩读数 125mm→70mm：料在 φ200 圆上，原来伸得太短，观测位姿常常看不到料
+// （2026-11-06 现场）。70mm 让相机覆盖到转盘停位上的物料。
+static const float k_raw_slot_retract_mm[RAW_SLOT_COUNT]  = { 70.0f,   5.0f,   5.0f };
 static uint8_t s_raw_slot = 1;   // 本件入口示教位（1..3）
 
 // 示教位入口位姿（伸缩读数夹进可达带）。false = 带非法（行程配置错误，不是"够不着"）。
