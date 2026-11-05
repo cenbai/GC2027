@@ -186,6 +186,34 @@ bool align_read_target(void) {
         return use_mat && (it.flags & ARM_CAM_IF_VALID) != 0 &&
                (it.flags & ARM_CAM_IF_IS_BALL) != 0;
     };
+    // ── 过大框优先 ───────────────────────────────────────────────────
+    // 框宽/高 ≥ ARM_VIS_MAX_W_PX 说明"离太近"，这是最强的几何事实。必须优先锁它并由
+    // 下降段反向抬升；否则"太大就丢"会把唯一真实的大环排除掉，退而去锁远处的小伪框，
+    // 下降排他就没有终点（2026-11-06 实机压到 170mm 深度上限）。
+    if (!use_mat && !s.have_target) {
+        int big = -1; uint32_t big_area = 0;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t &it = items[i];
+            if (!(it.flags & ARM_CAM_IF_VALID)) continue;
+            if (it.flags & ARM_CAM_IF_IS_BALL) continue;
+            if (it.w_px < (uint16_t)ARM_VIS_MAX_W_PX && it.h_px < (uint16_t)ARM_VIS_MAX_W_PX) continue;
+            const uint32_t a = (uint32_t)it.w_px * it.h_px;
+            if (a >= big_area) { big_area = a; big = i; }
+        }
+        if (big >= 0) {
+            const arm_cam_item_t &t0 = items[big];
+            s.have_target = true;
+            s.target_oversize = true;
+            s.target_edge = false;          // 过大不等于"贴边"：这里要抬升，不是回粗修
+            s.cu = t0.cu_px; s.cv = t0.cv_px;
+            s.u = t0.cu_px - ARM_VIS_CX_PX; s.v = t0.cv_px - ARM_VIS_CY_PX;
+            s.w_px = t0.w_px; s.h_px = t0.h_px; s.ring_no = t0.ring_no;
+            s.edge_sides = edge_sides(t0);
+            LOG.printf("[AV] 过大框优先 w=%u h=%u fl=0x%02X ⇒ 抬升回退\n",
+                       (unsigned)t0.w_px, (unsigned)t0.h_px, (unsigned)t0.flags);
+            return true;
+        }
+    }
     // ── 低位剔除小环 ─────────────────────────────────────────────────
     // 三个圆环同尺寸同一平面，正常情况下框尺寸差不应大。取本帧最大框作参照：
     // 另一个检出的宽和高**都**比它小 ARM_VIS_DROP_SMALL_PX 以上 ⇒ 不是同一个环
@@ -284,6 +312,7 @@ bool align_read_target(void) {
                        (double)align_target_w_px());
         }
     }
+    s.target_oversize = false;   // 正常（未超尺）目标：清掉"过大"状态
     s.have_target = true; s.cu = t.cu_px; s.cv = t.cv_px;
     s.u = (float)t.cu_px - ARM_VIS_CX_PX; s.v = (float)t.cv_px - ARM_VIS_CY_PX;
     s.w_px = t.w_px; s.h_px = t.h_px; s.ring_no = t.ring_no;

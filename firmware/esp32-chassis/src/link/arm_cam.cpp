@@ -70,14 +70,14 @@ static void parse_items(const uint8_t *body, uint8_t body_len) {
         it->dy_0p1mm    = be_i16(p + 2);
         it->x_0p1mm     = be_i16(p + 4);
         it->y_0p1mm     = be_i16(p + 6);
-        it->w_px        = p[8];
-        it->h_px        = p[9];
-        it->score_pct   = p[10];
-        it->target_slot = p[11];
-        it->ring_no     = p[12];
-        it->flags       = p[13];
-        it->cu_px       = be_i16(p + 14)*center_scale;
-        it->cv_px       = be_i16(p + 16)*center_scale;
+        it->w_px        = (uint16_t)(((uint16_t)p[8] << 8) | p[9]);
+        it->h_px        = (uint16_t)(((uint16_t)p[10] << 8) | p[11]);
+        it->score_pct   = p[12];
+        it->target_slot = p[13];
+        it->ring_no     = p[14];
+        it->flags       = p[15];
+        it->cu_px       = be_i16(p + 16)*center_scale;
+        it->cv_px       = be_i16(p + 18)*center_scale;
     }
     s_st.n_items = keep;
     s_st.vision_items += keep;

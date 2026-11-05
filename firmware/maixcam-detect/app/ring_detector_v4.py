@@ -190,8 +190,8 @@ class RingDigitDetector:
         # 历史上这里曾是 h=min(h,w)，用来绕开「w/h 是 u8、画面 320 装不下」的协议缺陷；
         # 代价是长宽比被钳成 1.0，而 ESP32 的 ARM_VIS_BOX_ASPECT_MAX(1.15) 是唯一可靠的
         # 截断/碎片防线（实测垃圾框原本 100% 被拒，钳制后只剩 10.6% 被拒），且框心上移
-        # 中位 2.2 px / P90 20.8 px 直接进纵向闭环。u8 现在在协议边界用等比缩放解决
-        # （arm_uart.fit_wh_u8，保中心保比例），所以这里必须恢复真实框形。
+        # 中位 2.2 px / P90 20.8 px 直接进纵向闭环。协议 w/h 已扩成 u16 原样上报，
+        # 不再需要任何压缩，所以这里必须是真实框形。
         W, H = img.width(), img.height()
         out = [self._clip_box(r["box"], W, H) + (r["score"], r.get("ring_no"))
                for r in rings]

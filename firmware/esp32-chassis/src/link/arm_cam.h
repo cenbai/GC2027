@@ -14,9 +14,9 @@ extern "C" {
 // 协议：docs/机械臂模块设计.md §7.2（消息全集）/ §7.3（VISION_RESULT）/ §7.8（按需接入）。
 // 本模块只做"收下来 + 判能不能用"，不做任何运动；闭环消费方是 manip/arm（后续阶段）。
 
-// 单帧最多项数：body_len ≤ 114，每项 18 字节 ⇒ 6 项（含 4 字节位姿回显仍为 6）
+// 单帧最多项数：每项 20 字节（w/h 为 u16），6 项 + 2 字节头 = 122B，len u8 上限 254B 有余量
 #define ARM_CAM_MAX_ITEMS   6
-#define ARM_CAM_ITEM_LEN    18
+#define ARM_CAM_ITEM_LEN    20   // 每项 20B：w/h 为 u16（u8 会压缩>255 的框，丢掉"太近"这一事实）
 
 // VISION_RESULT body 布局（帧长 = 13 + 2 + n*18 [+4]）
 //   [0]     n_items   u8
@@ -44,8 +44,8 @@ typedef struct {
     int16_t y_0p1mm;
     float cu_px;        // 解码后的像素环心，保留Q4精度，不来自整数显示框
     float cv_px;
-    uint8_t w_px;       // 外接框宽（原样像素）
-    uint8_t h_px;
+    uint16_t w_px;      // 外接框宽（原样像素，u16）
+    uint16_t h_px;
     uint8_t score_pct;  // 0..100
     uint8_t target_slot;// 物料=任务码颜色ID 1..6；未知=0（环项恒0）
     uint8_t ring_no;    // 读出数字 1..3，读不出=0

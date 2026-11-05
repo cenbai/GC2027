@@ -32,6 +32,9 @@ struct AlignContext {
     uint8_t edge_sides, preset_retries;
     uint32_t t0, t_state, last_tick, command_ms, frame_id;
     bool have_target, target_edge, scale_ready;
+    // 目标框"过大"（w/h ≥ ARM_VIS_MAX_W_PX）⇒ 离太近：下降段要**反向抬升**，
+    // 且禁止因为"太大/贴边"丢弃它改锁小伪框（2026-11-06 实机：真环饱和被排除 → 压到 170mm）。
+    bool target_oversize;
     float cu, cv;                           // 最近目标框中心（px）
     bool preset_swing;
     // 预置②的**实测摆幅**（度）：③的观察窗按它取——大摆才需要等满观察窗。

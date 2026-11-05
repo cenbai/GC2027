@@ -4,7 +4,7 @@
 校验三件事（对应 docs/机械臂模块设计.md §7.1/§7.3）：
   1. CRC-8/ATM 实现与标准校验值一致（"123456789" -> 0xF4）；
   2. 相机侧 build_frame() 组出的帧能被**按 ESP32 arm_link.cpp 同逻辑写的解析器**解出；
-  3. VISION_RESULT 的 18 字节项与位姿回显字段逐字段对齐。
+  3. VISION_RESULT 的 20 字节项（w/h 为 u16）与位姿回显字段逐字段对齐。
 
 用法：python3 tools/test_arm_protocol.py     （退出码 0 = 全通过）
 """
@@ -69,8 +69,8 @@ def main():
         return 1
     p = got[0]
     n, bf = p[13], p[14]
-    item0 = p[15:33]                                  # 头 13 + [n][flags] 2 = 15
-    dx, dy, x, y, w, h, sc, slot, no, fl, cu, cv = struct.unpack(">hhhhBBBBBBhh", item0)
+    item0 = p[15:15 + A.ITEM_LEN]                     # 头 13 + [n][flags] 2 = 15，每项 20B
+    dx, dy, x, y, w, h, sc, slot, no, fl, cu, cv = struct.unpack(">hhhhHHBBBBhh", item0)
     pe_off = 15 + n * A.ITEM_LEN
     pe = struct.unpack(">HH", p[pe_off:pe_off + 4])
     print("3) type=0x%02X src=%d dst=%d n_items=%d body_flags=0x%02X" % (p[1], p[8], p[9], n, bf))

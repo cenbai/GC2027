@@ -113,6 +113,19 @@ static bool ext_cannot_move(int dir) {   // dir=+1 回缩，-1 伸出
 }
 
 void align_do_descend(uint32_t now) {
+    // ── 双向档：太近就抬升 ───────────────────────────────────────────
+    // 原来只判"不够大 ⇒ 下降"，没有任何"太大 ⇒ 抬升"的出口；一旦真实大框被排除、
+    // 或目标本身已经饱和，下降就没有终点（2026-11-06 实机：一路压到 170mm 深度上限）。
+    // 这里把 remain 调成双向：正 ⇒ 下降、负 ⇒ 抬升，|remain| 进带后再走原有精修门。
+    {
+        const float remain_now = align_target_w_px() - (float)s.w_px;
+        if (s.target_oversize || remain_now < -ARM_VIS_RANGE_TOL_PX) {
+            const float vz_up = clampf(remain_now * ARM_VIS_V_Z_PER_PX,
+                                       -ARM_VIS_V_Z_MAX, -ARM_VIS_V_Z_EXCL_MM_S);
+            align_velocity(ARM_AXIS_LIFT, vz_up);
+            return;
+        }
+    }
     // 公共会话已在 COARSE 交付前完成转臂观察；下降只处理三环专有排他。
     // 下降只满足最小测量尺度+单环；排他降得更低后绝不反向升回固定框宽。
     // 下降途中不因**小幅偏心**折回粗修：下降本身会通过耦合把 u/v 推走，

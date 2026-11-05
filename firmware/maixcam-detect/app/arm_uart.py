@@ -42,8 +42,8 @@ CAP_PERIODIC  = 1
 CAP_ON_DEMAND = 2
 
 HDR_LEN   = 13
-ITEM_LEN  = 18     # 单项字节数（§7.3：14 基础 + cu/cv 像素中心）
-MAX_ITEMS = 6      # body_len <= 114，每项 18 字节 ⇒ 单帧最多 6 项
+ITEM_LEN  = 20     # 单项字节数（§7.3：16 基础 + w/h 升 u16 + cu/cv 中心）
+MAX_ITEMS = 6      # 业务上限（6 项）：每项 20 字节 + 2 字节头 = 122B，远小于 len u8 的 254B 上限
 BODY_F_POSE_ECHO = 0x01
 BODY_F_CENTER_Q4 = 0x02  # cu/cv有符号Q4像素，18字节项长度保持；旧帧没有此位为整数像素
 
@@ -90,10 +90,12 @@ def build_frame(msg_type, body=b"", flags=0, dst=SRC_ESP32, seq=0, ts_ms=None):
     return bytes([0xAA, len(payload)]) + payload + bytes([crc8_atm(payload)])
 
 
-ITEM_WH_LIMIT = 255   # 协议里 w/h 是 u8
+ITEM_WH_LIMIT = 65535   # 协议里 w/h 是 u16（2026-11-06 由 u8 扩宽：u8 会把 >255 的框压缩成 255，
+                        # 而压缩后的尺寸没有任何"已饱和"标记 ⇒ ESP32 分不清"255 是真的 255"还是"被压过的 323"，
+                        # 于是"框太大=离太近"这个事实被丢掉，下降排他继续往下压（2026-11-06 实机压到 170mm 上限）。
 
 
-def fit_wh_u8(w_px, h_px, limit=ITEM_WH_LIMIT):
+def fit_wh_u16(w_px, h_px, limit=ITEM_WH_LIMIT):
     """把框的宽高压进协议 u8 上限，**以框中心为不动点等比缩放**。
 
     为什么不能按维各自饱和（旧口径 max(0,min(255,x))）：
@@ -126,9 +128,9 @@ def fit_wh_u8(w_px, h_px, limit=ITEM_WH_LIMIT):
 
 def pack_item(cu_px, cv_px, w_px, h_px, score_pct, target_slot, ring_no, flags,
               dx_0p1mm=0, dy_0p1mm=0, x_0p1mm=0, y_0p1mm=0, center_q4=False):
-    """一项 = 18 字节（§7.3）。cu/cv 是外接框中心（画面坐标），是本地闭环的直接测量。"""
-    ww, hh = fit_wh_u8(w_px, h_px)
-    return struct.pack(">hhhhBBBBBBhh",
+    """一项 = 20 字节（§7.3）：w/h 为 u16 原样像素，不再压缩。cu/cv 是外接框中心，是闭环的直接测量。"""
+    ww, hh = fit_wh_u16(w_px, h_px)
+    return struct.pack(">hhhhHHBBBBhh",
                        int(dx_0p1mm), int(dy_0p1mm), int(x_0p1mm), int(y_0p1mm),
                        ww, hh, int(score_pct) & 0xFF,
                        int(target_slot) & 0xFF, int(ring_no) & 0xFF, int(flags) & 0xFF,

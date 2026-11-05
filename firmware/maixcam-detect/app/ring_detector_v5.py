@@ -201,7 +201,7 @@ class RingMaterialDetector:
         拒，钳制后只剩 4.6%。同时框心上移中位 2.2 px / P90 20.8 px（框宽中位 134 px），
         直接进纵向对中闭环。
 
-        u8 压不下这件事在协议边界解决（arm_uart.fit_wh_u8 等比缩放、保中心保比例）。
+        框尺寸按真实值上报（协议 w/h 已是 u16，不再压缩）。
         """
         x, y, w, h = box
         x0 = int(round(float(x)))
