@@ -294,6 +294,22 @@ static void handle_command(const cmd_item_t *cmd) {
                                           (int16_t)lroundf(arr_align.df0_mm * 10.0f),
                                           (int16_t)lroundf(arr_align.dr0_mm * 10.0f));
                 }
+                // 站内工作位（原料区）：到站位姿**不变**，到站事务做完后再走一段轴对齐直线。
+                // 与"启停区出入"同一实现口径 —— 离站不额外发动作，Fallback 的起点吸附支路
+                // 会从工作位自动走回首节点（本站点就在节点上）。工作位只允许与站点同 x 或同 y。
+                if (st.has_work) {
+                    const int32_t wx = (int32_t)lroundf(st.work_x_mm);
+                    const int32_t wy = (int32_t)lroundf(st.work_y_mm);
+                    Serial.printf("[F] sid=%u 站内工作位 → (%ld,%ld)\n",
+                                  (unsigned)sid, (long)wx, (long)wy);
+                    if (!Chassis_MoveTo(wx, wy, spd)) {
+                        Serial.printf("[F!] FALLBACK sid=%u 站内工作位移动被中止\n", (unsigned)sid);
+                        send_arrived(2);
+                        break;
+                    }
+                    // 车已不在"到站位姿"：清掉 0x16 的站点 latch，避免之后按站点标称重播种。
+                    Map_ClearStationTarget();
+                }
                 send_arrived(0);
             } else {
                 Serial.printf("[F!] FALLBACK sid=%u 到站纠偏失败（未纠回正确位姿）\n",

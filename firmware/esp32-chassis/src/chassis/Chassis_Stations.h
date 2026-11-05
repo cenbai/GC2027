@@ -25,9 +25,15 @@ typedef enum {
     ROUTE_ST_COUNT
 } route_station_id_t;
 
+// 站内工作位（可选）：到站位姿不变，0x1B 到站（含事务）完成后若 has_work=1，
+// 再在当前航向下走一段**轴对齐直线**到工作位——与"启停区出入"同一实现口径：
+// 离站时不需要额外动作，Fallback 的"起点吸附支路"会从工作位自动走回首节点（= 站点）。
+// 用途：原料区转盘在站内侧，车心要到 (1200,150) 才够得着，但站点标称仍保持 (1200,350)。
 typedef struct {
-    float   x_mm, y_mm, heading_deg;
-    uint8_t has_ring;
+    float   x_mm, y_mm, heading_deg;   // 到站位姿（车心）
+    uint8_t has_ring;                  // 本站有三环真值（到站锚定/离站纠航向）
+    uint8_t has_work;                  // 有站内工作位
+    float   work_x_mm, work_y_mm;      // 站内工作位（车心；只允许与站点同一 x 或同一 y）
 } route_station_t;
 
 // 站点表查询：越界（>= ROUTE_ST_COUNT）或 out 为空返回 false，此时不写出参。
