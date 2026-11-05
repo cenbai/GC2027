@@ -193,7 +193,10 @@ void ctrl_release_velocities(void) {
 bool ctrl_gripper_open(void)  { return device_gripper_open(); }
 bool ctrl_gripper_close(void) { return device_gripper_close(); }
 bool ctrl_gripper_set_deg(float deg) {
+    // 两道判据必须分开：GRIPPER_MAX_DEG(180) 是脉宽映射量程，GRIPPER_SOFT_MAX_DEG(95) 是
+    // 命令安全上限（舵机能转 180，但不许顶到那头）。越限**拒绝**、不静默钳位。
     if (!(deg >= GRIPPER_MIN_DEG && deg <= GRIPPER_MAX_DEG)) return false;
+    if (deg > GRIPPER_SOFT_MAX_DEG) return false;
     return device_gripper_set_deg(deg);
 }
 bool ctrl_tray_select(uint8_t slot) {
@@ -261,4 +264,10 @@ void ctrl_clear_stop_request(void) { s_stop_req = false; }
 bool ctrl_stop(void) {
     s_soft_home_abort = true;
     return device_stop_all();
+}
+
+// 立即打印控制拍攒下的轴收尾摘要（含异常原因）。
+// 只在命令任务上下文调用：控制拍不直接写 USB 出口是硬约束，本函数不打破它。
+void ctrl_flush_axis_reports(void) {
+    device_flush_reports();
 }

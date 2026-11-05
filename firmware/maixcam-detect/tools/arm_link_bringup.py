@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """臂端 MaixCAM <-> ESP32 UART0 链路 bring-up / 自检工具。
 
-链路（现行案，2026-10-08 实机打通）
-    MaixCAM Pro UART0  A16(TX) ----> ESP32 GPIO44 (ARM_CAM_RX)
-                       A17(RX) <---- ESP32 GPIO43 (ARM_CAM_TX)
+链路（现行案，2026-11-03 改线后实测双向通）
+    MaixCAM Pro UART0  A16(TX) ----> ESP32 GPIO18 (ARM_CAM_RX)
+                       A17(RX) <---- ESP32 GPIO17 (ARM_CAM_TX)
     共地；115200 8N1。
 成帧（与 ESP32 侧 link/arm_link.h 同构）
     0xAA <len 1B> <payload len B>，payload[0]=0xFE

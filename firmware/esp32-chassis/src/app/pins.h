@@ -72,7 +72,7 @@
 // UART0 通过 GPIO 矩阵重映射，引脚在 arm_link 的 Serial0.begin() 里显式传入。
 // ⚠ 相机侧的坑在对端：MaixCAM 的 UART0 默认被系统 maix comm protocol 占用
 //   （sys_conf.ini [comm] method=uart），必须置 none，否则整帧被它吞掉。
-#define ARM_CAM_RX_PIN 18
-#define ARM_CAM_TX_PIN 17
+#define ARM_CAM_RX_PIN 17
+#define ARM_CAM_TX_PIN 18
 
 #endif // PINS_H

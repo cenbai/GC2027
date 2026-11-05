@@ -204,8 +204,10 @@ void align_corrected_pose(float *psi_out, float *d_mm_out) {
     float d_v = d_mm;
     const float w = (float)s_pub.w_px;
     if (w > 1.0f) {
-        // 物料压在环上 ⇒ 同一位置、同一相机高度 ⇒ 同一 mm/px，尺度只用环口径。
-        const float s_mm = ARM_RING_OD_MM / w;
+        // 中心口径相同（料压在环上），但**尺寸口径不同**：环框量 Ø95、物料框量 Ø44 量级。
+        // 缩放必须用目标自己的等效外径，否则 mm/px 放大 2 倍多、精修步长全错。
+        const float od_mm = s_target_is_material ? ARM_MATERIAL_SCALE_OD_MM : ARM_RING_OD_MM;
+        const float s_mm = od_mm / w;
         const float kpsi = (ARM_VIS_R0_MM - d_mm) * ARM_DEG2RAD / s_mm;
         const float kd = (s.visual.kd_est > 1.0f) ? s.visual.kd_est : (1.0f / s_mm);
         if (kpsi > ALIGN_KPSI_MIN_PX_PER_DEG && kd > ALIGN_KD_MIN_PX_PER_MM_CALC) {

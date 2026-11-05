@@ -182,6 +182,11 @@ static void axis_advance(int i) {
     const int32_t pos = st->pos;
     if (pos < sv->pos_lo) sv->pos_lo = pos;
     if (pos > sv->pos_hi) sv->pos_hi = pos;
+    // 回读新鲜度分两档（阈值由回读节拍推导，见 config/manip.h）：
+    //   stale   = 本拍没有新样本 ⇒ 位置不可信，**不得**据此判堵转/无进展；
+    //   失联    = 连续丢掉 ≥3 个轮询周期 ⇒ 真故障，结束本条动作。
+    const uint32_t fb_age_ms = device_feedback_age_ms(now, s_feedback_ms[i].load());
+    const bool fb_stale = (fb_age_ms > ARM_SERVO_FB_STALE_MS);
 
     // ① 真实故障：电机自身保护位（0x08 堵转保护 / 0x80 过流过温）。
     //    角色是"结束本条动作并如实打印"，不是锁存；下一条命令照常受理。
@@ -189,8 +194,8 @@ static void axis_advance(int i) {
         abnormal = true;
         why = "电机故障位（堵转保护/过流过温）";
     }
-    // ② 位置回读失联：闭环每拍依赖 0x36 回读，收不到就无法推进本条动作。
-    else if (device_feedback_age_ms(now, s_feedback_ms[i].load()) > ARM_SERVO_FB_TIMEOUT_MS) {
+    // ② 位置回读硬失联（连续丢 ≥3 个轮询周期）：收不到回读就无法推进本条动作。
+    else if (fb_age_ms > ARM_SERVO_FB_TIMEOUT_MS) {
         abnormal = true;
         why = "位置回读失联";
     }
@@ -208,7 +213,12 @@ static void axis_advance(int i) {
     //    为什么必须有：速度闭环压进障碍/底盘投影区时末端堵转相电流实测
     //    1692~1860mA，电机自身并不在这个电流下跳保护；没有这条判据就是持续顶死。
     //    角色是"结束本条动作 + 置动作结果位 + 如实打印"，不锁存、不影响后续命令。
-    if (!abnormal && !sv->pos_mode) {
+    // ④' 回读 stale：位置样本陈旧，既不能判堵转，也不能据此发新帧；
+    //     只刷新判据锚点，等新鲜样本回来重新计数（真失联由 ② 的硬阈值兜底）。
+    if (!abnormal && fb_stale) {
+        sv->progress_pos = pos;
+        sv->progress_ms = now;
+    } else if (!abnormal && !sv->pos_mode) {
         if (sv->cmd_rpm != 0) {
             if (labs(pos - sv->progress_pos) > ARM_SERVO_PROGRESS_C2) {
                 sv->progress_pos = pos;
@@ -266,7 +276,17 @@ static void axis_advance(int i) {
             sv->progress_pos = pos;
             sv->progress_ms = now;
         } else if (now - sv->progress_ms > ARM_SERVO_STALL_MS) {
+            // 停住之后的验收：死区内当然算到位；死区外但仍在**驱动器落地精度**内也算到位
+            // （见 config/manip.h 的 ARM_SERVO_SETTLE_MM：位置模式的落点误差归驱动器内部
+            // 规划器，本层无法再把它挤进死区；2026-11-05 实测 0.20mm/335 counts、反馈龄 19ms）。
+            const int32_t settle_c2 = (int32_t)lroundf(ARM_SERVO_SETTLE_MM *
+                                                       device_counts_per_mm((arm_axis_t)i));
             if (labs(perr) <= ARM_SERVO_DEAD_COUNTS) {
+                arrived = true;
+            } else if (labs(perr) <= settle_c2) {
+                // 不是故障，但必须看得见：如实打印"落在容差内"，别让精度问题隐身。
+                LOG.printf("[A] %s 位置模式落地容差内：残差=%ld counts（容差 %ld）\n",
+                           st->name, (long)perr, (long)settle_c2);
                 arrived = true;
             } else {
                 abnormal = true;

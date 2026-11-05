@@ -339,7 +339,7 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
     s_steps[n++] = (task_step_t)ST_RAW_LOCATE;
     // 抓取接近 = 一条三轴协同步：转臂角与伸缩读数由**本次在位观测**写入，升降给抓取深
-    // （纯定位给观测深度）。横向几十 ms 就完，下降 20.00→65.00 才是耗时主导。
+    // （纯定位给观测深度）。横向几十 ms 就完，下降 20.00→72.00 才是耗时主导。
     s_steps[n++] = locate_only
         ? (task_step_t)ST_POSE(ARM_RAW_OBSERVE_LOWER_MM, entry_d, entry_psi)
         : (task_step_t)ST_POSE(ARM_RAW_GRAB_LOWER_MM, entry_d, entry_psi);
@@ -349,7 +349,19 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 先把料提出物料盘
     // 抓取正确性窗口 = 这一步（转去物料盘的横摆）里采帧：件在爪里就稳定检出。
     s_grasp_win_idx = n;
-    s_steps[n++] = (task_step_t)ST_POSE(ARM_LIFT_CARRY_MM, tray_retract_mm, tray_psi_deg);
+    if (param == 3) {
+        // 槽3 = 串行（阻塞）摆入，用户 2026-11-05 需求：槽3 与槽1 同位姿
+        // （manip.h 里 ARM_ROT_TURNTABLE_SLOT3/ARM_EXTEND_PICK_SLOT3 只引用槽1 不复制），
+        // 送到槽3 时槽1/槽2 **已经装了料**；若仍用三轴同拍（升降+伸缩+转臂一起动），
+        // 抓取深 72.00mm 起步的爪会在低深度横摆掠过盘内已有物料 ⇒ 实测碰料。
+        // 改成阻塞分步：先把升降抬到提料收拢高度 2.00mm（高于盘内物料顶），再转臂、再伸缩。
+        // 顺序与 PICK_TURNTABLE 模板一致（抬 → 转 → 伸），只是逐个等它到位。
+        s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);
+        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, tray_psi_deg);
+        s_steps[n++] = (task_step_t)ST_EXTEND_MM(tray_retract_mm);
+    } else {
+        s_steps[n++] = (task_step_t)ST_POSE(ARM_LIFT_CARRY_MM, tray_retract_mm, tray_psi_deg);
+    }
     s_grasp_win_end = n;
     s_steps[n++] = (task_step_t)ST_LIFT_MM(tray_lower_mm);
     s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_GRIPPER, SERVO_GRIPPER_OPEN_DEG);
@@ -612,6 +624,9 @@ static void finish(uint8_t result) {
 // 不松爪、不横摆、不回安全位：臂可能正夹着料或停在深处，任何"自救"都会把料扫倒/
 // 带走或撞底盘；恢复动作由操作者按现场决定。
 static void fail_sequence(uint8_t result) {
+    // 先把控制拍攒下的轴收尾摘要打出来再停轴：设备层不当场打印，若先停轴再退出，
+    // 原因行永远不会 flush（2026-11-05 实测故障日志只剩"序列失败"）。
+    ctrl_flush_axis_reports();
     getring_abort();   // 定位链与取放序列共用轴：先停链，再停轴
     ctrl_stop();
     LOG.println("[P!] 序列失败：已停轴并保留现场，等待人工处理");
@@ -1010,6 +1025,7 @@ void task_tick(void) {
         // 从**上一指令下发**时刻起算（见 ST_WAIT 注释）：舵机斜坡估算时间已经算在落稳窗之内。
         done = (uint32_t)(millis() - s_prev_issue_ms) >= st->wait_ms;
         break;
+
     case TASK_STEP_SERVO_NOWAIT:
         done = true;   // 下发即完成，收尾交给后续步骤
         break;

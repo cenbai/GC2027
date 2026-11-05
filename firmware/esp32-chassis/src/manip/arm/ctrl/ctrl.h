@@ -104,7 +104,7 @@ void ctrl_release_retract_velocity(void);
 void ctrl_release_velocities(void);        // 两轴一起退出（收尾/中止统一走它）
 
 // ── 末端与物料盘（任务动作入口；槽位表等器件细节仍在 device）──────────
-// 语义：夹爪 0..GRIPPER_MAX_DEG；物料盘槽号 1..ARM_TRAY_SLOT_COUNT。
+// 语义：夹爪 0..GRIPPER_SOFT_MAX_DEG（软限位，默认 95°；越限拒绝不钳位）；物料盘槽号 1..ARM_TRAY_SLOT_COUNT。
 // 参数合法性由本层判（越界拒绝、不下发）；器件安全由 device 在下发前强制。
 bool ctrl_gripper_open(void);
 bool ctrl_gripper_close(void);
@@ -154,6 +154,12 @@ bool ctrl_get_arm_state(arm_state_t *out);
 // 停止：置两轴停止帧（每轴一帧 FE；不补发、不等待确认），并置校准中止标志。
 // 返回 true = 停止意图已接受；真正的下发与失败由控制拍负责并打印。
 bool ctrl_stop(void);
+
+// 把控制拍攒下的"轴收尾摘要"立即打印（命令任务上下文调用）。
+// 为什么需要：设备层不当场打印（控制拍不许写 USB 出口），只把原因存进 s_report，
+// 等命令任务下次进 device 入口再 flush；而动作异常时命令任务紧接着就 fail_sequence
+// 退出 ⇒ 原因永远打不出来（2026-11-05 实测故障日志只剩"序列失败"四个字）。
+void ctrl_flush_axis_reports(void);
 
 // 中止请求（USB RX 任务上下文可调用，0x02 STOP 用它打断阻塞中的完整校准）。
 // 置位后软接触回零在 1 个采样周期（ARM_CAL_POLL_MS）内退出循环 → 校准如实回

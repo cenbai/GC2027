@@ -75,7 +75,7 @@ void device_flush_reports(void) {
             snprintf(telem, sizeof(telem), "无");
         }
         if (r.abnormal) {
-            LOG.printf("[A!] %s 速度闭环停车：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
+            LOG.printf("[A!] %s 异常收尾：%s（起点=%ld 终点=%ld 区间[%ld,%ld] "
                        "目标=%ld 残差=%ld %lums 反馈龄=%lums）\n",
                        s_ax[i].name, r.why ? r.why : "-", (long)r.pos_start, (long)r.pos,
                        (long)r.pos_lo, (long)r.pos_hi, (long)r.target, (long)r.err,
