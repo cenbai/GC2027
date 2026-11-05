@@ -80,13 +80,25 @@ typedef struct {
 #define ST_POSE(lift_mm, retract_mm, angle) \
     { TASK_STEP_POSE, 0, ARM_SETTLE_CONTACT, (angle), (lift_mm), (retract_mm), 0 }
 
-// STOW / HOME：松爪 → 缩回 → 转回 → 升顶。HOME 与 STOW 的机械序列一致。
+// HOME（action=5）：松爪 → 缩回 → 转回 → 升顶（两轴回零点余量位）。
 // 零点重定不在这里做：建步表不得有副作用，零点只能由 device 的软接触回零单独建立。
 static const task_step_t s_tmpl_stow[] = {
     ST_SERVO(ARM_SERVO_GRIPPER,    SERVO_GRIPPER_OPEN_DEG),
     ST_EXTEND(ARM_EXTEND_HOME_PULSES),
     ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG),
     ST_LIFT(ARM_LIFT_STOW_PULSES),
+};
+
+// TRANSIT / STOW（action=4）：运输/停靠姿态（config/manip.h 的 ARM_TRANSIT_*）。
+// 松爪 → 抬到横移安全高度 45mm → 伸缩到 100mm → 转臂到 40° → 落到 35mm。
+// 为什么不再沿用 HOME 的"缩回+升顶"：那套的伸缩值是 15000 counts 占位（28.23mm），
+// 换算后末端在车外 R≈251.8mm；停靠位必须在车体投影区内（见 ARM_TRANSIT_* 注释）。
+static const task_step_t s_tmpl_transit[] = {
+    ST_SERVO(ARM_SERVO_GRIPPER,    SERVO_GRIPPER_OPEN_DEG),
+    ST_LIFT(ARM_LIFT_TURNTABLE_SAFE_PULSES),
+    ST_EXTEND(ARM_TRANSIT_RETRACT_PULSES),
+    ST_SERVO(ARM_SERVO_ROTATE, ARM_TRANSIT_PSI_DEG),
+    ST_LIFT(ARM_TRANSIT_LOWER_PULSES),
 };
 
 // PICK_TURNTABLE(slot)：物料盘转槽角 → 降到转臂安全高度 → 转臂对准 → 伸出
@@ -182,6 +194,8 @@ static_assert(sizeof s_tmpl_pick / sizeof s_tmpl_pick[0] <= MANIP_MAX_STEPS,
               "PICK_TURNTABLE 步数超出 MANIP_MAX_STEPS");
 static_assert(sizeof s_tmpl_place / sizeof s_tmpl_place[0] <= MANIP_MAX_STEPS,
               "PLACE_RING/STACK 步数超出 MANIP_MAX_STEPS");
+static_assert(sizeof s_tmpl_transit / sizeof s_tmpl_transit[0] <= MANIP_MAX_STEPS,
+              "TRANSIT 步数超出 MANIP_MAX_STEPS");
 static_assert(sizeof s_tmpl_onboard / sizeof s_tmpl_onboard[0] <= MANIP_MAX_STEPS,
               "PICK_ONBOARD 步数超出 MANIP_MAX_STEPS");
 // PICK_ONBOARD 的横向转移深度必须高于 ψ-guard 的深下降门，否则第一步抬升就被 device 拒绝。
@@ -342,10 +356,12 @@ static uint8_t build_raw_steps(uint8_t param, bool locate_only, bool stow_after)
     s_steps[n++] = (task_step_t)ST_WAIT(ARM_GRIP_SETTLE_MS);
     s_steps[n++] = (task_step_t)ST_LIFT_MM(ARM_LIFT_CARRY_MM);   // 抬离物料盘后再横扫
     if (stow_after) {
-        // 末件：直接在动作内收臂，随后桥可发下一站。
-        s_steps[n++] = (task_step_t)ST_EXTEND(ARM_EXTEND_HOME_PULSES);
-        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_ROT_HOME_DEG);
-        s_steps[n++] = (task_step_t)ST_LIFT(ARM_LIFT_STOW_PULSES);
+        // 末件：动作内直接收到运输/停靠姿态（ARM_TRANSIT_*），随后桥可发下一站。
+        // 起点是上一步的提料收拢高度（2.00mm，比横移安全高度 45mm 还浅）⇒ 不必再抬，
+        // 直接伸缩/转臂都在安全带内；顺序与 chain 尾步一致：伸缩 → 转臂 → 落回运输深度。
+        s_steps[n++] = (task_step_t)ST_EXTEND(ARM_TRANSIT_RETRACT_PULSES);
+        s_steps[n++] = (task_step_t)ST_SERVO(ARM_SERVO_ROTATE, ARM_TRANSIT_PSI_DEG);
+        s_steps[n++] = (task_step_t)ST_LIFT(ARM_TRANSIT_LOWER_PULSES);
     } else {
         s_steps[n++] = (task_step_t)ST_POSE(ARM_RAW_OBSERVE_LOWER_MM, entry_d, entry_psi);
     }
@@ -410,7 +426,11 @@ static bool decode_raw_param(uint8_t action, uint8_t param, uint8_t *slot, uint8
 // 只构建步骤表，不产生任何副作用（尤其不得置零：零点只由 device 软接触回零建立）。
 static uint8_t build_steps(uint8_t action, uint8_t param) {
     switch ((task_action_t)action) {
+    // STOW = 运输/停靠姿态（站间行车用）；HOME = 两轴回零点余量位。两者不再共用同一序列。
     case TASK_ACTION_STOW:
+        memcpy(s_steps, s_tmpl_transit, sizeof s_tmpl_transit);
+        return sizeof s_tmpl_transit / sizeof s_tmpl_transit[0];
+
     case TASK_ACTION_HOME:
         memcpy(s_steps, s_tmpl_stow, sizeof s_tmpl_stow);
         return sizeof s_tmpl_stow / sizeof s_tmpl_stow[0];
@@ -630,8 +650,12 @@ static void issue_step(const task_step_t *st) {
             st->servo == ARM_SERVO_GRIPPER && s_idx > 0) {
             const task_step_t &prev = s_steps[s_idx - 1];
             // POSE 步也带升降目标（pos_mm 即下降深度）：三轴步收尾同样要被这条"张爪前必须停稳"覆盖。
+            // 瞬时掉线属可恢复异常（规范 §一.0）：先等轴回在线再判一次，只有真的等不到才收尾。
+            const bool recovered = !lift_settled_at(prev.pos_mm) && !ctrl_is_present()
+                                   && ctrl_wait_present(ARM_OFFLINE_MS)
+                                   && lift_settled_at(prev.pos_mm);
             if ((prev.type == TASK_STEP_LIFT || prev.type == TASK_STEP_POSE) &&
-                !lift_settled_at(prev.pos_mm)) {
+                !lift_settled_at(prev.pos_mm) && !recovered) {
                 s_step_fail = TASK_RES_ARM_ERR;
                 LOG.printf("[P!] 原料张爪前升降未停稳：目标 %.2fmm 当前 %.2fmm busy=%d\n",
                            (double)prev.pos_mm, (double)ctrl_axis_mm(ARM_AXIS_LIFT),
@@ -665,6 +689,14 @@ static void issue_step(const task_step_t *st) {
         // 伸缩 371ms 固定，而位置模式 176ms / 251ms），装车段 4 条 LIFT + 3 条 POSE
         // 合计能省 1.4~2.0s/件；落点也更准（残差 0.36/1.28mm vs 0.82/2.33mm）。
         // 采信依据：链式取放早就在走位置模式（n=10 轮 result=0）。
+        // 下发前先确保在线：瞬时掉线等它回来（≤ARM_OFFLINE_MS），等不到才算真实故障。
+        if (!ctrl_is_present() && !ctrl_wait_present(ARM_OFFLINE_MS)) {
+            s_step_fail = TASK_RES_ARM_ERR;
+            LOG.printf("[P!] %s 第 %u 步臂离线（%ums 未恢复）⇒ ARM_ERR\n",
+                       task_action_name(s_action), (unsigned)s_idx + 1,
+                       (unsigned)ARM_OFFLINE_MS);
+            break;
+        }
         const arm_settle_t settle = (arm_settle_t)st->settle;
         bool ok;
         if (ARM_TASK_AXIS_POS_MODE) {
@@ -693,6 +725,13 @@ static void issue_step(const task_step_t *st) {
     }
     case TASK_STEP_POSE: {
         // 三轴一次提交（全有或全无）：准入在 ctrl 里整条位姿一次判完，半条命令不落地。
+        if (!ctrl_is_present() && !ctrl_wait_present(ARM_OFFLINE_MS)) {
+            s_step_fail = TASK_RES_ARM_ERR;
+            LOG.printf("[P!] %s 第 %u 步臂离线（%ums 未恢复）⇒ ARM_ERR\n",
+                       task_action_name(s_action), (unsigned)s_idx + 1,
+                       (unsigned)ARM_OFFLINE_MS);
+            break;
+        }
         const arm_pose_t pose = { st->pos_mm, st->retract_mm, st->angle_deg };
         const bool ok = ARM_TASK_AXIS_POS_MODE
                       ? ctrl_pose_start_pos(&pose, 0, (arm_settle_t)st->settle)

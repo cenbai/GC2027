@@ -145,6 +145,9 @@ bool ctrl_set_soft_limit_bypass(bool on);
 bool ctrl_soft_limit_bypassed(void);
 bool ctrl_is_calibrated(void);
 bool ctrl_is_present(void);      // 两轴都在线
+// 等到所有臂轴回到在线（阻塞，≤timeout_ms，STOP 立即返回 false）。
+// 瞬时掉线属"可恢复异常"（规范 §一.0）：动作内先等它回来再下发，不拿一次抖动打死整条动作。
+bool ctrl_wait_present(uint32_t timeout_ms);
 bool ctrl_is_busy(void);         // 任一轴闭环进行中或转臂在走
 bool ctrl_get_arm_state(arm_state_t *out);
 

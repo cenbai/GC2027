@@ -168,18 +168,21 @@ bool chain_get_map(uint8_t out[3]) {
 }
 
 // 批次最后一件的收臂尾步：不再让桥额外发 action=4，收臂在该动作内完成。
+// 目标 = 运输/停靠姿态（config/manip.h 的 ARM_TRANSIT_*）：先抬到横移安全高度（避免在
+// 深处横扫），再伸缩 → 转臂 → 落回运输深度。旧尾步用 ψ135°/d28.23mm（15000 counts
+// 占位值）落到 R≈251.8mm 的车外悬臂位，从回取末位出发还要再外伸 73~116mm，站间行车时
+// 重心最偏，不得恢复。
 static uint8_t append_stow_tail(chain_step_t *out, uint8_t n) {
-    // 先从环位抬到转臂安全高度，再伸缩/回中，避免在深处横扫。
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f,
                  (float)ARM_LIFT_TURNTABLE_SAFE_PULSES / ARM_LIFT_COUNTS_PER_MM,
                  0, 0, ARM_SETTLE_TRANSIT };
     out[n++] = { CHAIN_STEP_EXTEND, 0, 0.0f,
-                 (float)ARM_EXTEND_HOME_PULSES / ARM_EXTEND_COUNTS_PER_MM,
+                 (float)ARM_TRANSIT_RETRACT_PULSES / ARM_EXTEND_COUNTS_PER_MM,
                  CHAIN_DEV_LIFT, 0, ARM_SETTLE_TRANSIT };
-    out[n++] = { CHAIN_STEP_ROTATE, 0, ARM_ROT_HOME_DEG, 0.0f,
+    out[n++] = { CHAIN_STEP_ROTATE, 0, ARM_TRANSIT_PSI_DEG, 0.0f,
                  CHAIN_DEV_EXT, 0, ARM_SETTLE_CONTACT };
     out[n++] = { CHAIN_STEP_LIFT, 0, 0.0f,
-                 (float)ARM_LIFT_STOW_PULSES / ARM_LIFT_COUNTS_PER_MM,
+                 (float)ARM_TRANSIT_LOWER_PULSES / ARM_LIFT_COUNTS_PER_MM,
                  CHAIN_DEV_ROT, 0, ARM_SETTLE_TRANSIT };
     return n;
 }

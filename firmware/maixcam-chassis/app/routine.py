@@ -431,24 +431,27 @@ def _arm_move(bridge, dir_id, mm, timeout_s=20.0):
 
 
 def _arm_stow(bridge):
-    """出发前收臂：升到顶 → 缩回。先升后缩是安全包络里最稳的顺序。"""
-    up = _arm_pos(bridge, 0)
-    lower_mm = float(up.get("pos_mm", 0.0)) if up else 0.0
-    # 留 2mm 余量：升降零点在上端软限位，顶死会被 arm_move_mm 判越限直接拒绝
-    # （实测：lower=99.76 时升 100mm → 目标 -0.24mm → ACK=0）。
-    raise_mm = lower_mm - 2.0
-    if raise_mm > 1.0:
-        _arm_move(bridge, 0, raise_mm)            # 0=上升
-    cur = _arm_pos(bridge, 1)
-    ret = float(cur.get("pos_mm", 0.0)) if cur else 0.0
-    if ret < 118.0:
-        _arm_move(bridge, 3, 120.0 - ret)         # 3=收回
+    """收到运输/停靠姿态：转臂 40°、伸缩收回读数 100mm、升降 35mm。
+
+    唯一来源在固件 config/manip.h 的 ARM_TRANSIT_*（桥不能 include C 头，故按同值同步）。
+    为什么是这三个数：ψ40°/d≈104 就是车载物料盘取放位，臂每一件都经过该空间 ⇒ 实机反复
+    验证不撞料；升降 35mm 比"转臂安全高度 45mm"还高 10mm。旧实现是"升到顶 + 缩回到
+    120mm"，与固件旧 STOW（ψ135°/28.23mm，15000 counts 占位值）差 91.8mm，两套口径现已
+    统一。_arm_goto 自带"先抬到安全高度再横移"的顺序，从任何位姿进入都安全。
+    """
+    _arm_goto(bridge, ARM_TRANSIT_PSI_DEG, ARM_TRANSIT_RETRACT_MM, ARM_TRANSIT_LOWER_MM)
 
 
 # 转臂前的安全深度（mm）。口径与固件链式取料一致：ARM_LIFT_TURNTABLE_SAFE_MM=45.0f
 # （见 config/manip.h）；扫掠包络只在 lower_mm > ARM_SAFE_ENVELOPE_MIN_DEPTH_MM(72mm)
 # 时生效，所以深度 ≤45mm 上伸缩/转臂都不受包络限制。lower_mm 越大＝越低。
 ARM_SAFE_LOWER_MM = 45.0
+
+# 运输/停靠姿态（站间行车时的臂姿态）：与固件 config/manip.h 的 ARM_TRANSIT_* 同值。
+# 口径唯一来源仍在固件宏；这里只做同一组数字的桥侧引用（_arm_stow 用）。
+ARM_TRANSIT_PSI_DEG = 40.0
+ARM_TRANSIT_RETRACT_MM = 100.0
+ARM_TRANSIT_LOWER_MM = 35.0
 
 
 def _arm_goto(bridge, psi, retract, lower):

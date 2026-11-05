@@ -251,9 +251,27 @@
 #define ARM_ONBOARD_TRANSFER_PULSES (ARM_ONBOARD_LIFT_PULSES - ARM_ONBOARD_CLEARANCE_COUNTS)
 
 // 转臂站位角（270° 量程）。
-#define ARM_ROT_HOME_DEG 135.0f        // 收拢（行程中位）
+#define ARM_ROT_HOME_DEG 135.0f        // 行程中位（HOME 归位用；不是运输姿态，见 ARM_TRANSIT_*）
 #define ARM_ROT_TURNTABLE_DEG 41.0f    // 对准车载物料盘取料位（示教）
 #define ARM_ROT_RING_DEG 230.0f        // 对准圆环/码垛位（受软件上限约束）
+
+// ── 运输/停靠姿态（站间行车时的臂姿态，唯一来源）──────────────────────
+// 位姿 = 转臂 40° / 伸缩收回读数 100mm / 升降 35mm。夹爪不参与：chain/原料尾步不动夹爪，
+// 0x20 action=4 保留历史的第一步松爪（调试通路）。
+// 为什么这三个数：ψ40°/d≈104 就是车载物料盘的取放位（ARM_ONBOARD_PSI_DEG、
+// ARM_ONBOARD_EXTEND_MM），每一件都要经过该空间 ⇒ 已被实机反复验证不撞料、不撞盘；
+// 升降 35mm 比"转臂前的安全高度"45mm（ARM_LIFT_TURNTABLE_SAFE_MM，夹爪正好在盘内物料
+// 上方）还高 10mm。平面半径按唯一换算口径 ring_geom.h：R = 282.3 − (0.905×d + 5)
+// ⇒ d=100 时 R≈186.8mm，末端落在车体投影区内，行车/转身时不会甩出车外。
+// 旧尾步（ψ135°、d=28.23mm）的 d 是 15000 counts 占位值（非标定值），换算后 R≈251.8mm，
+// 是全程最外伸的位姿：从回取末位/原料批末位出发还要**向外伸** 73~116mm，站间行车时
+// 重心最偏、还白付时间。三个轴的动作顺序固定：先抬到 ≤45mm 横移安全高度 → 伸缩 → 转臂
+// → 落回运输深度（包络表只在 lower_mm > 72mm 判，45mm 以内可自由横移）。
+#define ARM_TRANSIT_PSI_DEG        40.0f
+#define ARM_TRANSIT_RETRACT_MM    100.0f
+#define ARM_TRANSIT_LOWER_MM       35.0f
+#define ARM_TRANSIT_RETRACT_PULSES ((int32_t)(ARM_TRANSIT_RETRACT_MM * ARM_EXTEND_COUNTS_PER_MM + 0.5f))
+#define ARM_TRANSIT_LOWER_PULSES   ((int32_t)(ARM_TRANSIT_LOWER_MM * ARM_LIFT_COUNTS_PER_MM + 0.5f))
 
 // ── 底盘安全地图（ctrl/safe_geometry 的判据常量；实测来源见该文件）────
 // 深度一律按"下降深度"读：数值越大 = 更低/更深（零点在上端定位块）。

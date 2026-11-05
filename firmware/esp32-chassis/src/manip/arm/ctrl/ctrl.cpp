@@ -228,6 +228,15 @@ bool ctrl_set_soft_limit_bypass(bool on)     { return device_set_soft_limit_bypa
 bool ctrl_soft_limit_bypassed(void)          { return device_soft_limit_bypassed(); }
 bool ctrl_is_calibrated(void)                { return device_is_calibrated(); }
 bool ctrl_is_present(void)                   { return device_is_present(); }
+bool ctrl_wait_present(uint32_t timeout_ms) {
+    const uint32_t t0 = millis();
+    while (!device_is_present()) {
+        if (ctrl_stop_requested()) return false;
+        if ((uint32_t)(millis() - t0) >= timeout_ms) return false;
+        delay(2);   // 让出命令任务：控制拍与 200ms 巡检照常跑，恢复由巡检置回 present
+    }
+    return true;
+}
 bool ctrl_is_busy(void)                      { return device_is_busy(); }
 bool ctrl_get_arm_state(arm_state_t *out)    { return device_get_state(out); }
 

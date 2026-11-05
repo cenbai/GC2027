@@ -27,8 +27,8 @@ typedef enum {
     TASK_ACTION_PICK_TURNTABLE = 1,  // 车载物料盘取料（param = 槽位 1..3），不是场上原料转盘
     TASK_ACTION_PLACE_RING     = 2,  // 向圆环放置（param 忽略）
     TASK_ACTION_STACK          = 3,  // 码垛（param = 层 1..3）
-    TASK_ACTION_STOW           = 4,  // 收拢
-    TASK_ACTION_HOME           = 5,  // 回零 + 收拢（机械序列同 STOW；零点不在此建立）
+    TASK_ACTION_STOW           = 4,  // 运输/停靠姿态（ARM_TRANSIT_*：ψ40°/伸缩100mm/升降35mm）
+    TASK_ACTION_HOME           = 5,  // 两轴回零点余量位（零点不在此建立）
     TASK_ACTION_PICK_ONBOARD   = 6,  // 车载物料取放：param=0 任一环，1..3 指定环
     TASK_ACTION_CHAIN_PICK     = 7,  // 三环批量车载槽→环：param=码垛层0..3，环序由0x3A下发
     TASK_ACTION_LOCATE_RINGS   = 8,  // 三环位姿建立（唯一入口在 main → Chassis_Correct_RingsEntry，不经 task）
