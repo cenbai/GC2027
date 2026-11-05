@@ -652,7 +652,7 @@ static void issue_step(const task_step_t *st) {
             // POSE 步也带升降目标（pos_mm 即下降深度）：三轴步收尾同样要被这条"张爪前必须停稳"覆盖。
             // 瞬时掉线属可恢复异常（规范 §一.0）：先等轴回在线再判一次，只有真的等不到才收尾。
             const bool recovered = !lift_settled_at(prev.pos_mm) && !ctrl_is_present()
-                                   && ctrl_wait_present(ARM_OFFLINE_MS)
+                                   && ctrl_wait_present(ARM_PRESENCE_WAIT_MS)
                                    && lift_settled_at(prev.pos_mm);
             if ((prev.type == TASK_STEP_LIFT || prev.type == TASK_STEP_POSE) &&
                 !lift_settled_at(prev.pos_mm) && !recovered) {
@@ -689,12 +689,12 @@ static void issue_step(const task_step_t *st) {
         // 伸缩 371ms 固定，而位置模式 176ms / 251ms），装车段 4 条 LIFT + 3 条 POSE
         // 合计能省 1.4~2.0s/件；落点也更准（残差 0.36/1.28mm vs 0.82/2.33mm）。
         // 采信依据：链式取放早就在走位置模式（n=10 轮 result=0）。
-        // 下发前先确保在线：瞬时掉线等它回来（≤ARM_OFFLINE_MS），等不到才算真实故障。
-        if (!ctrl_is_present() && !ctrl_wait_present(ARM_OFFLINE_MS)) {
+        // 下发前先确保在线：掉线先等它回来（≤ARM_PRESENCE_WAIT_MS=30s），等不到才算真实故障。
+        if (!ctrl_is_present() && !ctrl_wait_present(ARM_PRESENCE_WAIT_MS)) {
             s_step_fail = TASK_RES_ARM_ERR;
             LOG.printf("[P!] %s 第 %u 步臂离线（%ums 未恢复）⇒ ARM_ERR\n",
                        task_action_name(s_action), (unsigned)s_idx + 1,
-                       (unsigned)ARM_OFFLINE_MS);
+                       (unsigned)ARM_PRESENCE_WAIT_MS);
             break;
         }
         const arm_settle_t settle = (arm_settle_t)st->settle;
@@ -725,11 +725,11 @@ static void issue_step(const task_step_t *st) {
     }
     case TASK_STEP_POSE: {
         // 三轴一次提交（全有或全无）：准入在 ctrl 里整条位姿一次判完，半条命令不落地。
-        if (!ctrl_is_present() && !ctrl_wait_present(ARM_OFFLINE_MS)) {
+        if (!ctrl_is_present() && !ctrl_wait_present(ARM_PRESENCE_WAIT_MS)) {
             s_step_fail = TASK_RES_ARM_ERR;
             LOG.printf("[P!] %s 第 %u 步臂离线（%ums 未恢复）⇒ ARM_ERR\n",
                        task_action_name(s_action), (unsigned)s_idx + 1,
-                       (unsigned)ARM_OFFLINE_MS);
+                       (unsigned)ARM_PRESENCE_WAIT_MS);
             break;
         }
         const arm_pose_t pose = { st->pos_mm, st->retract_mm, st->angle_deg };
