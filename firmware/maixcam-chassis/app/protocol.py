@@ -30,7 +30,7 @@
         保留数由 pts-rej 推导（固件里恒等）；flags bit0=已标定 bit1=本批结束
 命令帧（`0xAA [len] <payload> [crc8]`，payload 首字节 0xFE）：逐条命令的字段布局见各
 pack_* 的 docstring。**站间运动只有 0x1B FALLBACK_GOTO_STATION 一条通路**（保底固定走廊
-路网：节点转向 + 沿车头轴正/倒直行）。
+路网：轴对齐 MOVE_TO + 到站 TURN_TO）。
 ACK（5 字节，独立于定长帧）：0xAA 0x03 0x01 [status] [crc8]  status 1=执行 0=拒绝
 """
 
@@ -255,7 +255,7 @@ def pack_turn(delta_deg):
 
 # 站点 ID 表：固件 route_station_id_t 站点表同批维护（唯一来源是固件）。
 # 站点位的"到站航向"= 站点表给定的名义航向（启停区1/2 朝西 180、二维码朝南 90、原料区朝西 180、
-# 粗加工朝东 0、暂存朝南 90）；0x1B 到站 = 沿车头轴正/倒直行 + 节点处转向（到站航向由最后一段给出）。
+# 粗加工朝东 0、暂存朝南 90）；0x1B 到站 = 轴对齐 MOVE_TO 走固定走廊路网 + 到站 TURN_TO。
 GOTO_STATIONS = {
     0: "启停区1",
     1: "启停区2",
@@ -269,8 +269,8 @@ GOTO_STATIONS = {
 def pack_fallback_goto_station(station_id, speed_mm_s=0):
     """0x1B FALLBACK_GOTO_STATION：去站点，只发站点 ID（**唯一站间运动通路**）。
 
-    固件侧：固定走廊路网（站点表给定的 3×3 节点）→ 逐段【节点转向 + 沿车头轴正/倒直行】；
-    原料/暂存站不得原地转；不做选路、不建通道、不碰雷达点、不做可行性分级。
+    固件侧：固定走廊路网（站点表给定的轴对齐连线）→ 相邻节点间轴对齐 MOVE_TO +
+    到站 TURN_TO；不做选路、不建通道、不碰雷达点、不做可行性分级。
     完成 ARRIVED(0)，真实失败 ARRIVED(2)（桥按失败中止）。
     """
     sid = int(station_id)

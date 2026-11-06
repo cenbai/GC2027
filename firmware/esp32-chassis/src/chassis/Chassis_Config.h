@@ -29,10 +29,7 @@
 
 // ── 速度标定：命令与里程计同源（F 卷尺 2026-10-05；L 2026-10-28 0x16 端点重标）──
 #ifndef MOVE_GAIN_F
-#define MOVE_GAIN_F         1.0005f  // 前进方向：**有效**增益（含 500mm/s 停稳尾段的折损）
-                                     //   实测：命令 1000mm、地图行程 1016mm；0.9925 时物理 1008mm，
-                                     //   取 1.0005 ⇒ 同命令物理 ≈1000mm。诚实口径（物理/编码器）≈0.9847，
-                                     //   即里程计会系统性多报 ~1.5%：靠出站/到站重锚兜，肉眼精度 1m 内 ±5mm
+#define MOVE_GAIN_F         0.9790f  // 前进方向：实际位移/编码器读数
 #endif
 #ifndef MOVE_GAIN_L
 #define MOVE_GAIN_L         0.9170f  // 横向（车体左）：实际位移/编码器读数（2026-10-28 卷尺：395 ÷ (379/0.88)）
@@ -137,7 +134,7 @@
 #define ALIGN_GAIN_FIRST_DAMP 0.5f   // 未知增益时首步的阻尼（×0.5）
 
 // ── 默认腿速（协议帧 speed=0 时的兜底）────────────────────────────
-// 0x1B FALLBACK_GOTO_STATION 的 speed 字段为 0 表示"未给限速"，用本值作为站间动作的速度。
+// 0x1B FALLBACK_GOTO_STATION 的 speed 字段为 0 表示"未给限速"，用本值作为轴对齐动作的速度。
 #define PATH_SPEED_DEFAULT_MM_S 600     // 协议未给限速时的默认速度（mm/s）
 
 // ── 航向误差估计（KF；仅航向状态 [heading_deg, gyro_bias_dps]）───────────

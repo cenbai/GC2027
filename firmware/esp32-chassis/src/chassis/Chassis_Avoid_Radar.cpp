@@ -95,6 +95,6 @@ bool Chassis_Avoid_BuildChannelRadar(float sx_mm, float sy_mm, float gx_mm, floa
     return Chassis_Avoid_BuildChannel(sx_mm, sy_mm, gx_mm, gy_mm, s_union, s_n, out);
 }
 
-bool Chassis_Avoid_PlanRouteRadar(const avoid_route_req_t *req, avoid_route_t *out) {
-    return Chassis_Avoid_PlanRoute(req, s_union, s_n, out);
+bool Chassis_Avoid_PlanRouteRadar(uint8_t start_node, uint8_t goal_node, avoid_route_t *out) {
+    return Chassis_Avoid_PlanRoute(start_node, goal_node, s_union, s_n, out);
 }

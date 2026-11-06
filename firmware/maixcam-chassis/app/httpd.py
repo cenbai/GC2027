@@ -376,7 +376,7 @@ def make_server(bridge, panel, flash=None, routine=None):
                     return
                 self._json({"ok": True, "started": True, "mode": "fallback", "zone": zone,
                             "routine": st,
-                            "note": "赛时一键：逐站 0x1B（固件固定走廊路网→节点转向 + 轴向直行/倒车），"
+                            "note": "赛时一键：逐站 0x1B（固件固定走廊路网→轴对齐 MOVE_TO/TURN_TO），"
                                     "站内 0x20/0x3A/0x3F；进度轮询 GET /routine，中止用 POST /stop"})
                 return
 

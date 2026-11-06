@@ -168,7 +168,7 @@ def _prepare_context(bridge, zone, heading_deg, reset, context):
 
 
 def run_fallback_goto_station(bridge, station_id, speed=None):
-    """0x1B 去站点（**唯一站间运动通路**）：固定走廊路网 → 节点转向 + 沿车头轴正/倒直行。
+    """0x1B 去站点（**唯一站间运动通路**）：固定走廊路网 → 轴对齐 MOVE_TO + 到站 TURN_TO。
     失败如实返回，不静默降级。
     """
     sid = int(station_id)

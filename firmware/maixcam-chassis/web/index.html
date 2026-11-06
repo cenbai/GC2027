@@ -818,7 +818,7 @@ function drawCar() {
 
 // ═══════════════ 赛时一键运行（数据来自 /status 与 /routine）═══════════════
 // 执行链：POST /run {zone,mode:"fallback"} → 桥只按站点序列逐站发
-// 0x1B FALLBACK_GOTO_STATION；站间固定走廊路网（节点转向 + 沿车头轴正/倒直行）与
+// 0x1B FALLBACK_GOTO_STATION；站间固定走廊路网（轴对齐 MOVE_TO + 到站 TURN_TO）与
 // 站点事务（0x16/0x17）全在 ESP32。本页**不参与规划、不显示路线预览**：
 // 桥侧已无 /plan 入口，也不持有任何路线几何（A2：桥不规划、不下发坐标）。
 // TASK_SEQUENCE 是任务链的**镜像**（唯一来源 = app/planner.py 的 TASK_SEQUENCE）：
@@ -1088,7 +1088,7 @@ function renderRunState(rs) {
 
   // 站间通路（写清谁执行；桥不规划、不显示路线几何）
   if (dispatching) {
-    elRoute.textContent = "运行中：桥逐站发 0x1B；固定走廊路网（节点转向 + 轴向直行/倒车）" +
+    elRoute.textContent = "运行中：桥逐站发 0x1B；固定走廊路网（轴对齐 MOVE_TO + 到站 TURN_TO）" +
       "与站点事务在 ESP32 里执行";
   } else {
     elRoute.textContent = "站间通路：0x1B FALLBACK_GOTO_STATION（固件固定走廊路网）；" +

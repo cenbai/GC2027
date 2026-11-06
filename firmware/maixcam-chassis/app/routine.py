@@ -9,7 +9,7 @@
 赛时序列 fallback(zone)（唯一赛时执行链，POST /run mode=fallback）：
   步骤表由 planner.mission_station_sequence(zone) 派生（站点序列唯一来源，禁止硬编码），
   只含站点级移动 ("GOTO", sid)：桥只发站点 ID（0x1B FALLBACK_GOTO_STATION），
-  站间固定走廊路网（节点转向 + 沿车头轴正/倒直行）全在 ESP32；桥不保存、不下发运动坐标。
+  站间固定走廊路网（轴对齐 MOVE_TO + 到站 TURN_TO）全在 ESP32；桥不保存、不下发运动坐标。
   站内按任务码执行 0x20 原料/三环动作 + 0x3A 环序映射 + 0x3F 三色 palette。
 
 序列 = 步骤表（纯数据，加新序列只加一个 tuple 列表）：
@@ -261,7 +261,7 @@ def station_steps(zone):
     """站点序列（唯一来源 = planner.mission_station_sequence(zone)，禁止硬编码任务链）。
 
     只有一步一个站：("GOTO", sid)。**不出现场地坐标、不出现锚定/收臂等执行层动作**：
-    - 站间怎么走 = ESP32 的事（0x1B 固定走廊路网：节点转向 + 沿车头轴正/倒直行）；
+    - 站间怎么走 = ESP32 的事（0x1B 固定走廊路网：轴对齐 MOVE_TO + 到站 TURN_TO）；
     - 到站后要不要重锚（把位置/航向偏移纠回正确值）= ESP32 的事（按站点表 has_ring 自己判断），
       桥只等 ARRIVED；ARRIVED 的语义 = 到位 **且**（有真值时）两笔偏移已纠回、基准已落。
     zone/序列参数错在**发任何命令前**抛 RoutineError（HTTP 4xx）。
