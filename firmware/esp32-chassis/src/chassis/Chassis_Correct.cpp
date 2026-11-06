@@ -192,6 +192,74 @@ static bool correct_arm_observe(void) {
     return true;
 }
 
+// ── 站内环线补偿（用户 2026-11-06 裁决）────────────────────────────────
+// 三环同形、相邻只 150mm，而 0x16 的像素伺服只认"画面里最大的环框"，没有绝对环号信息：
+// 车沿环线偏移够大时它会锁到环1/环3，随后按 150mm 递推的 环2→环3→环1 整体错一格，
+// 环列末端那一环始终测不到（环表留递推值 = 实测位不置）。
+// 补偿 = 依据**环表实测位**判定缺的是环1 端还是环3 端，沿环线朝那一端平移一个环心距
+// （ARM_RING_PITCH_MM = 150mm），再重做 0x16 + 三环。方向口径：环1 = 车尾方向
+// （站点航向 +180°）、环3 = 车头方向（站点航向）—— 暂存区环线沿 y ⇒ 环1 北 / 环3 南；
+// 粗加工区沿 x ⇒ 环1 西 / 环3 东（用户 2026-11-06 确认）。
+// 这不是"重试配额"：判定依据全部来自实测位，平移不转身（站上不得原地转的红线不破），
+// 且**只补偿一次**——补完仍缺同一端说明不是单环偏移问题，如实失败、不伪造环表。
+static bool correct_rings_shift_once(uint8_t sid, chassis_align_result_t *align_out) {
+    const uint8_t mask = arm_station_rings_verified_mask();
+    if (mask == 0x07u) return true;
+    route_station_t st;
+    if (!Chassis_Station_Get(sid, &st)) {
+        Serial.printf("[C!] 环线补偿 sid=%u：站点表查不到，无法判方向\n", (unsigned)sid);
+        return false;
+    }
+    // 判定"该朝哪一端移动"。**只看槽位**（哪一位置无稳定环检出），不看视觉环号：
+    //   环1 位无检出 ⇒ 朝环1 端（暂存北 / 粗加工西）；环3 位无检出 ⇒ 朝环3 端（南 / 东）；
+    //   环2 位无检出 ⇒ 没有可判的方向（那一格是中间），如实失败、不乱动。
+    // 兜底（诊断缺失时）：环表实测位缺环1/环3 也给出同一方向。
+    uint8_t kind = 0u, step_ring = 0u, seen_ring = 0u;
+    (void)arm_station_rings_diag(&kind, &step_ring, &seen_ring);
+    const float pitch = (float)ARM_RING_PITCH_MM;
+    float delta_mm = 0.0f;      // 正 = 朝环3 端（= 站点航向方向）；负 = 朝环1 端
+    uint8_t why = 0u;
+    if (kind == 1u && step_ring == 1u) {
+        delta_mm = -pitch; why = 1u;                                 // 环1 位无检出
+    } else if (kind == 1u && step_ring == 3u) {
+        delta_mm = pitch;  why = 1u;                                 // 环3 位无检出
+    } else if ((mask & 0x06u) == 0x06u && !(mask & 0x01u)) {
+        delta_mm = -pitch; why = 2u;                                 // 兜底：缺环1 端
+    } else if ((mask & 0x03u) == 0x03u && !(mask & 0x04u)) {
+        delta_mm = pitch;  why = 2u;                                 // 兜底：缺环3 端
+    } else {
+        Serial.printf("[C!] 环线补偿 sid=%u：诊断 kind=%u step=%u / mask=%u 判不出方向，不补偿\n",
+                      (unsigned)sid, (unsigned)kind, (unsigned)step_ring, (unsigned)mask);
+        return false;
+    }
+    const float dir_deg = st.heading_deg + ((delta_mm < 0.0f) ? 180.0f : 0.0f);
+    const float step_mm = fabsf(delta_mm);
+    const float rad = dir_deg * (float)M_PI / 180.0f;
+    float cx = 0.0f, cy = 0.0f, ch = 0.0f;
+    Map_Pose(&cx, &cy, &ch);
+    const float tx = cx + step_mm * cosf(rad);
+    const float ty = cy + step_mm * sinf(rad);
+    Serial.printf("[C] tx sid=%u 环线补偿：why=%u kind=%u step=%u mask=%u ⇒ 沿 %.0f° 平移 %.0fmm (%.0f,%.0f)→(%.0f,%.0f)\n",
+                  (unsigned)sid, (unsigned)why, (unsigned)kind, (unsigned)step_ring,
+                  (unsigned)mask, (double)dir_deg, (double)step_mm,
+                  (double)cx, (double)cy, (double)tx, (double)ty);
+    if (!Chassis_MoveTo((int32_t)lroundf(tx), (int32_t)lroundf(ty), (uint16_t)PATH_SPEED_DEFAULT_MM_S)) {
+        Serial.printf("[C!] 环线补偿 sid=%u：平移被中止\n", (unsigned)sid);
+        return false;
+    }
+    Map_Calibrate(tx, ty);                    // 位置重锚（只锚位置，航向基准不动）
+    // 重做：摆观测位姿 → 0x16（站号 latch 已被上一次 0x16 清掉，重新记一次）→ 三环
+    Map_NoteStationTarget(sid);
+    if (!correct_arm_observe()) return false;
+    if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 1; }
+    if (!Chassis_Correct_AlignStation(align_out)) return false;
+    const uint8_t allow_material = (sid == (uint8_t)ROUTE_ST_TEMP) ? 1u : 0u;
+    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material)) return false;
+    const uint8_t again = arm_station_rings_verified_mask();
+    Serial.printf("[C] tx sid=%u 环线补偿后 mask=%u\n", (unsigned)sid, (unsigned)again);
+    return again == 0x07u;
+}
+
 // ── 位置纠正 + 本站三环位姿：三环的**唯一入口** ─────────────────────────
 // 三环测的是环在**臂系**里的位姿 ⇒ 必须先在 0x16 把车对到站点位，否则整份环位姿都带
 // 底盘残差。因此"摆观测构型 → 0x16 → 三环"是不可分割的一段：三环没有位姿入口参数，
@@ -224,9 +292,14 @@ static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_o
     Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)sid, (unsigned long)millis());
     // 暂存区(5) 第二批时上一批物料会盖住环 ⇒ 允许用物料框替代环检出；其余站严格认环。
     const uint8_t allow_material = (sid == (uint8_t)ROUTE_ST_TEMP) ? 1u : 0u;
-    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material)) {
-        Serial.println("[A!] 三环入口：本站三环位姿建立失败（环2/环3 实测）");
-        return false;
+    const bool established = arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material);
+    if (sid == 0xFFu) return established;   // 调试入口：没有站点位姿 ⇒ 判不出补偿方向，保持原语义
+    // ③' 环线补偿：建立失败、或建立起来但三环没全实测（锁错环/末端那一环无检出）⇒ 按诊断补一格再重做。
+    if (!established || arm_station_rings_verified_mask() != 0x07u) {
+        if (!correct_rings_shift_once(sid, align_out)) {
+            Serial.println("[A!] 三环入口：环线补偿后三环仍不齐");
+            return false;
+        }
     }
     return true;
 }

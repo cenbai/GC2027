@@ -71,6 +71,15 @@ bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material)
 // 环号 1..3 → 臂系平面坐标（mm；原点=升降轴、x=转臂命令角 0° 方向）。
 // 半径换算在 getring 内（唯一口径）；false = 该环还没有位姿。
 bool arm_station_ring_xy(uint8_t ring_no, float *x_mm, float *y_mm);
+// 本站环表的**实测位**掩码：bit0=环1、bit1=环2、bit2=环3（置位 = 视觉实测；未置位 = 递推占位）。
+// 用途：到站事务判断"哪一端没有稳定环检出"（三环同形 + 相邻只 150mm ⇒ 车沿环线偏移够大时
+// 0x16 会锁到环1/环3，环列末端那一环始终测不到），据此做一次站内环线平移补偿。
+uint8_t arm_station_rings_verified_mask(void);
+// 三环**诊断**（三环没建起来时的"事实"，供底盘做站内环线补偿）：
+//   kind: 0=无 1=该环位置连续新帧零候选（空白视野，无稳定环检出） 2=视觉环号≠目标环号（锁错环）
+//   step_ring: 出问题的环槽 1..3；seen_ring: 视觉报告的环号（kind=1 时为 0）
+// 只在最近一轮三环获取以"观测诊断"收尾时有意义；任何一次成功/新启动都会清掉。
+bool arm_station_rings_diag(uint8_t *kind, uint8_t *step_ring, uint8_t *seen_ring);
 
 // 三环点集（0x17/0x18 调试与标定链路）：idx 0..2（0=环3 1=环2 2=环1），
 // 原点=升降轴、x=转臂命令角 0° 方向；ring_no 只作核对。环1 是递推点（verified=false）。

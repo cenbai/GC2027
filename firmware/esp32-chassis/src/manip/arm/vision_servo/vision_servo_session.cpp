@@ -77,6 +77,8 @@ struct VisionServo {
     // 终态：单帧出带只记账，持续越带才踢回精修，避免 FINE↔SETTLE 互踢。
     uint32_t settle_frame0, bad_center_ms, bad_rings_ms;
     uint8_t settle_bad_count, hold;
+    // 「无目标」事实出口：连续 N 个独立新帧零候选（空白视野）⇒ 如实结束会话（仅三环会话）。
+    uint16_t no_target_n;
     // 顶到伸缩极限时的 radial 探针：只在 ring 模式采信一次，不用于原料反算交付。
     bool kd_probe_active, kd_probe_done;
     float kd_probe_d0, kd_probe_v0;
@@ -225,6 +227,7 @@ bool vision_servo_start(const vision_servo_config_t *config) {
     s.kd_est = config->initial_kd_px_per_mm;
     s.phase = config->start_acquire ? VISION_SERVO_ACQUIRE : VISION_SERVO_COARSE;
     s.result = VISION_SERVO_RUNNING;
+    s.no_target_n = 0;
     s.t0 = s.t_state = s.stream_retry_ms = millis();
     s.frame_id = arm_cam_stats()->vision;
     if (!config->capture_already_running) arm_cam_set_capture_mode(ARM_CAP_PERIODIC);
@@ -800,6 +803,17 @@ void vision_servo_tick(void) {
         // 跳出 ARM_RAW_ASSOC_PX。此时不能把运动前锚点一起清掉——清了就学不到这一步的割线，
         // 原料会掉进 FINE 白打两条测量探针（主机回归实测：耦合步样本全丢 ⇒ 每会话多两次动作）。
         // 锚点留到下一帧，由控制律的物理斜率带判这段样本能不能用。
+        // 事实出口（仅三环会话；原料要等转盘把料送进视野，不能这么退出）：
+        // 连续 N 个独立新帧里一个合格候选都没有 ⇒ 该位置确实无环（空白视野/车偏了一格），
+        // 如实收尾，由三环域据此判"无稳定环检出"。断流（无新帧）另有 stream watchdog。
+        if (s.cfg.ring_stages && age <= ARM_CAM_FRAME_TTL_MS) {
+            if (s.no_target_n < UINT16_MAX) ++s.no_target_n;
+            if (s.no_target_n >= ARM_VIS_NO_TARGET_FRAMES) {
+                release_extend();
+                finish(VISION_SERVO_NO_TARGET);
+                return;
+            }
+        }
         release_extend(); clear_windows(s.iters > 0); return;
     }
     if (!obs.ready) {
@@ -807,6 +821,7 @@ void vision_servo_tick(void) {
         release_extend(); clear_windows(true); return;
     }
     s.obs = obs;
+    s.no_target_n = 0;
     s.err_u = obs.u_px - s.cfg.tool_u_px;
     s.err_v = obs.v_px - s.cfg.tool_v_px;
     // 三环贴边优先于形状门：被画面裁切的框形状必然不合格，但它是“目标还在视野里”

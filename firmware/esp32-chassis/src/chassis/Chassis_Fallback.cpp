@@ -37,7 +37,7 @@ static void fb_push_move(chassis_fb_plan_t *p, float x, float y, uint16_t spd,
 
 bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
                            float gx_mm, float gy_mm, float gh_deg,
-                           uint16_t speed_mm_s,
+                           uint16_t speed_mm_s, uint8_t goal_no_spin,
                            const avoid_route_t *seq, chassis_fb_plan_t *out) {
     if (!out) return false;
     if (!seq || seq->n == 0 || seq->reason != AVOID_OK) return false;
@@ -68,13 +68,18 @@ bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
         fb_push_move(out, gx_mm, gy_mm, spd, &px, &py);
     }
 
-    // ④ 到站航向：站点全在中央十字通行区之外，原地转合法。
+    // ④ 到站航向：普通站 ⇒ 走完到站位姿后再原地转（站点全在中央十字通行区之外，原地转合法）；
+    //    禁转站（原料/暂存）⇒ 在**最后一个节点**上提前转：转向插在最后一个 MOVE 之前，
+    //    该 MOVE 的起点就是最后一个节点（走廊交点上旋转域足够），到站零转身。
     if (fabsf(fb_wrap180(gh_deg - sh_deg)) > 0.5f && out->n_action < CHASSIS_FB_MAX_ACTION) {
-        out->action[out->n_action].type = CHASSIS_FB_TURN;
-        out->action[out->n_action].heading_deg = gh_deg;
-        out->action[out->n_action].x_mm = px;
-        out->action[out->n_action].y_mm = py;
-        out->action[out->n_action].speed_mm_s = 0;
+        uint8_t at = out->n_action;
+        if (goal_no_spin && out->n_action > 0) at = (uint8_t)(out->n_action - 1u);
+        for (int i = (int)out->n_action; i > (int)at; --i) out->action[i] = out->action[i - 1];
+        out->action[at].type = CHASSIS_FB_TURN;
+        out->action[at].heading_deg = gh_deg;
+        out->action[at].x_mm = 0.0f;
+        out->action[at].y_mm = 0.0f;
+        out->action[at].speed_mm_s = 0;
         ++out->n_action;
     }
     return true;

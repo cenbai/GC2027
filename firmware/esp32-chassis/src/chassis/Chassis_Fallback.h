@@ -40,9 +40,11 @@ typedef struct {
 
 // 规划：位姿 + 目标站点位姿 + **Avoid 给的节点序列** → 动作表 + 到站转向。
 // seq 为相邻节点构成的链（Avoid 保证）；不阻塞、无堆、确定性；入参非法（NaN/NULL/空序列）返回 false。
+// goal_no_spin=1（原料/暂存站上不得原地转）⇒ 到站转向插在**最后一个 MOVE 之前**：
+// 车在最后一个节点（有足够旋转域）先转到站点航向，再平移进站，到站零转身。
 bool Chassis_Fallback_Plan(float sx_mm, float sy_mm, float sh_deg,
                            float gx_mm, float gy_mm, float gh_deg,
-                           uint16_t speed_mm_s,
+                           uint16_t speed_mm_s, uint8_t goal_no_spin,
                            const avoid_route_t *seq, chassis_fb_plan_t *out);
 
 // 执行：按动作顺序调用 Chassis_TurnTo/Chassis_MoveTo。

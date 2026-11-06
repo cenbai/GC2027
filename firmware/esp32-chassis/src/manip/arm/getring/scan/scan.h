@@ -38,7 +38,8 @@ typedef enum {
     SCAN_R_BAD_RANGE,       // 协议码位保留
     SCAN_R_OFFLINE,         // 协议码位保留
     SCAN_R_MOVE_FAIL,       // 入口姿态下发被 ctrl 拒绝
-    SCAN_R_ABORTED          // 被 scan_abort（0x02 STOP / 上层中止）
+    SCAN_R_ABORTED,         // 被 scan_abort（0x02 STOP / 上层中止）
+    SCAN_R_NO_RING          // 该位置连续新帧都没有可信环框 = 无稳定环检出（事实判据，不是计时/配额）
 } scan_reason_t;
 
 typedef struct {

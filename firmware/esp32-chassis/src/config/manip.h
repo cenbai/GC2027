@@ -699,6 +699,13 @@
 #define ARM_VIS_COARSE_V_PX   20.0f   // 下降前纵向保视带
 #define ARM_VIS_COARSE_PX     40.0f   // 粗定位→精定位切换阈值
 #define ARM_VIS_N_HOLD        3       // 连续 N 帧落在死区内才算稳
+// 「无目标」事实出口：**已经锁过目标**之后，连续 N 个**独立新帧**里一个合格候选都没有
+// ⇒ 目标确实不在视野里（空白视野 / 车沿环线偏了一格）。判据是"新帧 + 零候选"，
+// 不是累计时长/次数配额；断流（没有新帧）另有 stream watchdog，两条互不替代。
+#define ARM_VIS_NO_TARGET_FRAMES 10
+// scan 的同一事实判据：连续 N 个独立新帧都没有可信环框 ⇒ 该位置无稳定环检出（SCAN_R_NO_RING）。
+// scan 的取帧段原本没有失败门（无限等下一帧），这条是它唯一的出口；不是计时/次数配额。
+#define ARM_SCAN_NO_RING_FRAMES  10
 #define ARM_VIS_MIN_SCORE     25      // 有效环最低置信度（0..100）
 #define ARM_VIS_BOX_ASPECT_MAX   1.15f // 完整圆环长宽比上限（半环约 2 被拒）
 #define ARM_VIS_BOX_MIN_FRAC     0.90f // 锁高度后两边仍 ≥ 目标尺度的 90%，防小残框

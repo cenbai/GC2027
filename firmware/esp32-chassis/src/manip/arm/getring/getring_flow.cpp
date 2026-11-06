@@ -234,6 +234,17 @@ void getring_flow_align_step(void) {
         // 观测类失败（没框/多环/未通过最终确认）：丢弃观测、重新发现同一环。
         // 这不是"重试配额"：推进判据始终是观测本身；放弃由操作员 0x02 决定。
         // 环1 例外：它是增强项（入口来自递推），测不到就退回递推值，不原地打转。
+        // 「某位置无稳定环检出」：这一**槽位**本轮连续新帧零候选 ⇒ 这就是用户要求识别的那种情况，
+        // 不再原地重扫，把"哪个槽位没有检出"交给底盘：环1 位/环3 位缺 ⇒ 朝那一端平移 150mm 重来；
+        // 环2 位缺 ⇒ 没有可判的方向，如实失败。视觉环号不参与。
+        if (as->reason == ALIGN_R_NO_RING) {
+            LOG.printf("[GR!] 环%u 位无稳定环检出（连续新帧零候选）⇒ 判该位置无环（诊断交底盘）\n",
+                       (unsigned)s_gr_st_ring);
+            s_gr.diag_kind = GETRING_DIAG_NO_TARGET;
+            s_gr.diag_step_ring = s_gr_st_ring;
+            getring_fail(4u);
+            return;
+        }
         LOG.printf("[GR] 环%u 观测未成（state=%u reason=%u）⇒ %s\n",
                    (unsigned)s_gr_st_ring, (unsigned)as->state, (unsigned)as->reason,
                    (s_gr_st_ring == 1u) ? "退回递推值" : "丢弃观测重新发现");
@@ -256,8 +267,10 @@ void getring_flow_align_step(void) {
         return;
     }
     if (res.ring_no != 0u && res.ring_no != s_gr_st_ring) {
-        LOG.printf("[GR!] 视觉环号=%u 与本轮目标环%u 不一致（按流程环号入表；"
-                   "反复出现需核对视野/环号识别）\n",
+        // 视觉环号**只打印、绝不当判据**：相机侧的环号是会把正确的环报成邻环的（2026-11-06 实机：
+        // 环1 实测被报成环2、环2 实测被报成环3）。认对环只按物理间距/几何不变量判，环号不作闸门。
+        LOG.printf("[GR!] 视觉环号=%u 与本轮目标环%u 不一致（只记录：环号不作判据；"
+                   "认对环看物理间距）\n",
                    (unsigned)res.ring_no, (unsigned)s_gr_st_ring);
     }
     // 物理"认对环"不变量：新点离已实测环不足半间距 ⇒ 锁到相邻/同一个环
@@ -333,6 +346,16 @@ void getring_tick(void) {
         if (st.state == SCAN_FAIL) {
             LOG.printf("[GR!] 环%u 扫描失败 reason=%u\n",
                        (unsigned)s_gr_st_ring, (unsigned)st.reason);
+            // 「该位置无稳定环检出」（连续新帧无可信环框）：用户要求识别的那种情况 ⇒ 置**槽位**诊断，
+            // 交底盘按槽位决定朝哪一端平移（环1 位 ⇒ 环1 端；环3 位 ⇒ 环3 端；环2 位 ⇒ 如实失败）。
+            if (st.reason == SCAN_R_NO_RING) {
+                LOG.printf("[GR!] 环%u 位无稳定环检出（连续新帧无可信环框）⇒ 判该位置无环（诊断交底盘）\n",
+                           (unsigned)s_gr_st_ring);
+                s_gr.diag_kind = GETRING_DIAG_NO_TARGET;
+                s_gr.diag_step_ring = s_gr_st_ring;
+                getring_fail(4u);
+                return;
+            }
             // 环1：增强项，扫描不成退回递推值（STOP/中止仍按真实中止上报）
             if (s_gr_st_ring == 1u && st.reason != SCAN_R_ABORTED) {
                 ring1_fallback("扫描失败");

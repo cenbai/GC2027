@@ -222,6 +222,30 @@ static void handle_command(const cmd_item_t *cmd) {
 
         float sx = 0.0f, sy = 0.0f, sh = 0.0f;
         Map_Pose(&sx, &sy, &sh);
+        // 站内到位位移 + 位置重锚（用户 2026-11-06 裁决）：起点不在节点上（启停区出入口 283mm 斜行、
+        // 原料区工作位 50mm 横移）⇒ 先按固定位移走到首节点，再把位置/odom 硬重锚到该节点
+        // （等价 0x06 两参数：只锚位置、重置 odom，航向基准不动），把这段位移攒下的里程计偏差一次抵掉。
+        // 不需要标定值：物理偏差可接受（实测 5mm 级），偏大的是里程计，重锚直接丢弃它。
+        {
+            uint8_t n0 = 0;
+            if (Chassis_Avoid_NearestNode(sx, sy, &n0)) {
+                float ex = 0.0f, ey = 0.0f;
+                Chassis_Avoid_NodeXY(n0, &ex, &ey);
+                if (hypotf(ex - sx, ey - sy) > CHASSIS_FB_NODE_SNAP_MM) {
+                    Serial.printf("[F] sid=%u 站内到位位移 → (%.0f,%.0f)（保持航向 %.1f）\n",
+                                  (unsigned)sid, (double)ex, (double)ey, (double)sh);
+                    if (!Chassis_MoveTo((int32_t)lroundf(ex), (int32_t)lroundf(ey), spd)) {
+                        Serial.printf("[F!] FALLBACK sid=%u 站内到位位移被中止\n", (unsigned)sid);
+                        send_arrived(2);
+                        break;
+                    }
+                    Map_Calibrate(ex, ey);   // 出站后重锚：只锚位置 + 重置 odom（航向基准不动）
+                    Map_Pose(&sx, &sy, &sh);
+                    Serial.printf("[F] sid=%u 出站重锚 → (%.1f,%.1f) 航向 %.1f\n",
+                                  (unsigned)sid, (double)sx, (double)sy, (double)sh);
+                }
+            }
+        }
         chassis_fb_plan_t fb;
         memset(&fb, 0, sizeof(fb));
         // 走哪条路由 Avoid 决定（雷达点也只有 Avoid 消费）：先拍一次点快照，再要一条节点序列。
@@ -263,7 +287,8 @@ static void handle_command(const cmd_item_t *cmd) {
             send_arrived(2);   // 两条以上走廊被封 = 真的不可行，如实上报
             break;
         }
-        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg, spd, &seq, &fb)) {
+        if (!Chassis_Fallback_Plan(sx, sy, sh, st.x_mm, st.y_mm, st.heading_deg, spd,
+                                   st.no_spin, &seq, &fb)) {
             Serial.printf("[F!] FALLBACK sid=%u 动作表展开失败 start=(%.1f,%.1f,%.1f)\n",
                           (unsigned)sid, (double)sx, (double)sy, (double)sh);
             send_arrived(2);

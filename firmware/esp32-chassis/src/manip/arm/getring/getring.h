@@ -53,11 +53,22 @@ typedef enum {
     GETRING_FAILED,          // 真实故障/被中止
 } getring_state_t;
 
+// 到站诊断：三环没建立起来时的**事实**（供底盘的站内环线补偿用；不是失败分级）。
+typedef enum {
+    GETRING_DIAG_NONE = 0,
+    GETRING_DIAG_NO_TARGET,    // 该环位置连续新帧零候选 = 空白视野（无稳定环检出）
+    GETRING_DIAG_ID_MISMATCH,  // 视觉环号 ≠ 本轮目标环号（车沿环线偏了一格，锁到邻环）
+} getring_diag_kind_t;
+
 typedef struct {
     getring_state_t state;
-    uint8_t  reason;         // 0=OK 2=被中止 3=轴/运动故障或命令拒绝
+    uint8_t  reason;         // 0=OK 2=被中止 3=轴/运动故障或命令拒绝 4=观测诊断（无目标/锁错环）
     uint8_t  poses_verified; // 已入表环数（0..3）
     uint32_t elapsed_ms;     // 真实耗时（只作统计，不作失败判据）
+    // 诊断（只在 reason=4 有意义；底盘据此算环线平移量）
+    uint8_t  diag_kind;      // getring_diag_kind_t
+    uint8_t  diag_step_ring; // 出问题的环槽（本轮目标环号 1..3）
+    uint8_t  diag_seen_ring; // 视觉报告的环号（NO_TARGET 时为 0）
 } getring_status_t;
 
 // ── 环表（本站；到站事务写、chain/航向量测读）────────────────────────────

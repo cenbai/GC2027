@@ -129,6 +129,7 @@ static void ring_session_tick(uint32_t now) {
         if (result == VISION_SERVO_POSE_READY) align_finish(ALIGN_R_OK);
         else if (result == VISION_SERVO_OFFLINE) align_finish(ALIGN_R_OFFLINE);
         else if (result == VISION_SERVO_STOPPED) align_finish(ALIGN_R_ABORTED);
+        else if (result == VISION_SERVO_NO_TARGET) align_finish(ALIGN_R_NO_RING);
         else align_finish(ALIGN_R_MOVE_FAIL);
     }
     (void)now;

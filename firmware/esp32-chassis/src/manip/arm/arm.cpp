@@ -153,6 +153,25 @@ bool arm_locate_ring_get(uint8_t idx, float *x_mm, float *y_mm, uint8_t *ring_no
 }
 uint8_t arm_locate_ring_count(void) { return getring_ring_count(); }
 
+// 环表实测位掩码（bit0=环1 / bit1=环2 / bit2=环3）：环1 实测失败时环表留递推值，本位不置。
+bool arm_station_rings_diag(uint8_t *kind, uint8_t *step_ring, uint8_t *seen_ring) {
+    getring_status_t st;
+    if (!getring_get_status(&st)) return false;
+    if (kind) *kind = st.diag_kind;
+    if (step_ring) *step_ring = st.diag_step_ring;
+    if (seen_ring) *seen_ring = st.diag_seen_ring;
+    return st.diag_kind != 0u;
+}
+
+uint8_t arm_station_rings_verified_mask(void) {
+    uint8_t mask = 0;
+    for (uint8_t no = 1; no <= 3; ++no) {
+        getring_ring_t r;
+        if (getring_ring_by_no(no, &r) && r.verified) mask |= (uint8_t)(1u << (no - 1u));
+    }
+    return mask;
+}
+
 // 本站三环位姿建立：由 Chassis_Correct 的三环入口在 0x16 位置矫正之后调用一次。
 // 入口 = **0x16 观测构型**（唯一来源 Chassis_Config.h 的 ALIGN_OBS_*）：本函数不接位姿
 // 参数，环2 就地起对中、环3 由环2 实测 + 环心距推、环1 递推不测。

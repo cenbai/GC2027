@@ -81,6 +81,9 @@ bool getring_station_start(const getring_station_request_t *req) {
 
     s_gr.reason = 0;
     s_gr.poses_verified = 0;
+    s_gr.diag_kind = GETRING_DIAG_NONE;
+    s_gr.diag_step_ring = 0;
+    s_gr.diag_seen_ring = 0;
     s_gr_t0 = millis();
     s_gr.elapsed_ms = 0;
     s_gr_active = true;

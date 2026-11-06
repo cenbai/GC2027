@@ -47,6 +47,7 @@ static uint32_t sc_drop_sig;
 static uint32_t sc_drop_ms;
 static uint32_t sc_drop_all_ms;
 static uint32_t sc_unnum_ms;   // 无环号退回日志节流（与 scan 丢框日志同窗）
+static uint16_t sc_no_box_n;   // 连续「新帧但无可信环框」计数：到阈值 ⇒ SCAN_R_NO_RING
 
 static void publish(uint32_t now) {
     sc_pub.state = sc.state;
@@ -64,6 +65,7 @@ static void publish(uint32_t now) {
 }
 
 static void finish(scan_reason_t reason, uint32_t now) {
+    sc_no_box_n = 0;
     sc.reason = reason;
     sc.state = (reason == SCAN_R_OK) ? SCAN_DONE : SCAN_FAIL;
     arm_cam_set_capture_mode(ARM_CAP_STANDBY);
@@ -337,8 +339,19 @@ void scan_tick(void) {
             // 不因命令被拒而重算重发（只算一次）。
             const arm_cam_item_t *box = pick_largest_box(items, n);
             if (box) {
+                sc_no_box_n = 0;
                 move_box_to_center(*box);
                 sc.phase = 3;
+            } else {
+                // 「某位置无稳定环检出」：新帧到了但一个可信环框都没有。原本这里无限等下一帧，
+                // 现在按事实收尾（连续 ARM_SCAN_NO_RING_FRAMES 个独立新帧零严格可信框）。
+                if (sc_no_box_n < UINT16_MAX) ++sc_no_box_n;
+                if (sc_no_box_n >= (uint16_t)ARM_SCAN_NO_RING_FRAMES) {
+                    LOG.printf("[AS] 连续 %u 帧无可信环框 ⇒ 该位置无稳定环检出\n",
+                               (unsigned)sc_no_box_n);
+                    finish(SCAN_R_NO_RING, now);
+                    return;
+                }
             }
         }
         publish(now);
