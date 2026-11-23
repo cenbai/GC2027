@@ -266,7 +266,7 @@ GOTO_STATIONS = {
 }
 
 
-def pack_fallback_goto_station(station_id, speed_mm_s=0):
+def pack_fallback_goto_station(station_id, speed_mm_s=0, flags=0):
     """0x1B FALLBACK_GOTO_STATION：去站点，只发站点 ID（**唯一站间运动通路**）。
 
     固件侧：固定走廊路网（站点表给定的轴对齐连线）→ 相邻节点间轴对齐 MOVE_TO +
@@ -280,7 +280,14 @@ def pack_fallback_goto_station(station_id, speed_mm_s=0):
     speed = int(speed_mm_s)
     if not 0 <= speed <= 65535:
         raise ValueError("FALLBACK_GOTO_STATION speed 超出 u16 可表示范围")
-    return struct.pack(">BBBH", STREAM, CMD_FALLBACK_GOTO_STATION, sid, speed)
+    body = struct.pack(">BBBH", STREAM, CMD_FALLBACK_GOTO_STATION, sid, speed)
+    # 可选 flags（payload 5→6 字节，固件同时接受两种长度）：
+    #   bit0 = 本站在站环位姿**只认物料框**（暂存区第二批/码垛批次：环已被上一批物料压住，
+    #          环类检出框在这个场景只有副作用；用户 2026-11-06 裁决）。
+    f = int(flags) & 0xFF
+    if f:
+        body += struct.pack(">B", f)
+    return body
 
 
 def pack_stop():

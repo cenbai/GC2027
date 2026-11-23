@@ -208,9 +208,12 @@ static void handle_command(const cmd_item_t *cmd) {
     case 0x1B: { // FALLBACK_GOTO_STATION [station_id u8][speed_u16] —— 保底：固定走廊路网 → 轴对齐动作
         // 本层不做几何、不选路：走哪条路只由 Avoid 的节点序列决定（雷达点的唯一消费者也是 Avoid），
         // 这里只把站点表里的到站位姿/航向翻成轴对齐 MOVE_TO + TURN_TO，几何见 Chassis_Fallback.h。
-        if (len != 5) { link_ack(0); break; }
+        // payload: [0x1B][sid][spd lo][spd hi] = len 5；可选追加 [flags] = len 6（向后兼容）。
+        // flags bit0 = 本站环位姿只认物料框（暂存区码垛批次：环已被上一批物料压住）。
+        if (len != 5 && len != 6) { link_ack(0); break; }
         const uint8_t sid = d[2];
         const uint16_t spd = link_read_u16(&d[3]);
+        const uint8_t st_flags = (len == 6) ? d[5] : 0;
         link_ack(1);
         // 离站纠正：上一站（有真值的站）的航向在本站动作结束后才纠（环位姿有效期边界）。
         // 桥只发站号；纠正在站位上完成后再规划本段，不把本站航向偏差带进下一段。
@@ -309,7 +312,7 @@ static void handle_command(const cmd_item_t *cmd) {
         if (rc == 0) {
             // 到站 = 走到 + 一次到站纠偏（有真值才纠位置/航向）；纠完才 ARRIVED。
             chassis_align_result_t arr_align;
-            if (Chassis_Correct_StationArrive(sid, &arr_align)) {
+            if (Chassis_Correct_StationArrive(sid, st_flags, &arr_align)) {
                 // 到站段内部那次 0x16 的结果按 0x3B 上报（否则桥只能看见"到站了"，
             // 看不到这一程走偏多少被纠回来；与 0x16 命令路径同一帧格式）。
                 if (arr_align.code != 0xFF) {

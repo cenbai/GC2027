@@ -123,8 +123,10 @@ void scan_abort(void) {
 
 // 暂存区适配开关（默认关闭）。
 static bool s_allow_material = false;
+static bool s_material_only = false;   // 码垛批次：只认物料框，环框不参与选框
 
 void scan_allow_material(bool on) { s_allow_material = on; }
+void scan_allow_material_only(bool on) { s_material_only = on; }
 
 bool scan_busy(void) {
     return sc.state == SCAN_POSITION;
@@ -156,6 +158,19 @@ bool scan_pop_hint(arm_ring_hint_t *out) { (void)out; return false; }
 static const arm_cam_item_t *pick_largest_box(const arm_cam_item_t *items, uint8_t n) {
     const bool outer = (sc.select_outer != 0u);   // 1=外端（环3）；0=内侧邻环（环2）
     // 暂存区替代：只有"允许 + 本帧没有环类可信候选"时，物料框才参与扫描（环优先，绝不抢环）。
+    // 码垛批次（只认物料框）：物料框就是唯一目标类，环类框一律排除，不再"环优先"。
+    if (s_material_only) {
+        const arm_cam_item_t *best_mat = NULL;
+        uint32_t best_area_mm = 0;
+        for (uint8_t i = 0; i < n; ++i) {
+            const arm_cam_item_t &it = items[i];
+            if (!(it.flags & ARM_CAM_IF_VALID) || !(it.flags & ARM_CAM_IF_IS_BALL)) continue;
+            if (it.w_px == 0 || it.h_px == 0) continue;
+            const uint32_t area = (uint32_t)it.w_px * (uint32_t)it.h_px;
+            if (area >= best_area_mm) { best_area_mm = area; best_mat = &it; }
+        }
+        return best_mat;   // 没有物料框 ⇒ 交给"无稳定环检出"事实出口处置
+    }
     bool use_mat = false;
     if (s_allow_material) {
         uint8_t n_ring = 0;

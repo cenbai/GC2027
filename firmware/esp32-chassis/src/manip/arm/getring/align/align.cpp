@@ -141,8 +141,11 @@ static void ring_session_tick(uint32_t now) {
 // 半径不带过来，环可能直接不在视野里。
 // 暂存区适配开关（由 getring 按站点请求置位；默认关闭 ⇒ 所有站仍严格认环）。
 bool s_allow_material = false;
+bool s_material_only = false;   // 码垛批次：只认物料框（环框不参与选框）
 // 本轮锁定的目标是否为"物料框替代"：尺度换算用物料外径而不是环外径。
 bool s_target_is_material = false;
+
+void align_allow_material_only(bool on) { s_material_only = on; }
 
 void align_allow_material(bool on) {
     s_allow_material = on;

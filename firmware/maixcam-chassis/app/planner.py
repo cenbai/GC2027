@@ -87,9 +87,12 @@ def mission_steps(zone, task):
     seen = {}
     steps = []
     for sid in stations:
-        steps.append(("GOTO", sid))
         occ = seen.get(sid, 0)
         seen[sid] = occ + 1
+        # 暂存区第 2 次到站 = 码垛批次：环上已被上一批物料压住 ⇒ 本站环位姿只认物料框
+        # （0x1B flags bit0，唯一来源在这里；固件把它透传到 scan/align 的选框处）。
+        goto_flags = 1 if (sid == STATION_TEMP and occ == 1) else 0
+        steps.append(("GOTO", sid) if not goto_flags else ("GOTO", sid, goto_flags))
         if sid == STATION_QR:
             steps.append(("TASK_CODE",))
         elif sid == STATION_RAW and occ < 2:

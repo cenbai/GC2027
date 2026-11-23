@@ -202,7 +202,7 @@ static bool correct_arm_observe(void) {
 // 粗加工区沿 x ⇒ 环1 西 / 环3 东（用户 2026-11-06 确认）。
 // 这不是"重试配额"：判定依据全部来自实测位，平移不转身（站上不得原地转的红线不破），
 // 且**只补偿一次**——补完仍缺同一端说明不是单环偏移问题，如实失败、不伪造环表。
-static bool correct_rings_shift_once(uint8_t sid, chassis_align_result_t *align_out) {
+static bool correct_rings_shift_once(uint8_t sid, uint8_t flags, chassis_align_result_t *align_out) {
     const uint8_t mask = arm_station_rings_verified_mask();
     if (mask == 0x07u) return true;
     route_station_t st;
@@ -254,7 +254,10 @@ static bool correct_rings_shift_once(uint8_t sid, chassis_align_result_t *align_
     if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 1; }
     if (!Chassis_Correct_AlignStation(align_out)) return false;
     const uint8_t allow_material = (sid == (uint8_t)ROUTE_ST_TEMP) ? 1u : 0u;
-    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material)) return false;
+    if (!arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material,
+                                    (flags & 0x01u) ? 1u : 0u)) {
+        return false;
+    }
     const uint8_t again = arm_station_rings_verified_mask();
     Serial.printf("[C] tx sid=%u 环线补偿后 mask=%u\n", (unsigned)sid, (unsigned)again);
     return again == 0x07u;
@@ -265,7 +268,7 @@ static bool correct_rings_shift_once(uint8_t sid, chassis_align_result_t *align_
 // 底盘残差。因此"摆观测构型 → 0x16 → 三环"是不可分割的一段：三环没有位姿入口参数，
 // 也没有替代入口（示教位姿 / 累计平均）。0x1B 到站段与 0x20 action=8 走同一份实现。
 // 顺序（不得改序）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立。sid=0xFF 表示无站点。
-static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_out) {
+static bool correct_align_and_rings(uint8_t sid, uint8_t flags, chassis_align_result_t *align_out) {
     if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 1; }
     // 事务进度打点（只读）：每一步进来打一行，卡在哪一步一眼可见。
     Bc_Note("TX  ", 0);   // 面包屑：事务步骤
@@ -292,11 +295,17 @@ static bool correct_align_and_rings(uint8_t sid, chassis_align_result_t *align_o
     Serial.printf("[C] tx sid=%u step=rings @%lums\n", (unsigned)sid, (unsigned long)millis());
     // 暂存区(5) 第二批时上一批物料会盖住环 ⇒ 允许用物料框替代环检出；其余站严格认环。
     const uint8_t allow_material = (sid == (uint8_t)ROUTE_ST_TEMP) ? 1u : 0u;
-    const bool established = arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material);
+    // bit0 = 只认物料框（暂存区码垛批次）：环框一律不参与选框。
+    const uint8_t material_only = (flags & 0x01u) ? 1u : 0u;
+    if (material_only) {
+        Serial.printf("[C] tx sid=%u 环位姿只认物料框（0x1B flags=0x%02X）\n",
+                      (unsigned)sid, (unsigned)flags);
+    }
+    const bool established = arm_station_rings_establish(s_station_heading.ref_psi_deg, allow_material, material_only);
     if (sid == 0xFFu) return established;   // 调试入口：没有站点位姿 ⇒ 判不出补偿方向，保持原语义
     // ③' 环线补偿：建立失败、或建立起来但三环没全实测（锁错环/末端那一环无检出）⇒ 按诊断补一格再重做。
     if (!established || arm_station_rings_verified_mask() != 0x07u) {
-        if (!correct_rings_shift_once(sid, align_out)) {
+        if (!correct_rings_shift_once(sid, flags, align_out)) {
             Serial.println("[A!] 三环入口：环线补偿后三环仍不齐");
             return false;
         }
@@ -314,7 +323,7 @@ bool Chassis_Correct_RingsEntry(chassis_align_result_t *align_out) {
     }
     Chassis_Correct_CancelDepart();
     const uint32_t t0 = millis();
-    if (!correct_align_and_rings(0xFFu, align_out)) return false;
+    if (!correct_align_and_rings(0xFFu, 0u, align_out)) return false;
     Serial.printf("[C] 三环入口 done(total=%lums)\n", (unsigned long)(millis() - t0));
     return true;
 }
@@ -323,7 +332,7 @@ bool Chassis_Correct_RingsEntry(chassis_align_result_t *align_out) {
 // 顺序（**不得改序**）：观测位姿 → 0x16 位置闭环 → 三环位姿一次建立 → 记录待离站纠正。
 // 为什么三环位姿在 0x16 之后：0x16 把车拉到站点精确位置，环位姿必须来自同一次停靠的
 // 车体位姿；而且三环入口构型就是 0x16 的观测构型 ⇒ 环2 精定位的粗修最小。
-bool Chassis_Correct_StationArrive(uint8_t station_id, chassis_align_result_t *align_out) {
+bool Chassis_Correct_StationArrive(uint8_t station_id, uint8_t flags, chassis_align_result_t *align_out) {
     if (align_out) { memset(align_out, 0, sizeof(*align_out)); align_out->code = 0xFF; }
     route_station_t st;
     if (!Chassis_Station_Get(station_id, &st)) return false;
@@ -337,7 +346,7 @@ bool Chassis_Correct_StationArrive(uint8_t station_id, chassis_align_result_t *a
         return false;
     }
     const uint32_t tx_t0 = millis();
-    if (!correct_align_and_rings(station_id, align_out)) {
+    if (!correct_align_and_rings(station_id, flags, align_out)) {
         Map_ClearStationTarget();
         return false;
     }

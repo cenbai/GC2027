@@ -913,10 +913,12 @@ class Routine:
                     # 站间运动只有 0x1B（固定走廊路网）。桥只发站号，不参与选路/坐标/锚定。
                     sid = int(step[1])
                     spd = int(params.DEFAULT_SPEED_MM_S)
+                    # 可选第三元素 flags（bit0 = 本站环位姿只认物料框；暂存区码垛批次）
+                    gflags = int(step[2]) if len(step) > 2 else 0
                     since = (bridge.last_arrived() or {}).get("at", 0.0)
                     _send(bridge, "FALLBACK_GOTO_STATION(%d %s)"
                           % (sid, protocol.GOTO_STATIONS.get(sid, "?")),
-                          protocol.pack_fallback_goto_station(sid, spd))
+                          protocol.pack_fallback_goto_station(sid, spd, gflags))
                     arr = _wait_arrival(bridge, since, timeout_s=None, context=context)
                     if int(arr.get("reason", -1)) == 2:
                         raise RoutineError(

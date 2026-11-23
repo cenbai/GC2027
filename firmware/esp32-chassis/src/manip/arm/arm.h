@@ -67,7 +67,9 @@ bool arm_is_calibrated(void);  // 本次上电零点是否可信
 // false = 如实失败（未校准/离线/轴忙/扫描或对中真实故障/被 STOP），不回退成重复定位。
 // line_ref_psi_deg = 环线参考方向（臂系，车按站点摆正时"环3→环1"的方位，度）。
 // allow_material：暂存区=1（允许物料框替代环检出），其余站=0。
-bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material);
+// material_only：1 = 本站环位姿**只认物料框**（暂存区码垛批次：环被上一批物料压住，环框不参与
+//   选框）；0 = 环优先、物料框仅在"本帧无环类候选"时兜底。
+bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material, uint8_t material_only);
 // 环号 1..3 → 臂系平面坐标（mm；原点=升降轴、x=转臂命令角 0° 方向）。
 // 半径换算在 getring 内（唯一口径）；false = 该环还没有位姿。
 bool arm_station_ring_xy(uint8_t ring_no, float *x_mm, float *y_mm);

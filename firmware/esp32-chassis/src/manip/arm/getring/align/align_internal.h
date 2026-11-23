@@ -100,6 +100,7 @@ float align_target_w_px(void);
 
 // 暂存区替代开关与"本轮目标是不是物料框"（定义在 align.cpp）。
 extern bool s_allow_material;
+extern bool s_material_only;   // 码垛批次：只认物料框（环框不参与选框）
 extern bool s_target_is_material;
 float align_k_psi_px_per_deg(void);
 // 发一条转臂绝对角增量命令（度）。visual=true 表示命令后要等视觉观察窗。

@@ -42,6 +42,8 @@ typedef struct {
     // 1 = 允许用**物料检出框**替代环检出（暂存区专用：上一批物料盖在环上时环检不出）。
     // 只在"本帧没有环类候选"时启用；尺度按 ARM_MATERIAL_OD_MM 换算。
     uint8_t allow_material;
+    // 1 = 只认物料框（暂存区码垛批次）：环类检出框一律不参与选框；0 = 环优先、物料兜底。
+    uint8_t material_only;
 } getring_station_request_t;
 
 // 本模块内部状态（只经 getring_status_t 读出，不进协议帧；值不得重排）。

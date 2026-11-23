@@ -176,7 +176,7 @@ uint8_t arm_station_rings_verified_mask(void) {
 // 入口 = **0x16 观测构型**（唯一来源 Chassis_Config.h 的 ALIGN_OBS_*）：本函数不接位姿
 // 参数，环2 就地起对中、环3 由环2 实测 + 环心距推、环1 递推不测。
 // 阻塞到收尾；任何真实失败如实返回 false（不回退成重复定位、不重试）。
-bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material) {
+bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material, uint8_t material_only) {
     if (!ctrl_is_calibrated() || !ctrl_is_present()) {
         LOG.println("[A!] 三环位姿建立被拒：臂未校准/轴离线");
         return false;
@@ -191,6 +191,7 @@ bool arm_station_rings_establish(float line_ref_psi_deg, uint8_t allow_material)
     memset(&req, 0, sizeof(req));
     req.line_ref_psi_deg = line_ref_psi_deg;   // 环线参考方向（站点标定常量）
     req.allow_material = allow_material;       // 暂存区：允许物料框替代环检出
+    req.material_only = material_only;         // 码垛批次：只认物料框（环框不参与）
     if (!getring_station_start(&req)) return false;
     while (getring_busy()) {
         if (ctrl_stop_requested()) { getring_abort(); return false; }

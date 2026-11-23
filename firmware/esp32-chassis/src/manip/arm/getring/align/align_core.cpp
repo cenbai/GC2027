@@ -174,14 +174,19 @@ bool align_read_target(void) {
     const arm_cam_item_t *items=s_frame_items;const uint8_t n=s_frame_n;
     if(s_frame_age>ARM_CAM_FRAME_TTL_MS)return false;
     s.n_rings = 0;
-    // 暂存区替代：只有"允许 + 本帧没有环类候选"时物料框才作为候选（环优先，绝不抢环）。
-    bool use_mat = false;
-    if (s_allow_material) {
+    // 码垛批次（s_material_only）：物料框是唯一目标类，环类框一律不当候选。
+    // 环优先的"替代"口径只在 s_allow_material 且本帧没有环类候选时生效。
+    const bool material_only = s_material_only;
+    bool use_mat = material_only;
+    if (!material_only && s_allow_material) {
         uint8_t nr = 0;
         for (uint8_t i = 0; i < n; ++i) { if (align_is_ring(items[i])) ++nr; }
         use_mat = (nr == 0);
     }
     auto is_cand = [&](const arm_cam_item_t &it) -> bool {
+        if (material_only) {
+            return (it.flags & ARM_CAM_IF_VALID) != 0 && (it.flags & ARM_CAM_IF_IS_BALL) != 0;
+        }
         if (align_is_ring(it)) return true;
         return use_mat && (it.flags & ARM_CAM_IF_VALID) != 0 &&
                (it.flags & ARM_CAM_IF_IS_BALL) != 0;
@@ -190,7 +195,7 @@ bool align_read_target(void) {
     // 框宽/高 ≥ ARM_VIS_MAX_W_PX 说明"离太近"，这是最强的几何事实。必须优先锁它并由
     // 下降段反向抬升；否则"太大就丢"会把唯一真实的大环排除掉，退而去锁远处的小伪框，
     // 下降排他就没有终点（2026-11-06 实机压到 170mm 深度上限）。
-    if (!use_mat && !s.have_target) {
+    if (!use_mat && !material_only && !s.have_target) {
         int big = -1; uint32_t big_area = 0;
         for (uint8_t i = 0; i < n; ++i) {
             const arm_cam_item_t &it = items[i];

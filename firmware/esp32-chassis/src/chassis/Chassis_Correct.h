@@ -36,7 +36,9 @@ void Chassis_Correct_Init(void);
 // align_out：到站段内部那次 0x16 的结果（0x3B 的字段来源），由调用方上报 ——
 // 与 0x16 命令路径同样"桥侧可见"。该站没有真值（has_ring=0）时不跑 0x16，
 // 出参 code 置 0xFF 表示"本次没有精定位结果"，调用方不要发 0x3B。
-bool Chassis_Correct_StationArrive(uint8_t station_id, chassis_align_result_t *align_out);
+// flags：0x1B 的到站标志（bit0 = 本站环位姿**只认物料框**：暂存区码垛批次，环已被上一批
+// 物料压住；其余位保留）。
+bool Chassis_Correct_StationArrive(uint8_t station_id, uint8_t flags, chassis_align_result_t *align_out);
 
 // **三环位姿的唯一入口**（0x20 action=8 调用；到站段 ①②③ 与之共用同一份实现）：
 // 摆 0x16 观测构型 → 0x16 像素伺服（有站点 latch 就重锚位置）→ 本站三环位姿。

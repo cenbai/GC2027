@@ -82,6 +82,8 @@ void scan_abort(void);
 bool scan_busy(void);
 // 暂存区适配：1 = 没有环类候选时允许物料框参与扫描选目标。
 void scan_allow_material(bool on);
+// 1 = 只认物料框（暂存区码垛批次）：环类检出框一律不参与选框。
+void scan_allow_material_only(bool on);
 bool scan_get_status(scan_status_t *out);
 
 // 观测队列接口保留为空骨架：设计 §5.5 规定 scan 只做入口姿态 + 一次开环粗定位，
